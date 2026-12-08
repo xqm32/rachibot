@@ -3,8 +3,10 @@ package gemini
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/xqm32/rachibot/internal/model"
@@ -150,4 +152,154 @@ func FuzzDecodeDataURL(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, raw, fallbackMIME string) {
 		_, _, _ = decodeDataURL(raw, fallbackMIME)
 	})
+}
+
+func TestBuildGenerateConfig(t *testing.T) {
+	t.Run("nano banana 3 with image options", func(t *testing.T) {
+		cfg := buildGenerateConfig(provider.GenerateRequest{
+			Model: "gemini-nano-banana-3",
+			Image: &provider.ImageOptions{
+				AspectRatio: "16:9",
+				ImageSize:   "2k",
+				Background:  "transparent",
+			},
+		})
+		if !reflect.DeepEqual(cfg.ResponseModalities, []string{"TEXT", "IMAGE"}) {
+			t.Fatalf("ResponseModalities = %v, want [TEXT IMAGE]", cfg.ResponseModalities)
+		}
+		if cfg.ImageConfig == nil ||
+			cfg.ImageConfig.AspectRatio != "16:9" ||
+			cfg.ImageConfig.ImageSize != "2K" ||
+			cfg.ImageConfig.Background != genai.BackgroundTransparent {
+			t.Fatalf("unexpected ImageConfig: %+v", cfg.ImageConfig)
+		}
+		if len(cfg.Tools) != 1 || cfg.Tools[0].GoogleSearch == nil {
+			t.Fatalf("expected only GoogleSearch tool on nano-banana-3, got %+v", cfg.Tools)
+		}
+	})
+
+	t.Run("nano banana 3 svg task drops search tool", func(t *testing.T) {
+		cfg := buildGenerateConfig(provider.GenerateRequest{
+			Model: "gemini-nano-banana-3",
+			Image: &provider.ImageOptions{Task: "svg"},
+		})
+		if cfg.ImageConfig == nil || cfg.ImageConfig.Task != genai.ImageTaskSvgLayering {
+			t.Fatalf("Task = %+v, want SVG_LAYERING", cfg.ImageConfig)
+		}
+		if len(cfg.Tools) != 0 {
+			t.Fatalf("expected no tools when task is specified, got %+v", cfg.Tools)
+		}
+	})
+
+	t.Run("gemini 2.5 flash image omits search tool", func(t *testing.T) {
+		cfg := buildGenerateConfig(provider.GenerateRequest{Model: "gemini-2.5-flash-image"})
+		if !reflect.DeepEqual(cfg.ResponseModalities, []string{"TEXT", "IMAGE"}) {
+			t.Fatalf("ResponseModalities = %v", cfg.ResponseModalities)
+		}
+		if len(cfg.Tools) != 0 {
+			t.Fatalf("expected no tools on gemini-2.5-flash-image, got %+v", cfg.Tools)
+		}
+	})
+
+	t.Run("standard text model preserves all 3 tools", func(t *testing.T) {
+		cfg := buildGenerateConfig(provider.GenerateRequest{Model: "gemini-2.5-pro"})
+		if len(cfg.ResponseModalities) != 0 {
+			t.Fatalf("unexpected ResponseModalities on text model: %v", cfg.ResponseModalities)
+		}
+		if len(cfg.Tools) != 3 || cfg.Tools[0].GoogleSearch == nil || cfg.Tools[1].URLContext == nil || cfg.Tools[2].CodeExecution == nil {
+			t.Fatalf("expected GoogleSearch+URLContext+CodeExecution, got %+v", cfg.Tools)
+		}
+	})
+}
+
+func TestGenerateNanoBananaImageRoundTrip(t *testing.T) {
+	pngBytes, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{
+			"modelVersion": "gemini-nano-banana-3",
+			"candidates": []map[string]any{
+				{
+					"finishReason": "STOP",
+					"content": map[string]any{
+						"role": "model",
+						"parts": []map[string]any{
+							{"thought": true, "text": "planning layout"},
+							{"text": "Here is your image."},
+							{"inlineData": map[string]any{
+								"mimeType": "image/x-png",
+								"data":     base64.StdEncoding.EncodeToString(pngBytes),
+							}},
+						},
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	httpClient := srv.Client()
+	// Route Google genai SDK requests to httptest server via HTTPOptions in test client?
+	// Direct NewClient with BaseURL via RoundTripper rewrite:
+	origTransport := httpClient.Transport
+	httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = srv.Listener.Addr().String()
+		return origTransport.RoundTrip(clone)
+	})
+
+	p := NewProvider("test-key", httpClient)
+	res, err := p.Generate(t.Context(), provider.GenerateRequest{
+		Model: "gemini-nano-banana-3",
+		Image: &provider.ImageOptions{
+			AspectRatio: "16:9",
+			ImageSize:   "2K",
+			Background:  "transparent",
+		},
+		Messages: []model.Message{
+			{Role: "user", Parts: []model.Part{{Type: "text", Text: "draw a banana"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate error: %v", err)
+	}
+	if res.Text != "Here is your image." {
+		t.Fatalf("Text = %q, want %q", res.Text, "Here is your image.")
+	}
+	if len(res.Images) != 1 || res.Images[0].MediaType != "image/png" || len(res.Images[0].Data) != len(pngBytes) {
+		t.Fatalf("unexpected Images: %+v", res.Images)
+	}
+
+	genCfg, _ := gotBody["generationConfig"].(map[string]any)
+	if genCfg == nil {
+		t.Fatalf("missing generationConfig in request: %+v", gotBody)
+	}
+	if !reflect.DeepEqual(genCfg["responseModalities"], []any{"TEXT", "IMAGE"}) {
+		t.Fatalf("responseModalities = %v", genCfg["responseModalities"])
+	}
+	imgCfg, _ := genCfg["imageConfig"].(map[string]any)
+	if imgCfg == nil || imgCfg["aspectRatio"] != "16:9" || imgCfg["imageSize"] != "2K" || imgCfg["background"] != "TRANSPARENT" {
+		t.Fatalf("unexpected imageConfig: %+v", imgCfg)
+	}
+	tools, _ := gotBody["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("expected exactly 1 tool (googleSearch), got %+v", tools)
+	}
+	toolMap, _ := tools[0].(map[string]any)
+	if _, ok := toolMap["codeExecution"]; ok {
+		t.Fatalf("unexpected codeExecution in image request tools: %+v", tools)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

@@ -67,6 +67,21 @@ func splitModelProviderVariant(s string) (modelName, provider, variant string) {
 	return base, "", variant
 }
 
+// ImageOptions configures native image generation parameters (e.g., Nano Banana / Gemini Image).
+type ImageOptions struct {
+	AspectRatio string
+	ImageSize   string
+	Background  string
+	Task        string
+}
+
+// IsGeminiImageModel reports whether model identifies a Gemini native image generation model
+// (e.g., nano-banana-pro-preview, gemini-nano-banana-2.1, gemini-nano-banana-3, or *-image*).
+func IsGeminiImageModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(m, "nano-banana") || strings.Contains(m, "-image")
+}
+
 // GenerateRequest carries normalized inputs to an AI provider adapter.
 type GenerateRequest struct {
 	Model        string
@@ -76,6 +91,7 @@ type GenerateRequest struct {
 	User         string
 	Instructions []string
 	Messages     []model.Message
+	Image        *ImageOptions
 	// RawMsg and RawRef preserve the original text for agentic backends like OpenCode.
 	RawMsg string
 	RawRef string

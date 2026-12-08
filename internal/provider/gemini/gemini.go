@@ -96,29 +96,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		return provider.GenerateResult{}, err
 	}
 
-	cfg := &genai.GenerateContentConfig{
-		Tools: []*genai.Tool{
-			{GoogleSearch: &genai.GoogleSearch{}},
-			{URLContext: &genai.URLContext{}},
-			{CodeExecution: &genai.ToolCodeExecution{}},
-		},
-	}
-	if len(req.Instructions) > 0 {
-		instParts := make([]*genai.Part, 0, len(req.Instructions))
-		for _, inst := range req.Instructions {
-			if inst != "" {
-				instParts = append(instParts, genai.NewPartFromText(inst))
-			}
-		}
-		if len(instParts) > 0 {
-			cfg.SystemInstruction = &genai.Content{Parts: instParts}
-		}
-	}
-	if level, ok := parseThinkingLevel(req.Variant); ok {
-		cfg.ThinkingConfig = &genai.ThinkingConfig{
-			ThinkingLevel: level,
-		}
-	}
+	cfg := buildGenerateConfig(req)
 
 	contents, err := p.buildContents(ctx, req.Messages)
 	if err != nil {
@@ -144,16 +122,24 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 			if part.Text != "" {
 				textBuilder.WriteString(part.Text)
 			}
-			if part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "image/") {
-				images = append(images, model.ImageFile{
-					MediaType: part.InlineData.MIMEType,
-					Data:      part.InlineData.Data,
-				})
+			if part.InlineData != nil && len(part.InlineData.Data) > 0 {
+				ct := normalizeMIME(part.InlineData.MIMEType)
+				if strings.HasPrefix(ct, "image/") {
+					images = append(images, model.ImageFile{
+						MediaType: ct,
+						Data:      part.InlineData.Data,
+					})
+				}
 			}
 		}
 	}
 
 	text := textBuilder.String()
+	if text == "" && len(images) == 0 && len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
+		if fr := resp.Candidates[0].FinishReason; fr != "" && fr != genai.FinishReasonStop {
+			return provider.GenerateResult{}, fmt.Errorf("gemini generation stopped: %s", fr)
+		}
+	}
 	usage := map[string]any{}
 	if resp.UsageMetadata != nil {
 		usage["promptTokenCount"] = resp.UsageMetadata.PromptTokenCount
@@ -397,5 +383,114 @@ func parseThinkingLevel(variant string) (genai.ThinkingLevel, bool) {
 		return genai.ThinkingLevelXhigh, true
 	default:
 		return "", false
+	}
+}
+
+func buildGenerateConfig(req provider.GenerateRequest) *genai.GenerateContentConfig {
+	cfg := &genai.GenerateContentConfig{}
+	if provider.IsGeminiImageModel(req.Model) {
+		cfg.ResponseModalities = []string{string(genai.ModalityText), string(genai.ModalityImage)}
+		cfg.ImageConfig = buildImageConfig(req.Image)
+		// Image generation models reject CodeExecution/URLContext (400 INVALID_ARGUMENT)
+		// and specialized image tasks reject grounding tools.
+		if supportsImageSearchGrounding(req.Model) && (cfg.ImageConfig == nil || cfg.ImageConfig.Task == "") {
+			cfg.Tools = []*genai.Tool{
+				{GoogleSearch: &genai.GoogleSearch{}},
+			}
+		}
+	} else {
+		cfg.Tools = []*genai.Tool{
+			{GoogleSearch: &genai.GoogleSearch{}},
+			{URLContext: &genai.URLContext{}},
+			{CodeExecution: &genai.ToolCodeExecution{}},
+		}
+	}
+
+	if len(req.Instructions) > 0 {
+		instParts := make([]*genai.Part, 0, len(req.Instructions))
+		for _, inst := range req.Instructions {
+			if inst != "" {
+				instParts = append(instParts, genai.NewPartFromText(inst))
+			}
+		}
+		if len(instParts) > 0 {
+			cfg.SystemInstruction = &genai.Content{Parts: instParts}
+		}
+	}
+	if level, ok := parseThinkingLevel(req.Variant); ok {
+		cfg.ThinkingConfig = &genai.ThinkingConfig{
+			ThinkingLevel: level,
+		}
+	}
+	return cfg
+}
+
+func supportsImageSearchGrounding(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasPrefix(m, "gemini-2.5") {
+		return false
+	}
+	return strings.Contains(m, "nano-banana") || strings.Contains(m, "gemini-3")
+}
+
+func buildImageConfig(opts *provider.ImageOptions) *genai.ImageConfig {
+	if opts == nil {
+		return nil
+	}
+	var ic genai.ImageConfig
+	hasAny := false
+	if ar := strings.TrimSpace(opts.AspectRatio); ar != "" {
+		ic.AspectRatio = ar
+		hasAny = true
+	}
+	if sz := normalizeImageSize(opts.ImageSize); sz != "" {
+		ic.ImageSize = sz
+		hasAny = true
+	}
+	if bg := parseImageBackground(opts.Background); bg != "" {
+		ic.Background = bg
+		hasAny = true
+	}
+	if task := parseImageTask(opts.Task); task != "" {
+		ic.Task = task
+		hasAny = true
+	}
+	if !hasAny {
+		return nil
+	}
+	return &ic
+}
+
+func normalizeImageSize(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToUpper(trimmed) {
+	case "1K", "2K", "4K", "8K":
+		return strings.ToUpper(trimmed)
+	default:
+		return trimmed
+	}
+}
+
+func parseImageBackground(raw string) genai.Background {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "transparent":
+		return genai.BackgroundTransparent
+	case "opaque":
+		return genai.BackgroundOpaque
+	case "auto":
+		return genai.BackgroundAuto
+	default:
+		return ""
+	}
+}
+
+func parseImageTask(raw string) genai.ImageTask {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "upscale":
+		return genai.ImageTaskUpscale
+	case "svg", "svg_layering":
+		return genai.ImageTaskSvgLayering
+	default:
+		return ""
 	}
 }

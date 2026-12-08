@@ -71,3 +71,26 @@ func TestParseModelSpec(t *testing.T) {
 		})
 	}
 }
+
+func TestIsGeminiImageModel(t *testing.T) {
+	tests := []struct {
+		model string
+		want  bool
+	}{
+		{"gemini-nano-banana-3", true},
+		{"gemini-nano-banana-2.1", true},
+		{"nano-banana-pro-preview", true},
+		{"gemini-3-pro-image-preview", true},
+		{"gemini-3.1-flash-image", true},
+		{"gemini-2.5-flash-image", true},
+		{"  Nano-Banana-3  ", true},
+		{"gemini-2.5-pro", false},
+		{"gemini-3-flash-preview", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		if got := IsGeminiImageModel(tc.model); got != tc.want {
+			t.Errorf("IsGeminiImageModel(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}

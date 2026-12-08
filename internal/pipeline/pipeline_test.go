@@ -187,6 +187,7 @@ type fakeProvider struct {
 	delay   time.Duration
 	lastReq provider.GenerateRequest
 	reply   string
+	images  []model.ImageFile
 }
 
 func (p *fakeProvider) Generate(ctx context.Context, req provider.GenerateRequest) (provider.GenerateResult, error) {
@@ -200,12 +201,32 @@ func (p *fakeProvider) Generate(ctx context.Context, req provider.GenerateReques
 	}
 	return provider.GenerateResult{
 		Text:    p.reply,
+		Images:  p.images,
 		ModelID: p.name + ":" + req.Model,
 		Usage:   map[string]any{"total": 42},
 		Messages: []model.Message{
 			{Role: "assistant", Parts: []model.Part{{Type: "text", Text: p.reply}}},
 		},
 	}, nil
+}
+
+type fakeS3 struct {
+	mu    sync.Mutex
+	saved map[string]string
+}
+
+func (s *fakeS3) Put(_ context.Context, key string, data []byte, contentType string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saved == nil {
+		s.saved = make(map[string]string)
+	}
+	s.saved[key] = contentType + ":" + string(data)
+	return nil
+}
+
+func (s *fakeS3) PresignGet(_ context.Context, key string, _ time.Duration) (string, error) {
+	return "https://s3.example.test/" + key, nil
 }
 
 type fakeDecider struct {
@@ -534,5 +555,75 @@ func TestPipelineDomainErrors(t *testing.T) {
 	_, err = p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 hi"})
 	if !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("unconfigured provider error = %v, want errors.Is(_, ErrUnavailable)", err)
+	}
+}
+
+func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
+	kv := newFakeKV()
+	s3 := &fakeS3{}
+	var mu sync.Mutex
+	var patchedMemo string
+	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/memos":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"memos/img1"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/memos/img1":
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			patchedMemo = body.Content
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer memosSrv.Close()
+
+	gem := &fakeProvider{
+		name:  "gemini",
+		reply: "generated two layers",
+		images: []model.ImageFile{
+			{MediaType: "image/png", Data: []byte("png-data")},
+			{MediaType: "image/svg+xml", Data: []byte("<svg/>")},
+		},
+	}
+	p := New(Options{
+		Deps:   &command.Deps{KV: kv},
+		KV:     kv,
+		MainS3: s3,
+		Memos:  memos.NewClient(memosSrv.URL, "tok", memosSrv.Client()),
+		Gemini: gem,
+	})
+
+	resp, err := p.Handle(t.Context(), model.Request{
+		QQ:    "u1",
+		Group: "g1",
+		Msg:   "/gemini/gemini-nano-banana-3 #ratio:16:9#size:2K#bg:transparent#task:svg draw a banana",
+	})
+	if err != nil {
+		t.Fatalf("Handle error: %v", err)
+	}
+	if gem.lastReq.Image == nil ||
+		gem.lastReq.Image.AspectRatio != "16:9" ||
+		gem.lastReq.Image.ImageSize != "2K" ||
+		gem.lastReq.Image.Background != "transparent" ||
+		gem.lastReq.Image.Task != "svg" {
+		t.Fatalf("unexpected ImageOptions forwarded to Gemini: %+v", gem.lastReq.Image)
+	}
+	if resp.Images != 2 {
+		t.Fatalf("resp.Images = %d, want 2", resp.Images)
+	}
+	urls := strings.Split(resp.Body, "\n")
+	if len(urls) != 2 || !strings.HasSuffix(urls[0], ".png") || !strings.HasSuffix(urls[1], ".svg") {
+		t.Fatalf("unexpected image URLs: %q", resp.Body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(patchedMemo, urls[0]) || !strings.Contains(patchedMemo, "generated two layers") {
+		t.Fatalf("unexpected memo patch: %q", patchedMemo)
 	}
 }

@@ -154,6 +154,7 @@ type respondInput struct {
 	RawMsg   string
 	RawRef   string
 	WantMemo bool
+	Image    *provider.ImageOptions
 }
 
 // Handle processes req through:
@@ -215,6 +216,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if err != nil {
 		return model.Response{}, err
 	}
+	spec := provider.ParseModelSpec(name)
+	imageOpts := extractImageOptions(spec, &inv)
 
 	if inv.Tags.Has("name") || inv.Msg == "name" {
 		return textResp(name), nil
@@ -297,7 +300,6 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		}
 	}
 
-	spec := provider.ParseModelSpec(name)
 	allMessages := append(append([]model.Message(nil), convContext...), messages...)
 	input := respondInput{
 		QQ:       inv.QQ,
@@ -305,6 +307,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		RawMsg:   inv.Msg,
 		RawRef:   ref,
 		WantMemo: inv.Tags.Has("memo"),
+		Image:    imageOpts,
 	}
 
 	type outcome struct {
@@ -470,28 +473,42 @@ func (p *Pipeline) postProcess(
 	}
 
 	if len(res.Images) > 0 && p.mainS3 != nil {
-		img := res.Images[0]
-		ext := "png"
-		if parts := strings.Split(img.MediaType, "/"); len(parts) > 1 && parts[len(parts)-1] != "" {
-			ext = parts[len(parts)-1]
+		urls := make([]string, 0, len(res.Images))
+		for _, img := range res.Images {
+			ext := imageExt(img.MediaType)
+			id, err := model.UUIDv7()
+			if err != nil {
+				return model.Response{}, err
+			}
+			key := id + "." + ext
+			if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
+				return model.Response{}, err
+			}
+			presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
+			if err != nil {
+				return model.Response{}, err
+			}
+			urls = append(urls, presigned)
 		}
-		id, err := model.UUIDv7()
-		if err != nil {
-			return model.Response{}, err
+		joined := strings.Join(urls, "\n")
+		imagesUploaded = len(urls)
+		if p.memos != nil && p.memos.Configured() && memoName != "" {
+			memoBody := joined
+			if res.Text != "" {
+				memoBody = joined + "\n\n" + res.Text
+			}
+			if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
+				return p.memos.PatchContent(ctx, memoName, memoBody)
+			}); err != nil {
+				slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
+			} else {
+				memoPatched = true
+			}
 		}
-		key := id + "." + ext
-		if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
-			return model.Response{}, err
-		}
-		presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
-		if err != nil {
-			return model.Response{}, err
-		}
-		imagesUploaded = 1
 		return model.Response{
-			Body:        presigned,
+			Body:        joined,
 			ContentType: "text/plain; charset=utf-8",
-			Images:      1,
+			Images:      len(urls),
 		}, nil
 	}
 
@@ -530,6 +547,7 @@ func (p *Pipeline) generate(
 		User:         input.QQ,
 		Instructions: instructions,
 		Messages:     allMessages,
+		Image:        input.Image,
 		RawMsg:       input.RawMsg,
 		RawRef:       input.RawRef,
 	}
@@ -701,6 +719,67 @@ func formatContextSummary(msgs []model.Message) string {
 
 func textResp(s string) model.Response {
 	return model.Response{Body: s, ContentType: "text/plain; charset=utf-8"}
+}
+
+func extractImageOptions(spec provider.ModelSpec, inv *dsl.Invocation) *provider.ImageOptions {
+	if spec.Prefix != "gemini" || !provider.IsGeminiImageModel(spec.Model) {
+		return nil
+	}
+	var opts provider.ImageOptions
+	targets := []struct {
+		keys []string
+		dst  *string
+	}{
+		{keys: []string{"ratio", "aspect"}, dst: &opts.AspectRatio},
+		{keys: []string{"size"}, dst: &opts.ImageSize},
+		{keys: []string{"bg", "background"}, dst: &opts.Background},
+		{keys: []string{"task"}, dst: &opts.Task},
+	}
+	hasAny := false
+	for _, t := range targets {
+		for _, k := range t.keys {
+			vals := inv.Labels[k]
+			if len(vals) == 0 {
+				continue
+			}
+			v := strings.TrimSpace(vals[0])
+			if v == "" {
+				continue
+			}
+			if *t.dst == "" {
+				*t.dst = v
+			}
+			inv.Tags.Delete(k)
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return &opts
+}
+
+func imageExt(mediaType string) string {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image/png":
+		return "png"
+	case "image/jpeg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	case "image/gif":
+		return "gif"
+	case "image/svg+xml":
+		return "svg"
+	default:
+		if parts := strings.Split(mediaType, "/"); len(parts) > 1 && parts[len(parts)-1] != "" {
+			ext, _, _ := strings.Cut(parts[len(parts)-1], "+")
+			if ext != "" {
+				return ext
+			}
+		}
+		return "png"
+	}
 }
 
 func isSupportedImageURL(raw string) bool {
