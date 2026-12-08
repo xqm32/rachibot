@@ -14,6 +14,7 @@ import {
   generateImage,
   generateText,
   ModelMessage,
+  SystemModelMessage,
   TextPart,
   ToolLoopAgent,
   UserContent,
@@ -816,6 +817,7 @@ const app = new Elysia()
       }
 
       const content: UserContent = [];
+      const instructions: SystemModelMessage[] = [];
       const messages: ModelMessage[] = [];
 
       // #
@@ -1176,14 +1178,14 @@ const app = new Elysia()
       // clear
       if (msg === "clear") return await redis.del(`context:${qq}:${group}`);
 
+      // instructions
       for (const tag of tags) {
         if (["", "memo"].includes(tag)) continue;
         const value = await redis.get(`key:#${tag}`);
         if (!value) throw status(404, `key #${tag} not found`);
-        messages.unshift({ role: "system", content: value });
+        instructions.unshift({ role: "system", content: value });
       }
 
-      // system
       // user [image, ref, msg]
       if (image) {
         const url = URL.parse(image);
@@ -1220,13 +1222,13 @@ const app = new Elysia()
         if (name.startsWith("grok/"))
           return await generateText({
             model: xai.responses(name.slice("grok/".length)),
+            instructions,
             messages: context.concat(messages),
             tools: {
               web_search: xai.tools.webSearch(),
               x_search: xai.tools.xSearch(),
               code_execution: xai.tools.codeExecution(),
             },
-            allowSystemInMessages: true,
           });
         else if (name.startsWith("image/")) {
           name = name.slice("image/".length);
@@ -1321,6 +1323,7 @@ const app = new Elysia()
           const [model, provider, variant] = name.slice("agent/".length).split(/[@$]/);
           const agent = new ToolLoopAgent({
             model: openrouter(model),
+            instructions,
             providerOptions: {
               openrouter: {
                 tools: [
@@ -1333,35 +1336,34 @@ const app = new Elysia()
                 ...(variant && { reasoning: { effort: variant } }),
               },
             },
-            allowSystemInMessages: true,
           });
           return await agent.generate({ messages: context.concat(messages) });
         } else if (name.startsWith("sub2api/")) {
           return await generateText({
             model: sub2api(name.slice("sub2api/".length)),
+            instructions,
             messages: context.concat(messages),
-            allowSystemInMessages: true,
           });
         } else if (name.startsWith("sub3api/")) {
           return await generateText({
             model: sub3api(name.slice("sub3api/".length)),
+            instructions,
             messages: context.concat(messages),
             tools: {
               web_search: xai.tools.webSearch(),
               x_search: xai.tools.xSearch(),
               code_execution: xai.tools.codeExecution(),
             },
-            allowSystemInMessages: true,
           });
         } else if (name.startsWith("jev/")) {
-          const [message] = messages;
-          if (!message || message.role !== "system") throw status(400, "no system message");
+          const [instruction] = instructions;
+          if (!instruction) throw status(400, "no instructions");
 
           const decision = await closerouter.alpha.decisions.create({
             decisionsRequest: {
               model: name.slice("jev/".length),
               state: ref ?? msg,
-              questions: YAML.parse(message.content) as Record<string, Questions>,
+              questions: YAML.parse(instruction.content) as Record<string, Questions>,
               user: qq,
             },
           });
@@ -1376,6 +1378,7 @@ const app = new Elysia()
           const [model, variant] = name.slice("gemini/".length).split("$");
           return await generateText({
             model: google(model),
+            instructions,
             messages: context.concat(messages),
             ...(variant && {
               reasoning: variant as Parameters<typeof generateText>[0]["reasoning"],
@@ -1385,12 +1388,12 @@ const app = new Elysia()
               url_context: google.tools.urlContext({}),
               code_execution: google.tools.codeExecution({}),
             },
-            allowSystemInMessages: true,
           });
         }
         const [model, provider, variant] = name.split(/[@$]/);
         return await generateText({
           model: openrouter(model),
+          instructions,
           messages: context.concat(messages),
           providerOptions: {
             openrouter: {
@@ -1399,7 +1402,6 @@ const app = new Elysia()
               ...(variant && { reasoning: { effort: variant } }),
             },
           },
-          allowSystemInMessages: true,
         });
       };
 
@@ -1410,7 +1412,7 @@ const app = new Elysia()
         await redis.set(`usage:${qq}:${group}:last`, JSON.stringify({ modelId, ...usage }));
         await redis.rpush(
           `context:${qq}:${group}`,
-          JSON.stringify(messages.concat(response.messages).filter((m) => m.role !== "system")),
+          JSON.stringify(messages.concat(response.messages)),
         );
         await redis.ltrim(`context:${qq}:${group}`, -42, -1);
         await redis.expire(`context:${qq}:${group}`, 3600);
