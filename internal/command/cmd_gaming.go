@@ -1,0 +1,231 @@
+package command
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
+	"go.yaml.in/yaml/v3"
+	"golang.org/x/sync/errgroup"
+)
+
+var (
+	esportsGID   = map[string]string{"lol": "2", "cs": "7", "val": "48"}
+	esportsCmdRe = regexp.MustCompile(`(?s)^(lol|cs|val)m\s*(\S*)\s*(\S*)`)
+)
+
+func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
+	if err != nil {
+		return model.Response{}, err
+	}
+	if !ok {
+		return model.Response{}, model.ErrMissing("urls not found")
+	}
+
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(rawURLs), &root); err != nil {
+		return model.Response{}, err
+	}
+	type namedURL struct {
+		name string
+		url  string
+	}
+	var entries []namedURL
+	if len(root.Content) > 0 && root.Content[0].Kind == yaml.MappingNode {
+		m := root.Content[0]
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			entries = append(entries, namedURL{
+				name: m.Content[i].Value,
+				url:  m.Content[i+1].Value,
+			})
+		}
+	}
+
+	type roomItem struct {
+		ID      int `json:"id"`
+		Players []struct {
+			Name string `json:"name"`
+		} `json:"players"`
+	}
+	type sourceResult struct {
+		label string
+		rooms []roomItem
+		raw   any
+	}
+
+	rawMode := inv.Tags.Has("raw")
+	results := make([]sourceResult, len(entries))
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(8)
+	for i, entry := range entries {
+		g.Go(func() error {
+			bodyBytes, err := fetchBytes(gCtx, d.http(), http.MethodGet, entry.url, nil, nil, maxShortRespBytes)
+			if err != nil {
+				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
+				return nil
+			}
+			var rooms []roomItem
+			var rawVal any
+			if err := json.Unmarshal(bodyBytes, &rooms); err != nil {
+				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
+				return nil
+			}
+			if rawMode {
+				_ = json.Unmarshal(bodyBytes, &rawVal)
+			}
+
+			label := entry.name
+			if parsed, err := url.Parse(entry.url); err == nil && parsed.Hostname() == "lianyu-s1.7shengzhaohuan.online" {
+				if settings, err := fetchJSON[struct {
+					RegisteredCount int `json:"registeredCount"`
+					Limit           int `json:"limit"`
+				}](gCtx, d.http(), http.MethodGet, "https://"+parsed.Hostname()+"/api/registration/settings", nil, nil, maxShortRespBytes); err == nil {
+					label = fmt.Sprintf("%s (%d/%d)", entry.name, settings.RegisteredCount, settings.Limit)
+				}
+			}
+			results[i] = sourceResult{label: label, rooms: rooms, raw: rawVal}
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	if inv.Tags.Has("raw") {
+		rawOut := make([][]any, len(results))
+		for i, r := range results {
+			rawOut[i] = []any{r.label, r.raw}
+		}
+		return jsonResp(rawOut), nil
+	}
+
+	var lines []string
+	if ann, ok, err := d.KV.Get(ctx, store.TagKey("announcement")); err == nil && ok && ann != "🈚️" {
+		lines = append(lines, ann)
+	}
+	for _, r := range results {
+		lines = append(lines, "===== "+r.label+" =====")
+		for _, room := range r.rooms {
+			sides := make([]string, len(room.Players))
+			for j, p := range room.Players {
+				sides[j] = p.Name
+			}
+			lines = append(lines, fmt.Sprintf("%04d 👉 %s", room.ID, strings.Join(sides, " 🆚 ")))
+		}
+	}
+	return textResp(strings.Join(lines, "\n")), nil
+}
+
+func handleEsportsMatches(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+	m := esportsCmdRe.FindStringSubmatch(inv.Msg)
+	if m == nil {
+		return model.Response{}, model.ErrBadInput("invalid m command")
+	}
+	game, start, end := m[1], m[2], m[3]
+	if start == "" {
+		start = d.now().In(shanghaiLoc).Format("2006-01-02")
+	}
+	if end == "" {
+		end = start
+	}
+	gid := esportsGID[game]
+	u, err := url.Parse("https://api.bilibili.com/x/esports/matchs/list")
+	if err != nil {
+		return model.Response{}, err
+	}
+	q := u.Query()
+	q.Set("mid", "0")
+	q.Set("gid", gid)
+	q.Set("tid", "0")
+	q.Set("pn", "1")
+	q.Set("ps", "10")
+	q.Set("contest_status", "")
+	q.Set("stime", start)
+	q.Set("etime", end)
+	u.RawQuery = q.Encode()
+
+	type playerGrade struct {
+		Nickname   string `json:"nickname"`
+		GradeUsers int    `json:"grade_users"`
+		AvgGrade   string `json:"avg_grade"`
+		Position   string `json:"position"`
+	}
+	payload, err := fetchJSON[struct {
+		Data struct {
+			List []struct {
+				GameStage string `json:"game_stage"`
+				Stime     int64  `json:"stime"`
+				Etime     int64  `json:"etime"`
+				HomeScore int    `json:"home_score"`
+				AwayScore int    `json:"away_score"`
+				Season    struct {
+					Title string `json:"title"`
+				} `json:"season"`
+				Home struct {
+					Name              string        `json:"name"`
+					PlayerGradeDetail []playerGrade `json:"player_grade_detail"`
+				} `json:"home"`
+				Away struct {
+					Name              string        `json:"name"`
+					PlayerGradeDetail []playerGrade `json:"player_grade_detail"`
+				} `json:"away"`
+			} `json:"list"`
+		} `json:"data"`
+	}](ctx, d.http(), http.MethodGet, u.String(), nil, nil, maxShortRespBytes)
+	if err != nil {
+		return model.Response{}, err
+	}
+
+	out := make([]string, 0, len(payload.Data.List))
+	for _, match := range payload.Data.List {
+		st := time.Unix(match.Stime, 0).In(shanghaiLoc).Format("2006-01-02 15:04:05")
+		et := time.Unix(match.Etime, 0).In(shanghaiLoc).Format("2006-01-02 15:04:05")
+		lines := []string{
+			match.Season.Title + " " + match.GameStage,
+			st + " ~ " + et,
+			fmt.Sprintf("%s %d - %d %s", match.Home.Name, match.HomeScore, match.AwayScore, match.Away.Name),
+		}
+		if inv.Tags.Has("grade") {
+			for _, g := range match.Home.PlayerGradeDetail {
+				lines = append(lines, fmt.Sprintf("%s %s %s %s (%d)", match.Home.Name, g.Nickname, g.Position, g.AvgGrade, g.GradeUsers))
+			}
+			for _, g := range match.Away.PlayerGradeDetail {
+				lines = append(lines, fmt.Sprintf("%s %s %s %s (%d)", match.Away.Name, g.Nickname, g.Position, g.AvgGrade, g.GradeUsers))
+			}
+		}
+		out = append(out, strings.Join(lines, "\n"))
+	}
+	return textResp(strings.Join(out, "\n")), nil
+}
+
+func handleDecks(ctx context.Context, d *Deps) (model.Response, error) {
+	out, err := fetchJSON[struct {
+		Data struct {
+			List []struct {
+				Nickname string   `json:"nickname"`
+				Title    string   `json:"title"`
+				Tags     []string `json:"tags"`
+				CardCode string   `json:"card_code"`
+			} `json:"list"`
+		} `json:"data"`
+	}](ctx, d.http(), http.MethodPost, "https://api-takumi.mihoyo.com/event/cardsquare/index", nil, nil, maxShortRespBytes)
+	if err != nil {
+		return model.Response{}, err
+	}
+	blocks := make([]string, len(out.Data.List))
+	for i, deck := range out.Data.List {
+		blocks[i] = strings.Join([]string{
+			"🎴 " + deck.Title,
+			fmt.Sprintf("🎮 %s 🏷️ %s", deck.Nickname, strings.Join(deck.Tags, ", ")),
+			"🃏 " + deck.CardCode,
+		}, "\n")
+	}
+	return textResp(strings.Join(blocks, "\n\n")), nil
+}

@@ -1,0 +1,157 @@
+package telemetry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+)
+
+func TestParseLogLevel(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want slog.Level
+	}{
+		{"debug", slog.LevelDebug},
+		{"INFO", slog.LevelInfo},
+		{"warn", slog.LevelWarn},
+		{"WARNING", slog.LevelWarn},
+		{"error", slog.LevelError},
+		{"", slog.LevelInfo},
+		{"unknown", slog.LevelInfo},
+	}
+	for _, tc := range cases {
+		if got := ParseLogLevel(tc.raw); got != tc.want {
+			t.Fatalf("ParseLogLevel(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestNewLoggerStructuredJSON(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewLogger(&buf, "warn")
+
+	logger.Info("ignored info")
+	if buf.Len() != 0 {
+		t.Fatalf("expected info log filtered at warn level, got %q", buf.String())
+	}
+
+	logger.Warn("something happened", "qq", "123", "err", "boom")
+	raw := strings.TrimSpace(buf.String())
+	if strings.Contains(raw, "\n") {
+		t.Fatalf("expected single-line JSON log, got %q", raw)
+	}
+
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		t.Fatalf("invalid json log: %v (%q)", err, raw)
+	}
+	if entry["level"] != "warn" {
+		t.Fatalf("level = %v, want warn", entry["level"])
+	}
+	if entry["message"] != "something happened" {
+		t.Fatalf("message = %v, want something happened", entry["message"])
+	}
+	if _, hasMsg := entry["msg"]; hasMsg {
+		t.Fatalf("unexpected msg key alongside message: %+v", entry)
+	}
+	if _, hasTime := entry["time"]; !hasTime {
+		t.Fatalf("missing time key: %+v", entry)
+	}
+	if entry["qq"] != "123" || entry["err"] != "boom" {
+		t.Fatalf("unexpected attrs: %+v", entry)
+	}
+}
+
+func TestLoggerTraceCorrelation(t *testing.T) {
+	tp := sdktrace.NewTracerProvider()
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	ctx, span := tp.Tracer("test").Start(t.Context(), "op")
+	defer span.End()
+
+	var buf bytes.Buffer
+	logger := NewLogger(&buf, "info").With("component", "test")
+	logger.InfoContext(ctx, "traced log", "k", "v")
+
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("unmarshal log: %v", err)
+	}
+	if entry["trace_id"] != span.SpanContext().TraceID().String() {
+		t.Fatalf("trace_id = %v, want %s", entry["trace_id"], span.SpanContext().TraceID())
+	}
+	if entry["span_id"] != span.SpanContext().SpanID().String() {
+		t.Fatalf("span_id = %v, want %s", entry["span_id"], span.SpanContext().SpanID())
+	}
+	if entry["component"] != "test" || entry["k"] != "v" {
+		t.Fatalf("unexpected attrs: %+v", entry)
+	}
+}
+
+func TestSetupOTelNoOpWhenUnconfigured(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+
+	shutdown, err := SetupOTel(t.Context(), "rachibot-test")
+	if err != nil {
+		t.Fatalf("SetupOTel error: %v", err)
+	}
+	if err := shutdown(t.Context()); err != nil {
+		t.Fatalf("shutdown error: %v", err)
+	}
+}
+
+func TestWrapTransportSkipsTelegramHost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Transport: WrapTransport(srv.Client().Transport)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+}
+
+func TestEndSpanRecordsError(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	tracer := tp.Tracer("test")
+	_, okSpan := tracer.Start(t.Context(), "ok-op")
+	EndSpan(okSpan, nil)
+
+	_, errSpan := tracer.Start(t.Context(), "err-op")
+	EndSpan(errSpan, http.ErrServerClosed)
+
+	spans := exp.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("len(spans) = %d, want 2", len(spans))
+	}
+	if spans[0].Status.Code == codes.Error {
+		t.Fatalf("expected ok-op status not error, got %+v", spans[0].Status)
+	}
+	if spans[1].Status.Code != codes.Error || len(spans[1].Events) == 0 {
+		t.Fatalf("expected err-op error status + exception event, got status=%+v events=%d", spans[1].Status, len(spans[1].Events))
+	}
+}

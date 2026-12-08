@@ -1,44 +1,24 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+# Binaries and build outputs
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
 
-# dependencies
-/node_modules
-/.pnp
-.pnp.js
+# Go workspace
+go.work
+go.work.sum
 
-# testing
-/coverage
+# Local environment files
+.env
+.env.*
+!.env.example
 
-# next.js
-/.next/
-/out/
-
-# production
-/build
-
-# misc
+# OS and logs
 .DS_Store
-*.pem
-
-# debug
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# local env files
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-# vercel
-.vercel
-
-**/*.trace
-**/*.zip
-**/*.tar.gz
-**/*.tgz
-**/*.log
-package-lock.json
-**/*.bun
-
-AGENTS.md
+*.log

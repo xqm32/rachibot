@@ -1,0 +1,192 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/xqm32/rachibot/internal/config"
+	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+)
+
+var s3Tracer = otel.Tracer("rachibot/store/s3")
+
+// ErrS3NotConfigured is returned when S3 operations are invoked without bucket/credentials.
+var ErrS3NotConfigured = errors.New("s3 storage is not configured")
+
+// S3Store implements ObjectStore using the official AWS SDK v2 for Go.
+type S3Store struct {
+	bucket    string
+	client    *s3.Client
+	presigner *s3.PresignClient
+}
+
+// NewS3Store constructs an S3Store from cfg. If cfg is unconfigured, operations return ErrS3NotConfigured.
+func NewS3Store(cfg config.S3Config) *S3Store {
+	if !cfg.Configured() {
+		return &S3Store{}
+	}
+	region := cfg.Region
+	if region == "" {
+		region = "auto"
+	}
+	awsCfg := aws.Config{
+		Region:      region,
+		Credentials: credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+	}
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		if cfg.Endpoint != "" {
+			o.BaseEndpoint = aws.String(cfg.Endpoint)
+			o.UsePathStyle = true
+		}
+	})
+	return &S3Store{
+		bucket:    cfg.Bucket,
+		client:    client,
+		presigner: s3.NewPresignClient(client),
+	}
+}
+
+func (s *S3Store) ready() error {
+	if s == nil || s.client == nil || s.bucket == "" {
+		return ErrS3NotConfigured
+	}
+	return nil
+}
+
+// List returns object metadata for all keys matching prefix.
+func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, err error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ctx, span := s3Tracer.Start(ctx, "s3 ListObjectsV2",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("aws.s3.bucket", s.bucket),
+			attribute.String("aws.s3.prefix", prefix),
+		),
+	)
+	defer func() {
+		if err == nil {
+			span.SetAttributes(attribute.Int("aws.s3.object_count", len(out)))
+		}
+		telemetry.EndSpan(span, err)
+	}()
+
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(prefix),
+	})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range page.Contents {
+			var lm time.Time
+			if obj.LastModified != nil {
+				lm = *obj.LastModified
+			}
+			var size int64
+			if obj.Size != nil {
+				size = *obj.Size
+			}
+			out = append(out, ObjectInfo{
+				Key:          aws.ToString(obj.Key),
+				LastModified: lm,
+				Size:         size,
+			})
+		}
+	}
+	return out, nil
+}
+
+// GetJSON fetches the JSON object at key and decodes it into dst.
+func (s *S3Store) GetJSON(ctx context.Context, key string, dst any) (err error) {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx, span := s3Tracer.Start(ctx, "s3 GetObject",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("aws.s3.bucket", s.bucket),
+			attribute.String("aws.s3.key", key),
+		),
+	)
+	defer func() { telemetry.EndSpan(span, err) }()
+
+	resp, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		model.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+	return json.NewDecoder(resp.Body).Decode(dst)
+}
+
+// Put uploads data to key with an optional contentType.
+func (s *S3Store) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	ctx, span := s3Tracer.Start(ctx, "s3 PutObject",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("aws.s3.bucket", s.bucket),
+			attribute.String("aws.s3.key", key),
+			attribute.Int("aws.s3.content_length", len(data)),
+			attribute.String("aws.s3.content_type", contentType),
+		),
+	)
+	input := &s3.PutObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+		Body:   bytes.NewReader(data),
+	}
+	if contentType != "" {
+		input.ContentType = aws.String(contentType)
+	}
+	_, err := s.client.PutObject(ctx, input)
+	telemetry.EndSpan(span, err)
+	return err
+}
+
+// PresignGet generates a presigned GET URL for key valid for expiry.
+func (s *S3Store) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
+	if err := s.ready(); err != nil {
+		return "", err
+	}
+	if expiry <= 0 {
+		expiry = time.Hour
+	}
+	ctx, span := s3Tracer.Start(ctx, "s3 PresignGetObject",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("aws.s3.bucket", s.bucket),
+			attribute.String("aws.s3.key", key),
+		),
+	)
+	req, err := s.presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	}, s3.WithPresignExpires(expiry))
+	telemetry.EndSpan(span, err)
+	if err != nil {
+		return "", err
+	}
+	return req.URL, nil
+}

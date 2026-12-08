@@ -1,0 +1,111 @@
+package config
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadDefaultsAndFallbacks(t *testing.T) {
+	t.Setenv("PORT", "")
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("VALKEY_URL", "redis://valkey:6379")
+	t.Setenv("GOOGLE_GENERATIVE_AI_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "gem-key")
+	t.Setenv("MEMOS_URL", "https://memos.example.com/")
+	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
+
+	cfg := Load()
+	if cfg.Port != "3000" {
+		t.Fatalf("Port = %q, want 3000", cfg.Port)
+	}
+	if cfg.LogLevel != "info" {
+		t.Fatalf("LogLevel = %q, want info", cfg.LogLevel)
+	}
+	if cfg.RedisURL != "redis://valkey:6379" {
+		t.Fatalf("RedisURL = %q, want valkey fallback", cfg.RedisURL)
+	}
+	if cfg.GoogleAPIKey != "gem-key" {
+		t.Fatalf("GoogleAPIKey = %q, want gem-key", cfg.GoogleAPIKey)
+	}
+	if cfg.MemosURL != "https://memos.example.com" {
+		t.Fatalf("MemosURL = %q, expected trailing slash trimmed", cfg.MemosURL)
+	}
+	if cfg.OpenCodeURL != "http://127.0.0.1:4096" {
+		t.Fatalf("OpenCodeURL = %q, expected trailing slash trimmed", cfg.OpenCodeURL)
+	}
+}
+
+func TestS3ConfiguredAndHTTPClient(t *testing.T) {
+	if (S3Config{}).Configured() {
+		t.Fatal("empty S3Config should not be configured")
+	}
+	if !(S3Config{Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"}).Configured() {
+		t.Fatal("complete S3Config should be configured")
+	}
+	c := NewHTTPClient(5 * time.Second)
+	if c.Timeout != 5*time.Second {
+		t.Fatalf("Timeout = %v, want 5s", c.Timeout)
+	}
+	if _, ok := c.Transport.(*http.Transport); !ok {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"::ffff:127.0.0.1", true},
+		{"10.0.0.5", true},
+		{"172.16.0.1", true},
+		{"192.168.1.1", true},
+		{"169.254.169.254", true},
+		{"100.64.0.1", true},
+		{"fc00::1", true},
+		{"0.0.0.0", true},
+		{"8.8.8.8", false},
+		{"1.1.1.1", false},
+		{"2606:4700:4700::1111", false},
+	}
+	for _, tc := range cases {
+		addr, err := netip.ParseAddr(tc.ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsBlockedIP(addr); got != tc.want {
+			t.Errorf("IsBlockedIP(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+	if !IsBlockedIP(netip.Addr{}) {
+		t.Error("invalid Addr should be blocked")
+	}
+}
+
+func TestSafePublicHTTPClientBlocksLoopback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("secret metadata"))
+	}))
+	defer srv.Close()
+
+	client := NewSafePublicHTTPClient(5 * time.Second)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected SSRF block error for loopback server, got nil")
+	}
+	if !strings.Contains(err.Error(), "ssrf blocked") {
+		t.Fatalf("expected ssrf blocked error, got %v", err)
+	}
+}

@@ -1,0 +1,101 @@
+// Package provider defines AI provider ports and model specification parsing.
+package provider
+
+import (
+	"context"
+	"strings"
+
+	"github.com/xqm32/rachibot/internal/model"
+)
+
+// ModelSpec represents a parsed model routing specification from a command chain.
+type ModelSpec struct {
+	Raw      string
+	Prefix   string // "gemini" | "opencode" | "agent" | "jev" | "openrouter"
+	Model    string
+	Provider string
+	Variant  string
+}
+
+// ParseModelSpec parses a model specification such as:
+//   - gemini/<model>[$variant]
+//   - opencode/<provider>/<model>[/<variant>]
+//   - agent/<model>[@provider][$variant]
+//   - jev/<model>
+//   - <model>[@provider][$variant]
+func ParseModelSpec(raw string) ModelSpec {
+	switch {
+	case strings.HasPrefix(raw, "gemini/"):
+		m, v := splitVariant(strings.TrimPrefix(raw, "gemini/"))
+		return ModelSpec{Raw: raw, Prefix: "gemini", Model: m, Variant: v}
+	case strings.HasPrefix(raw, "opencode/"):
+		parts := strings.SplitN(strings.TrimPrefix(raw, "opencode/"), "/", 4)
+		spec := ModelSpec{Raw: raw, Prefix: "opencode"}
+		if len(parts) >= 1 {
+			spec.Provider = parts[0]
+		}
+		if len(parts) >= 2 {
+			spec.Model = parts[1]
+		}
+		if len(parts) >= 3 {
+			spec.Variant = parts[2]
+		}
+		return spec
+	case strings.HasPrefix(raw, "agent/"):
+		m, p, v := splitModelProviderVariant(strings.TrimPrefix(raw, "agent/"))
+		return ModelSpec{Raw: raw, Prefix: "agent", Model: m, Provider: p, Variant: v}
+	case strings.HasPrefix(raw, "jev/"):
+		return ModelSpec{Raw: raw, Prefix: "jev", Model: strings.TrimPrefix(raw, "jev/")}
+	default:
+		m, p, v := splitModelProviderVariant(raw)
+		return ModelSpec{Raw: raw, Prefix: "openrouter", Model: m, Provider: p, Variant: v}
+	}
+}
+
+func splitVariant(s string) (modelName, variant string) {
+	if idx := strings.IndexByte(s, '$'); idx >= 0 {
+		return s[:idx], s[idx+1:]
+	}
+	return s, ""
+}
+
+func splitModelProviderVariant(s string) (modelName, provider, variant string) {
+	base, variant := splitVariant(s)
+	if idx := strings.IndexByte(base, '@'); idx >= 0 {
+		return base[:idx], base[idx+1:], variant
+	}
+	return base, "", variant
+}
+
+// GenerateRequest carries normalized inputs to an AI provider adapter.
+type GenerateRequest struct {
+	Model        string
+	Provider     string
+	Variant      string
+	AgentMode    bool
+	User         string
+	Instructions []string
+	Messages     []model.Message
+	// RawMsg and RawRef preserve the original text for agentic backends like OpenCode.
+	RawMsg string
+	RawRef string
+}
+
+// GenerateResult holds the normalized output returned by an AI provider adapter.
+type GenerateResult struct {
+	Text     string
+	Images   []model.ImageFile
+	Usage    map[string]any
+	ModelID  string
+	Messages []model.Message
+}
+
+// Provider generates completions for a GenerateRequest.
+type Provider interface {
+	Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error)
+}
+
+// Decider evaluates structured YAML questions against a state string (OpenRouter Alpha Decisions).
+type Decider interface {
+	Decide(ctx context.Context, modelID, state, questionsYAML, user string) (GenerateResult, error)
+}

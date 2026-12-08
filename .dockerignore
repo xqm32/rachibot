@@ -1,0 +1,11 @@
+.git
+.github
+.env
+.env.*
+README.md
+AGENTS.md
+/bin
+/dist
+*.test
+*.out
+.DS_Store

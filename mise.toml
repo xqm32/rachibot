@@ -1,5 +1,2 @@
-[settings]
-minimum_release_age_excludes = ["bun"]
-
 [tools]
-bun = "latest"
+go = "1.27.4"

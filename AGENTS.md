@@ -1,0 +1,62 @@
+# AGENTS.md
+
+Engineering guide for AI coding agents working on `rachibot`.
+
+## Toolchain & Deployment
+
+- **Language & Version**: Go `1.27.4` (pinned in `mise.toml` and `go.mod`).
+- **Lint & CI**: Strict `golangci-lint` v2 rules in `.golangci.yml`; GitHub Actions workflow in `.github/workflows/ci.yml` (`test`, `lint`).
+- **Container**: Google Distroless multi-stage build in `Dockerfile` (`golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`).
+- **Entrypoints**:
+  - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /api/v1/chat/completions`, `POST /<BOT_TOKEN>`, `POST /memos`)
+  - `cmd/bot` — Telegram Bot long-polling runner (`getUpdates`)
+
+## Dependency Policy
+
+Only use **Go stdlib** and **official vendor / authoritative organization SDKs**. Do not add unofficial community frameworks (e.g., Gin/Fiber/Telebot/Resty):
+
+- Storage & Config: `github.com/redis/go-redis/v9`, `github.com/aws/aws-sdk-go-v2/...`, `go.yaml.in/yaml/v3`
+- AI Providers: `google.golang.org/genai`, `github.com/OpenRouterTeam/go-sdk`
+- Utilities, Telemetry & Cloud: `github.com/google/uuid`, `golang.org/x/net`, `golang.org/x/sync`, `github.com/alibabacloud-go/bssopenapi-20171214/v4`, `go.opentelemetry.io/otel/...`, `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp`
+- Stdlib `net/http` is used intentionally for the HTTP server, Telegram Bot API, Memos API, GitHub API, and OpenCode v2 HTTP API (`@opencode/client` v2 wire protocol, since `sst/opencode-sdk-go` targets OpenCode v1).
+
+## Architecture & Package Map
+
+- `internal/config` — Environment variable loading and tuned HTTP client factories (`NewHTTPClient`, SSRF-safe `NewSafePublicHTTPClient`).
+- `internal/model` — Core domain DTOs (`Request`, `Response`, `Message`, `Part`, `CatalogEntry`, `DomainError`, `HTTPError`, `UUIDv7`, `StripANSI`, `TruncateRunes`, `DrainBody`).
+- `internal/dsl` — Pure zero-I/O DSL parser (`parse.go`) and streaming HTML text extractor (`html.go`) with fuzz tests.
+- `internal/store` — `KVStore` / `ObjectStore` ports, centralized Redis key builders (`keys.go`), and `go-redis/v9` (pipelined `MGet` / `AppendCappedList`) + AWS SDK v2 S3 adapters.
+- `internal/memos` — Memos `/api` REST client.
+- `internal/provider` — `Provider` / `Decider` ports and `ModelSpec` parser (`gemini/`, `opencode/`, `agent/`, `jev/`, OpenRouter).
+- `internal/command` — Declarative Stage 1 short-circuit command registry (`registry.go`, `cmd_kv.go`, `cmd_logs.go`, `cmd_network.go`, `cmd_gaming.go`, `cmd_meta.go`), Stage 2 enrichers (`enrich.go`), shared HTTP helpers (`http.go`), embedded `help.md`, and deterministic `Clock` injection.
+- `internal/pipeline` — Pipes-and-Filters orchestrator (`Pipeline.Handle`) using narrow consumer interfaces and detached 90s Memos fallback.
+- `internal/telegram` — Telegram Bot API client (`/7s`, `/card`, `/x`, webhook & polling) decoupled via `telegram.Config`.
+- `internal/server` — `net/http` router, readiness probe (`/readyz`), and webhooks decoupled via consumer interfaces and `DomainError` HTTP status mapping.
+- `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing.
+- `internal/app` — Shared composition root (`app.New`, `App.Drain`, `App.Close`) for `cmd/server` and `cmd/bot`.
+- `arch_test.go` — Architectural fitness tests enforcing Clean/Hexagonal import boundaries across `internal/*`.
+
+### Design & Performance Principles
+
+1. **Parse, Don't Validate** — Parse incoming `model.Request` into `dsl.Invocation` and model strings into `provider.ModelSpec` upfront.
+2. **Pipes and Filters** — `Parse -> #tag->/#tag -> ShortCircuit -> Enrichers -> ResolveChain -> Context/Instructions -> Provider -> PostProcess`.
+3. **Hexagonal Architecture (Ports & Adapters)** — Consumers define minimal ports (`pipeline.KVStore`, `server.KVGetter`, `command.KVStore`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.Provider`, `provider.Decider`), verified by `arch_test.go`.
+4. **Functional Core, Imperative Shell** — Keep `internal/dsl` parsing/HTML extraction, formatting, and model-spec splitting pure (`net/http`-free) with table-driven and fuzz tests.
+5. **Structured Concurrency & Bulkheads** — Detached background work passes immutable snapshots (`respondInput`) under a bounded worker semaphore (`64` slots), `panic` recovery, `sync.WaitGroup` tracking, and lifecycle `BaseContext` drained with a grace timeout on shutdown.
+6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly into HTML parsers, cap fan-out concurrency with `errgroup.SetLimit(8)`, pool SSE proxy buffers with `sync.Pool`, and reuse cached SDK/HTTP clients.
+
+## Compatibility Invariants
+
+- **Redis key schema**: `key:<k>`, `key:<k>:history` (capped to `-42..-1`), `key:/<alias>`, `key:#<tag>`, `feature:<qq>`, `context:<qq>:<group>` (capped `-42..-1`, TTL `3600s`), `usage:<qq>:<group>:last`, `logs:<group>` (TTL `3600s`).
+- **Limits & defaults**: `42` max short-command rune length / alias chain depth / max context turns / history cap; default context length `7`; `137`-rune context summary truncation; `90s` Memos timeout race.
+- **Headers & encoding**: Set `X-Images` when returning generated image URLs; slice Telegram replies by **runes** (`<= 4096`), never bytes.
+- **Redis Nil**: `KVStore.Get` and `KVStore.HGet` return `("", false, nil)` on `redis.Nil`.
+
+## Verification Commands
+
+```bash
+go test -race ./...
+go vet ./...
+golangci-lint run
+go build ./cmd/server ./cmd/bot
+```

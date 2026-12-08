@@ -1,0 +1,78 @@
+// Package config loads runtime environment variables and constructs tuned HTTP clients.
+package config
+
+import (
+	"cmp"
+	"os"
+	"strings"
+)
+
+// S3Config holds credentials and endpoint configuration for an S3-compatible bucket.
+type S3Config struct {
+	AccessKeyID     string
+	SecretAccessKey string
+	Bucket          string
+	Endpoint        string
+	Region          string
+}
+
+// Configured reports whether the minimum S3 settings are present.
+func (c S3Config) Configured() bool {
+	return c.Bucket != "" && c.AccessKeyID != "" && c.SecretAccessKey != ""
+}
+
+// Config holds all runtime configuration loaded from environment variables.
+type Config struct {
+	Port                   string
+	LogLevel               string
+	RedisURL               string
+	S3                     S3Config
+	LogsS3                 S3Config
+	OpenRouterAPIKey       string
+	GoogleAPIKey           string
+	BotToken               string
+	FuzzyMatchURL          string
+	CER                    string
+	MemosURL               string
+	MemosToken             string
+	GitHubToken            string
+	OpenCodeURL            string
+	OpenCodeServerPassword string
+}
+
+// Load reads configuration from environment variables with sensible defaults.
+func Load() Config {
+	return Config{
+		Port:     cmp.Or(os.Getenv("PORT"), "3000"),
+		LogLevel: cmp.Or(os.Getenv("LOG_LEVEL"), "info"),
+		RedisURL: cmp.Or(os.Getenv("REDIS_URL"), os.Getenv("VALKEY_URL"), "redis://localhost:6379"),
+		S3: S3Config{
+			AccessKeyID:     os.Getenv("S3_ACCESS_KEY_ID"),
+			SecretAccessKey: os.Getenv("S3_SECRET_ACCESS_KEY"),
+			Bucket:          os.Getenv("S3_BUCKET"),
+			Endpoint:        os.Getenv("S3_ENDPOINT"),
+			Region:          cmp.Or(os.Getenv("S3_REGION"), "auto"),
+		},
+		LogsS3: S3Config{
+			AccessKeyID:     os.Getenv("LOGS_S3_ACCESS_KEY_ID"),
+			SecretAccessKey: os.Getenv("LOGS_S3_SECRET_ACCESS_KEY"),
+			Bucket:          os.Getenv("LOGS_S3_BUCKET"),
+			Endpoint:        os.Getenv("LOGS_S3_ENDPOINT"),
+			Region:          cmp.Or(os.Getenv("LOGS_S3_REGION"), "auto"),
+		},
+		OpenRouterAPIKey: os.Getenv("OPENROUTER_API_KEY"),
+		GoogleAPIKey: cmp.Or(
+			os.Getenv("GOOGLE_GENERATIVE_AI_API_KEY"),
+			os.Getenv("GEMINI_API_KEY"),
+			os.Getenv("GOOGLE_API_KEY"),
+		),
+		BotToken:               os.Getenv("BOT_TOKEN"),
+		FuzzyMatchURL:          os.Getenv("FUZZY_MATCH_URL"),
+		CER:                    os.Getenv("CER"),
+		MemosURL:               strings.TrimRight(os.Getenv("MEMOS_URL"), "/"),
+		MemosToken:             os.Getenv("MEMOS_TOKEN"),
+		GitHubToken:            os.Getenv("GITHUB_TOKEN"),
+		OpenCodeURL:            strings.TrimRight(os.Getenv("OPENCODE_URL"), "/"),
+		OpenCodeServerPassword: os.Getenv("OPENCODE_SERVER_PASSWORD"),
+	}
+}

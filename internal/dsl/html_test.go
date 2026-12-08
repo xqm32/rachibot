@@ -1,0 +1,64 @@
+package dsl
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestExtractText(t *testing.T) {
+	html := `<html><body><h1>Title</h1><p>Hello <b>world</b>!</p></body></html>`
+	got, err := ExtractText(strings.NewReader(html))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "TitleHello world!"
+	if got != want {
+		t.Fatalf("ExtractText = %q, want %q", got, want)
+	}
+}
+
+func TestExtractCompactText(t *testing.T) {
+	html := `<html><body>  <p>Hello   <b> world </b></p>
+	<span>!</span> </body></html>`
+	got, err := ExtractCompactText(strings.NewReader(html))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "Helloworld!" {
+		t.Fatalf("ExtractCompactText = %q, want %q", got, "Helloworld!")
+	}
+}
+
+func TestExtractElementTextByID(t *testing.T) {
+	html := `<html><body><div id="nav">ignore</div><div id="js_content"><p>Article</p><span>Body</span></div></body></html>`
+	got, err := ExtractElementTextByID(strings.NewReader(html), "js_content")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "ArticleBody"
+	if got != want {
+		t.Fatalf("ExtractElementTextByID = %q, want %q", got, want)
+	}
+}
+
+func TestExtractOGImage(t *testing.T) {
+	html := `<html><head><meta property="og:title" content="x"><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png"></head></html>`
+	got, ok := ExtractOGImage(strings.NewReader(html))
+	if !ok {
+		t.Fatalf("expected ok=true")
+	}
+	if got != "https://imgs.xkcd.com/comics/test.png" {
+		t.Fatalf("ExtractOGImage = %q", got)
+	}
+}
+
+func FuzzExtractText(f *testing.F) {
+	f.Add(`<html><body><h1>Title</h1><p>Hello <b>world</b></p></body></html>`)
+	f.Add(`<script>alert(1)</script><div id="js_content">text</div>`)
+	f.Add(`<<>>malformed&amp;entity`)
+	f.Fuzz(func(_ *testing.T, raw string) {
+		_, _ = ExtractText(strings.NewReader(raw))
+		_, _ = ExtractCompactText(strings.NewReader(raw))
+		_, _ = ExtractOGImage(strings.NewReader(raw))
+	})
+}

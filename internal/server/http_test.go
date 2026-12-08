@@ -1,0 +1,320 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xqm32/rachibot/internal/memos"
+	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/telegram"
+)
+
+type stubKV struct {
+	vals    map[string]string
+	pingErr error
+}
+
+func (s *stubKV) Ping(context.Context) error { return s.pingErr }
+
+func (s *stubKV) Get(_ context.Context, key string) (string, bool, error) {
+	v, ok := s.vals[key]
+	return v, ok, nil
+}
+
+type stubPipeline struct {
+	fn func(ctx context.Context, req model.Request) (model.Response, error)
+}
+
+func (s *stubPipeline) Handle(ctx context.Context, req model.Request) (model.Response, error) {
+	return s.fn(ctx, req)
+}
+
+func TestServerRoutes(t *testing.T) {
+	var mu sync.Mutex
+	var commentPosted string
+	commentDone := make(chan struct{})
+
+	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/memos/m1/comments" {
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			commentPosted = body.Content
+			mu.Unlock()
+			close(commentDone)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer memosSrv.Close()
+
+	kv := &stubKV{vals: map[string]string{"key:$/api/v1/chat/completions": "false"}}
+	mc := memos.NewClient(memosSrv.URL, "tok", memosSrv.Client())
+	pipe := &stubPipeline{
+		fn: func(_ context.Context, req model.Request) (model.Response, error) {
+			switch req.Msg {
+			case "err":
+				return model.Response{}, model.NewHTTPError(404, "not found")
+			case "img":
+				return model.Response{Body: "https://example.com/a.png", Images: 1}, nil
+			default:
+				return model.Response{Body: "reply:" + req.Msg}, nil
+			}
+		},
+	}
+	bot := telegram.NewBot(telegram.Config{BotToken: "123456:ABC-token"}, pipe, http.DefaultClient)
+	srv := New(Options{
+		BotToken:   "123456:ABC-token",
+		KV:         kv,
+		Pinger:     kv,
+		Memos:      mc,
+		Pipeline:   pipe,
+		Bot:        bot,
+		HTTPClient: http.DefaultClient,
+	})
+	h := srv.Handler()
+
+	// GET /
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if rec.Code != 200 || rec.Body.String() != "Hello rachibot" {
+		t.Fatalf("GET / = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	// POST / with X-Images
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"img"}`)))
+	if rec.Code != 200 || rec.Header().Get("X-Images") != "1" {
+		t.Fatalf("POST / img = (%d, X-Images=%q)", rec.Code, rec.Header().Get("X-Images"))
+	}
+
+	// POST / with HTTPError
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"err"}`)))
+	if rec.Code != 404 || rec.Body.String() != "not found" {
+		t.Fatalf("POST / err = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/v1/chat/completions disabled
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/chat/completions", strings.NewReader(`{}`)))
+	if rec.Code != 403 {
+		t.Fatalf("proxy disabled = %d, want 403", rec.Code)
+	}
+
+	// POST /<BOT_TOKEN> with colon in path
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/123456:ABC-token", strings.NewReader(`{"update_id":1}`)))
+	if rec.Code != 200 {
+		t.Fatalf("telegram webhook = %d, want 200", rec.Code)
+	}
+
+	// POST /memos async comment
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(`{
+		"creator":"u1",
+		"activityType":"memos.memo.created",
+		"memo":{"name":"memos/m1","content":"/ping"}
+	}`)))
+	if rec.Code != 200 {
+		t.Fatalf("memos webhook = %d, want 200", rec.Code)
+	}
+
+	select {
+	case <-commentDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for memos webhook comment")
+	}
+	srv.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if commentPosted != "reply:ping" {
+		t.Fatalf("commentPosted = %q, want %q", commentPosted, "reply:ping")
+	}
+}
+
+func TestServerCommandBodyFormats(t *testing.T) {
+	var got model.Request
+	pipe := &stubPipeline{
+		fn: func(_ context.Context, req model.Request) (model.Response, error) {
+			got = req
+			return model.Response{Body: "ok"}, nil
+		},
+	}
+	srv := New(Options{
+		KV:         &stubKV{},
+		Pipeline:   pipe,
+		HTTPClient: http.DefaultClient,
+	})
+	h := srv.Handler()
+
+	want := model.Request{
+		QQ:    "10001",
+		Group: "20002",
+		Msg:   "/gpt 你好 world",
+		Ref:   "quoted text",
+		Image: "https://example.com/pic.png",
+	}
+
+	// application/x-www-form-urlencoded
+	formVals := url.Values{
+		"qq":    {want.QQ},
+		"group": {want.Group},
+		"msg":   {want.Msg},
+		"ref":   {want.Ref},
+		"image": {want.Image},
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(formVals.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || got != want {
+		t.Fatalf("urlencoded = (%d, %q, req=%+v), want 200 ok %+v", rec.Code, rec.Body.String(), got, want)
+	}
+
+	// multipart/form-data
+	got = model.Request{}
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	for k, v := range map[string]string{
+		"qq":    want.QQ,
+		"group": want.Group,
+		"msg":   want.Msg,
+		"ref":   want.Ref,
+		"image": want.Image,
+	} {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", &mpBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || got != want {
+		t.Fatalf("multipart = (%d, %q, req=%+v), want 200 ok %+v", rec.Code, rec.Body.String(), got, want)
+	}
+
+	// application/json; charset=utf-8
+	got = model.Request{}
+	jsonPayload, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(jsonPayload))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || got != want {
+		t.Fatalf("json = (%d, %q, req=%+v), want 200 ok %+v", rec.Code, rec.Body.String(), got, want)
+	}
+
+	// Unsupported media type
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("plain"))
+	req.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain status = %d, want 415", rec.Code)
+	}
+
+	// Invalid JSON
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("{bad"))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid json status = %d, want 400", rec.Code)
+	}
+
+	// multipart/form-data binary image file upload -> data:image/png;base64,...
+	got = model.Request{}
+	var fileBuf bytes.Buffer
+	fmw := multipart.NewWriter(&fileBuf)
+	if err := fmw.WriteField("msg", "/g describe"); err != nil {
+		t.Fatal(err)
+	}
+	fw, err := fmw.CreateFormFile("image", "pic.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	if _, err := fw.Write(pngBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := fmw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", &fileBuf)
+	req.Header.Set("Content-Type", fmw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.HasPrefix(got.Image, "data:image/png;base64,") {
+		t.Fatalf("multipart file upload = (%d, image=%q), want 200 data:image/png;base64,...", rec.Code, got.Image)
+	}
+}
+
+func TestServerReadyz(t *testing.T) {
+	kv := &stubKV{}
+	pipe := &stubPipeline{}
+	srv := New(Options{
+		KV:         kv,
+		Pinger:     kv,
+		Pipeline:   pipe,
+		HTTPClient: http.DefaultClient,
+	})
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("healthy /readyz = (%d, %q), want 200 ok", rec.Code, rec.Body.String())
+	}
+
+	kv.pingErr = errors.New("connection refused")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unhealthy /readyz = %d, want 503", rec.Code)
+	}
+}
+
+func TestHTTPStatusForError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "http error", err: model.NewHTTPError(http.StatusTeapot, "teapot"), want: http.StatusTeapot},
+		{name: "invalid input", err: model.ErrBadInput("bad"), want: http.StatusBadRequest},
+		{name: "forbidden", err: model.ErrDenied("denied"), want: http.StatusForbidden},
+		{name: "not found", err: model.ErrMissing("missing"), want: http.StatusNotFound},
+		{name: "unprocessable", err: model.ErrUnprocessableEntity("compile"), want: http.StatusUnprocessableEntity},
+		{name: "unavailable", err: model.ErrServiceUnavailable("down"), want: http.StatusServiceUnavailable},
+		{name: "generic", err: errors.New("boom"), want: http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := httpStatusForError(tc.err); got != tc.want {
+				t.Fatalf("httpStatusForError(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
