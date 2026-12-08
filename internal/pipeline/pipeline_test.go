@@ -602,7 +602,7 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	resp, err := p.Handle(t.Context(), model.Request{
 		QQ:    "u1",
 		Group: "g1",
-		Msg:   "/gemini/gemini-nano-banana-3 #ratio:16:9#size:2K#bg:transparent#task:svg draw a banana",
+		Msg:   "/gemini/gemini-nano-banana-3 #ratio:16:9#size:2K#bg:transparent#task:svg#search draw a banana",
 	})
 	if err != nil {
 		t.Fatalf("Handle error: %v", err)
@@ -611,7 +611,8 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 		gem.lastReq.Image.AspectRatio != "16:9" ||
 		gem.lastReq.Image.ImageSize != "2K" ||
 		gem.lastReq.Image.Background != "transparent" ||
-		gem.lastReq.Image.Task != "svg" {
+		gem.lastReq.Image.Task != "svg" ||
+		!gem.lastReq.Image.Search {
 		t.Fatalf("unexpected ImageOptions forwarded to Gemini: %+v", gem.lastReq.Image)
 	}
 	if resp.Images != 2 {

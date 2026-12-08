@@ -736,6 +736,11 @@ func extractImageOptions(spec provider.ModelSpec, inv *dsl.Invocation) *provider
 		{keys: []string{"task"}, dst: &opts.Task},
 	}
 	hasAny := false
+	if inv.Tags.Has("search") {
+		opts.Search = true
+		inv.Tags.Delete("search")
+		hasAny = true
+	}
 	for _, t := range targets {
 		for _, k := range t.keys {
 			vals := inv.Labels[k]

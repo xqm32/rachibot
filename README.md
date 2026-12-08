@@ -69,7 +69,7 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 
 | Prefix | Backend | Notes |
 |---|---|---|
-| `gemini/<model>[$variant]` | Google AI Studio (`genai`) | Enables `GoogleSearch`, `URLContext`, `CodeExecution` for text models; auto-enables `TEXT`+`IMAGE` output and optional `#ratio:` / `#size:` / `#bg:` / `#task:` labels for native image models (`gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `nano-banana-pro-preview`, `*-image*`); maps `$variant` (`minimal`..`xhigh`) to `ThinkingConfig` |
+| `gemini/<model>[$variant]` | Google AI Studio (`genai`, `v1beta`) | Enables `GoogleSearch`, `URLContext`, `CodeExecution` for text models; auto-enables `TEXT`+`IMAGE` output and optional `#ratio:` / `#size:` / `#bg:` / `#task:` / `#search` tags for native image models (`gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `nano-banana-pro-preview`, `*-image*`); maps `$variant` (`minimal`..`xhigh`) to `ThinkingConfig` |
 | `opencode/<provider>/<model>[/<variant>]` | OpenCode v2 server | Creates `piovium` session, sends prompt (`ref\n---\nmsg`), waits, reads latest assistant message |
 | `agent/<model>[@provider][$variant]` | OpenRouter | Enables OpenRouter server tools (`openrouter:web_search`, `openrouter:web_fetch`, `openrouter:datetime`) |
 | `jev/<model>` | OpenRouter Alpha Decisions | Evaluates YAML questions from `#tag` instruction against `ref` / `msg` state |

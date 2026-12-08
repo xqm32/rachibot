@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 
@@ -66,11 +67,16 @@ func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
 	if p.client != nil {
 		return p.client, nil
 	}
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
+	clientCfg := &genai.ClientConfig{
 		APIKey:     p.apiKey,
 		Backend:    genai.BackendGeminiAPI,
 		HTTPClient: p.httpClient,
-	})
+	}
+	// genai >= v1.78 defaults Gemini Developer API to v1; preview and newer image fields require v1beta unless overridden.
+	if strings.TrimSpace(os.Getenv("GOOGLE_GENAI_API_VERSION")) == "" {
+		clientCfg.HTTPOptions = genai.HTTPOptions{APIVersion: "v1beta"}
+	}
+	client, err := genai.NewClient(ctx, clientCfg)
 	if err != nil {
 		return nil, fmt.Errorf("create gemini client: %w", err)
 	}
@@ -392,8 +398,8 @@ func buildGenerateConfig(req provider.GenerateRequest) *genai.GenerateContentCon
 		cfg.ResponseModalities = []string{string(genai.ModalityText), string(genai.ModalityImage)}
 		cfg.ImageConfig = buildImageConfig(req.Image)
 		// Image generation models reject CodeExecution/URLContext (400 INVALID_ARGUMENT)
-		// and specialized image tasks reject grounding tools.
-		if supportsImageSearchGrounding(req.Model) && (cfg.ImageConfig == nil || cfg.ImageConfig.Task == "") {
+		// and specialized tasks reject grounding; enable GoogleSearch only when opted in via #search.
+		if req.Image != nil && req.Image.Search && supportsImageSearchGrounding(req.Model) && (cfg.ImageConfig == nil || cfg.ImageConfig.Task == "") {
 			cfg.Tools = []*genai.Tool{
 				{GoogleSearch: &genai.GoogleSearch{}},
 			}

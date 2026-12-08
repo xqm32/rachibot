@@ -73,6 +73,7 @@ type ImageOptions struct {
 	ImageSize   string
 	Background  string
 	Task        string
+	Search      bool
 }
 
 // IsGeminiImageModel reports whether model identifies a Gemini native image generation model
