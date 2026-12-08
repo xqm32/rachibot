@@ -1,3 +1,4 @@
+import { google } from "@ai-sdk/google";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createXai, xai } from "@ai-sdk/xai";
 import BssOpenApi20171214 from "@alicloud/bssopenapi20171214";
@@ -1371,6 +1372,16 @@ const app = new Elysia()
             usage: decision.usage,
             response: { modelId: decision.model, messages: [] },
           };
+        } else if (name.startsWith("gemini/")) {
+          const [model, variant] = name.slice("gemini/".length).split("$");
+          return await generateText({
+            model: google(model),
+            messages: context.concat(messages),
+            ...(variant && {
+              reasoning: variant as Parameters<typeof generateText>[0]["reasoning"],
+            }),
+            allowSystemInMessages: true,
+          });
         }
         const [model, provider, variant] = name.split(/[@$]/);
         return await generateText({

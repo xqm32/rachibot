@@ -7,26 +7,27 @@
     "bot": "bun run --watch src/bot.ts"
   },
   "dependencies": {
-    "@ai-sdk/openai-compatible": "^3.0.87",
-    "@ai-sdk/xai": "^5.0.40",
+    "@ai-sdk/google": "^4.0.133",
+    "@ai-sdk/openai-compatible": "^3.0.100",
+    "@ai-sdk/xai": "^5.0.57",
     "@alicloud/bssopenapi20171214": "^4.1.1",
     "@alicloud/credentials": "^2.4.7",
     "@alicloud/openapi-client": "^0.4.15",
     "@gi-tcg/core": "^0.21.0",
     "@gi-tcg/data": "^0.21.0",
-    "@octokit/request": "^10.0.16",
-    "@opencode/client": "^2.2.6",
+    "@octokit/request": "^10.0.19",
+    "@opencode/client": "^2.4.6",
     "@openrouter/ai-sdk-provider": "^3.1.0",
-    "@openrouter/sdk": "^1.5.70",
-    "ai": "^7.0.166",
+    "@openrouter/sdk": "^1.5.196",
+    "ai": "^7.1.1",
     "cheerio": "^1.2.0",
     "dayjs": "^1.11.23",
-    "elysia": "^2.0.0-rc.4",
-    "grammy": "^1.46.0",
+    "elysia": "^2.0.0-rc.7",
+    "grammy": "^1.48.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "bun-types": "1.4.4"
+    "bun-types": "1.4.5"
   },
   "module": "src/index.js",
   "main": "src/index.ts"
