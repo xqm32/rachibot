@@ -1380,6 +1380,11 @@ const app = new Elysia()
             ...(variant && {
               reasoning: variant as Parameters<typeof generateText>[0]["reasoning"],
             }),
+            tools: {
+              google_search: google.tools.googleSearch({}),
+              url_context: google.tools.urlContext({}),
+              code_execution: google.tools.codeExecution({}),
+            },
             allowSystemInMessages: true,
           });
         }
