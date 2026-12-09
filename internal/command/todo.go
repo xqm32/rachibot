@@ -30,6 +30,17 @@ const (
 	TodoPrioLow  TodoPriority = "low"
 )
 
+// TodoMode encodes the exact lifecycle behavior of an AI todo request without
+// boolean blindness.
+type TodoMode uint8
+
+// Todo AI evaluation modes.
+const (
+	TodoModeAdvise TodoMode = iota
+	TodoModePreview
+	TodoModeApply
+)
+
 // TodoItem represents a single task entry stored in a TodoBoard.
 type TodoItem struct {
 	ID        int          `json:"id"`
@@ -43,21 +54,105 @@ type TodoItem struct {
 	DoneAt    *time.Time   `json:"doneAt,omitempty"`
 }
 
-// TodoBoard stores an ordered list of tasks and the next monotonic item ID.
+// TodoBoard encapsulates an ordered list of tasks and maintains monotonic ID,
+// capacity, and normalization invariants across mutations.
 type TodoBoard struct {
+	nextID int
+	items  []TodoItem
+}
+
+type todoBoardWire struct {
 	NextID int        `json:"nextId"`
 	Items  []TodoItem `json:"items"`
 }
 
-// TodoPostHook describes how pipeline evaluation should post-process an AI todo response.
-type TodoPostHook struct {
-	Scope     string
-	GroupMode bool
-	Apply     bool
-	Preview   bool
+// MarshalJSON encodes TodoBoard into the Redis-compatible {"nextId":..., "items":[...]} schema.
+func (b TodoBoard) MarshalJSON() ([]byte, error) {
+	b.normalize()
+	return json.Marshal(todoBoardWire{
+		NextID: b.nextID,
+		Items:  b.items,
+	})
 }
 
-type todoAIAction struct {
+// UnmarshalJSON decodes TodoBoard from JSON and enforces its monotonic ID invariant.
+func (b *TodoBoard) UnmarshalJSON(data []byte) error {
+	var wire todoBoardWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	b.nextID = wire.NextID
+	b.items = wire.Items
+	b.normalize()
+	return nil
+}
+
+// NextID returns the next monotonic task ID to be assigned.
+func (b TodoBoard) NextID() int {
+	b.normalize()
+	return b.nextID
+}
+
+// Len returns the number of tasks stored on the board.
+func (b TodoBoard) Len() int {
+	return len(b.items)
+}
+
+// Items returns a defensive shallow copy of the tasks stored on the board.
+func (b TodoBoard) Items() []TodoItem {
+	return slices.Clone(b.items)
+}
+
+// TodoAction is a sealed Sum Type representing a validated AI todo mutation.
+// Concrete variants are AddTodoAction, SetTodoDoneAction, EditTodoAction,
+// RemoveTodoAction, and ClearDoneTodosAction.
+type TodoAction interface {
+	isTodoAction()
+}
+
+// AddTodoAction adds a new task to the board.
+type AddTodoAction struct {
+	Title    string
+	Priority TodoPriority
+	Due      string
+	Tags     []string
+}
+
+func (AddTodoAction) isTodoAction() {}
+
+// SetTodoDoneAction updates the completion status of an existing task.
+type SetTodoDoneAction struct {
+	ID   int
+	Done bool
+}
+
+func (SetTodoDoneAction) isTodoAction() {}
+
+// EditTodoAction modifies selected fields of an existing task.
+type EditTodoAction struct {
+	ID          int
+	Title       *string
+	Priority    *TodoPriority
+	Due         *string
+	Tags        []string
+	ReplaceTags bool
+}
+
+func (EditTodoAction) isTodoAction() {}
+
+// RemoveTodoAction deletes an existing task by ID.
+type RemoveTodoAction struct {
+	ID int
+}
+
+func (RemoveTodoAction) isTodoAction() {}
+
+// ClearDoneTodosAction deletes all completed tasks from the board.
+type ClearDoneTodosAction struct{}
+
+func (ClearDoneTodosAction) isTodoAction() {}
+
+type todoAIWireAction struct {
 	Op       string   `json:"op"`
 	ID       int      `json:"id,omitempty"`
 	Title    string   `json:"title,omitempty"`
@@ -66,23 +161,29 @@ type todoAIAction struct {
 	Tags     []string `json:"tags,omitempty"`
 }
 
+type todoAIWireResponse struct {
+	Reply   string             `json:"reply"`
+	Actions []todoAIWireAction `json:"actions"`
+}
+
 type todoAIResponse struct {
-	Reply   string         `json:"reply"`
-	Actions []todoAIAction `json:"actions"`
+	Reply    string
+	Actions  []TodoAction
+	Warnings []string
 }
 
 func (b *TodoBoard) normalize() {
 	maxID := 0
-	for _, it := range b.Items {
+	for _, it := range b.items {
 		if it.ID > maxID {
 			maxID = it.ID
 		}
 	}
-	if b.NextID <= maxID {
-		b.NextID = maxID + 1
+	if b.nextID <= maxID {
+		b.nextID = maxID + 1
 	}
-	if b.NextID < 1 {
-		b.NextID = 1
+	if b.nextID < 1 {
+		b.nextID = 1
 	}
 }
 
@@ -133,11 +234,11 @@ func (b *TodoBoard) Add(title string, prio TodoPriority, due string, tags []stri
 	if cleaned == "" {
 		return TodoItem{}, model.ErrBadInput("待办内容不能为空")
 	}
-	if len(b.Items) >= maxTodoItems {
+	if len(b.items) >= maxTodoItems {
 		return TodoItem{}, model.ErrBadInput(fmt.Sprintf("待办列表已达上限（最多 %d 条），请先清理已完成条目：/xtodo clear", maxTodoItems))
 	}
 	item := TodoItem{
-		ID:        b.NextID,
+		ID:        b.nextID,
 		Title:     cleaned,
 		Priority:  prio,
 		Due:       normalizeTodoDue(due),
@@ -145,14 +246,14 @@ func (b *TodoBoard) Add(title string, prio TodoPriority, due string, tags []stri
 		CreatedBy: strings.TrimSpace(by),
 		CreatedAt: now.UTC(),
 	}
-	b.NextID++
-	b.Items = append(b.Items, item)
+	b.nextID++
+	b.items = append(b.items, item)
 	return item, nil
 }
 
 // Find returns the item matching id if present.
 func (b *TodoBoard) Find(id int) (TodoItem, bool) {
-	for _, it := range b.Items {
+	for _, it := range b.items {
 		if it.ID == id {
 			return it, true
 		}
@@ -162,28 +263,28 @@ func (b *TodoBoard) Find(id int) (TodoItem, bool) {
 
 // SetDone updates the completion state of the item matching id.
 func (b *TodoBoard) SetDone(id int, done bool, now time.Time) (TodoItem, bool) {
-	for i := range b.Items {
-		if b.Items[i].ID != id {
+	for i := range b.items {
+		if b.items[i].ID != id {
 			continue
 		}
-		b.Items[i].Done = done
+		b.items[i].Done = done
 		if done {
 			ts := now.UTC()
-			b.Items[i].DoneAt = &ts
+			b.items[i].DoneAt = &ts
 		} else {
-			b.Items[i].DoneAt = nil
+			b.items[i].DoneAt = nil
 		}
-		return b.Items[i], true
+		return b.items[i], true
 	}
 	return TodoItem{}, false
 }
 
 // Remove deletes the item matching id from the board.
 func (b *TodoBoard) Remove(id int) (TodoItem, bool) {
-	for i := range b.Items {
-		if b.Items[i].ID == id {
-			removed := b.Items[i]
-			b.Items = slices.Delete(b.Items, i, i+1)
+	for i := range b.items {
+		if b.items[i].ID == id {
+			removed := b.items[i]
+			b.items = slices.Delete(b.items, i, i+1)
 			return removed, true
 		}
 	}
@@ -192,55 +293,55 @@ func (b *TodoBoard) Remove(id int) (TodoItem, bool) {
 
 // Edit updates selected fields on the item matching id.
 func (b *TodoBoard) Edit(id int, title *string, prio *TodoPriority, due *string, tags []string, replaceTags bool) (TodoItem, bool) {
-	for i := range b.Items {
-		if b.Items[i].ID != id {
+	for i := range b.items {
+		if b.items[i].ID != id {
 			continue
 		}
 		if title != nil {
 			if cleaned := normalizeTodoTitle(*title); cleaned != "" {
-				b.Items[i].Title = cleaned
+				b.items[i].Title = cleaned
 			}
 		}
 		if prio != nil {
-			b.Items[i].Priority = *prio
+			b.items[i].Priority = *prio
 		}
 		if due != nil {
-			b.Items[i].Due = normalizeTodoDue(*due)
+			b.items[i].Due = normalizeTodoDue(*due)
 		}
 		if replaceTags {
-			b.Items[i].Tags = cleanTodoTags(tags)
+			b.items[i].Tags = cleanTodoTags(tags)
 		}
-		return b.Items[i], true
+		return b.items[i], true
 	}
 	return TodoItem{}, false
 }
 
 // ClearDone removes all completed items and returns the count removed.
 func (b *TodoBoard) ClearDone() int {
-	kept := make([]TodoItem, 0, len(b.Items))
+	kept := make([]TodoItem, 0, len(b.items))
 	removed := 0
-	for _, it := range b.Items {
+	for _, it := range b.items {
 		if it.Done {
 			removed++
 			continue
 		}
 		kept = append(kept, it)
 	}
-	b.Items = kept
+	b.items = kept
 	return removed
 }
 
 // ClearAll removes all items while preserving NextID and returns the count removed.
 func (b *TodoBoard) ClearAll() int {
 	b.normalize()
-	removed := len(b.Items)
-	b.Items = nil
+	removed := len(b.items)
+	b.items = nil
 	return removed
 }
 
 // Counts returns the number of pending and completed items on the board.
 func (b *TodoBoard) Counts() (pending, done int) {
-	for _, it := range b.Items {
+	for _, it := range b.items {
 		if it.Done {
 			done++
 		} else {
@@ -397,22 +498,22 @@ func formatTodoBoard(board TodoBoard, filter string, groupMode bool, now time.Ti
 	if groupMode {
 		title = "📋 群待办清单"
 	}
-	if len(board.Items) == 0 {
+	if len(board.items) == 0 {
 		return title + "（空）\n添加示例：/xtodo add 买牛奶 · /xtodo ai 帮我把周报和交水电费加进待办"
 	}
 
 	var filtered []TodoItem
 	switch filter {
 	case "done":
-		for _, it := range sortTodoItems(board.Items, false) {
+		for _, it := range sortTodoItems(board.items, false) {
 			if it.Done {
 				filtered = append(filtered, it)
 			}
 		}
 	case "all":
-		filtered = sortTodoItems(board.Items, true)
+		filtered = sortTodoItems(board.items, true)
 	default:
-		for _, it := range sortTodoItems(board.Items, true) {
+		for _, it := range sortTodoItems(board.items, true) {
 			if !it.Done {
 				filtered = append(filtered, it)
 			}
@@ -444,11 +545,11 @@ func formatTodoBoardForPrompt(board TodoBoard, groupMode bool, now time.Time) st
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "<current-time>%s (%s)</current-time>\n", shNow.Format(time.RFC3339), shNow.Weekday().String())
-	fmt.Fprintf(&b, "<todo-list scope=%q count=%d>\n", scope, len(board.Items))
-	if len(board.Items) == 0 {
+	fmt.Fprintf(&b, "<todo-list scope=%q count=%d>\n", scope, len(board.items))
+	if len(board.items) == 0 {
 		b.WriteString("(empty)\n")
 	} else {
-		for _, it := range sortTodoItems(board.Items, true) {
+		for _, it := range sortTodoItems(board.items, true) {
 			status := "pending"
 			if it.Done {
 				status = "done"
@@ -526,7 +627,6 @@ func extractJSONObject(raw string) (string, bool) {
 		return trimmed, true
 	}
 
-	// Check markdown code fences first.
 	search := trimmed
 	for {
 		start := strings.Index(search, "```")
@@ -548,7 +648,6 @@ func extractJSONObject(raw string) (string, bool) {
 		search = rest[end+3:]
 	}
 
-	// Fall back to scanning for the first balanced JSON object.
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] != '{' {
 			continue
@@ -584,7 +683,7 @@ func extractJSONObject(raw string) (string, bool) {
 					if json.Valid([]byte(candidate)) {
 						return candidate, true
 					}
-					j = len(trimmed) // stop inner scan for this opening brace
+					j = len(trimmed)
 				}
 			}
 		}
@@ -592,32 +691,92 @@ func extractJSONObject(raw string) (string, bool) {
 	return "", false
 }
 
+func parseTodoWireAction(act todoAIWireAction) (TodoAction, string) {
+	op := strings.ToLower(strings.TrimSpace(act.Op))
+	switch op {
+	case "add":
+		prio, _ := parseTodoPriority(act.Priority)
+		due := ""
+		if act.Due != nil {
+			due = *act.Due
+		}
+		return AddTodoAction{
+			Title:    act.Title,
+			Priority: prio,
+			Due:      due,
+			Tags:     act.Tags,
+		}, ""
+	case "done":
+		return SetTodoDoneAction{ID: act.ID, Done: true}, ""
+	case "undone":
+		return SetTodoDoneAction{ID: act.ID, Done: false}, ""
+	case "edit":
+		var titlePtr *string
+		if strings.TrimSpace(act.Title) != "" {
+			t := act.Title
+			titlePtr = &t
+		}
+		var prioPtr *TodoPriority
+		if act.Priority != "" {
+			if p, ok := parseTodoPriority(act.Priority); ok {
+				prioPtr = &p
+			}
+		}
+		return EditTodoAction{
+			ID:          act.ID,
+			Title:       titlePtr,
+			Priority:    prioPtr,
+			Due:         act.Due,
+			Tags:        act.Tags,
+			ReplaceTags: act.Tags != nil,
+		}, ""
+	case "remove", "delete", "rm":
+		return RemoveTodoAction{ID: act.ID}, ""
+	case "clear_done":
+		return ClearDoneTodosAction{}, ""
+	default:
+		if op == "" {
+			return nil, ""
+		}
+		return nil, fmt.Sprintf("忽略未知动作：%s", op)
+	}
+}
+
 func parseTodoAIResponse(raw string) (todoAIResponse, bool) {
 	obj, ok := extractJSONObject(raw)
 	if !ok {
 		return todoAIResponse{}, false
 	}
-	var resp todoAIResponse
-	if err := json.Unmarshal([]byte(obj), &resp); err != nil {
+	var wire todoAIWireResponse
+	if err := json.Unmarshal([]byte(obj), &wire); err != nil {
 		return todoAIResponse{}, false
 	}
-	if strings.TrimSpace(resp.Reply) == "" && resp.Actions == nil {
+	if strings.TrimSpace(wire.Reply) == "" && wire.Actions == nil {
 		return todoAIResponse{}, false
 	}
-	return resp, true
+	actions := make([]TodoAction, 0, len(wire.Actions))
+	var warnings []string
+	for _, w := range wire.Actions {
+		act, warn := parseTodoWireAction(w)
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
+		if act != nil {
+			actions = append(actions, act)
+		}
+	}
+	return todoAIResponse{
+		Reply:    wire.Reply,
+		Actions:  actions,
+		Warnings: warnings,
+	}, true
 }
 
-func applyTodoActions(board *TodoBoard, actions []todoAIAction, actor string, now time.Time) (logs, warnings []string, changed bool) {
-	for _, act := range actions {
-		op := strings.ToLower(strings.TrimSpace(act.Op))
-		switch op {
-		case "add":
-			prio, _ := parseTodoPriority(act.Priority)
-			due := ""
-			if act.Due != nil {
-				due = *act.Due
-			}
-			it, err := board.Add(act.Title, prio, due, act.Tags, actor, now)
+func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now time.Time) (logs, warnings []string, changed bool) {
+	for _, rawAct := range actions {
+		switch act := rawAct.(type) {
+		case AddTodoAction:
+			it, err := board.Add(act.Title, act.Priority, act.Due, act.Tags, actor, now)
 			if err != nil {
 				warnings = append(warnings, model.UserErrorMessage(err))
 				continue
@@ -625,37 +784,25 @@ func applyTodoActions(board *TodoBoard, actions []todoAIAction, actor string, no
 			changed = true
 			logs = append(logs, fmt.Sprintf("➕ #%d %s", it.ID, it.Title))
 
-		case "done":
-			it, ok := board.SetDone(act.ID, true, now)
+		case SetTodoDoneAction:
+			it, ok := board.SetDone(act.ID, act.Done, now)
 			if !ok {
-				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过完成操作", act.ID))
-				continue
-			}
-			changed = true
-			logs = append(logs, fmt.Sprintf("✅ #%d %s", it.ID, it.Title))
-
-		case "undone":
-			it, ok := board.SetDone(act.ID, false, now)
-			if !ok {
-				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过恢复未完成操作", act.ID))
-				continue
-			}
-			changed = true
-			logs = append(logs, fmt.Sprintf("↩️ #%d %s", it.ID, it.Title))
-
-		case "edit":
-			var titlePtr *string
-			if strings.TrimSpace(act.Title) != "" {
-				t := act.Title
-				titlePtr = &t
-			}
-			var prioPtr *TodoPriority
-			if act.Priority != "" {
-				if p, ok := parseTodoPriority(act.Priority); ok {
-					prioPtr = &p
+				if act.Done {
+					warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过完成操作", act.ID))
+				} else {
+					warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过恢复未完成操作", act.ID))
 				}
+				continue
 			}
-			it, ok := board.Edit(act.ID, titlePtr, prioPtr, act.Due, act.Tags, act.Tags != nil)
+			changed = true
+			icon := "✅"
+			if !act.Done {
+				icon = "↩️"
+			}
+			logs = append(logs, fmt.Sprintf("%s #%d %s", icon, it.ID, it.Title))
+
+		case EditTodoAction:
+			it, ok := board.Edit(act.ID, act.Title, act.Priority, act.Due, act.Tags, act.ReplaceTags)
 			if !ok {
 				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过编辑操作", act.ID))
 				continue
@@ -663,7 +810,7 @@ func applyTodoActions(board *TodoBoard, actions []todoAIAction, actor string, no
 			changed = true
 			logs = append(logs, fmt.Sprintf("✏️ #%d %s", it.ID, it.Title))
 
-		case "remove", "delete", "rm":
+		case RemoveTodoAction:
 			it, ok := board.Remove(act.ID)
 			if !ok {
 				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过删除操作", act.ID))
@@ -672,16 +819,11 @@ func applyTodoActions(board *TodoBoard, actions []todoAIAction, actor string, no
 			changed = true
 			logs = append(logs, fmt.Sprintf("🗑️ #%d %s", it.ID, it.Title))
 
-		case "clear_done":
+		case ClearDoneTodosAction:
 			n := board.ClearDone()
 			if n > 0 {
 				changed = true
 				logs = append(logs, fmt.Sprintf("🧹 清理了 %d 条已完成待办", n))
-			}
-
-		default:
-			if op != "" {
-				warnings = append(warnings, fmt.Sprintf("忽略未知动作：%s", op))
 			}
 		}
 	}

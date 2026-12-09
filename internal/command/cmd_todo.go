@@ -12,6 +12,8 @@ import (
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
+	"github.com/xqm32/rachibot/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 var todoConsumedTags = []string{
@@ -53,7 +55,7 @@ func loadTodoBoard(ctx context.Context, kv store.KVStore, scope string) (TodoBoa
 		return TodoBoard{}, err
 	}
 	if !ok || strings.TrimSpace(raw) == "" {
-		return TodoBoard{NextID: 1}, nil
+		return TodoBoard{nextID: 1}, nil
 	}
 	var board TodoBoard
 	if err := json.Unmarshal([]byte(raw), &board); err != nil {
@@ -527,47 +529,70 @@ func todoHelpText() string {
 
 // ---------- Stage 2 AI Enricher & Post-Processor ----------
 
-func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichResult, error) {
+type todoPostProcessor struct {
+	kv        store.KVStore
+	scope     string
+	groupMode bool
+	mode      TodoMode
+	actor     string
+	clock     func() time.Time
+}
+
+func (p todoPostProcessor) Apply(ctx context.Context, rawText, modelLabel string) (string, error) {
+	ctx, span := commandTracer.Start(ctx, "command.todo_post_process")
+	span.SetAttributes(
+		attribute.Int("rachibot.todo_mode", int(p.mode)),
+		attribute.Bool("rachibot.todo_group", p.groupMode),
+	)
+	now := time.Now()
+	if p.clock != nil {
+		now = p.clock()
+	}
+	out, err := ApplyTodoAIResponse(ctx, p.kv, p.scope, p.groupMode, p.mode, p.actor, rawText, modelLabel, now)
+	telemetry.EndSpan(span, err)
+	return out, err
+}
+
+func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichOutcome, error) {
 	if d == nil || d.KV == nil {
-		return EnrichResult{}, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 
 	sub, tail := splitArg(rest)
 	subLower := strings.ToLower(sub)
 
 	var (
-		mode        string
+		subCmd      string
 		userPrompt  string
-		apply       bool
-		preview     = inv.Tags.Has("preview")
+		todoMode    = TodoModeAdvise
 		extractMode bool
 		splitMode   bool
 	)
 
 	switch subLower {
 	case "ai":
-		mode = "ai"
-		apply = true
+		subCmd = "ai"
+		todoMode = TodoModeApply
 		userPrompt = combineTodoUserInput(tail, inv.Ref)
 		if userPrompt == "" && inv.Attachment == nil {
-			return EnrichResult{}, usageError("/xtodo ai <自然语言指令>（或回复一条消息）", "/xtodo ai 帮我加个明天下午3点开会的高优待办，顺便把1号标完成")
+			return nil, usageError("/xtodo ai <自然语言指令>（或回复一条消息）", "/xtodo ai 帮我加个明天下午3点开会的高优待办，顺便把1号标完成")
 		}
 	case "extract", "提取":
-		mode = "extract"
-		apply = true
+		subCmd = "extract"
+		todoMode = TodoModeApply
 		extractMode = true
 		userPrompt = combineTodoUserInput(tail, inv.Ref)
 		if userPrompt == "" && inv.Attachment == nil {
-			return EnrichResult{}, usageError("/xtodo extract <文本内容>（或回复消息/带图）", "/xtodo extract 今晚记得交报告，周末去买菜")
+			return nil, usageError("/xtodo extract <文本内容>（或回复消息/带图）", "/xtodo extract 今晚记得交报告，周末去买菜")
 		}
 	case "split", "拆解":
-		mode = "split"
-		apply = true
+		subCmd = "split"
+		todoMode = TodoModeApply
 		splitMode = true
 		idStr, extraHint := splitArg(tail)
 		id, err := parseSingleTodoID(idStr)
 		if err != nil {
-			return EnrichResult{}, usageError("/xtodo split <待办编号> [补充说明]", "/xtodo split 1")
+			return nil, usageError("/xtodo split <待办编号> [补充说明]", "/xtodo split 1")
 		}
 		userPrompt = fmt.Sprintf("请把待办 #%d 拆解为 3~6 个具体可执行的子步骤并用 add 动作添加到清单。", id)
 		if extraHint != "" {
@@ -576,60 +601,62 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		// Verify existence after board load below.
 		sub = idStr
 	case "plan", "规划":
-		mode = "plan"
+		subCmd = "plan"
 		userPrompt = "请基于我当前的未完成待办清单，为我制定清晰可执行的今日/近期行动计划。"
 		if tail != "" {
 			userPrompt += "\n补充要求：" + tail
 		}
 	case "review", "总结":
-		mode = "review"
+		subCmd = "review"
 		userPrompt = "请帮我复盘目前的待办完成情况、识别潜在卡点，并给出改进建议。"
 		if tail != "" {
 			userPrompt += "\n补充要求：" + tail
 		}
 	case "ask", "问":
-		mode = "ask"
+		subCmd = "ask"
 		userPrompt = combineTodoUserInput(tail, inv.Ref)
 		if userPrompt == "" {
-			return EnrichResult{}, usageError("/xtodo ask <问题>", "/xtodo ask 我这周最紧急的任务是什么？")
+			return nil, usageError("/xtodo ask <问题>", "/xtodo ask 我这周最紧急的任务是什么？")
 		}
 	default:
 		// Reached when invoked with an explicit model prefix (e.g., /x/claude todo ...)
 		if strings.TrimSpace(rest) == "" && strings.TrimSpace(inv.Ref) == "" && inv.Attachment == nil {
-			mode = "plan"
+			subCmd = "plan"
 			userPrompt = "请基于我当前的未完成待办清单，为我制定清晰可执行的今日/近期行动计划。"
 		} else {
-			mode = "ai"
-			apply = true
+			subCmd = "ai"
+			todoMode = TodoModeApply
 			userPrompt = combineTodoUserInput(rest, inv.Ref)
 		}
+	}
+
+	if todoMode == TodoModeApply && inv.Tags.Has("preview") {
+		todoMode = TodoModePreview
 	}
 
 	scope, groupMode := todoScope(inv)
 	board, err := loadTodoBoard(ctx, d.KV, scope)
 	if err != nil {
-		return EnrichResult{}, err
+		return nil, err
 	}
 
-	if mode == "split" {
+	if subCmd == "split" {
 		id, _ := parseSingleTodoID(sub)
 		if _, found := board.Find(id); !found {
-			return EnrichResult{}, model.ErrMissing(fmt.Sprintf("未找到待办 #%d，请先发 /xtodo 查看编号", id))
+			return nil, model.ErrMissing(fmt.Sprintf("未找到待办 #%d，请先发 /xtodo 查看编号", id))
 		}
 	}
-	if mode == "plan" {
+	if subCmd == "plan" {
 		pending, _ := board.Counts()
 		if pending == 0 {
-			return EnrichResult{
-				ConsumedTags: todoConsumedTags,
-				ShortResp:    textResp("当前没有未完成的待办，无需规划。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
+			return ShortCircuitOutcome{
+				Response: textResp("当前没有未完成的待办，无需规划。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
 			}, nil
 		}
 	}
-	if mode == "review" && len(board.Items) == 0 {
-		return EnrichResult{
-			ConsumedTags: todoConsumedTags,
-			ShortResp:    textResp("待办清单为空，暂时没有可复盘的内容。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
+	if subCmd == "review" && board.Len() == 0 {
+		return ShortCircuitOutcome{
+			Response: textResp("待办清单为空，暂时没有可复盘的内容。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
 		}, nil
 	}
 
@@ -637,10 +664,10 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	if inv.Name == "" {
 		route, _, ok, err := resolveTodoModel(ctx, d.KV, inv)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		if !ok {
-			return EnrichResult{}, model.ErrBadInput(
+			return nil, model.ErrBadInput(
 				"尚未配置待办 AI 默认模型，请先用 /xtodo model <别名或模型> 设置\n示例：/xtodo model g · /xtodo model gemini/gemini-2.5-flash\n（也可临时指定模型，例如：/x/g todo " + strings.TrimSpace(rest) + "）",
 			)
 		}
@@ -648,26 +675,28 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 
 	var sysPrompt string
-	if apply {
-		sysPrompt = todoAgentSystemPrompt(extractMode, splitMode)
+	if todoMode == TodoModeAdvise {
+		sysPrompt = todoAdvisorySystemPrompt(subCmd)
 	} else {
-		sysPrompt = todoAdvisorySystemPrompt(mode)
+		sysPrompt = todoAgentSystemPrompt(extractMode, splitMode)
 	}
 
 	boardContext := formatTodoBoardForPrompt(board, groupMode, d.now())
-	return EnrichResult{
+	return ContinueOutcome{Delta: PromptDelta{
 		Parts:              []model.Part{model.TextPart{Text: boardContext}},
 		InlineInstructions: []string{sysPrompt},
 		ConsumedTags:       slices.Clone(todoConsumedTags),
 		RouteOverride:      routeOverride,
 		MsgOverride:        &userPrompt,
-		TodoHook: &TodoPostHook{
-			Scope:     scope,
-			GroupMode: groupMode,
-			Apply:     apply,
-			Preview:   preview,
+		PostProcess: todoPostProcessor{
+			kv:        d.KV,
+			scope:     scope,
+			groupMode: groupMode,
+			mode:      todoMode,
+			actor:     inv.QQ,
+			clock:     d.Clock,
 		},
-	}, nil
+	}}, nil
 }
 
 func combineTodoUserInput(primary, ref string) string {
@@ -682,12 +711,14 @@ func combineTodoUserInput(primary, ref string) string {
 	return r
 }
 
-// ApplyTodoAIResponse parses structured AI actions (when enabled), optionally persists
-// them to KV unless hook.Preview is set, and formats a concise user-facing summary.
+// ApplyTodoAIResponse parses structured AI actions according to mode, persists mutations
+// to KV when mode == TodoModeApply, and formats a concise user-facing summary.
 func ApplyTodoAIResponse(
 	ctx context.Context,
 	kv store.KVStore,
-	hook TodoPostHook,
+	scope string,
+	groupMode bool,
+	mode TodoMode,
 	actor string,
 	rawText string,
 	modelLabel string,
@@ -698,7 +729,7 @@ func ApplyTodoAIResponse(
 		modelFooter = "🤖 模型：" + strings.TrimSpace(modelLabel)
 	}
 
-	if !hook.Apply {
+	if mode == TodoModeAdvise {
 		out := strings.TrimSpace(rawText)
 		if modelFooter != "" {
 			if out != "" {
@@ -724,14 +755,14 @@ func ApplyTodoAIResponse(
 	if kv == nil {
 		return "", model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	board, err := loadTodoBoard(ctx, kv, hook.Scope)
+	board, err := loadTodoBoard(ctx, kv, scope)
 	if err != nil {
 		return "", err
 	}
 
-	logs, warnings, changed := applyTodoActions(&board, parsed.Actions, actor, now)
-	if changed && !hook.Preview {
-		if err := saveTodoBoard(ctx, kv, hook.Scope, board); err != nil {
+	logs, actionWarnings, changed := applyTodoActions(&board, parsed.Actions, actor, now)
+	if changed && mode == TodoModeApply {
+		if err := saveTodoBoard(ctx, kv, scope, board); err != nil {
 			return "", err
 		}
 	}
@@ -742,14 +773,17 @@ func ApplyTodoAIResponse(
 	}
 	if len(logs) > 0 {
 		hdr := "📝 清单变更："
-		if hook.Preview {
+		if mode == TodoModePreview {
 			hdr = "👀 预览变更（未保存）："
 		}
 		sections = append(sections, hdr+"\n"+strings.Join(logs, "\n"))
 	}
-	if len(warnings) > 0 {
-		warnLines := make([]string, len(warnings))
-		for i, w := range warnings {
+	allWarnings := make([]string, 0, len(parsed.Warnings)+len(actionWarnings))
+	allWarnings = append(allWarnings, parsed.Warnings...)
+	allWarnings = append(allWarnings, actionWarnings...)
+	if len(allWarnings) > 0 {
+		warnLines := make([]string, len(allWarnings))
+		for i, w := range allWarnings {
 			warnLines[i] = "⚠️ " + w
 		}
 		sections = append(sections, strings.Join(warnLines, "\n"))
@@ -757,7 +791,7 @@ func ApplyTodoAIResponse(
 
 	pending, done := board.Counts()
 	listLabel := "📋 当前待办"
-	if hook.GroupMode {
+	if groupMode {
 		listLabel = "📋 群待办"
 	}
 	footer := fmt.Sprintf("%s：%d 未完成 / %d 已完成", listLabel, pending, done)

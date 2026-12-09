@@ -229,27 +229,34 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		}
 	}
 
-	er, err := command.RunEnrichers(ctx, p.deps, inv)
+	enrichOutcome, err := command.RunEnrichers(ctx, p.deps, inv)
 	if err != nil {
 		return nil, "error", "", err
 	}
-	if er.ShortResp != nil {
-		return er.ShortResp, "enricher_short", "", nil
+	var delta command.PromptDelta
+	switch o := enrichOutcome.(type) {
+	case command.ShortCircuitOutcome:
+		return o.Response, "enricher_short", "", nil
+	case command.ContinueOutcome:
+		delta = o.Delta
 	}
 
-	if er.RouteOverride != "" {
-		chainStart = append(chainStart, er.RouteOverride)
+	if delta.RouteOverride != "" {
+		chainStart = append(chainStart, delta.RouteOverride)
 	}
 	msg := inv.Msg
-	if er.MsgOverride != nil {
-		msg = *er.MsgOverride
+	if delta.MsgOverride != nil {
+		msg = *delta.MsgOverride
 	}
 
 	name, chain, err := p.resolveChain(ctx, chainStart)
 	if err != nil {
 		return nil, "error", "", err
 	}
-	target := provider.ParseTarget(name)
+	target, err := provider.ParseTarget(name)
+	if err != nil {
+		return nil, "error", "", err
+	}
 	imageOpts, imgConsumed := extractImageOptions(target, inv.Tags)
 
 	if !inv.Escaped && (inv.Tags.HasBare("name") || msg == "name") {
@@ -264,14 +271,14 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return nil, "error", target.Backend(), err
 	}
 
-	consumed := append(slices.Clone(er.ConsumedTags), imgConsumed...)
-	instructions, err := p.loadInstructions(ctx, inv.Tags, er.ExtraTags, consumed)
+	consumed := append(slices.Clone(delta.ConsumedTags), imgConsumed...)
+	instructions, err := p.loadInstructions(ctx, inv.Tags, delta.ExtraTags, consumed)
 	if err != nil {
 		return nil, "error", target.Backend(), err
 	}
-	if len(er.InlineInstructions) > 0 {
-		combined := make([]string, 0, len(er.InlineInstructions)+len(instructions))
-		combined = append(combined, er.InlineInstructions...)
+	if len(delta.InlineInstructions) > 0 {
+		combined := make([]string, 0, len(delta.InlineInstructions)+len(instructions))
+		combined = append(combined, delta.InlineInstructions...)
 		combined = append(combined, instructions...)
 		instructions = combined
 	}
@@ -279,9 +286,6 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	mode, err := p.resolveEvalMode(ctx, target, inv.Tags)
 	if err != nil {
 		return nil, "error", target.Backend(), err
-	}
-	if er.TodoHook != nil && (mode == nil || er.TodoHook.Apply) {
-		mode = todoMode{Hook: *er.TodoHook}
 	}
 
 	ref := inv.Ref
@@ -294,11 +298,11 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		}
 	}
 
-	userParts := buildUserParts(inv, er.Parts, msg, ref)
+	userParts := buildUserParts(inv, delta.Parts, msg, ref)
 	if len(userParts) == 0 {
 		return textResp(formatChain(chain)), "builtin", target.Backend(), nil
 	}
-	turnMessages := []model.Message{{Role: "user", Parts: userParts}}
+	turnMessages := []model.Message{{Role: model.RoleUser, Parts: userParts}}
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 
 	plan := ResolvedAIPlan{
@@ -313,6 +317,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		RawRef:       ref,
 		WantMemo:     inv.Tags.Has("memo"),
 		ImageOpts:    imageOpts,
+		PostProcess:  delta.PostProcess,
 	}
 	resp, outcome, err := p.evalAIPlan(ctx, plan)
 	return resp, outcome, target.Backend(), err
@@ -383,7 +388,7 @@ func (p *Pipeline) resolveEvalMode(ctx context.Context, primary provider.Target,
 			Judge:     judgeTarget,
 		}, nil
 	}
-	return nil, nil
+	return singleMode{}, nil
 }
 
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
@@ -392,13 +397,13 @@ func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider
 		return nil, model.ErrBadInput("模型配置为空，请检查 /xset 别名设置")
 	}
 	if strings.Contains(cleaned, "/") {
-		return provider.ParseTarget(cleaned), nil
+		return provider.ParseTarget(cleaned)
 	}
 	resolved, _, err := p.resolveChain(ctx, []string{cleaned})
 	if err != nil {
 		return nil, err
 	}
-	return provider.ParseTarget(resolved), nil
+	return provider.ParseTarget(resolved)
 }
 
 func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Target, rawSpecs []string) ([]provider.Target, error) {
@@ -428,7 +433,8 @@ func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Ta
 }
 
 func (p *Pipeline) findTagRoute(ctx context.Context, tags *dsl.TagSet) (string, error) {
-	var candidateTags, keys []string
+	var candidateTags []string
+	var keys []store.ScalarKey
 	for _, tag := range tags.BareKeys() {
 		if tag == "" {
 			continue

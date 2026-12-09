@@ -198,7 +198,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenRouterRequest)
 	var outMsgs []model.Message
 	if text != "" {
 		outMsgs = append(outMsgs, model.Message{
-			Role:  "assistant",
+			Role:  model.RoleAssistant,
 			Parts: []model.Part{model.TextPart{Text: text}},
 		})
 	}
@@ -347,7 +347,7 @@ func (p *Provider) GetCredits(ctx context.Context) (totalCredits, totalUsage flo
 }
 
 func toSDKMessage(m model.Message) components.ChatMessages {
-	if m.Role == "assistant" {
+	if m.Role == model.RoleAssistant {
 		var sb strings.Builder
 		for _, part := range m.Parts {
 			if tp, ok := part.(model.TextPart); ok {

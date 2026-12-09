@@ -114,7 +114,7 @@ func (s *RedisStore) Ping(ctx context.Context) error {
 }
 
 // MGet retrieves multiple keys in a single round trip.
-func (s *RedisStore) MGet(ctx context.Context, keys ...string) ([]string, []bool, error) {
+func (s *RedisStore) MGet(ctx context.Context, keys ...ScalarKey) ([]string, []bool, error) {
 	if len(keys) == 0 {
 		return nil, nil, nil
 	}
@@ -126,7 +126,11 @@ func (s *RedisStore) MGet(ctx context.Context, keys ...string) ([]string, []bool
 			attribute.Int("redis.count", len(keys)),
 		),
 	)
-	raw, err := s.client.MGet(ctx, keys...).Result()
+	rawKeys := make([]string, len(keys))
+	for i, k := range keys {
+		rawKeys[i] = string(k)
+	}
+	raw, err := s.client.MGet(ctx, rawKeys...).Result()
 	telemetry.EndSpan(span, err)
 	if err != nil {
 		return nil, nil, err
@@ -143,22 +147,22 @@ func (s *RedisStore) MGet(ctx context.Context, keys ...string) ([]string, []bool
 }
 
 // AppendCappedList atomically pipelines RPUSH, LTRIM (to -maxLen..-1), and optional EXPIRE in 1 RTT.
-func (s *RedisStore) AppendCappedList(ctx context.Context, key string, maxLen int64, ttl time.Duration, values ...string) error {
+func (s *RedisStore) AppendCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error {
 	if len(values) == 0 {
 		return nil
 	}
-	ctx, span := startRedisSpan(ctx, "PIPELINE APPEND_CAPPED_LIST", key, attribute.Int("redis.count", len(values)))
+	ctx, span := startRedisSpan(ctx, "PIPELINE APPEND_CAPPED_LIST", string(key), attribute.Int("redis.count", len(values)))
 	args := make([]any, len(values))
 	for i, v := range values {
 		args[i] = v
 	}
 	_, err := s.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.RPush(ctx, key, args...)
+		pipe.RPush(ctx, string(key), args...)
 		if maxLen > 0 {
-			pipe.LTrim(ctx, key, -maxLen, -1)
+			pipe.LTrim(ctx, string(key), -maxLen, -1)
 		}
 		if ttl > 0 {
-			pipe.Expire(ctx, key, ttl)
+			pipe.Expire(ctx, string(key), ttl)
 		}
 		return nil
 	})
@@ -172,9 +176,9 @@ func (s *RedisStore) Close() error {
 }
 
 // Get retrieves key from Redis, returning ("", false, nil) on redis.Nil.
-func (s *RedisStore) Get(ctx context.Context, key string) (string, bool, error) {
-	ctx, span := startRedisSpan(ctx, "GET", key)
-	val, err := s.client.Get(ctx, key).Result()
+func (s *RedisStore) Get(ctx context.Context, key ScalarKey) (string, bool, error) {
+	ctx, span := startRedisSpan(ctx, "GET", string(key))
+	val, err := s.client.Get(ctx, string(key)).Result()
 	if errors.Is(err, redis.Nil) {
 		span.SetAttributes(attribute.Bool("redis.hit", false))
 		telemetry.EndSpan(span, nil)
@@ -190,33 +194,37 @@ func (s *RedisStore) Get(ctx context.Context, key string) (string, bool, error) 
 }
 
 // Set stores key with value and no expiration.
-func (s *RedisStore) Set(ctx context.Context, key, value string) error {
-	ctx, span := startRedisSpan(ctx, "SET", key)
-	err := s.client.Set(ctx, key, value, 0).Err()
+func (s *RedisStore) Set(ctx context.Context, key ScalarKey, value string) error {
+	ctx, span := startRedisSpan(ctx, "SET", string(key))
+	err := s.client.Set(ctx, string(key), value, 0).Err()
 	telemetry.EndSpan(span, err)
 	return err
 }
 
 // SetEX stores key with value and expiration ttl.
-func (s *RedisStore) SetEX(ctx context.Context, key, value string, ttl time.Duration) error {
-	ctx, span := startRedisSpan(ctx, "SETEX", key)
-	err := s.client.Set(ctx, key, value, ttl).Err()
+func (s *RedisStore) SetEX(ctx context.Context, key ScalarKey, value string, ttl time.Duration) error {
+	ctx, span := startRedisSpan(ctx, "SETEX", string(key))
+	err := s.client.Set(ctx, string(key), value, ttl).Err()
 	telemetry.EndSpan(span, err)
 	return err
 }
 
 // Del removes key and returns the number of keys deleted.
-func (s *RedisStore) Del(ctx context.Context, key string) (int64, error) {
-	ctx, span := startRedisSpan(ctx, "DEL", key)
-	n, err := s.client.Del(ctx, key).Result()
+func (s *RedisStore) Del(ctx context.Context, key RedisKey) (int64, error) {
+	if key == nil {
+		return 0, nil
+	}
+	rawKey := key.String()
+	ctx, span := startRedisSpan(ctx, "DEL", rawKey)
+	n, err := s.client.Del(ctx, rawKey).Result()
 	telemetry.EndSpan(span, err)
 	return n, err
 }
 
 // LRange returns elements in the list at key from start to stop inclusive.
-func (s *RedisStore) LRange(ctx context.Context, key string, start, stop int64) ([]string, error) {
-	ctx, span := startRedisSpan(ctx, "LRANGE", key)
-	out, err := s.client.LRange(ctx, key, start, stop).Result()
+func (s *RedisStore) LRange(ctx context.Context, key ListKey, start, stop int64) ([]string, error) {
+	ctx, span := startRedisSpan(ctx, "LRANGE", string(key))
+	out, err := s.client.LRange(ctx, string(key), start, stop).Result()
 	if err == nil {
 		span.SetAttributes(attribute.Int("redis.count", len(out)))
 	}
@@ -225,9 +233,9 @@ func (s *RedisStore) LRange(ctx context.Context, key string, start, stop int64) 
 }
 
 // HGet retrieves field from hash key, returning ("", false, nil) on redis.Nil.
-func (s *RedisStore) HGet(ctx context.Context, key, field string) (string, bool, error) {
-	ctx, span := startRedisSpan(ctx, "HGET", key, attribute.String("redis.field", field))
-	val, err := s.client.HGet(ctx, key, field).Result()
+func (s *RedisStore) HGet(ctx context.Context, key HashKey, field string) (string, bool, error) {
+	ctx, span := startRedisSpan(ctx, "HGET", string(key), attribute.String("redis.field", field))
+	val, err := s.client.HGet(ctx, string(key), field).Result()
 	if errors.Is(err, redis.Nil) {
 		span.SetAttributes(attribute.Bool("redis.hit", false))
 		telemetry.EndSpan(span, nil)
@@ -243,17 +251,17 @@ func (s *RedisStore) HGet(ctx context.Context, key, field string) (string, bool,
 }
 
 // HSet sets field to value in hash key and returns the number of fields added.
-func (s *RedisStore) HSet(ctx context.Context, key, field, value string) (int64, error) {
-	ctx, span := startRedisSpan(ctx, "HSET", key, attribute.String("redis.field", field))
-	n, err := s.client.HSet(ctx, key, field, value).Result()
+func (s *RedisStore) HSet(ctx context.Context, key HashKey, field, value string) (int64, error) {
+	ctx, span := startRedisSpan(ctx, "HSET", string(key), attribute.String("redis.field", field))
+	n, err := s.client.HSet(ctx, string(key), field, value).Result()
 	telemetry.EndSpan(span, err)
 	return n, err
 }
 
 // HGetAll returns all fields and values stored in hash key.
-func (s *RedisStore) HGetAll(ctx context.Context, key string) (map[string]string, error) {
-	ctx, span := startRedisSpan(ctx, "HGETALL", key)
-	out, err := s.client.HGetAll(ctx, key).Result()
+func (s *RedisStore) HGetAll(ctx context.Context, key HashKey) (map[string]string, error) {
+	ctx, span := startRedisSpan(ctx, "HGETALL", string(key))
+	out, err := s.client.HGetAll(ctx, string(key)).Result()
 	if err == nil {
 		span.SetAttributes(attribute.Int("redis.count", len(out)))
 	}

@@ -20,58 +20,86 @@ type TagEntry struct {
 	HasBare bool     // true when bare "#key" appeared
 }
 
-// TagSet preserves insertion order of unique tag keys and their optional values.
+// TagSet is an immutable ordered collection of unique tag keys and their optional values.
 type TagSet struct {
 	order   []string
 	entries map[string]*TagEntry
 }
 
-// NewTagSet creates an empty TagSet.
+// NewTagSet returns an empty immutable TagSet.
 func NewTagSet() *TagSet {
 	return &TagSet{
 		entries: make(map[string]*TagEntry),
 	}
 }
 
-func (t *TagSet) ensureEntry(key string) *TagEntry {
-	if e, ok := t.entries[key]; ok {
+// TagSetFromBare constructs an immutable TagSet containing the given bare tag keys.
+func TagSetFromBare(keys ...string) *TagSet {
+	b := NewTagSetBuilder()
+	for _, k := range keys {
+		b.AddBare(k)
+	}
+	return b.Build()
+}
+
+// TagSetBuilder constructs an immutable TagSet during parsing or merging.
+type TagSetBuilder struct {
+	set *TagSet
+}
+
+// NewTagSetBuilder initializes a builder for constructing a frozen TagSet.
+func NewTagSetBuilder() *TagSetBuilder {
+	return &TagSetBuilder{set: NewTagSet()}
+}
+
+func (b *TagSetBuilder) ensureEntry(key string) *TagEntry {
+	if e, ok := b.set.entries[key]; ok {
 		return e
 	}
 	e := &TagEntry{Key: key}
-	t.entries[key] = e
-	t.order = append(t.order, key)
+	b.set.entries[key] = e
+	b.set.order = append(b.set.order, key)
 	return e
 }
 
 // AddBare records a bare "#key" tag without clearing any existing label values for key.
-func (t *TagSet) AddBare(key string) {
-	t.ensureEntry(key).HasBare = true
+func (b *TagSetBuilder) AddBare(key string) *TagSetBuilder {
+	b.ensureEntry(key).HasBare = true
+	return b
 }
 
 // AddLabel records a "#key:value" parameter while preserving any existing values or bare flag.
-func (t *TagSet) AddLabel(key, value string) {
-	e := t.ensureEntry(key)
+func (b *TagSetBuilder) AddLabel(key, value string) *TagSetBuilder {
+	e := b.ensureEntry(key)
 	e.Values = append(e.Values, value)
+	return b
+}
+
+// Build freezes and returns the constructed immutable TagSet.
+func (b *TagSetBuilder) Build() *TagSet {
+	out := b.set
+	b.set = NewTagSet()
+	return out
 }
 
 // Merge returns a new TagSet forming the associative monoid product of t and other.
 // Neither receiver nor argument is mutated; a nil or empty TagSet acts as the identity element.
 func (t *TagSet) Merge(other *TagSet) *TagSet {
-	out := NewTagSet()
+	b := NewTagSetBuilder()
 	appendAll := func(src *TagSet) {
 		if src == nil {
 			return
 		}
 		for _, k := range src.order {
 			srcEntry := src.entries[k]
-			dstEntry := out.ensureEntry(k)
+			dstEntry := b.ensureEntry(k)
 			dstEntry.HasBare = dstEntry.HasBare || srcEntry.HasBare
 			dstEntry.Values = append(dstEntry.Values, srcEntry.Values...)
 		}
 	}
 	appendAll(t)
 	appendAll(other)
-	return out
+	return b.Build()
 }
 
 // Without returns a new TagSet containing all entries from t except those named in keys.
@@ -301,13 +329,15 @@ func Parse(req model.Request) (Invocation, error) {
 			}
 		}
 		if hashIdx >= 0 {
+			tb := NewTagSetBuilder()
 			for seg := range strings.SplitSeq(head[hashIdx+1:], "#") {
 				if k, v, ok := strings.Cut(seg, ":"); ok {
-					inv.Tags.AddLabel(k, v)
+					tb.AddLabel(k, v)
 				} else {
-					inv.Tags.AddBare(seg)
+					tb.AddBare(seg)
 				}
 			}
+			inv.Tags = tb.Build()
 		}
 	}
 

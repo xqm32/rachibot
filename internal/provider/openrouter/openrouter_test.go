@@ -15,7 +15,7 @@ import (
 
 func TestToSDKMessage(t *testing.T) {
 	userMsg := toSDKMessage(model.Message{
-		Role: "user",
+		Role: model.RoleUser,
 		Parts: []model.Part{
 			model.TextPart{Text: "read this"},
 			model.FilePart{MediaType: "application/pdf", URL: "https://arxiv.org/pdf/2401.00001"},
@@ -44,7 +44,7 @@ func TestToSDKMessage(t *testing.T) {
 	}
 
 	astMsg := toSDKMessage(model.Message{
-		Role:  "assistant",
+		Role:  model.RoleAssistant,
 		Parts: []model.Part{model.TextPart{Text: "ok"}},
 	})
 	if astMsg.ChatAssistantMessage == nil {

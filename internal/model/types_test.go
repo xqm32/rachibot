@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -144,7 +145,7 @@ func BenchmarkTruncateRunes(b *testing.B) {
 
 func TestMessagePartJSONWireCompatibility(t *testing.T) {
 	msg := Message{
-		Role: "user",
+		Role: RoleUser,
 		Parts: []Part{
 			TextPart{Text: "hello"},
 			FilePart{URL: "https://example.com/a.png", MediaType: "image"},
@@ -160,7 +161,7 @@ func TestMessagePartJSONWireCompatibility(t *testing.T) {
 		t.Fatalf("Unmarshal error: %v", err)
 	}
 	want := Message{
-		Role: "user",
+		Role: RoleUser,
 		Parts: []Part{
 			TextPart{Text: "hello"},
 			FilePart{URL: "https://example.com/a.png", MediaType: "image"},
@@ -184,5 +185,76 @@ func TestResponseText(t *testing.T) {
 	}
 	if got := ResponseText(nil); got != "" {
 		t.Fatalf("nil Response = %q", got)
+	}
+}
+
+func TestMessageCodecPrivacyAndRoleValidation(t *testing.T) {
+	secretBytes := []byte("TOP_SECRET_PNG_BINARY_PAYLOAD")
+	for _, tc := range []struct {
+		rawRole  string
+		wantRole Role
+	}{
+		{"user", RoleUser},
+		{"assistant", RoleAssistant},
+		{"model", RoleAssistant},
+		{"system", RoleSystem},
+		{"tool", RoleTool},
+	} {
+		payload := []byte(`{"role":"` + tc.rawRole + `","parts":[{"type":"text","text":"ok"}]}`)
+		var decoded Message
+		if err := json.Unmarshal(payload, &decoded); err != nil {
+			t.Fatalf("Unmarshal(%q) failed: %v", tc.rawRole, err)
+		}
+		if decoded.Role != tc.wantRole {
+			t.Fatalf("role %q decoded as %q, want %q", tc.rawRole, decoded.Role, tc.wantRole)
+		}
+	}
+
+	var bad Message
+	if err := json.Unmarshal([]byte(`{"role":"superuser","parts":[]}`), &bad); err == nil {
+		t.Fatal("expected unknown role to fail unmarshaling")
+	}
+
+	// Privacy invariant: InlineFilePart bytes must never leak into persisted Message JSON.
+	raw, err := json.Marshal(Message{
+		Role:  RoleUser,
+		Parts: []Part{InlineFilePart{Data: secretBytes, MediaType: "image/png"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, secretBytes) {
+		t.Fatalf("InlineFilePart bytes leaked into Message JSON: %s", raw)
+	}
+}
+
+func TestDomainErrorLatticeInvariants(t *testing.T) {
+	statusCases := []struct {
+		code int
+		want error
+	}{
+		{400, ErrInvalidInput},
+		{401, ErrForbidden},
+		{403, ErrForbidden},
+		{404, ErrNotFound},
+		{422, ErrUnprocessable},
+		{500, ErrUnavailable},
+		{503, ErrUnavailable},
+	}
+	for _, tc := range statusCases {
+		if got := DomainKindForStatus(tc.code); !errors.Is(got, tc.want) {
+			t.Fatalf("DomainKindForStatus(%d) = %v, want %v", tc.code, got, tc.want)
+		}
+	}
+	for _, err := range []error{
+		ErrBadInput("bad"),
+		ErrMissing("missing"),
+		ErrDenied("denied"),
+		ErrUnprocessableEntity("unprocessable"),
+		ErrServiceUnavailable("down"),
+	} {
+		if msg := UserErrorMessage(err); msg == "" {
+			t.Fatalf("UserErrorMessage(%v) returned empty string", err)
+		}
 	}
 }

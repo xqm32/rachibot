@@ -18,6 +18,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telegram"
 )
 
@@ -28,8 +29,8 @@ type stubKV struct {
 
 func (s *stubKV) Ping(context.Context) error { return s.pingErr }
 
-func (s *stubKV) Get(_ context.Context, key string) (string, bool, error) {
-	v, ok := s.vals[key]
+func (s *stubKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
+	v, ok := s.vals[string(key)]
 	return v, ok, nil
 }
 

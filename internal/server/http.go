@@ -51,7 +51,7 @@ type PipelineHandler interface {
 
 // KVGetter defines the minimal KV lookup needed by HTTP handlers.
 type KVGetter interface {
-	Get(ctx context.Context, key string) (string, bool, error)
+	Get(ctx context.Context, key store.ScalarKey) (string, bool, error)
 }
 
 // HealthPinger checks dependency readiness.
@@ -246,11 +246,11 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write([]byte(strings.Join(res.URLs, "\n")))
-	default:
+	case model.TextResponse:
 		span.SetAttributes(attribute.String("rachibot.response.type", "text"))
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		_, _ = w.Write([]byte(model.ResponseText(res))) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
+		_, _ = w.Write([]byte(res.Text)) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
 	}
 }
 

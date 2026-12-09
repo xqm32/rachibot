@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -37,34 +36,50 @@ type raceOutcome struct {
 	err  error
 }
 
-// raceHandoff coordinates single-owner atomic handoff between the background
-// AI worker and the foreground 90s timeout/cancel path (zero TOCTOU lost updates).
-type raceHandoff struct {
+// raceHandoffState coordinates single-owner atomic handoff between the background
+// AI worker (raceSender) and the foreground 90s timeout/cancel path (raceReceiver).
+type raceHandoffState struct {
 	state atomic.Int32
 	ch    chan raceOutcome
 }
 
-func newRaceHandoff() *raceHandoff {
-	return &raceHandoff{ch: make(chan raceOutcome, 1)}
+// raceSender is the write-only worker endpoint of a race handoff.
+type raceSender struct {
+	shared *raceHandoffState
 }
 
 // Deliver transfers out to the foreground requester if still attached.
 // Returns false iff the foreground has already detached.
-func (h *raceHandoff) Deliver(out raceOutcome) bool {
-	if !h.state.CompareAndSwap(racePending, raceDelivered) {
+func (s raceSender) Deliver(out raceOutcome) bool {
+	if !s.shared.state.CompareAndSwap(racePending, raceDelivered) {
 		return false
 	}
-	h.ch <- out
+	s.shared.ch <- out
 	return true
+}
+
+// raceReceiver is the read/detach foreground endpoint of a race handoff.
+type raceReceiver struct {
+	shared *raceHandoffState
+}
+
+// Chan returns the receive-only channel awaiting Deliver.
+func (r raceReceiver) Chan() <-chan raceOutcome {
+	return r.shared.ch
 }
 
 // Detach claims ownership of the timeout/cancel transition. If Deliver already won
 // the race, Detach returns the completed outcome and delivered=true.
-func (h *raceHandoff) Detach() (raceOutcome, bool) {
-	if h.state.CompareAndSwap(racePending, raceDetached) {
+func (r raceReceiver) Detach() (raceOutcome, bool) {
+	if r.shared.state.CompareAndSwap(racePending, raceDetached) {
 		return raceOutcome{}, false
 	}
-	return <-h.ch, true
+	return <-r.shared.ch, true
+}
+
+func newRaceHandoff() (raceSender, raceReceiver) {
+	st := &raceHandoffState{ch: make(chan raceOutcome, 1)}
+	return raceSender{shared: st}, raceReceiver{shared: st}
 }
 
 type memoFuture struct {
@@ -112,7 +127,7 @@ func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
 
 func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	hasMemos := p.memos != nil && p.memos.Configured()
-	handoff := newRaceHandoff()
+	sender, receiver := newRaceHandoff()
 	memoReady := make(chan *memoFuture, 1)
 
 	attrs := []attribute.KeyValue{
@@ -133,7 +148,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 
 			resp, genErr := p.respond(bgCtx, plan, mf)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), genErr)
-			if !handoff.Deliver(raceOutcome{resp: resp, err: genErr}) && genErr != nil {
+			if !sender.Deliver(raceOutcome{resp: resp, err: genErr}) && genErr != nil {
 				slog.ErrorContext(bgCtx, "detached respond failed", "memo", mf.wait(bgCtx), "err", genErr)
 			}
 		},
@@ -144,7 +159,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			}
 			panicErr := fmt.Errorf("pipeline panic: %v", r)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), panicErr)
-			if !handoff.Deliver(raceOutcome{err: panicErr}) {
+			if !sender.Deliver(raceOutcome{err: panicErr}) {
 				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
 			}
 		},
@@ -158,11 +173,11 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 
 	handleSpan := trace.SpanFromContext(ctx)
 	select {
-	case out := <-handoff.ch:
+	case out := <-receiver.Chan():
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
 		return out.resp, "ai", out.err
 	case <-timer.C:
-		if out, delivered := handoff.Detach(); delivered {
+		if out, delivered := receiver.Detach(); delivered {
 			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
 			return out.resp, "ai", out.err
 		}
@@ -180,7 +195,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		}
 		return textResp(""), "ai_detached", nil
 	case <-ctx.Done():
-		if out, delivered := handoff.Detach(); delivered {
+		if out, delivered := receiver.Detach(); delivered {
 			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
 			return out.resp, "ai", out.err
 		}
@@ -193,16 +208,27 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 	var res provider.GenerateResult
 	var err error
 	switch mode := plan.Mode.(type) {
+	case singleMode:
+		res, err = p.generate(ctx, plan)
 	case versusMode:
 		res, err = p.generateVersus(ctx, plan, mode)
 	case debateMode:
 		res, err = p.generateDebate(ctx, plan, mode)
 	case pipeMode:
 		res, err = p.generatePipe(ctx, plan, mode)
-	case todoMode:
-		res, err = p.generateTodo(ctx, plan, mode)
 	default:
 		res, err = p.generate(ctx, plan)
+	}
+	if err == nil && plan.PostProcess != nil {
+		var formatted string
+		formatted, err = plan.PostProcess.Apply(ctx, res.Text, plan.Target.RawSpec())
+		if err == nil {
+			res.Text = formatted
+			res.Messages = []model.Message{{
+				Role:  model.RoleAssistant,
+				Parts: []model.Part{model.TextPart{Text: formatted}},
+			}}
+		}
 	}
 	if err != nil {
 		if memoName := memoFut.wait(ctx); memoName != "" {
@@ -232,7 +258,8 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 		grp.Go(func() error {
 			subPlan := plan
 			subPlan.Target = contender
-			subPlan.Mode = nil
+			subPlan.Mode = singleMode{}
+			subPlan.PostProcess = nil
 
 			started := time.Now()
 			out, genErr := p.generate(grpCtx, subPlan)
@@ -267,13 +294,14 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 		judgeLabel = mode.Judge.RawSpec()
 		judgePlan := plan
 		judgePlan.Target = mode.Judge
-		judgePlan.Mode = nil
+		judgePlan.Mode = singleMode{}
+		judgePlan.PostProcess = nil
 		judgePlan.Instructions = nil
 		judgePrompt := buildJudgePrompt(plan.RawMsg, entries)
 		judgePlan.RawMsg = judgePrompt
 		judgePlan.RawRef = ""
 		judgePlan.AllMessages = []model.Message{{
-			Role:  "user",
+			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
 		}}
 		if jRes, jErr := p.generate(ctx, judgePlan); jErr == nil {
@@ -287,7 +315,7 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	return provider.GenerateResult{
 		Text:     combined,
 		ModelID:  "arena:" + strings.Join(modelIDs, "+"),
-		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
+		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
 	}, nil
 }
 
@@ -311,12 +339,13 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 			prompt := buildDebateTurnPrompt(plan.RawMsg, s.side, round, mode.Rounds, turns)
 			turnPlan := plan
 			turnPlan.Target = s.target
-			turnPlan.Mode = nil
+			turnPlan.Mode = singleMode{}
+			turnPlan.PostProcess = nil
 			turnPlan.Instructions = nil
 			turnPlan.RawMsg = prompt
 			turnPlan.RawRef = ""
 			turnPlan.AllMessages = []model.Message{{
-				Role:  "user",
+				Role:  model.RoleUser,
 				Parts: []model.Part{model.TextPart{Text: prompt}},
 			}}
 
@@ -341,12 +370,13 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 		judgePrompt := buildDebateJudgePrompt(plan.RawMsg, turns)
 		judgePlan := plan
 		judgePlan.Target = mode.Judge
-		judgePlan.Mode = nil
+		judgePlan.Mode = singleMode{}
+		judgePlan.PostProcess = nil
 		judgePlan.Instructions = nil
 		judgePlan.RawMsg = judgePrompt
 		judgePlan.RawRef = ""
 		judgePlan.AllMessages = []model.Message{{
-			Role:  "user",
+			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
 		}}
 		if jRes, jErr := p.generate(ctx, judgePlan); jErr == nil {
@@ -360,7 +390,7 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 	return provider.GenerateResult{
 		Text:     combined,
 		ModelID:  "debate:" + plan.Target.RawSpec() + "+vs+" + mode.Opponent.RawSpec(),
-		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
+		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
 	}, nil
 }
 
@@ -372,7 +402,8 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 
 	started := time.Now()
 	firstPlan := plan
-	firstPlan.Mode = nil
+	firstPlan.Mode = singleMode{}
+	firstPlan.PostProcess = nil
 	res, err := p.generate(ctx, firstPlan)
 	if err != nil {
 		return provider.GenerateResult{}, fmt.Errorf("pipe stage 1 (%s): %w", plan.Target.RawSpec(), err)
@@ -387,12 +418,13 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 		stagePrompt := buildPipeStagePrompt(plan.RawMsg, prevModel, res.Text, i+2, totalStages)
 		stagePlan := plan
 		stagePlan.Target = stageTarget
-		stagePlan.Mode = nil
+		stagePlan.Mode = singleMode{}
+		stagePlan.PostProcess = nil
 		stagePlan.Instructions = nil
 		stagePlan.RawMsg = stagePrompt
 		stagePlan.RawRef = ""
 		stagePlan.AllMessages = []model.Message{{
-			Role:  "user",
+			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: stagePrompt}},
 		}}
 
@@ -409,40 +441,7 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 		Text:     combined,
 		Usage:    res.Usage,
 		ModelID:  "pipe:" + strings.Join(labels, "+"),
-		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
-	}, nil
-}
-
-func (p *Pipeline) generateTodo(ctx context.Context, plan ResolvedAIPlan, mode todoMode) (provider.GenerateResult, error) {
-	ctx, span := p.tracer.Start(ctx, "pipeline.todo",
-		trace.WithAttributes(
-			attribute.Bool("rachibot.todo_apply", mode.Hook.Apply),
-			attribute.Bool("rachibot.todo_preview", mode.Hook.Preview),
-			attribute.Bool("rachibot.todo_group", mode.Hook.GroupMode),
-		),
-	)
-	defer span.End()
-
-	subPlan := plan
-	subPlan.Mode = nil
-	res, err := p.generate(ctx, subPlan)
-	if err != nil {
-		return provider.GenerateResult{}, err
-	}
-
-	now := time.Now()
-	if p.deps != nil && p.deps.Clock != nil {
-		now = p.deps.Clock()
-	}
-	formatted, err := command.ApplyTodoAIResponse(ctx, p.kv, mode.Hook, plan.QQ, res.Text, plan.Target.RawSpec(), now)
-	if err != nil {
-		return provider.GenerateResult{}, err
-	}
-	return provider.GenerateResult{
-		Text:     formatted,
-		Usage:    res.Usage,
-		ModelID:  res.ModelID,
-		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: formatted}}}},
+		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
 	}, nil
 }
 

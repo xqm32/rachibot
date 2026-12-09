@@ -168,7 +168,7 @@ func normalizeWatchInputs(raw string) []string {
 	return out
 }
 
-func loadStringSlice(ctx context.Context, kv store.KVStore, key string) ([]string, error) {
+func loadStringSlice(ctx context.Context, kv store.KVStore, key store.ScalarKey) ([]string, error) {
 	raw, ok, err := kv.Get(ctx, key)
 	if err != nil || !ok || raw == "" {
 		return nil, err
@@ -180,7 +180,7 @@ func loadStringSlice(ctx context.Context, kv store.KVStore, key string) ([]strin
 	return out, nil
 }
 
-func saveStringSlice(ctx context.Context, kv store.KVStore, key string, items []string) error {
+func saveStringSlice(ctx context.Context, kv store.KVStore, key store.ScalarKey, items []string) error {
 	raw, err := json.Marshal(items)
 	if err != nil {
 		return err
@@ -281,7 +281,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 }
 
-func loadPoll(ctx context.Context, kv store.KVStore, key string) (groupPoll, bool, error) {
+func loadPoll(ctx context.Context, kv store.KVStore, key store.ScalarKey) (groupPoll, bool, error) {
 	raw, ok, err := kv.Get(ctx, key)
 	if err != nil || !ok {
 		return groupPoll{}, false, err
@@ -293,7 +293,7 @@ func loadPoll(ctx context.Context, kv store.KVStore, key string) (groupPoll, boo
 	return poll, true, nil
 }
 
-func savePoll(ctx context.Context, kv store.KVStore, key string, poll groupPoll) error {
+func savePoll(ctx context.Context, kv store.KVStore, key store.ScalarKey, poll groupPoll) error {
 	raw, err := json.Marshal(poll)
 	if err != nil {
 		return err

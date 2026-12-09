@@ -315,22 +315,22 @@ func FuzzExtractURLs(f *testing.F) {
 }
 
 func TestTagSetAlgebraicLaws(t *testing.T) {
-	makeSet := func(fn func(*TagSet)) *TagSet {
-		s := NewTagSet()
-		fn(s)
-		return s
+	makeSet := func(fn func(*TagSetBuilder)) *TagSet {
+		b := NewTagSetBuilder()
+		fn(b)
+		return b.Build()
 	}
-	a := makeSet(func(s *TagSet) {
-		s.AddBare("concise")
-		s.AddLabel("ratio", "16:9")
+	a := makeSet(func(b *TagSetBuilder) {
+		b.AddBare("concise")
+		b.AddLabel("ratio", "16:9")
 	})
-	b := makeSet(func(s *TagSet) {
-		s.AddLabel("ratio", "1:1")
-		s.AddBare("search")
+	b := makeSet(func(b *TagSetBuilder) {
+		b.AddLabel("ratio", "1:1")
+		b.AddBare("search")
 	})
-	c := makeSet(func(s *TagSet) {
-		s.AddBare("concise")
-		s.AddLabel("size", "2K")
+	c := makeSet(func(b *TagSetBuilder) {
+		b.AddBare("concise")
+		b.AddLabel("size", "2K")
 	})
 	empty := NewTagSet()
 
@@ -393,4 +393,89 @@ func TestParseAttachmentAndContextDirective(t *testing.T) {
 	if n, ok := ContextWithLength(-3).Length(); !ok || n != 0 {
 		t.Fatalf("ContextWithLength(-3) = (%d, %v), want (0, true)", n, ok)
 	}
+}
+
+func TestFormatHeaderParseRoundTrip(t *testing.T) {
+	cases := []string{
+		"/g hello world",
+		"/gemini/gemini-2.5-pro#concise#ratio:16:9<12> draw a cat",
+		"#search#ratio:1:1#ratio:16:9> explain this",
+		"/c#a#b:1#b<0> body with   spaces",
+		"<42> summarize history",
+	}
+	for _, raw := range cases {
+		inv, err := Parse(model.Request{Msg: raw})
+		if err != nil {
+			t.Fatalf("Parse(%q) failed: %v", raw, err)
+		}
+		formatted := FormatHeader(inv)
+		reconstructed := formatted
+		if inv.Msg != "" {
+			reconstructed += " " + inv.Msg
+		}
+		roundTripped, err := Parse(model.Request{Msg: reconstructed})
+		if err != nil {
+			t.Fatalf("round-trip Parse(%q) failed: %v", reconstructed, err)
+		}
+		if roundTripped.Name != inv.Name ||
+			roundTripped.Context != inv.Context ||
+			roundTripped.Msg != inv.Msg ||
+			!reflect.DeepEqual(roundTripped.Tags.Entries(), inv.Tags.Entries()) {
+			t.Fatalf("round-trip mismatch for %q:\n got  %#v\n want %#v", raw, roundTripped, inv)
+		}
+	}
+}
+
+func FuzzHeaderRoundTrip(f *testing.F) {
+	f.Add("g", "concise", "ratio", "16:9", 7, "hello world")
+	f.Add("", "search", "size", "2K", 0, "ping")
+	f.Fuzz(func(t *testing.T, name, bare, lk, lv string, ctxLen int, body string) {
+		cleanToken := func(s string) string {
+			var b strings.Builder
+			for _, r := range s {
+				if r > ' ' && r < 0x7f && r != '#' && r != ':' && r != '<' && r != '>' {
+					b.WriteRune(r)
+				}
+			}
+			return b.String()
+		}
+		name = cleanToken(strings.TrimLeft(name, "/"))
+		bare = cleanToken(bare)
+		lk = cleanToken(lk)
+		lv = cleanToken(lv)
+		if ctxLen < 0 {
+			ctxLen = -ctxLen
+		}
+		ctxLen %= 43
+
+		tb := NewTagSetBuilder()
+		if bare != "" {
+			tb.AddBare(bare)
+		}
+		if lk != "" {
+			tb.AddLabel(lk, lv)
+		}
+		trimmedBody := strings.TrimLeftFunc(body, unicode.IsSpace)
+		if trimmedBody == "" {
+			trimmedBody = "msg"
+		}
+
+		orig := Invocation{
+			Name:    name,
+			Tags:    tb.Build(),
+			Context: ContextWithLength(ctxLen),
+			Msg:     trimmedBody,
+		}
+		hdr := FormatHeader(orig)
+		rt, err := Parse(model.Request{Msg: hdr + " " + orig.Msg})
+		if err != nil {
+			t.Fatalf("round-trip parse failed (%q): %v", hdr+" "+orig.Msg, err)
+		}
+		if rt.Name != orig.Name || rt.Context != orig.Context || rt.Msg != orig.Msg {
+			t.Fatalf("round-trip header mismatch: orig=%#v rt=%#v", orig, rt)
+		}
+		if !reflect.DeepEqual(rt.Tags.Entries(), orig.Tags.Entries()) {
+			t.Fatalf("round-trip tags mismatch: orig=%#v rt=%#v", orig.Tags.Entries(), rt.Tags.Entries())
+		}
+	})
 }

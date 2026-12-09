@@ -18,11 +18,11 @@ const (
 	defaultContext   = 7
 )
 
-var roleEmoji = map[string]string{
-	"system":    "⚙️",
-	"user":      "🤔",
-	"assistant": "🤖",
-	"tool":      "🔧",
+var roleEmoji = map[model.Role]string{
+	model.RoleSystem:    "⚙️",
+	model.RoleUser:      "🤔",
+	model.RoleAssistant: "🤖",
+	model.RoleTool:      "🔧",
 }
 
 // ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
@@ -38,9 +38,14 @@ type ResolvedAIPlan struct {
 	RawRef       string
 	WantMemo     bool
 	ImageOpts    *provider.ImageOptions
+	PostProcess  command.PostProcessor
 }
 
 type evalMode interface{ isEvalMode() }
+
+type singleMode struct{}
+
+func (singleMode) isEvalMode() {}
 
 type versusMode struct {
 	Opponents []provider.Target
@@ -62,12 +67,6 @@ type pipeMode struct {
 }
 
 func (pipeMode) isEvalMode() {}
-
-type todoMode struct {
-	Hook command.TodoPostHook
-}
-
-func (todoMode) isEvalMode() {}
 
 type versusEntry struct {
 	Label   string
@@ -284,13 +283,8 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 
 // planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
 // by combining request tags and enricher extra tags and subtracting consumed tags.
-func planInstructionTags(tags *dsl.TagSet, extraTags, consumedTags []string) (activeTags, keys []string) {
-	extraSet := dsl.NewTagSet()
-	for _, tag := range extraTags {
-		if tag != "" {
-			extraSet.AddBare(tag)
-		}
-	}
+func planInstructionTags(tags *dsl.TagSet, extraTags, consumedTags []string) (activeTags []string, keys []store.ScalarKey) {
+	extraSet := dsl.TagSetFromBare(extraTags...)
 	omit := make([]string, 0, 3+len(consumedTags))
 	omit = append(omit, "", "memo", "context")
 	omit = append(omit, consumedTags...)
@@ -338,8 +332,8 @@ func sanitizeHistoryMessages(msgs []model.Message) []model.Message {
 				} else {
 					parts[j] = v
 				}
-			default:
-				parts[j] = pt
+			case model.TextPart:
+				parts[j] = v
 			}
 		}
 		sanitized[i] = model.Message{Role: m.Role, Parts: parts}

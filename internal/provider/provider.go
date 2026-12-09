@@ -102,41 +102,64 @@ func (t JevTarget) RawSpec() string { return t.Raw }
 //   - agent/<model>[@provider][$variant]
 //   - jev/<model>
 //   - <model>[@provider][$variant]
-func ParseTarget(raw string) Target {
+func ParseTarget(raw string) (Target, error) {
+	cleaned := strings.TrimPrefix(strings.TrimSpace(raw), "/")
+	if cleaned == "" || strings.ContainsAny(cleaned, " \t\r\n") {
+		return nil, model.ErrBadInput("模型配置无效，请检查 /xset 别名设置")
+	}
 	switch {
-	case strings.HasPrefix(raw, "gemini/"):
-		m, v := splitVariant(strings.TrimPrefix(raw, "gemini/"))
-		return GeminiTarget{Raw: raw, Model: m, Variant: v}
-	case strings.HasPrefix(raw, "opencode/"):
-		rest, variant := splitVariant(strings.TrimPrefix(raw, "opencode/"))
-		t := OpenCodeTarget{Raw: raw, Variant: variant}
+	case strings.HasPrefix(cleaned, "gemini/"):
+		m, v := splitVariant(strings.TrimPrefix(cleaned, "gemini/"))
+		if strings.TrimSpace(m) == "" {
+			return nil, model.ErrBadInput("Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro")
+		}
+		return GeminiTarget{Raw: cleaned, Model: m, Variant: v}, nil
+	case strings.HasPrefix(cleaned, "opencode/"):
+		rest, variant := splitVariant(strings.TrimPrefix(cleaned, "opencode/"))
+		t := OpenCodeTarget{Raw: cleaned, Variant: variant}
 		if variant != "" {
 			if prov, mod, ok := strings.Cut(rest, "/"); ok {
 				t.Provider, t.Model = prov, mod
 			} else {
 				t.Provider = rest
 			}
-			return t
+		} else {
+			parts := strings.SplitN(rest, "/", 4)
+			if len(parts) >= 1 {
+				t.Provider = parts[0]
+			}
+			if len(parts) >= 2 {
+				t.Model = parts[1]
+			}
+			if len(parts) >= 3 {
+				t.Variant = parts[2]
+			}
 		}
-		parts := strings.SplitN(rest, "/", 4)
-		if len(parts) >= 1 {
-			t.Provider = parts[0]
+		if strings.TrimSpace(t.Provider) == "" || strings.TrimSpace(t.Model) == "" {
+			return nil, model.ErrBadInput("OpenCode 模型格式需为 opencode/<provider>/<model>")
 		}
-		if len(parts) >= 2 {
-			t.Model = parts[1]
+		return t, nil
+	case strings.HasPrefix(cleaned, "agent/"):
+		m, p, v := splitModelProviderVariant(strings.TrimPrefix(cleaned, "agent/"))
+		if strings.TrimSpace(m) == "" {
+			return nil, model.ErrBadInput("Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4")
 		}
-		if len(parts) >= 3 {
-			t.Variant = parts[2]
+		return OpenRouterTarget{Raw: cleaned, Model: m, Provider: p, Variant: v, AgentMode: true}, nil
+	case strings.HasPrefix(cleaned, "jev/"):
+		m := strings.TrimPrefix(cleaned, "jev/")
+		if strings.TrimSpace(m) == "" {
+			return nil, model.ErrBadInput("Jev 决策模型名不能为空\n示例：jev/openai/gpt-5")
 		}
-		return t
-	case strings.HasPrefix(raw, "agent/"):
-		m, p, v := splitModelProviderVariant(strings.TrimPrefix(raw, "agent/"))
-		return OpenRouterTarget{Raw: raw, Model: m, Provider: p, Variant: v, AgentMode: true}
-	case strings.HasPrefix(raw, "jev/"):
-		return JevTarget{Raw: raw, Model: strings.TrimPrefix(raw, "jev/")}
+		return JevTarget{Raw: cleaned, Model: m}, nil
 	default:
-		m, p, v := splitModelProviderVariant(raw)
-		return OpenRouterTarget{Raw: raw, Model: m, Provider: p, Variant: v}
+		if strings.HasSuffix(cleaned, "/") || strings.Contains(cleaned, "//") {
+			return nil, model.ErrBadInput("模型路径格式无效：" + cleaned)
+		}
+		m, p, v := splitModelProviderVariant(cleaned)
+		if strings.TrimSpace(m) == "" {
+			return nil, model.ErrBadInput("模型名不能为空")
+		}
+		return OpenRouterTarget{Raw: cleaned, Model: m, Provider: p, Variant: v}, nil
 	}
 }
 

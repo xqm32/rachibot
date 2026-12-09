@@ -54,7 +54,10 @@ func TestParseTarget(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.raw, func(t *testing.T) {
-			got := ParseTarget(tc.raw)
+			got, err := ParseTarget(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseTarget(%q) unexpected error: %v", tc.raw, err)
+			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("ParseTarget(%q) = %#v, want %#v", tc.raw, got, tc.want)
 			}
@@ -62,6 +65,12 @@ func TestParseTarget(t *testing.T) {
 				t.Fatalf("Target accessors mismatch: %#v", got)
 			}
 		})
+	}
+
+	for _, invalid := range []string{"", "   ", "/", "gemini/", "agent/", "jev/", "opencode/anthropic", "openai//gpt-5", "openai/"} {
+		if _, err := ParseTarget(invalid); err == nil {
+			t.Fatalf("expected error for invalid target %q", invalid)
+		}
 	}
 }
 

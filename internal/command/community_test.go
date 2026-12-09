@@ -83,10 +83,11 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bvER, err := RunEnrichers(t.Context(), d, bvInv)
+	bvOutcome, err := RunEnrichers(t.Context(), d, bvInv)
 	if err != nil {
 		t.Fatal(err)
 	}
+	bvER := bvOutcome.(ContinueOutcome).Delta
 	if bvER.effectiveMsg("") != "总结一下核心观点" || len(bvER.Parts) != 1 {
 		t.Fatalf("unexpected bv enrich result: %#v", bvER)
 	}
@@ -95,10 +96,11 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wikiER, err := RunEnrichers(t.Context(), d, wikiInv)
+	wikiOutcome, err := RunEnrichers(t.Context(), d, wikiInv)
 	if err != nil {
 		t.Fatal(err)
 	}
+	wikiER := wikiOutcome.(ContinueOutcome).Delta
 	if len(wikiER.Parts) != 1 || len(wikiER.ConsumedTags) != 2 {
 		t.Fatalf("unexpected wiki enrich result: %#v", wikiER)
 	}

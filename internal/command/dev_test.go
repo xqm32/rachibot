@@ -88,9 +88,13 @@ func TestGitHubRepoAndArxivCommands(t *testing.T) {
 
 	// Stage 2: /g#pdf arxiv 1706.03762v5 summarize
 	aiInv, _ := dsl.Parse(model.Request{Msg: "/g#pdf arxiv 1706.03762v5 summarize"})
-	er, err := RunEnrichers(t.Context(), d, aiInv)
-	if err != nil || len(er.Parts) != 2 || er.MsgOverride == nil || *er.MsgOverride != "summarize" {
-		t.Fatalf("arxiv enricher = (%+v, err=%v)", er, err)
+	outcome, err := RunEnrichers(t.Context(), d, aiInv)
+	if err != nil {
+		t.Fatalf("arxiv enricher err=%v", err)
+	}
+	er := outcome.(ContinueOutcome).Delta
+	if len(er.Parts) != 2 || er.MsgOverride == nil || *er.MsgOverride != "summarize" {
+		t.Fatalf("arxiv enricher = %+v", er)
 	}
 	if fp, ok := er.Parts[1].(model.FilePart); !ok || fp.MediaType != "application/pdf" {
 		t.Fatalf("expected attached PDF FilePart, got %#v", er.Parts[1])
@@ -136,9 +140,13 @@ func TestTLDRAndV2EXCommands(t *testing.T) {
 
 	// Stage 2 /g v2ex summarize
 	aiInv, _ := dsl.Parse(model.Request{Msg: "/g v2ex 总结热议"})
-	er, err := RunEnrichers(t.Context(), d, aiInv)
-	if err != nil || len(er.Parts) != 1 || er.MsgOverride == nil || *er.MsgOverride != "总结热议" {
-		t.Fatalf("v2ex enricher = (%+v, err=%v)", er, err)
+	outcome, err := RunEnrichers(t.Context(), d, aiInv)
+	if err != nil {
+		t.Fatalf("v2ex enricher err=%v", err)
+	}
+	er := outcome.(ContinueOutcome).Delta
+	if len(er.Parts) != 1 || er.MsgOverride == nil || *er.MsgOverride != "总结热议" {
+		t.Fatalf("v2ex enricher = %+v", er)
 	}
 	if tp, ok := er.Parts[0].(model.TextPart); !ok || !strings.Contains(tp.Text, "<v2ex-hot>") {
 		t.Fatalf("expected <v2ex-hot> TextPart, got %#v", er.Parts[0])

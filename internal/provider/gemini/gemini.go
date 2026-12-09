@@ -159,7 +159,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 	var outMsgs []model.Message
 	if text != "" {
 		outMsgs = append(outMsgs, model.Message{
-			Role:  "assistant",
+			Role:  model.RoleAssistant,
 			Parts: []model.Part{model.TextPart{Text: text}},
 		})
 	}
@@ -207,7 +207,7 @@ func (p *Provider) buildContents(ctx context.Context, msgs []model.Message) ([]*
 	contents := make([]*genai.Content, 0, len(msgs))
 	for _, m := range msgs {
 		role := "user"
-		if m.Role == "assistant" || m.Role == "model" {
+		if m.Role == model.RoleAssistant {
 			role = "model"
 		}
 		parts := make([]*genai.Part, 0, len(m.Parts))

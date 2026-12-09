@@ -139,13 +139,17 @@ func TestMarketQuotesStage1FallbackAndStage2Enrich(t *testing.T) {
 	if _, h, e := RunShortCircuit(context.Background(), d, aiInv); e != nil || h {
 		t.Fatalf("explicit /model must skip Stage 1 quotes: handled=%v err=%v", h, e)
 	}
-	er, err := RunEnrichers(context.Background(), d, aiInv)
-	if err != nil || er.ShortResp != nil || len(er.Parts) != 1 {
-		t.Fatalf("RunEnrichers = (%+v, err=%v)", er, err)
+	outcome, err := RunEnrichers(context.Background(), d, aiInv)
+	if err != nil {
+		t.Fatalf("RunEnrichers err=%v", err)
 	}
-	tp, ok := er.Parts[0].(model.TextPart)
+	cont, ok := outcome.(ContinueOutcome)
+	if !ok || len(cont.Delta.Parts) != 1 {
+		t.Fatalf("RunEnrichers = (%#v)", outcome)
+	}
+	tp, ok := cont.Delta.Parts[0].(model.TextPart)
 	if !ok || !strings.Contains(tp.Text, "<market-quotes>") || !strings.Contains(tp.Text, "138.50 USD") {
-		t.Fatalf("unexpected Stage 2 market part: %#v", er.Parts[0])
+		t.Fatalf("unexpected Stage 2 market part: %#v", cont.Delta.Parts[0])
 	}
 }
 

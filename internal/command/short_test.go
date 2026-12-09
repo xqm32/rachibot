@@ -12,6 +12,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
 )
 
 type memKV struct {
@@ -28,55 +29,58 @@ func newMemKV() *memKV {
 	}
 }
 
-func (m *memKV) Get(_ context.Context, key string) (string, bool, error) {
-	v, ok := m.kv[key]
+func (m *memKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
+	v, ok := m.kv[string(key)]
 	return v, ok, nil
 }
-func (m *memKV) MGet(_ context.Context, keys ...string) ([]string, []bool, error) {
+func (m *memKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bool, error) {
 	vals := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
-		vals[i], found[i] = m.kv[k]
+		vals[i], found[i] = m.kv[string(k)]
 	}
 	return vals, found, nil
 }
-func (m *memKV) Set(_ context.Context, key, value string) error {
-	m.kv[key] = value
+func (m *memKV) Set(_ context.Context, key store.ScalarKey, value string) error {
+	m.kv[string(key)] = value
 	return nil
 }
-func (m *memKV) SetEX(_ context.Context, key, value string, _ time.Duration) error {
-	m.kv[key] = value
+func (m *memKV) SetEX(_ context.Context, key store.ScalarKey, value string, _ time.Duration) error {
+	m.kv[string(key)] = value
 	return nil
 }
-func (m *memKV) Del(_ context.Context, key string) (int64, error) {
-	delete(m.kv, key)
-	delete(m.lists, key)
-	delete(m.hashes, key)
+func (m *memKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
+	raw := key.String()
+	delete(m.kv, raw)
+	delete(m.lists, raw)
+	delete(m.hashes, raw)
 	return 1, nil
 }
-func (m *memKV) AppendCappedList(_ context.Context, key string, maxLen int64, _ time.Duration, values ...string) error {
-	m.lists[key] = append(m.lists[key], values...)
-	if maxLen > 0 && int64(len(m.lists[key])) > maxLen {
-		m.lists[key] = m.lists[key][int64(len(m.lists[key]))-maxLen:]
+func (m *memKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
+	raw := string(key)
+	m.lists[raw] = append(m.lists[raw], values...)
+	if maxLen > 0 && int64(len(m.lists[raw])) > maxLen {
+		m.lists[raw] = m.lists[raw][int64(len(m.lists[raw]))-maxLen:]
 	}
 	return nil
 }
-func (m *memKV) LRange(_ context.Context, key string, _, _ int64) ([]string, error) {
-	return m.lists[key], nil
+func (m *memKV) LRange(_ context.Context, key store.ListKey, _, _ int64) ([]string, error) {
+	return m.lists[string(key)], nil
 }
-func (m *memKV) HGet(_ context.Context, key, field string) (string, bool, error) {
-	v, ok := m.hashes[key][field]
+func (m *memKV) HGet(_ context.Context, key store.HashKey, field string) (string, bool, error) {
+	v, ok := m.hashes[string(key)][field]
 	return v, ok, nil
 }
-func (m *memKV) HSet(_ context.Context, key, field, value string) (int64, error) {
-	if m.hashes[key] == nil {
-		m.hashes[key] = make(map[string]string)
+func (m *memKV) HSet(_ context.Context, key store.HashKey, field, value string) (int64, error) {
+	raw := string(key)
+	if m.hashes[raw] == nil {
+		m.hashes[raw] = make(map[string]string)
 	}
-	m.hashes[key][field] = value
+	m.hashes[raw][field] = value
 	return 1, nil
 }
-func (m *memKV) HGetAll(_ context.Context, key string) (map[string]string, error) {
-	return m.hashes[key], nil
+func (m *memKV) HGetAll(_ context.Context, key store.HashKey) (map[string]string, error) {
+	return m.hashes[string(key)], nil
 }
 
 type fakeORMeta struct{}
@@ -233,9 +237,13 @@ func TestWordBoundariesAndModelSkip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", msg, err)
 		}
-		er, err := RunEnrichers(ctx, d, inv)
-		if err != nil || er.ShortResp != nil || len(er.Parts) != 0 {
-			t.Fatalf("RunEnrichers(%q) = (parts=%v, sr=%v, err=%v), want empty", msg, er.Parts, er.ShortResp, err)
+		outcome, err := RunEnrichers(ctx, d, inv)
+		if err != nil {
+			t.Fatalf("RunEnrichers(%q) error = %v", msg, err)
+		}
+		cont, ok := outcome.(ContinueOutcome)
+		if !ok || len(cont.Delta.Parts) != 0 {
+			t.Fatalf("RunEnrichers(%q) = %#v, want empty ContinueOutcome", msg, outcome)
 		}
 	}
 }
@@ -314,39 +322,37 @@ func TestClockInjection(t *testing.T) {
 	}
 }
 
-func TestEnrichResultMonoidLaws(t *testing.T) {
+func TestPromptDeltaMonoidLaws(t *testing.T) {
 	msgA, msgB, msgC := "m1", "m2", "m3"
-	a := EnrichResult{
+	a := PromptDelta{
 		Parts:         []model.Part{model.TextPart{Text: "p1"}},
 		ExtraTags:     []string{"t1"},
 		ConsumedTags:  []string{"c1"},
 		RouteOverride: "r1",
 		MsgOverride:   &msgA,
 	}
-	b := EnrichResult{
+	b := PromptDelta{
 		Parts:         []model.Part{model.TextPart{Text: "p2"}},
 		ExtraTags:     []string{"t2"},
 		RouteOverride: "r2",
 		MsgOverride:   &msgB,
-		ShortResp:     model.TextResponse{Text: "shortB"},
 	}
-	c := EnrichResult{
+	c := PromptDelta{
 		Parts:        []model.Part{model.TextPart{Text: "p3"}},
 		ConsumedTags: []string{"c2"},
 		MsgOverride:  &msgC,
-		ShortResp:    model.TextResponse{Text: "shortC"},
 	}
-	var id EnrichResult
+	var id PromptDelta
 
 	if !reflect.DeepEqual(id.Merge(a), a) || !reflect.DeepEqual(a.Merge(id), a) {
-		t.Fatalf("EnrichResult identity law failed")
+		t.Fatalf("PromptDelta identity law failed")
 	}
 	lhs := a.Merge(b).Merge(c)
 	rhs := a.Merge(b.Merge(c))
 	if !reflect.DeepEqual(lhs, rhs) {
-		t.Fatalf("EnrichResult associativity failed:\n lhs=%#v\n rhs=%#v", lhs, rhs)
+		t.Fatalf("PromptDelta associativity failed:\n lhs=%#v\n rhs=%#v", lhs, rhs)
 	}
-	if lhs.RouteOverride != "r1" || lhs.effectiveMsg("orig") != "m3" || model.ResponseText(lhs.ShortResp) != "shortB" {
+	if lhs.RouteOverride != "r1" || lhs.effectiveMsg("orig") != "m3" {
 		t.Fatalf("unexpected monoid fold semantics: %#v", lhs)
 	}
 }
@@ -386,10 +392,11 @@ func TestFetchLinksParameterizedPDFContentType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	er, err := RunEnrichers(t.Context(), d, inv)
+	outcome, err := RunEnrichers(t.Context(), d, inv)
 	if err != nil {
 		t.Fatalf("RunEnrichers error: %v", err)
 	}
+	er := outcome.(ContinueOutcome).Delta
 	if len(er.Parts) != 1 {
 		t.Fatalf("expected 1 part, got %d", len(er.Parts))
 	}

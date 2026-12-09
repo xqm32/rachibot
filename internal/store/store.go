@@ -15,16 +15,16 @@ type ObjectInfo struct {
 
 // KVStore defines the key-value, list, and hash operations needed by rachibot.
 type KVStore interface {
-	Get(ctx context.Context, key string) (string, bool, error)
-	MGet(ctx context.Context, keys ...string) ([]string, []bool, error)
-	Set(ctx context.Context, key, value string) error
-	SetEX(ctx context.Context, key, value string, ttl time.Duration) error
-	Del(ctx context.Context, key string) (int64, error)
-	AppendCappedList(ctx context.Context, key string, maxLen int64, ttl time.Duration, values ...string) error
-	LRange(ctx context.Context, key string, start, stop int64) ([]string, error)
-	HGet(ctx context.Context, key, field string) (string, bool, error)
-	HSet(ctx context.Context, key, field, value string) (int64, error)
-	HGetAll(ctx context.Context, key string) (map[string]string, error)
+	Get(ctx context.Context, key ScalarKey) (string, bool, error)
+	MGet(ctx context.Context, keys ...ScalarKey) ([]string, []bool, error)
+	Set(ctx context.Context, key ScalarKey, value string) error
+	SetEX(ctx context.Context, key ScalarKey, value string, ttl time.Duration) error
+	Del(ctx context.Context, key RedisKey) (int64, error)
+	AppendCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error
+	LRange(ctx context.Context, key ListKey, start, stop int64) ([]string, error)
+	HGet(ctx context.Context, key HashKey, field string) (string, bool, error)
+	HSet(ctx context.Context, key HashKey, field, value string) (int64, error)
+	HGetAll(ctx context.Context, key HashKey) (map[string]string, error)
 }
 
 // ObjectStore defines the object storage operations needed by rachibot.

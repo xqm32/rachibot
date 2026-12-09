@@ -29,58 +29,70 @@ const (
 //go:embed help.md
 var helpMarkdown string
 
-// EnrichResult captures immutable prompt enrichments and deltas produced by Stage 2
+// PostProcessor transforms a generated AI response and may perform command-specific side effects.
+type PostProcessor interface {
+	Apply(ctx context.Context, rawText, modelLabel string) (string, error)
+}
+
+// PromptDelta captures immutable prompt enrichments and deltas produced by Stage 2
 // without mutating the parsed dsl.Invocation in place. It forms an associative Monoid under Merge.
-type EnrichResult struct {
+type PromptDelta struct {
 	Parts              []model.Part
 	ExtraTags          []string
 	InlineInstructions []string
 	ConsumedTags       []string
 	RouteOverride      string
 	MsgOverride        *string
-	ShortResp          model.Response
-	TodoHook           *TodoPostHook
+	PostProcess        PostProcessor
 }
 
-// Merge combines two EnrichResult values associatively (identity = zero EnrichResult{}):
-// Parts/ExtraTags/InlineInstructions/ConsumedTags concatenate, RouteOverride/ShortResp/TodoHook
+// Merge combines two PromptDelta values associatively (identity = zero PromptDelta{}):
+// Parts/ExtraTags/InlineInstructions/ConsumedTags concatenate, RouteOverride/PostProcess
 // are left-biased First, and MsgOverride is right-biased Last.
-func (r EnrichResult) Merge(other EnrichResult) EnrichResult {
-	out := EnrichResult{
-		Parts:              concatCloned(r.Parts, other.Parts),
-		ExtraTags:          concatCloned(r.ExtraTags, other.ExtraTags),
-		InlineInstructions: concatCloned(r.InlineInstructions, other.InlineInstructions),
-		ConsumedTags:       concatCloned(r.ConsumedTags, other.ConsumedTags),
-		RouteOverride:      r.RouteOverride,
-		ShortResp:          r.ShortResp,
-		TodoHook:           cloneTodoHook(r.TodoHook),
+func (d PromptDelta) Merge(other PromptDelta) PromptDelta {
+	out := PromptDelta{
+		Parts:              concatCloned(d.Parts, other.Parts),
+		ExtraTags:          concatCloned(d.ExtraTags, other.ExtraTags),
+		InlineInstructions: concatCloned(d.InlineInstructions, other.InlineInstructions),
+		ConsumedTags:       concatCloned(d.ConsumedTags, other.ConsumedTags),
+		RouteOverride:      d.RouteOverride,
+		PostProcess:        d.PostProcess,
 	}
 	if out.RouteOverride == "" {
 		out.RouteOverride = other.RouteOverride
 	}
-	if out.ShortResp == nil {
-		out.ShortResp = other.ShortResp
-	}
-	if out.TodoHook == nil {
-		out.TodoHook = cloneTodoHook(other.TodoHook)
+	if out.PostProcess == nil {
+		out.PostProcess = other.PostProcess
 	}
 	if other.MsgOverride != nil {
 		v := *other.MsgOverride
 		out.MsgOverride = &v
-	} else if r.MsgOverride != nil {
-		v := *r.MsgOverride
+	} else if d.MsgOverride != nil {
+		v := *d.MsgOverride
 		out.MsgOverride = &v
 	}
 	return out
 }
 
-func cloneTodoHook(h *TodoPostHook) *TodoPostHook {
-	if h == nil {
-		return nil
-	}
-	cp := *h
-	return &cp
+// EnrichOutcome is a sealed Sum Type representing the result of Stage 2 enrichment.
+// Concrete variants are ShortCircuitOutcome and ContinueOutcome.
+type EnrichOutcome interface {
+	isEnrichOutcome()
 }
+
+// ShortCircuitOutcome indicates Stage 2 resolved the request directly without invoking an AI model.
+type ShortCircuitOutcome struct {
+	Response model.Response
+}
+
+func (ShortCircuitOutcome) isEnrichOutcome() {}
+
+// ContinueOutcome indicates Stage 2 accumulated prompt enrichments to forward to AI generation.
+type ContinueOutcome struct {
+	Delta PromptDelta
+}
+
+func (ContinueOutcome) isEnrichOutcome() {}
 
 func concatCloned[T any](a, b []T) []T {
 	if len(a) == 0 && len(b) == 0 {
@@ -92,57 +104,65 @@ func concatCloned[T any](a, b []T) []T {
 	return slices.Clip(out)
 }
 
-func (r EnrichResult) effectiveMsg(orig string) string {
-	if r.MsgOverride != nil {
-		return *r.MsgOverride
+func (d PromptDelta) effectiveMsg(orig string) string {
+	if d.MsgOverride != nil {
+		return *d.MsgOverride
 	}
 	return orig
 }
 
-// RunEnrichers executes Stage 2 prompt enrichers (help, lol, hacker news, github trending, xkcd, ask, #links).
-// If res.ShortResp is non-nil, a tag like #gaming, #last, #image, or #raw short-circuited the request.
-func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (res EnrichResult, err error) {
+// RunEnrichers executes Stage 2 prompt enrichers (help, lol, hacker news, github trending, xkcd, ask, #links, todo).
+func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (outcome EnrichOutcome, err error) {
 	ctx, span := commandTracer.Start(ctx, "command.enrichers")
+	var enrichedParts int
+	var shortCircuited bool
 	defer func() {
 		span.SetAttributes(
-			attribute.Int("rachibot.enriched_parts", len(res.Parts)),
-			attribute.Bool("rachibot.short_circuited", res.ShortResp != nil),
+			attribute.Int("rachibot.enriched_parts", enrichedParts),
+			attribute.Bool("rachibot.short_circuited", shortCircuited),
 		)
 		telemetry.EndSpan(span, err)
 	}()
 
+	var delta PromptDelta
 	if !inv.Escaped {
 		primary, err := runPrimaryEnricher(ctx, span, d, inv)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
-		res = res.Merge(primary)
-		if res.ShortResp != nil {
-			return res, nil
+		switch o := primary.(type) {
+		case ShortCircuitOutcome:
+			shortCircuited = true
+			return o, nil
+		case ContinueOutcome:
+			delta = delta.Merge(o.Delta)
 		}
 	}
 
 	if inv.Tags.Has("links") {
 		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
-		linkRes, err := enrichLinks(ctx, d, inv, res.effectiveMsg(inv.Msg))
+		linkOutcome, err := enrichLinks(ctx, d, inv, delta.effectiveMsg(inv.Msg))
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
-		res = res.Merge(linkRes)
-		if res.ShortResp != nil {
-			return res, nil
+		switch o := linkOutcome.(type) {
+		case ShortCircuitOutcome:
+			shortCircuited = true
+			return o, nil
+		case ContinueOutcome:
+			delta = delta.Merge(o.Delta)
 		}
 	}
 
 	if !inv.Escaped {
-		if tickers := extractMarketTokens(res.effectiveMsg(inv.Msg), maxEnrichTickers); len(tickers) > 0 {
+		if tickers := extractMarketTokens(delta.effectiveMsg(inv.Msg), maxEnrichTickers); len(tickers) > 0 {
 			span.SetAttributes(attribute.Int("rachibot.market_tokens", len(tickers)))
 			if quotes, _ := fetchMarketQuotes(ctx, d, tickers, false); len(quotes) > 0 {
 				blocks := make([]string, len(quotes))
 				for i, q := range quotes {
 					blocks[i] = formatMarketQuote(q)
 				}
-				res = res.Merge(EnrichResult{
+				delta = delta.Merge(PromptDelta{
 					Parts: []model.Part{model.TextPart{
 						Text: "<market-quotes>\n" + strings.Join(blocks, "\n\n") + "\n</market-quotes>",
 					}},
@@ -151,10 +171,11 @@ func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (res EnrichR
 		}
 	}
 
-	return res, nil
+	enrichedParts = len(delta.Parts)
+	return ContinueOutcome{Delta: delta}, nil
 }
 
-func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation) (EnrichResult, error) {
+func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation) (EnrichOutcome, error) {
 	msg := inv.Msg
 	if rest, ok := matchWord(msg, "help"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "help"))
@@ -162,142 +183,142 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		if inv.Name == "" {
 			route = "help"
 		}
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:   &rest,
 			ExtraTags:     []string{"help"},
 			RouteOverride: route,
 			Parts:         []model.Part{model.TextPart{Text: helpMarkdown}},
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchWord(msg, "lol"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
 		p, sr, err := enrichLOL(ctx, d, inv, rest)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		if sr != nil {
-			return EnrichResult{ShortResp: sr}, nil
+			return ShortCircuitOutcome{Response: sr}, nil
 		}
 		empty := ""
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &empty,
 			ExtraTags:   []string{"lol"},
 			Parts:       p,
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchWord(msg, "hacker news"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
 		text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &rest,
 			ExtraTags:   []string{"hacker-news"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
-		}, nil
+		}}, nil
 	}
 	if _, ok := matchWord(msg, "github trending"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
 		text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		empty := ""
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &empty,
 			ExtraTags:   []string{"github-trending"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchWord(msg, "v2ex"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "v2ex"))
 		topics, err := fetchV2EXHot(ctx, d)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &rest,
 			Parts: []model.Part{model.TextPart{
 				Text: "<v2ex-hot>\n" + formatV2EXHot(topics, 15) + "\n</v2ex-hot>",
 			}},
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchWord(msg, "xkcd"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
 		p, tail, sr, err := enrichXKCD(ctx, d, inv, rest)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		if sr != nil {
-			return EnrichResult{ShortResp: sr}, nil
+			return ShortCircuitOutcome{Response: sr}, nil
 		}
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:  &tail,
 			ExtraTags:    []string{"xkcd"},
 			ConsumedTags: []string{"random"},
 			Parts:        p,
-		}, nil
+		}}, nil
 	}
 	if msg == "ask" && inv.Ref != "" {
 		span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
 		text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		if !ok {
 			text, err = fetchText(ctx, d.http(), "http://www.catb.org/~esr/faqs/smart-questions.html", nil)
 			if err != nil {
-				return EnrichResult{}, err
+				return nil, err
 			}
 			if err := d.KV.SetEX(ctx, store.Key("$smart-questions"), text, 24*time.Hour); err != nil {
-				return EnrichResult{}, err
+				return nil, err
 			}
 		}
 		empty := ""
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &empty,
 			ExtraTags:   []string{"ask"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchWord(msg, "arxiv"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
 		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return EnrichResult{}, usageError("/xarxiv <论文ID或链接> [提问]", "/xarxiv 2401.00001")
+			return nil, usageError("/xarxiv <论文ID或链接> [提问]", "/xarxiv 2401.00001")
 		}
 		paper, err := fetchArxivPaper(ctx, d, id)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		if inv.Tags.Has("card") {
-			return EnrichResult{ShortResp: textResp(formatArxivPaperCard(paper))}, nil
+			return ShortCircuitOutcome{Response: textResp(formatArxivPaperCard(paper))}, nil
 		}
 		parts := []model.Part{model.TextPart{Text: formatArxivEnrichPart(paper)}}
 		if inv.Tags.Has("pdf") && paper.PDFURL != "" {
 			parts = append(parts, model.FilePart{MediaType: "application/pdf", URL: paper.PDFURL})
 		}
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:  &tail,
 			ConsumedTags: []string{"pdf", "card"},
 			Parts:        parts,
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchWord(msg, "bv"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "bv"))
 		bvid, tail, ok := resolveBVIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return EnrichResult{}, usageError("/xbv <BV号或视频链接> [提问]", "/xbv BV1xx411c7mD")
+			return nil, usageError("/xbv <BV号或视频链接> [提问]", "/xbv BV1xx411c7mD")
 		}
 		v, err := fetchBilibiliVideo(ctx, d, bvid)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &tail,
 			Parts:       []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(v)}},
-		}, nil
+		}}, nil
 	}
 	if rest, ok := matchTodoTrigger(msg); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "todo"))
@@ -307,41 +328,38 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))
 		query, err := mustNonEmptyArg(rest, inv.Ref, "/xwiki <词条>（可选 #zh / #en）", "/xwiki Go (programming language)")
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		summary, err := fetchWikiSummary(ctx, d, query, inv.Tags)
 		if err != nil {
-			return EnrichResult{}, err
+			return nil, err
 		}
 		empty := ""
-		return EnrichResult{
+		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:  &empty,
 			ConsumedTags: []string{"zh", "en"},
 			Parts:        []model.Part{model.TextPart{Text: formatWikiEnrichPart(summary)}},
-		}, nil
+		}}, nil
 	}
-	return EnrichResult{}, nil
+	return ContinueOutcome{}, nil
 }
 
-func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (EnrichResult, error) {
+func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (EnrichOutcome, error) {
 	links := dsl.ExtractURLs(inv.Ref, msg)
 	if len(links) == 0 {
-		return EnrichResult{ConsumedTags: []string{"cheerio"}}, nil
+		return ContinueOutcome{Delta: PromptDelta{ConsumedTags: []string{"cheerio"}}}, nil
 	}
 	if inv.Tags.Has("raw") {
-		return EnrichResult{
-			ConsumedTags: []string{"cheerio"},
-			ShortResp:    textResp(strings.Join(links, "\n")),
-		}, nil
+		return ShortCircuitOutcome{Response: textResp(strings.Join(links, "\n"))}, nil
 	}
 	linkParts, err := fetchLinks(ctx, d, inv, links)
 	if err != nil {
-		return EnrichResult{}, err
+		return nil, err
 	}
-	return EnrichResult{
+	return ContinueOutcome{Delta: PromptDelta{
 		ConsumedTags: []string{"cheerio"},
 		Parts:        linkParts,
-	}, nil
+	}}, nil
 }
 
 func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([]model.Part, model.Response, error) {

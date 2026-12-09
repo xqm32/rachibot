@@ -17,6 +17,7 @@ import (
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
+	"github.com/xqm32/rachibot/internal/store"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -37,47 +38,48 @@ func newFakeKV() *fakeKV {
 	}
 }
 
-func (f *fakeKV) Get(_ context.Context, key string) (string, bool, error) {
+func (f *fakeKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	v, ok := f.kv[key]
+	v, ok := f.kv[string(key)]
 	return v, ok, nil
 }
 
-func (f *fakeKV) Set(_ context.Context, key, value string) error {
+func (f *fakeKV) Set(_ context.Context, key store.ScalarKey, value string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.kv[key] = value
+	f.kv[string(key)] = value
 	return nil
 }
 
-func (f *fakeKV) SetEX(_ context.Context, key, value string, _ time.Duration) error {
+func (f *fakeKV) SetEX(_ context.Context, key store.ScalarKey, value string, _ time.Duration) error {
 	return f.Set(context.Background(), key, value)
 }
 
-func (f *fakeKV) Del(_ context.Context, key string) (int64, error) {
+func (f *fakeKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	raw := key.String()
 	var n int64
-	if _, ok := f.kv[key]; ok {
-		delete(f.kv, key)
+	if _, ok := f.kv[raw]; ok {
+		delete(f.kv, raw)
 		n++
 	}
-	if _, ok := f.lists[key]; ok {
-		delete(f.lists, key)
+	if _, ok := f.lists[raw]; ok {
+		delete(f.lists, raw)
 		n++
 	}
-	if _, ok := f.hashes[key]; ok {
-		delete(f.hashes, key)
+	if _, ok := f.hashes[raw]; ok {
+		delete(f.hashes, raw)
 		n++
 	}
 	return n, nil
 }
 
-func (f *fakeKV) LRange(_ context.Context, key string, start, stop int64) ([]string, error) {
+func (f *fakeKV) LRange(_ context.Context, key store.ListKey, start, stop int64) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	list := f.lists[key]
+	list := f.lists[string(key)]
 	n := int64(len(list))
 	if n == 0 {
 		return nil, nil
@@ -102,10 +104,10 @@ func (f *fakeKV) LRange(_ context.Context, key string, start, stop int64) ([]str
 	return out, nil
 }
 
-func (f *fakeKV) HGet(_ context.Context, key, field string) (string, bool, error) {
+func (f *fakeKV) HGet(_ context.Context, key store.HashKey, field string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	h, ok := f.hashes[key]
+	h, ok := f.hashes[string(key)]
 	if !ok {
 		return "", false, nil
 	}
@@ -113,45 +115,47 @@ func (f *fakeKV) HGet(_ context.Context, key, field string) (string, bool, error
 	return v, ok, nil
 }
 
-func (f *fakeKV) HSet(_ context.Context, key, field, value string) (int64, error) {
+func (f *fakeKV) HSet(_ context.Context, key store.HashKey, field, value string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.hashes[key] == nil {
-		f.hashes[key] = make(map[string]string)
+	raw := string(key)
+	if f.hashes[raw] == nil {
+		f.hashes[raw] = make(map[string]string)
 	}
 	var added int64
-	if _, exists := f.hashes[key][field]; !exists {
+	if _, exists := f.hashes[raw][field]; !exists {
 		added = 1
 	}
-	f.hashes[key][field] = value
+	f.hashes[raw][field] = value
 	return added, nil
 }
 
-func (f *fakeKV) HGetAll(_ context.Context, key string) (map[string]string, error) {
+func (f *fakeKV) HGetAll(_ context.Context, key store.HashKey) (map[string]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make(map[string]string)
-	maps.Copy(out, f.hashes[key])
+	maps.Copy(out, f.hashes[string(key)])
 	return out, nil
 }
 
-func (f *fakeKV) MGet(_ context.Context, keys ...string) ([]string, []bool, error) {
+func (f *fakeKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	vals := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
-		vals[i], found[i] = f.kv[k]
+		vals[i], found[i] = f.kv[string(k)]
 	}
 	return vals, found, nil
 }
 
-func (f *fakeKV) AppendCappedList(_ context.Context, key string, maxLen int64, _ time.Duration, values ...string) error {
+func (f *fakeKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.lists[key] = append(f.lists[key], values...)
-	if maxLen > 0 && int64(len(f.lists[key])) > maxLen {
-		f.lists[key] = f.lists[key][int64(len(f.lists[key]))-maxLen:]
+	raw := string(key)
+	f.lists[raw] = append(f.lists[raw], values...)
+	if maxLen > 0 && int64(len(f.lists[raw])) > maxLen {
+		f.lists[raw] = f.lists[raw][int64(len(f.lists[raw]))-maxLen:]
 	}
 	return nil
 }
@@ -178,7 +182,7 @@ func (p *fakeGemini) Generate(ctx context.Context, req provider.GeminiRequest) (
 		ModelID: "gemini:" + req.Target.Model,
 		Usage:   map[string]any{"total": 42},
 		Messages: []model.Message{
-			{Role: "assistant", Parts: []model.Part{model.TextPart{Text: p.reply}}},
+			{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}},
 		},
 	}, nil
 }
@@ -203,7 +207,7 @@ func (p *fakeOpenRouter) Generate(ctx context.Context, req provider.OpenRouterRe
 		ModelID: "openrouter:" + req.Target.Model,
 		Usage:   map[string]any{"total": 42},
 		Messages: []model.Message{
-			{Role: "assistant", Parts: []model.Part{model.TextPart{Text: p.reply}}},
+			{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}},
 		},
 	}, nil
 }
@@ -220,7 +224,7 @@ func (p *fakeOpenCode) Generate(_ context.Context, req provider.OpenCodeRequest)
 		ModelID: "opencode:" + req.Target.Model,
 		Usage:   map[string]any{"total": 42},
 		Messages: []model.Message{
-			{Role: "assistant", Parts: []model.Part{model.TextPart{Text: p.reply}}},
+			{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}},
 		},
 	}, nil
 }
@@ -405,23 +409,23 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	}
 
 	// cycle guard (fast O(cycle) exit + >42 depth guard)
-	_ = kv.Set(ctx, "key:/loop", "loop")
+	_ = kv.Set(ctx, store.AliasKey("loop"), "loop")
 	_, err = p.Handle(ctx, model.Request{Msg: "/loop hi"})
 	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "循环引用") {
 		t.Fatalf("expected ErrInvalidInput cyclic error, got %v", err)
 	}
 
-	_ = kv.Set(ctx, "key:/cyca", "cycb")
-	_ = kv.Set(ctx, "key:/cycb", "cyca")
+	_ = kv.Set(ctx, store.AliasKey("cyca"), "cycb")
+	_ = kv.Set(ctx, store.AliasKey("cycb"), "cyca")
 	_, err = p.Handle(ctx, model.Request{Msg: "/cyca hi"})
 	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "循环引用") {
 		t.Fatalf("expected 2-node cyclic error, got %v", err)
 	}
 
 	for i := range 43 {
-		_ = kv.Set(ctx, fmt.Sprintf("key:/d%d", i), fmt.Sprintf("d%d", i+1))
+		_ = kv.Set(ctx, store.AliasKey(fmt.Sprintf("d%d", i)), fmt.Sprintf("d%d", i+1))
 	}
-	_ = kv.Set(ctx, "key:/d43", "openai/gpt-5")
+	_ = kv.Set(ctx, store.AliasKey("d43"), "openai/gpt-5")
 	_, err = p.Handle(ctx, model.Request{Msg: "/d0 hi"})
 	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "层级过深") {
 		t.Fatalf("expected too deep key chain error, got %v", err)
@@ -563,7 +567,7 @@ func TestSanitizeHistoryAndRetryWithBackoff(t *testing.T) {
 	bigDataURL := "data:image/png;base64," + strings.Repeat("A", maxHistoryDataURLLen+10)
 	msgs := []model.Message{
 		{
-			Role: "user",
+			Role: model.RoleUser,
 			Parts: []model.Part{
 				model.FilePart{MediaType: "image", URL: bigDataURL},
 				model.FilePart{MediaType: "image", URL: "https://example.com/a.png"},
@@ -774,7 +778,7 @@ func TestRetryWithBackoffAndIsRetryableError(t *testing.T) {
 
 func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
 	for range 1000 {
-		h := newRaceHandoff()
+		sender, receiver := newRaceHandoff()
 		start := make(chan struct{})
 		var deliveredByWorker, returnedByDetach bool
 		var gotResp model.Response
@@ -784,13 +788,13 @@ func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			deliveredByWorker = h.Deliver(raceOutcome{resp: model.TextResponse{Text: "done"}})
+			deliveredByWorker = sender.Deliver(raceOutcome{resp: model.TextResponse{Text: "done"}})
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
 			var out raceOutcome
-			out, returnedByDetach = h.Detach()
+			out, returnedByDetach = receiver.Detach()
 			gotResp = out.resp
 		}()
 
@@ -884,10 +888,10 @@ func (arenaGemini) Generate(_ context.Context, req provider.GeminiRequest) (prov
 func TestPipelineVersusArenaWithJudge(t *testing.T) {
 	kv := newFakeKV()
 	ctx := t.Context()
-	_ = kv.Set(ctx, "key:/g", "gemini/gemini-3-flash")
-	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
-	_ = kv.Set(ctx, "key:/fail", "bad/fail")
-	_ = kv.Set(ctx, "key:/ref", "judge/referee")
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-3-flash")
+	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
+	_ = kv.Set(ctx, store.AliasKey("fail"), "bad/fail")
+	_ = kv.Set(ctx, store.AliasKey("ref"), "judge/referee")
 
 	p := New(Options{
 		Deps:       &command.Deps{KV: kv},
@@ -942,10 +946,10 @@ func (scriptOpenRouter) Generate(_ context.Context, req provider.OpenRouterReque
 func TestPipelineDebateAndPipeModes(t *testing.T) {
 	kv := newFakeKV()
 	ctx := t.Context()
-	_ = kv.Set(ctx, "key:/g", "gemini/gemini-3-flash")
-	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
-	_ = kv.Set(ctx, "key:/r", "openai/gpt-5")
-	_ = kv.Set(ctx, "key:/ref", "judge/referee")
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-3-flash")
+	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
+	_ = kv.Set(ctx, store.AliasKey("r"), "openai/gpt-5")
+	_ = kv.Set(ctx, store.AliasKey("ref"), "judge/referee")
 
 	p := New(Options{
 		Deps:       &command.Deps{KV: kv},
@@ -1054,8 +1058,8 @@ func TestPipelineTodoAIAndDefaultModel(t *testing.T) {
 	kv := newFakeKV()
 	ctx := t.Context()
 	fixed := time.Date(2026, 12, 10, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
-	_ = kv.Set(ctx, "key:/g", "gemini/gemini-2.5-flash")
-	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
 
 	gem := &todoTestGemini{}
 	or := &todoTestOpenRouter{}
@@ -1125,5 +1129,55 @@ func TestPipelineTodoAIAndDefaultModel(t *testing.T) {
 	}
 	if !strings.Contains(model.ResponseText(doneResp), "✅ #1 提交季度总结") || !strings.Contains(model.ResponseText(doneResp), "0 未完成 / 1 已完成") {
 		t.Fatalf("unexpected done response:\n%s", model.ResponseText(doneResp))
+	}
+}
+
+func TestErrorClassificationInvariants(t *testing.T) {
+	clientErrs := []error{
+		model.ErrBadInput("bad"),
+		model.ErrMissing("missing"),
+		model.ErrDenied("denied"),
+		model.ErrUnprocessableEntity("unprocessable"),
+		&model.HTTPError{Code: 400, Message: "bad request"},
+		&model.HTTPError{Code: 404, Message: "not found"},
+	}
+	for _, err := range clientErrs {
+		if !isClientError(err) {
+			t.Fatalf("expected isClientError(%v) == true", err)
+		}
+		if isRetryableError(err) {
+			t.Fatalf("lattice violation: client error %v must not be retryable", err)
+		}
+	}
+	for _, retryableCode := range []int{408, 429, 500, 502, 503} {
+		err := &model.HTTPError{Code: retryableCode, Message: "retryable"}
+		if !isRetryableError(err) {
+			t.Fatalf("expected HTTP %d to be retryable", retryableCode)
+		}
+	}
+}
+
+func TestRaceHandoffEndpointSemantics(t *testing.T) {
+	// Deliver wins -> Detach still returns delivered outcome.
+	s1, r1 := newRaceHandoff()
+	if !s1.Deliver(raceOutcome{resp: model.TextResponse{Text: "ok"}}) {
+		t.Fatal("first Deliver must succeed")
+	}
+	if s1.Deliver(raceOutcome{resp: model.TextResponse{Text: "dup"}}) {
+		t.Fatal("second Deliver must fail")
+	}
+	out, delivered := r1.Detach()
+	if !delivered || model.ResponseText(out.resp) != "ok" {
+		t.Fatalf("Detach = (%#v, %v), want delivered \"ok\"", out, delivered)
+	}
+
+	// Detach wins -> subsequent Deliver fails cleanly.
+	s2, r2 := newRaceHandoff()
+	out, delivered = r2.Detach()
+	if delivered {
+		t.Fatalf("Detach before Deliver unexpectedly delivered: %#v", out)
+	}
+	if s2.Deliver(raceOutcome{resp: model.TextResponse{Text: "late"}}) {
+		t.Fatal("Deliver after Detach must return false")
 	}
 }

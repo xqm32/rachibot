@@ -222,7 +222,7 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 						}
 					}
 				}
-			default:
+			case model.TextResponse, model.JSONResponse:
 				if sendErr := b.sendMessage(bgCtx, cmd.ChatID, model.ResponseText(r)); sendErr != nil {
 					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", cmd.ChatID, "err", sendErr)
 				}

@@ -1,6 +1,9 @@
 package command
 
 import (
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -8,6 +11,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
 )
 
 func TestTodoBoardPureOperations(t *testing.T) {
@@ -56,10 +60,7 @@ func TestExtractJSONAndApplyActions(t *testing.T) {
 	scope := "u1"
 
 	rawFence := "好的，已整理：\n```json\n{\"reply\":\"已为你添加并完成第1项\",\"actions\":[{\"op\":\"add\",\"title\":\"买\" ,\"priority\":\"p1\",\"due\":\"2026-12-11\"},{\"op\":\"done\",\"id\":99}]}\n```"
-	out, err := ApplyTodoAIResponse(t.Context(), kv, TodoPostHook{
-		Scope: scope,
-		Apply: true,
-	}, "u1", rawFence, "gemini/gemini-2.5-flash", now)
+	out, err := ApplyTodoAIResponse(t.Context(), kv, scope, false, TodoModeApply, "u1", rawFence, "gemini/gemini-2.5-flash", now)
 	if err != nil {
 		t.Fatalf("ApplyTodoAIResponse failed: %v", err)
 	}
@@ -77,11 +78,7 @@ func TestExtractJSONAndApplyActions(t *testing.T) {
 	}
 
 	// Preview mode must not persist.
-	previewOut, err := ApplyTodoAIResponse(t.Context(), kv, TodoPostHook{
-		Scope:   scope,
-		Apply:   true,
-		Preview: true,
-	}, "u1", `{"reply":"预览拆解","actions":[{"op":"add","title":"子任务A"}]}`, "openai/gpt-5", now)
+	previewOut, err := ApplyTodoAIResponse(t.Context(), kv, scope, false, TodoModePreview, "u1", `{"reply":"预览拆解","actions":[{"op":"add","title":"子任务A"}]}`, "openai/gpt-5", now)
 	if err != nil {
 		t.Fatalf("preview ApplyTodoAIResponse failed: %v", err)
 	}
@@ -89,15 +86,12 @@ func TestExtractJSONAndApplyActions(t *testing.T) {
 		t.Fatalf("unexpected preview out:\n%s", previewOut)
 	}
 	loaded, err := loadTodoBoard(t.Context(), kv, scope)
-	if err != nil || len(loaded.Items) != 1 {
-		t.Fatalf("preview unexpectedly persisted items: %+v, err=%v", loaded.Items, err)
+	if err != nil || loaded.Len() != 1 {
+		t.Fatalf("preview unexpectedly persisted items: %+v, err=%v", loaded.Items(), err)
 	}
 
 	// Plain text non-JSON degrades gracefully.
-	plainOut, err := ApplyTodoAIResponse(t.Context(), kv, TodoPostHook{
-		Scope: scope,
-		Apply: true,
-	}, "u1", "暂不需要修改清单。", "gemini/gemini-2.5-flash", now)
+	plainOut, err := ApplyTodoAIResponse(t.Context(), kv, scope, false, TodoModeApply, "u1", "暂不需要修改清单。", "gemini/gemini-2.5-flash", now)
 	if err != nil || !strings.Contains(plainOut, "暂不需要修改清单") || !strings.Contains(plainOut, "🤖 模型：gemini/gemini-2.5-flash") {
 		t.Fatalf("unexpected plain fallback: (%q, %v)", plainOut, err)
 	}
@@ -176,8 +170,8 @@ func TestTodoModelSelectionPriorityAndConfig(t *testing.T) {
 	d := &Deps{KV: kv, Clock: func() time.Time { return now }}
 	ctx := t.Context()
 
-	_ = kv.Set(ctx, "key:/g", "gemini/gemini-2.5-flash")
-	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
 
 	runShort := func(msg string) (string, error) {
 		inv, err := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: msg})
@@ -216,16 +210,24 @@ func TestTodoModelSelectionPriorityAndConfig(t *testing.T) {
 
 	// Check group priority in RunEnrichers: #group uses openai/gpt-5 over personal /g
 	invGrp, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "#group todo ai 加个会"})
-	erGrp, err := RunEnrichers(ctx, d, invGrp)
-	if err != nil || erGrp.RouteOverride != "openai/gpt-5" {
-		t.Fatalf("group RouteOverride = (%q, %v)", erGrp.RouteOverride, err)
+	outGrp, err := RunEnrichers(ctx, d, invGrp)
+	if err != nil {
+		t.Fatalf("group RunEnrichers err = %v", err)
+	}
+	erGrp := outGrp.(ContinueOutcome).Delta
+	if erGrp.RouteOverride != "openai/gpt-5" {
+		t.Fatalf("group RouteOverride = %q", erGrp.RouteOverride)
 	}
 
 	// Personal AI uses /g
 	invPers, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 加个会"})
-	erPers, err := RunEnrichers(ctx, d, invPers)
-	if err != nil || erPers.RouteOverride != "g" {
-		t.Fatalf("personal RouteOverride = (%q, %v)", erPers.RouteOverride, err)
+	outPers, err := RunEnrichers(ctx, d, invPers)
+	if err != nil {
+		t.Fatalf("personal RunEnrichers err = %v", err)
+	}
+	erPers := outPers.(ContinueOutcome).Delta
+	if erPers.RouteOverride != "g" {
+		t.Fatalf("personal RouteOverride = %q", erPers.RouteOverride)
 	}
 
 	// Reset personal -> falls back to global /todo
@@ -243,8 +245,101 @@ func TestTodoModelSelectionPriorityAndConfig(t *testing.T) {
 
 	// Explicit /model beats default model
 	invExplicit, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "/c todo ai 加个会"})
-	erExplicit, err := RunEnrichers(ctx, d, invExplicit)
-	if err != nil || erExplicit.RouteOverride != "" {
-		t.Fatalf("expected empty RouteOverride for explicit model, got (%q, %v)", erExplicit.RouteOverride, err)
+	outExplicit, err := RunEnrichers(ctx, d, invExplicit)
+	if err != nil {
+		t.Fatalf("explicit RunEnrichers err = %v", err)
+	}
+	erExplicit := outExplicit.(ContinueOutcome).Delta
+	if erExplicit.RouteOverride != "" {
+		t.Fatalf("expected empty RouteOverride for explicit model, got %q", erExplicit.RouteOverride)
+	}
+}
+
+func TestTodoBoardStateMachineModelCheck(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261210, 42))
+	baseTime := time.Date(2026, 12, 10, 8, 0, 0, 0, shanghaiLoc)
+	var b TodoBoard
+	prevNextID := b.NextID()
+
+	assertInvariants := func(step int) {
+		t.Helper()
+		if b.NextID() < prevNextID || b.NextID() < 1 {
+			t.Fatalf("step %d: NextID regressed from %d to %d", step, prevNextID, b.NextID())
+		}
+		prevNextID = b.NextID()
+		items := b.Items()
+		if len(items) > maxTodoItems {
+			t.Fatalf("step %d: len=%d exceeds %d", step, len(items), maxTodoItems)
+		}
+		seenID := make(map[int]struct{}, len(items))
+		var pending, done int
+		for _, it := range items {
+			if it.ID <= 0 || it.ID >= b.NextID() {
+				t.Fatalf("step %d: item ID %d out of range [1, %d)", step, it.ID, b.NextID())
+			}
+			if _, dup := seenID[it.ID]; dup {
+				t.Fatalf("step %d: duplicate ID %d", step, it.ID)
+			}
+			seenID[it.ID] = struct{}{}
+			if it.Done != (it.DoneAt != nil) {
+				t.Fatalf("step %d: Done (%v) != (DoneAt != nil) on item %+v", step, it.Done, it)
+			}
+			if it.Done {
+				done++
+			} else {
+				pending++
+			}
+		}
+		gotP, gotD := b.Counts()
+		if gotP != pending || gotD != done || gotP+gotD != b.Len() {
+			t.Fatalf("step %d: Counts=(%d,%d) Len=%d mismatch (%d,%d)", step, gotP, gotD, b.Len(), pending, done)
+		}
+		// JSON round-trip preserves structure and NextID invariant.
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatalf("step %d: Marshal failed: %v", step, err)
+		}
+		var decoded TodoBoard
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("step %d: Unmarshal failed: %v", step, err)
+		}
+		if decoded.NextID() != b.NextID() || decoded.Len() != b.Len() {
+			t.Fatalf("step %d: JSON round-trip mismatch: %+v vs %+v", step, decoded, b)
+		}
+	}
+
+	prios := []TodoPriority{"", TodoPrioHigh, TodoPrioMed, TodoPrioLow}
+	for step := range 500 {
+		now := baseTime.Add(time.Duration(step) * time.Minute)
+		op := rng.IntN(7)
+		items := b.Items()
+		switch op {
+		case 0, 1:
+			_, _ = b.Add(fmt.Sprintf("Task-%d-%s", step, strings.Repeat("x", rng.IntN(10)+1)),
+				prios[rng.IntN(len(prios))], "2026-12-12", []string{"tag"}, "u1", now)
+		case 2:
+			if len(items) > 0 {
+				id := items[rng.IntN(len(items))].ID
+				b.SetDone(id, rng.IntN(2) == 0, now)
+			}
+		case 3:
+			if len(items) > 0 {
+				id := items[rng.IntN(len(items))].ID
+				newTitle := fmt.Sprintf("Edited-%d", step)
+				b.Edit(id, &newTitle, &prios[rng.IntN(len(prios))], nil, nil, false)
+			}
+		case 4:
+			if len(items) > 0 {
+				id := items[rng.IntN(len(items))].ID
+				b.Remove(id)
+			}
+		case 5:
+			b.ClearDone()
+		case 6:
+			if step%97 == 0 {
+				b.ClearAll()
+			}
+		}
+		assertInvariants(step)
 	}
 }

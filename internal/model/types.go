@@ -143,19 +143,50 @@ type wirePart struct {
 	MediaType string `json:"mediaType,omitempty"`
 }
 
+// Role identifies the speaker role of a normalized conversation message.
+type Role string
+
+// Canonical conversation message roles.
+const (
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleSystem    Role = "system"
+	RoleTool      Role = "tool"
+)
+
+// ParseRole parses a wire role string into a canonical Role, accepting legacy Gemini "model".
+func ParseRole(raw string) (Role, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "user":
+		return RoleUser, nil
+	case "assistant", "model":
+		return RoleAssistant, nil
+	case "system":
+		return RoleSystem, nil
+	case "tool":
+		return RoleTool, nil
+	default:
+		return "", fmt.Errorf("unknown message role %q", raw)
+	}
+}
+
 // Message represents a normalized multi-turn conversation message stored in Redis.
 type Message struct {
-	Role  string `json:"role"` // "user" | "assistant" | "system" | "tool"
+	Role  Role   `json:"role"`
 	Parts []Part `json:"parts"`
 }
 
 // MarshalJSON encodes Message into the Redis-compatible {"role":..., "parts":[...]} schema.
 func (m Message) MarshalJSON() ([]byte, error) {
+	role := m.Role
+	if role == "" {
+		role = RoleUser
+	}
 	wire := struct {
-		Role  string     `json:"role"`
+		Role  Role       `json:"role"`
 		Parts []wirePart `json:"parts"`
 	}{
-		Role:  m.Role,
+		Role:  role,
 		Parts: make([]wirePart, 0, len(m.Parts)),
 	}
 	for _, p := range m.Parts {
@@ -181,7 +212,11 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	m.Role = wire.Role
+	role, err := ParseRole(wire.Role)
+	if err != nil {
+		return err
+	}
+	m.Role = role
 	m.Parts = make([]Part, 0, len(wire.Parts))
 	for _, wp := range wire.Parts {
 		switch wp.Type {

@@ -68,7 +68,7 @@ func TestBuildContentsDataURL(t *testing.T) {
 	p := NewProvider("test-key", nil)
 	contents, err := p.buildContents(t.Context(), []model.Message{
 		{
-			Role: "user",
+			Role: model.RoleUser,
 			Parts: []model.Part{
 				model.FilePart{MediaType: "image", URL: "data:image/png;base64," + spacedB64},
 				model.FilePart{MediaType: "image", URL: "data:image/jpg;base64," + b64},
@@ -105,14 +105,14 @@ func TestBuildContentsDownloadsFiles(t *testing.T) {
 	p := NewProvider("test-key", srv.Client())
 	contents, err := p.buildContents(context.Background(), []model.Message{
 		{
-			Role: "user",
+			Role: model.RoleUser,
 			Parts: []model.Part{
 				model.FilePart{MediaType: "image", URL: srv.URL + "/img.png"},
 				model.TextPart{Text: "describe"},
 			},
 		},
 		{
-			Role:  "assistant",
+			Role:  model.RoleAssistant,
 			Parts: []model.Part{model.TextPart{Text: "a png"}},
 		},
 	})
@@ -282,7 +282,7 @@ func TestGenerateNanoBananaImageRoundTrip(t *testing.T) {
 			Background:  "transparent",
 		},
 		Messages: []model.Message{
-			{Role: "user", Parts: []model.Part{model.TextPart{Text: "draw a banana"}}},
+			{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "draw a banana"}}},
 		},
 	})
 	if err != nil {

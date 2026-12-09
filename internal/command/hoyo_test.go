@@ -23,8 +23,7 @@ func TestParseHoyoQuery(t *testing.T) {
 		t.Fatalf("default games = %v", q.Games)
 	}
 
-	tags := dsl.NewTagSet()
-	tags.AddBare("all")
+	tags := dsl.TagSetFromBare("all")
 	q, err = parseHoyoQuery("原神 星铁 星布谷地 xbgd bp 14d", dsl.Invocation{
 		Tags: tags,
 	})
