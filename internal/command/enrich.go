@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -26,13 +25,6 @@ const maxEnrichRespBytes = 15 << 20 // 15 MiB
 //go:embed help.md
 var helpMarkdown string
 
-var (
-	helpCmdRe = regexp.MustCompile(`(?s)^help\s*(.*)$`)
-	lolCmdRe  = regexp.MustCompile(`(?s)^lol\s*(\S*)\s*(\S*)\s*(\S*)`)
-	hnCmdRe   = regexp.MustCompile(`(?s)^hacker news\s*(.*)$`)
-	xkcdCmdRe = regexp.MustCompile(`(?s)^xkcd\s*(\S*)\s*(.*)$`)
-)
-
 // RunEnrichers executes Stage 2 prompt enrichers (help, lol, hacker news, github trending, xkcd, ask, #links).
 // If shortResp is non-nil, a tag like #gaming, #last, #image, or #raw short-circuited the request.
 func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []model.Part, shortResp *model.Response, err error) {
@@ -47,19 +39,16 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 	if !inv.Escaped {
 		msg := inv.Msg
 		switch {
-		case strings.HasPrefix(msg, "help"):
-			m := helpCmdRe.FindStringSubmatch(msg)
-			if m == nil {
-				return nil, nil, model.ErrBadInput("invalid help command")
-			}
-			inv.Msg = m[1]
-			inv.Tags.Add("help")
+		case hasPrefixWord(msg, "help"):
+			rest, _ := matchWord(msg, "help")
+			inv.Msg = rest
+			inv.Tags.AddBare("help")
 			if inv.Name == "" {
 				inv.Chain = append(inv.Chain, "help")
 			}
 			parts = append(parts, model.Part{Type: "text", Text: helpMarkdown})
 
-		case strings.HasPrefix(msg, "lol"):
+		case hasPrefixWord(msg, "lol"):
 			p, sr, err := enrichLOL(ctx, d, inv)
 			if err != nil {
 				return nil, nil, err
@@ -69,13 +58,10 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 			}
 			parts = append(parts, p...)
 
-		case strings.HasPrefix(msg, "hacker news"):
-			m := hnCmdRe.FindStringSubmatch(msg)
-			if m == nil {
-				return nil, nil, model.ErrBadInput("invalid hacker news command")
-			}
-			inv.Msg = m[1]
-			inv.Tags.Add("hacker-news")
+		case hasPrefixWord(msg, "hacker news"):
+			rest, _ := matchWord(msg, "hacker news")
+			inv.Msg = rest
+			inv.Tags.AddBare("hacker-news")
 			text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
 			if err != nil {
 				return nil, nil, err
@@ -84,14 +70,14 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 
 		case msg == "github trending":
 			inv.Msg = ""
-			inv.Tags.Add("github-trending")
+			inv.Tags.AddBare("github-trending")
 			text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
 			if err != nil {
 				return nil, nil, err
 			}
 			parts = append(parts, model.Part{Type: "text", Text: text})
 
-		case strings.HasPrefix(msg, "xkcd"):
+		case hasPrefixWord(msg, "xkcd"):
 			p, sr, err := enrichXKCD(ctx, d, inv)
 			if err != nil {
 				return nil, nil, err
@@ -103,7 +89,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 
 		case msg == "ask" && inv.Ref != "":
 			inv.Msg = ""
-			inv.Tags.Add("ask")
+			inv.Tags.AddBare("ask")
 			text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
 			if err != nil {
 				return nil, nil, err
@@ -121,32 +107,47 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 		}
 	}
 
-	links := dsl.ExtractURLs(inv.Ref, inv.Msg)
-	if inv.Tags.Has("links") && len(links) > 0 {
-		inv.Tags.Delete("links")
-		if inv.Tags.Has("raw") {
-			r := textResp(strings.Join(links, "\n"))
-			return nil, &r, nil
-		}
-		inv.Tags.Add("links")
-		linkParts, err := fetchLinks(ctx, d, inv, links)
-		if err != nil {
-			return nil, nil, err
+	if inv.Tags.Has("links") {
+		links := dsl.ExtractURLs(inv.Ref, inv.Msg)
+		if len(links) > 0 {
+			if inv.Tags.Has("raw") {
+				inv.Tags.Delete("cheerio")
+				r := textResp(strings.Join(links, "\n"))
+				return nil, &r, nil
+			}
+			linkParts, err := fetchLinks(ctx, d, inv, links)
+			if err != nil {
+				return nil, nil, err
+			}
+			parts = append(parts, linkParts...)
 		}
 		inv.Tags.Delete("cheerio")
-		parts = append(parts, linkParts...)
 	}
 
 	return parts, nil, nil
 }
 
+func hasPrefixWord(msg, prefix string) bool {
+	_, ok := matchWord(msg, prefix)
+	return ok
+}
+
 func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part, *model.Response, error) {
-	m := lolCmdRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, "lol")
+	if !ok {
 		return nil, nil, model.ErrBadInput("invalid lol command")
 	}
-	filter := strings.ToLower(m[1])
-	start, end := m[2], m[3]
+	fields := strings.Fields(rest)
+	var filter, start, end string
+	if len(fields) > 0 {
+		filter = strings.ToLower(fields[0])
+	}
+	if len(fields) > 1 {
+		start = fields[1]
+	}
+	if len(fields) > 2 {
+		end = fields[2]
+	}
 
 	now := d.now().In(shanghaiLoc)
 	stime := now
@@ -284,7 +285,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 	}
 
 	inv.Msg = ""
-	inv.Tags.Add("lol")
+	inv.Tags.AddBare("lol")
 
 	var last *lolMatch
 	for i := range matches {
@@ -362,13 +363,13 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 }
 
 func enrichXKCD(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part, *model.Response, error) {
-	m := xkcdCmdRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, "xkcd")
+	if !ok {
 		return nil, nil, model.ErrBadInput("invalid xkcd command")
 	}
-	comic := m[1]
-	inv.Msg = m[2]
-	inv.Tags.Add("xkcd")
+	comic, tail := splitArg(rest)
+	inv.Msg = tail
+	inv.Tags.AddBare("xkcd")
 
 	target := "https://xkcd.com"
 	if inv.Tags.Has("random") {

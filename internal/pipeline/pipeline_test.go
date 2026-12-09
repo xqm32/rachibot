@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -155,9 +156,7 @@ func (f *fakeKV) HGetAll(_ context.Context, key string) (map[string]string, erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make(map[string]string)
-	for k, v := range f.hashes[key] {
-		out[k] = v
-	}
+	maps.Copy(out, f.hashes[key])
 	return out, nil
 }
 
@@ -273,15 +272,11 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatalf("404 = (%+v, %v)", r, err)
 	}
 
-	// set/get & alias chain resolution
+	// set/get & alias chain resolution (including leading-slash tolerance)
 	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Msg: "set /neon gemini/gemini-4-neon$xhigh"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Msg: "set /g /neon"}); err != nil {
-		t.Fatal(err)
-	}
-	// Notice key:/g holds "/neon" - wait: in rachibot aliases store value without leading slash
-	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Msg: "set /g neon"}); err != nil {
 		t.Fatal(err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Msg: "/g chain"})
@@ -293,7 +288,7 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Msg: "set #concise be brief"}); err != nil {
 		t.Fatal(err)
 	}
-	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g #concise hello"})
+	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g#concise hello"})
 	if err != nil || r.Body != "gem-reply" {
 		t.Fatalf("gemini = (%+v, %v)", r, err)
 	}
@@ -302,6 +297,21 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	}
 	if len(gem.lastReq.Instructions) != 1 || gem.lastReq.Instructions[0] != "be brief" {
 		t.Fatalf("instructions = %v", gem.lastReq.Instructions)
+	}
+
+	// multi-tag writing order [a, b] and #k:v labels ignored by loadInstructions
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Msg: "set #first inst-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Msg: "set #second inst-2"}); err != nil {
+		t.Fatal(err)
+	}
+	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g#first#second#param:unused hello"})
+	if err != nil || r.Body != "gem-reply" {
+		t.Fatalf("multi-tag = (%+v, %v)", r, err)
+	}
+	if len(gem.lastReq.Instructions) != 2 || gem.lastReq.Instructions[0] != "inst-1" || gem.lastReq.Instructions[1] != "inst-2" {
+		t.Fatalf("instructions order = %v, want [inst-1 inst-2]", gem.lastReq.Instructions)
 	}
 
 	// image data URL passed through to Gemini
@@ -322,17 +332,28 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatalf("gemini image part URL = %q, want %q", gotImageURL, dataImg)
 	}
 
-	// context & usage & clear
-	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g > follow up"})
-	if err != nil || len(gem.lastReq.Messages) != 3 {
+	// context & usage & clear (including bare clear/context without default / alias)
+	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g> follow up"})
+	if err != nil || len(gem.lastReq.Messages) != 5 {
 		t.Fatalf("context messages len = %d, err = %v", len(gem.lastReq.Messages), err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "usage"})
 	if err != nil || !strings.Contains(r.Body, "modelId: gemini:gemini-4-neon") {
 		t.Fatalf("usage = (%q, %v)", r.Body, err)
 	}
-	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g clear"}); err != nil {
+	if r, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "context"}); err != nil || !strings.Contains(r.Body, "🤔") {
+		t.Fatalf("bare context = (%+v, %v)", r, err)
+	}
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "clear"}); err != nil {
 		t.Fatal(err)
+	}
+
+	// explicit /model skips utility short-circuits & preserves markdown/html/quotes
+	for _, msg := range []string{"/g ping", "/g 404", "/g # Heading", "/g <div>hi</div>", "/g > quote", "/g# clear"} {
+		r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: msg})
+		if err != nil || r.Body != "gem-reply" {
+			t.Fatalf("Handle(%q) = (%+v, %v), want gem-reply", msg, r, err)
+		}
 	}
 
 	// #tag -> /#tag override + jev decider
@@ -542,7 +563,7 @@ func TestPipelineDomainErrors(t *testing.T) {
 		KV:   kv,
 	})
 
-	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/g <abc> hello"})
+	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/g<abc> hello"})
 	if !errors.Is(err, model.ErrInvalidInput) {
 		t.Fatalf("invalid syntax error = %v, want errors.Is(_, ErrInvalidInput)", err)
 	}
@@ -602,7 +623,7 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	resp, err := p.Handle(t.Context(), model.Request{
 		QQ:    "u1",
 		Group: "g1",
-		Msg:   "/gemini/gemini-nano-banana-3 #ratio:16:9#size:2K#bg:transparent#task:svg#search draw a banana",
+		Msg:   "/gemini/gemini-nano-banana-3#ratio:16:9#size:2K#bg:transparent#task:svg#search draw a banana",
 	})
 	if err != nil {
 		t.Fatalf("Handle error: %v", err)
@@ -626,5 +647,55 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	defer mu.Unlock()
 	if !strings.Contains(patchedMemo, urls[0]) || !strings.Contains(patchedMemo, "generated two layers") {
 		t.Fatalf("unexpected memo patch: %q", patchedMemo)
+	}
+}
+
+type failingProvider struct{ err error }
+
+func (f failingProvider) Generate(context.Context, provider.GenerateRequest) (provider.GenerateResult, error) {
+	return provider.GenerateResult{}, f.err
+}
+
+func TestPipelineGenerationErrorPatchesMemo(t *testing.T) {
+	kv := newFakeKV()
+	var mu sync.Mutex
+	var patchedContent string
+	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/memos":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"memos/err1"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/memos/err1":
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			patchedContent = body.Content
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer memosSrv.Close()
+
+	p := New(Options{
+		Deps:       &command.Deps{KV: kv},
+		KV:         kv,
+		Memos:      memos.NewClient(memosSrv.URL, "tok", memosSrv.Client()),
+		OpenRouter: failingProvider{err: errors.New("upstream rate limit")},
+	})
+
+	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 fail me"})
+	if err == nil || !strings.Contains(err.Error(), "upstream rate limit") {
+		t.Fatalf("Handle err = %v, want upstream rate limit", err)
+	}
+	p.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if patchedContent != "❌ upstream rate limit" {
+		t.Fatalf("patchedContent = %q, want %q", patchedContent, "❌ upstream rate limit")
 	}
 }

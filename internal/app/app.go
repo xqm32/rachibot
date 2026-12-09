@@ -73,7 +73,9 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 
 	memosClient := memos.NewClient(cfg.MemosURL, cfg.MemosToken, apiHTTPClient)
 	orProvider := openrouter.NewProvider(cfg.OpenRouterAPIKey, aiHTTPClient)
-	gemProvider := gemini.NewProvider(cfg.GoogleAPIKey, aiHTTPClient).WithDownloadHTTPClient(publicHTTPClient)
+	gemProvider := gemini.NewProvider(cfg.GoogleAPIKey, aiHTTPClient).
+		WithAPIVersion(cfg.GoogleGenAIAPIVersion).
+		WithDownloadHTTPClient(publicHTTPClient)
 	ocProvider := opencode.NewProvider(cfg.OpenCodeURL, cfg.OpenCodeServerPassword, aiHTTPClient)
 
 	deps := &command.Deps{

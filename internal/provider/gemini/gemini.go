@@ -10,7 +10,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 
@@ -30,6 +29,7 @@ const maxDownloadBytes = 25 << 20 // 25 MiB
 // Provider implements provider.Provider using the official google.golang.org/genai SDK.
 type Provider struct {
 	apiKey         string
+	apiVersion     string
 	httpClient     *http.Client
 	downloadClient *http.Client
 
@@ -44,9 +44,18 @@ func NewProvider(apiKey string, httpClient *http.Client) *Provider {
 	}
 	return &Provider{
 		apiKey:         apiKey,
+		apiVersion:     "v1beta",
 		httpClient:     httpClient,
 		downloadClient: httpClient,
 	}
+}
+
+// WithAPIVersion overrides the Gemini Developer API version (default "v1beta").
+func (p *Provider) WithAPIVersion(v string) *Provider {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		p.apiVersion = trimmed
+	}
+	return p
 }
 
 // WithDownloadHTTPClient configures a separate HTTP client (e.g., SSRF-safe public client)
@@ -68,13 +77,10 @@ func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
 		return p.client, nil
 	}
 	clientCfg := &genai.ClientConfig{
-		APIKey:     p.apiKey,
-		Backend:    genai.BackendGeminiAPI,
-		HTTPClient: p.httpClient,
-	}
-	// genai >= v1.78 defaults Gemini Developer API to v1; preview and newer image fields require v1beta unless overridden.
-	if strings.TrimSpace(os.Getenv("GOOGLE_GENAI_API_VERSION")) == "" {
-		clientCfg.HTTPOptions = genai.HTTPOptions{APIVersion: "v1beta"}
+		APIKey:      p.apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPClient:  p.httpClient,
+		HTTPOptions: genai.HTTPOptions{APIVersion: p.apiVersion},
 	}
 	client, err := genai.NewClient(ctx, clientCfg)
 	if err != nil {

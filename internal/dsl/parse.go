@@ -3,91 +3,179 @@ package dsl
 
 import (
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/xqm32/rachibot/internal/model"
 )
 
-var (
-	slashPrefixRe = regexp.MustCompile(`(?s)^/([^\s#<>]*)\s*(.*)$`)
-	hashTagRe     = regexp.MustCompile(`(?s)^#([^\s<>]*)\s*(.*)$`)
-	gtContextRe   = regexp.MustCompile(`(?s)^>\s*(.+)$`)
-	ltContextRe   = regexp.MustCompile(`(?s)^<\s*(\d+)\s*>\s*(.*)$`)
-	urlRe         = regexp.MustCompile("https?://[^\\s`]+")
-)
+var urlRe = regexp.MustCompile("https?://[^\\s`]+")
 
-// OrderedSet preserves insertion order of unique strings, matching JS Set semantics.
-type OrderedSet struct {
-	order []string
-	items map[string]struct{}
+// TagEntry represents a single parsed tag or key:value label in insertion order.
+type TagEntry struct {
+	Key     string
+	Values  []string // non-empty when "#key:value" appeared
+	HasBare bool     // true when bare "#key" appeared
 }
 
-// NewOrderedSet creates an empty OrderedSet.
-func NewOrderedSet() *OrderedSet {
-	return &OrderedSet{
-		items: make(map[string]struct{}),
+// TagSet preserves insertion order of unique tag keys and their optional values.
+type TagSet struct {
+	order   []string
+	entries map[string]*TagEntry
+}
+
+// NewTagSet creates an empty TagSet.
+func NewTagSet() *TagSet {
+	return &TagSet{
+		entries: make(map[string]*TagEntry),
 	}
 }
 
-// Add inserts v if not already present.
-func (s *OrderedSet) Add(v string) {
-	if _, ok := s.items[v]; ok {
+func (t *TagSet) ensureEntry(key string) *TagEntry {
+	if e, ok := t.entries[key]; ok {
+		return e
+	}
+	e := &TagEntry{Key: key}
+	t.entries[key] = e
+	t.order = append(t.order, key)
+	return e
+}
+
+// AddBare records a bare "#key" tag without clearing any existing label values for key.
+func (t *TagSet) AddBare(key string) {
+	t.ensureEntry(key).HasBare = true
+}
+
+// AddLabel records a "#key:value" parameter while preserving any existing values or bare flag.
+func (t *TagSet) AddLabel(key, value string) {
+	e := t.ensureEntry(key)
+	e.Values = append(e.Values, value)
+}
+
+// Delete removes key from the set.
+func (t *TagSet) Delete(key string) {
+	if _, ok := t.entries[key]; !ok {
 		return
 	}
-	s.items[v] = struct{}{}
-	s.order = append(s.order, v)
-}
-
-// Delete removes v from the set.
-func (s *OrderedSet) Delete(v string) {
-	if _, ok := s.items[v]; !ok {
-		return
-	}
-	delete(s.items, v)
-	for i, item := range s.order {
-		if item == v {
-			s.order = append(s.order[:i], s.order[i+1:]...)
+	delete(t.entries, key)
+	for i, k := range t.order {
+		if k == key {
+			t.order = append(t.order[:i], t.order[i+1:]...)
 			break
 		}
 	}
 }
 
-// Has reports whether v is in the set.
-func (s *OrderedSet) Has(v string) bool {
-	_, ok := s.items[v]
+// Has reports whether key is present either as a bare tag or as a labeled parameter.
+func (t *TagSet) Has(key string) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.entries[key]
 	return ok
 }
 
-// Values returns items in insertion order.
-func (s *OrderedSet) Values() []string {
-	out := make([]string, len(s.order))
-	copy(out, s.order)
+// HasBare reports whether key appeared as a bare "#key" tag.
+func (t *TagSet) HasBare(key string) bool {
+	if t == nil {
+		return false
+	}
+	e, ok := t.entries[key]
+	return ok && e.HasBare
+}
+
+// Values returns a copy of all values attached to key via "#key:value".
+func (t *TagSet) Values(key string) []string {
+	if t == nil {
+		return nil
+	}
+	e, ok := t.entries[key]
+	if !ok || len(e.Values) == 0 {
+		return nil
+	}
+	return slices.Clone(e.Values)
+}
+
+// First returns the first value attached to key via "#key:value".
+func (t *TagSet) First(key string) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	e, ok := t.entries[key]
+	if !ok || len(e.Values) == 0 {
+		return "", false
+	}
+	return e.Values[0], true
+}
+
+// Keys returns all tag keys in insertion order.
+func (t *TagSet) Keys() []string {
+	if t == nil {
+		return []string{}
+	}
+	out := make([]string, len(t.order))
+	copy(out, t.order)
 	return out
 }
 
-// LabelEntry preserves key insertion order for formatted label output.
-type LabelEntry struct {
-	Key    string
-	Values []string // nil when tag had no ":value"
+// BareKeys returns keys that appeared as bare "#key" tags in insertion order.
+func (t *TagSet) BareKeys() []string {
+	if t == nil {
+		return nil
+	}
+	out := make([]string, 0, len(t.order))
+	for _, k := range t.order {
+		if t.entries[k].HasBare {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// Entries returns all tag entries in insertion order.
+func (t *TagSet) Entries() []TagEntry {
+	if t == nil {
+		return nil
+	}
+	out := make([]TagEntry, 0, len(t.order))
+	for _, k := range t.order {
+		e := t.entries[k]
+		out = append(out, TagEntry{
+			Key:     e.Key,
+			Values:  slices.Clone(e.Values),
+			HasBare: e.HasBare,
+		})
+	}
+	return out
 }
 
 // Invocation is the parsed representation of an incoming request ("Parse, don't validate").
 type Invocation struct {
-	QQ         string
-	Group      string
-	RawMsg     string
-	Msg        string
-	Ref        string
-	Image      string
-	Name       string
-	Chain      []string
-	Tags       *OrderedSet
-	Labels     map[string][]string
-	LabelOrder []string
-	Escaped    bool
+	QQ            string
+	Group         string
+	RawMsg        string
+	Msg           string
+	Ref           string
+	Image         string
+	Name          string
+	Chain         []string
+	Tags          *TagSet
+	Context       bool
+	ContextLength *int
+	Escaped       bool
 }
 
 // Parse parses req into a typed Invocation.
+//
+// Everything before the first whitespace rune is treated as a single DSL header
+// (when starting with '/', '#', '>', or '<...>') of the form:
+//
+//	[/<route>][#<tag>[:<val>]...][> | <N>]
+//
+// Everything after the first whitespace rune (with leading whitespace trimmed)
+// is preserved verbatim as Msg.
 func Parse(req model.Request) (Invocation, error) {
 	inv := Invocation{
 		QQ:     req.QQ,
@@ -96,78 +184,105 @@ func Parse(req model.Request) (Invocation, error) {
 		Msg:    req.Msg,
 		Ref:    req.Ref,
 		Image:  req.Image,
-		Tags:   NewOrderedSet(),
-		Labels: make(map[string][]string),
+		Chain:  []string{""},
+		Tags:   NewTagSet(),
+	}
+	if req.Msg == "" {
+		return inv, nil
 	}
 
-	if strings.HasPrefix(inv.Msg, "/") {
-		m := slashPrefixRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return Invocation{}, model.ErrBadInput("invalid / command")
-		}
-		inv.Name = m[1]
-		inv.Msg = m[2]
-	}
-	inv.Chain = []string{inv.Name}
-
-	for strings.HasPrefix(inv.Msg, "#") {
-		m := hashTagRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return Invocation{}, model.ErrBadInput("invalid # command")
-		}
-		inv.Msg = m[2]
-		for _, tag := range strings.Split(m[1], "#") {
-			if k, v, ok := strings.Cut(tag, ":"); ok {
-				inv.Tags.Add(k)
-				if _, exists := inv.Labels[k]; !exists {
-					inv.LabelOrder = append(inv.LabelOrder, k)
-				}
-				inv.Labels[k] = append(inv.Labels[k], v)
-			} else {
-				inv.Tags.Add(tag)
-				if _, exists := inv.Labels[tag]; !exists {
-					inv.LabelOrder = append(inv.LabelOrder, tag)
-				}
-				inv.Labels[tag] = nil
-			}
-		}
+	head, tail := splitHeader(req.Msg)
+	if !isHeaderToken(head) {
+		return inv, nil
 	}
 
-	inv.Escaped = inv.Tags.Has("")
-	if !inv.Escaped {
-		if strings.HasPrefix(inv.Msg, ">") {
-			m := gtContextRe.FindStringSubmatch(inv.Msg)
-			if m == nil {
-				inv.Msg = "context"
-			} else {
-				inv.Msg = m[1]
-			}
-			inv.Tags.Add("context")
-		} else if strings.HasPrefix(inv.Msg, "<") {
-			m := ltContextRe.FindStringSubmatch(inv.Msg)
-			if m == nil {
+	if strings.HasSuffix(head, ">") {
+		if ltIdx := strings.LastIndexByte(head, '<'); ltIdx >= 0 {
+			numStr := head[ltIdx+1 : len(head)-1]
+			n, ok := parseNonNegDigits(numStr)
+			if !ok {
 				return Invocation{}, model.ErrBadInput("invalid <> command")
 			}
-			length := m[1]
-			inv.Msg = m[2]
-			inv.Tags.Add("context")
-			if _, exists := inv.Labels["context"]; !exists {
-				inv.LabelOrder = append(inv.LabelOrder, "context")
+			inv.Context = true
+			inv.ContextLength = &n
+			head = head[:ltIdx]
+		} else {
+			inv.Context = true
+			head = head[:len(head)-1]
+			if tail == "" {
+				tail = "context"
 			}
-			inv.Labels["context"] = []string{length}
 		}
 	}
 
+	if strings.ContainsAny(head, "<>") {
+		return Invocation{}, model.ErrBadInput("invalid <> command")
+	}
+
+	if head != "" {
+		hashIdx := strings.IndexByte(head, '#')
+		if strings.HasPrefix(head, "/") {
+			if hashIdx >= 0 {
+				inv.Name = head[1:hashIdx]
+			} else {
+				inv.Name = head[1:]
+			}
+		}
+		if hashIdx >= 0 {
+			for seg := range strings.SplitSeq(head[hashIdx+1:], "#") {
+				if k, v, ok := strings.Cut(seg, ":"); ok {
+					inv.Tags.AddLabel(k, v)
+				} else {
+					inv.Tags.AddBare(seg)
+				}
+			}
+		}
+	}
+
+	inv.Escaped = inv.Tags.HasBare("")
+	inv.Chain = []string{inv.Name}
+	inv.Msg = tail
 	return inv, nil
 }
 
-// OrderedLabels returns all recorded labels in insertion order.
-func (inv *Invocation) OrderedLabels() []LabelEntry {
-	out := make([]LabelEntry, 0, len(inv.LabelOrder))
-	for _, k := range inv.LabelOrder {
-		out = append(out, LabelEntry{Key: k, Values: inv.Labels[k]})
+func splitHeader(s string) (head, tail string) {
+	idx := strings.IndexFunc(s, unicode.IsSpace)
+	if idx < 0 {
+		return s, ""
 	}
-	return out
+	return s[:idx], strings.TrimLeftFunc(s[idx:], unicode.IsSpace)
+}
+
+func isHeaderToken(head string) bool {
+	if head == "" {
+		return false
+	}
+	switch head[0] {
+	case '/', '#':
+		return true
+	case '>':
+		return head == ">"
+	case '<':
+		return len(head) >= 2 && strings.HasSuffix(head, ">")
+	default:
+		return false
+	}
+}
+
+func parseNonNegDigits(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // ExtractURLs extracts deduplicated http/https URLs from ref followed by msg.

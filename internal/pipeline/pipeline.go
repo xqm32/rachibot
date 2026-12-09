@@ -6,14 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
@@ -40,27 +40,13 @@ var roleEmoji = map[string]string{
 	"tool":      "🔧",
 }
 
-// KVStore defines the minimal KV operations required by Pipeline.
-type KVStore interface {
-	Exists(ctx context.Context, key string) (bool, error)
-	Get(ctx context.Context, key string) (string, bool, error)
-	Set(ctx context.Context, key, value string) error
-	Expire(ctx context.Context, key string, ttl time.Duration) error
-	Del(ctx context.Context, key string) (int64, error)
-	RPush(ctx context.Context, key string, values ...string) error
-	LRange(ctx context.Context, key string, start, stop int64) ([]string, error)
-	LTrim(ctx context.Context, key string, start, stop int64) error
-	HGet(ctx context.Context, key, field string) (string, bool, error)
-	HSet(ctx context.Context, key, field, value string) (int64, error)
-}
-
 // ObjectStore defines the object storage operations required for generated images.
 type ObjectStore interface {
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 	PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error)
 }
 
-// MemoStore defines the Memos operations required for 90s fallback tracking.
+// MemoStore defines the Memos operations required for archival and 90s fallback tracking.
 type MemoStore interface {
 	Configured() bool
 	MemoURL(name string) string
@@ -72,7 +58,7 @@ type MemoStore interface {
 type Options struct {
 	BaseContext context.Context
 	Deps        *command.Deps
-	KV          KVStore
+	KV          store.KVStore
 	MainS3      ObjectStore
 	Memos       MemoStore
 	Gemini      provider.Provider
@@ -87,9 +73,8 @@ type Options struct {
 
 // Pipeline orchestrates the Pipes-and-Filters lifecycle of an incoming command/prompt request.
 type Pipeline struct {
-	baseCtx     context.Context
 	deps        *command.Deps
-	kv          KVStore
+	kv          store.KVStore
 	mainS3      ObjectStore
 	memos       MemoStore
 	gemini      provider.Provider
@@ -98,17 +83,11 @@ type Pipeline struct {
 	openCode    provider.Provider
 	tracer      trace.Tracer
 	raceTimeout time.Duration
-	bgTimeout   time.Duration
-	bgSem       chan struct{}
-	wg          sync.WaitGroup
+	pool        *bg.Pool
 }
 
 // New constructs a Pipeline from opts.
 func New(opts Options) *Pipeline {
-	baseCtx := opts.BaseContext
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
 	tracer := opts.Tracer
 	if tracer == nil {
 		tracer = defaultTracer
@@ -117,16 +96,15 @@ func New(opts Options) *Pipeline {
 	if race <= 0 {
 		race = defaultRaceTimeout
 	}
-	bg := opts.BGTimeout
-	if bg <= 0 {
-		bg = defaultBGTimeout
+	bgTimeout := opts.BGTimeout
+	if bgTimeout <= 0 {
+		bgTimeout = defaultBGTimeout
 	}
 	maxBG := opts.MaxBGJobs
 	if maxBG <= 0 {
 		maxBG = defaultMaxBGJobs
 	}
 	return &Pipeline{
-		baseCtx:     baseCtx,
 		deps:        opts.Deps,
 		kv:          opts.KV,
 		mainS3:      opts.MainS3,
@@ -137,14 +115,13 @@ func New(opts Options) *Pipeline {
 		openCode:    opts.OpenCode,
 		tracer:      tracer,
 		raceTimeout: race,
-		bgTimeout:   bg,
-		bgSem:       make(chan struct{}, maxBG),
+		pool:        bg.New(opts.BaseContext, maxBG, bgTimeout),
 	}
 }
 
 // Wait blocks until all detached background generation tasks have finished.
 func (p *Pipeline) Wait() {
-	p.wg.Wait()
+	p.pool.Wait()
 }
 
 // respondInput is an immutable snapshot passed across the goroutine boundary.
@@ -157,8 +134,25 @@ type respondInput struct {
 	Image    *provider.ImageOptions
 }
 
+type memoFuture struct {
+	done chan struct{}
+	name string
+}
+
+func (m *memoFuture) wait(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	select {
+	case <-m.done:
+		return m.name
+	case <-ctx.Done():
+		return ""
+	}
+}
+
 // Handle processes req through:
-// Parse -> #tag->/#tag -> ShortCircuit -> Enrichers -> ResolveChain -> Context/Instructions -> Provider -> PostProcess.
+// Parse -> #tag->/#tag -> ShortCircuit -> Context/Clear -> Enrichers -> ResolveChain -> Context/Instructions -> Provider -> PostProcess.
 func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Response, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.handle",
 		trace.WithAttributes(
@@ -185,23 +179,33 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return model.Response{}, err
 	}
 
-	// #<tags> -> /#<tags>
-	if inv.Chain[0] == "" {
-		for _, tag := range inv.Tags.Values() {
-			key := "#" + tag
-			exists, err := p.kv.Exists(ctx, store.AliasKey(key))
-			if err != nil {
-				return model.Response{}, err
-			}
-			if exists {
-				inv.Chain[0] = key
-				break
-			}
-		}
+	if err := p.applyTagRoute(ctx, &inv); err != nil {
+		return model.Response{}, err
 	}
 
 	if resp, handled, err := command.RunShortCircuit(ctx, p.deps, &inv); err != nil || handled {
 		return resp, err
+	}
+
+	if !inv.Escaped {
+		switch inv.Msg {
+		case "clear":
+			n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
+			if err != nil {
+				return model.Response{}, err
+			}
+			return textResp(strconv.FormatInt(n, 10)), nil
+		case "context":
+			inv.Context = true
+			convContext, err := p.loadContext(ctx, &inv)
+			if err != nil {
+				return model.Response{}, err
+			}
+			if inv.Tags.Has("raw") {
+				return model.Response{JSON: convContext}, nil
+			}
+			return textResp(formatContextSummary(convContext)), nil
+		}
 	}
 
 	enrichedParts, shortResp, err := command.RunEnrichers(ctx, p.deps, &inv)
@@ -219,29 +223,16 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	spec := provider.ParseModelSpec(name)
 	imageOpts := extractImageOptions(spec, &inv)
 
-	if inv.Tags.Has("name") || inv.Msg == "name" {
+	if !inv.Escaped && (inv.Tags.HasBare("name") || inv.Msg == "name") {
 		return textResp(name), nil
 	}
-	if inv.Tags.Has("chain") || inv.Msg == "chain" {
+	if !inv.Escaped && (inv.Tags.HasBare("chain") || inv.Msg == "chain") {
 		return textResp(formatChain(inv.Chain)), nil
 	}
 
 	convContext, err := p.loadContext(ctx, &inv)
 	if err != nil {
 		return model.Response{}, err
-	}
-	if inv.Msg == "context" {
-		if inv.Tags.Has("raw") {
-			return model.Response{JSON: convContext, ContentType: "application/json; charset=utf-8"}, nil
-		}
-		return textResp(formatContextSummary(convContext)), nil
-	}
-	if inv.Msg == "clear" {
-		n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
-		if err != nil {
-			return model.Response{}, err
-		}
-		return textResp(strconv.FormatInt(n, 10)), nil
 	}
 
 	instructions, err := p.loadInstructions(ctx, &inv)
@@ -287,19 +278,6 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return textResp(formatChain(inv.Chain)), nil
 	}
 
-	select {
-	case p.bgSem <- struct{}{}:
-	case <-ctx.Done():
-		return model.Response{}, ctx.Err()
-	}
-
-	var memoName string
-	if p.memos != nil && p.memos.Configured() {
-		if created, err := p.memos.Create(ctx, "少女祈祷中..."); err == nil {
-			memoName = created
-		}
-	}
-
 	allMessages := append(append([]model.Message(nil), convContext...), messages...)
 	input := respondInput{
 		QQ:       inv.QQ,
@@ -310,6 +288,11 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		Image:    imageOpts,
 	}
 
+	var memoFut *memoFuture
+	if p.memos != nil && p.memos.Configured() {
+		memoFut = &memoFuture{done: make(chan struct{})}
+	}
+
 	type outcome struct {
 		resp model.Response
 		err  error
@@ -317,39 +300,47 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	ch := make(chan outcome, 1)
 	var detached atomic.Bool
 
-	bgCtx, cancel := context.WithTimeout(p.baseCtx, p.bgTimeout)
-	p.wg.Add(1)
-	go func() {
-		defer func() { <-p.bgSem }()
-		defer p.wg.Done()
-		defer cancel()
-		bgCtx, bgSpan := p.tracer.Start(bgCtx, "pipeline.respond",
-			trace.WithLinks(trace.LinkFromContext(ctx)),
-			trace.WithAttributes(
-				attribute.String("rachibot.provider", spec.Prefix),
-				attribute.String("rachibot.model", spec.Model),
-				attribute.String("rachibot.memo", memoName),
-			),
-		)
-		defer bgSpan.End()
-		defer func() {
-			if r := recover(); r != nil {
-				err := fmt.Errorf("pipeline panic: %v", r)
-				telemetry.EndSpan(bgSpan, err)
-				if detached.Load() {
-					slog.ErrorContext(bgCtx, "detached respond panic", "memo", memoName, "panic", r)
-				}
-				ch <- outcome{err: err}
+	attrs := []attribute.KeyValue{
+		attribute.String("rachibot.provider", spec.Prefix),
+		attribute.String("rachibot.model", spec.Model),
+	}
+	err = p.pool.SpawnWithPanic(
+		ctx,
+		p.tracer,
+		"pipeline.respond",
+		attrs,
+		func(bgCtx context.Context) {
+			if memoFut != nil {
+				go func() {
+					defer close(memoFut.done)
+					if created, createErr := p.memos.Create(bgCtx, "少女祈祷中..."); createErr == nil {
+						memoFut.name = created
+					} else {
+						slog.WarnContext(bgCtx, "create placeholder memo failed", "err", createErr)
+					}
+				}()
+				defer func() { <-memoFut.done }()
 			}
-		}()
 
-		resp, err := p.respond(bgCtx, spec, instructions, allMessages, messages, input, memoName)
-		if err != nil && detached.Load() {
-			slog.ErrorContext(bgCtx, "detached respond failed", "memo", memoName, "err", err)
-		}
-		telemetry.EndSpan(bgSpan, err)
-		ch <- outcome{resp: resp, err: err}
-	}()
+			resp, genErr := p.respond(bgCtx, spec, instructions, allMessages, messages, input, memoFut)
+			if genErr != nil && detached.Load() {
+				slog.ErrorContext(bgCtx, "detached respond failed", "memo", memoFut.wait(bgCtx), "err", genErr)
+			}
+			telemetry.EndSpan(trace.SpanFromContext(bgCtx), genErr)
+			ch <- outcome{resp: resp, err: genErr}
+		},
+		func(bgCtx context.Context, r any) {
+			panicErr := fmt.Errorf("pipeline panic: %v", r)
+			telemetry.EndSpan(trace.SpanFromContext(bgCtx), panicErr)
+			if detached.Load() {
+				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
+			}
+			ch <- outcome{err: panicErr}
+		},
+	)
+	if err != nil {
+		return model.Response{}, err
+	}
 
 	timer := time.NewTimer(p.raceTimeout)
 	defer timer.Stop()
@@ -363,6 +354,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		detached.Store(true)
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		if p.memos != nil {
+			memoName := memoFut.wait(ctx)
 			return textResp(p.memos.MemoURL(memoName)), nil
 		}
 		return textResp(""), nil
@@ -371,6 +363,34 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		return model.Response{}, ctx.Err()
 	}
+}
+
+func (p *Pipeline) applyTagRoute(ctx context.Context, inv *dsl.Invocation) error {
+	if inv.Chain[0] != "" {
+		return nil
+	}
+	var candidateTags, keys []string
+	for _, tag := range inv.Tags.BareKeys() {
+		if tag == "" {
+			continue
+		}
+		candidateTags = append(candidateTags, tag)
+		keys = append(keys, store.AliasKey("#"+tag))
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	_, found, err := p.kv.MGet(ctx, keys...)
+	if err != nil {
+		return err
+	}
+	for i, ok := range found {
+		if ok {
+			inv.Chain[0] = "#" + candidateTags[i]
+			break
+		}
+	}
+	return nil
 }
 
 func (p *Pipeline) resolveChain(ctx context.Context, inv *dsl.Invocation) (name string, err error) {
@@ -398,7 +418,7 @@ func (p *Pipeline) resolveChain(ctx context.Context, inv *dsl.Invocation) (name 
 		if !ok {
 			return "", model.ErrMissing(fmt.Sprintf("key chain %s not found", formatChain(inv.Chain)))
 		}
-		name = val
+		name = strings.TrimPrefix(strings.TrimSpace(val), "/")
 		inv.Chain = append(inv.Chain, name)
 	}
 	return name, nil
@@ -411,14 +431,31 @@ func (p *Pipeline) respond(
 	allMessages []model.Message,
 	turnMessages []model.Message,
 	input respondInput,
-	memoName string,
+	memoFut *memoFuture,
 ) (model.Response, error) {
 	res, err := p.generate(ctx, spec, instructions, allMessages, input)
 	if err != nil {
+		if memoName := memoFut.wait(ctx); memoName != "" {
+			p.patchMemoBestEffort(ctx, memoName, "❌ "+err.Error())
+		}
 		return model.Response{}, err
 	}
 
+	memoName := memoFut.wait(ctx)
 	return p.postProcess(ctx, res, turnMessages, input, memoName)
+}
+
+func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content string) bool {
+	if p.memos == nil || !p.memos.Configured() || memoName == "" {
+		return false
+	}
+	if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
+		return p.memos.PatchContent(ctx, memoName, content)
+	}); err != nil {
+		slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
+		return false
+	}
+	return true
 }
 
 func (p *Pipeline) postProcess(
@@ -440,9 +477,7 @@ func (p *Pipeline) postProcess(
 	}()
 
 	usagePayload := map[string]any{"modelId": res.ModelID}
-	for k, v := range res.Usage {
-		usagePayload[k] = v
-	}
+	maps.Copy(usagePayload, res.Usage)
 	if usageJSON, err := json.Marshal(usagePayload); err == nil {
 		if err := p.kv.Set(ctx, store.UsageKey(input.QQ, input.Group), string(usageJSON)); err != nil {
 			slog.WarnContext(ctx, "save usage failed", "qq", input.QQ, "group", input.Group, "err", err)
@@ -452,23 +487,8 @@ func (p *Pipeline) postProcess(
 	turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), turnMessages...), res.Messages...))
 	if ctxJSON, err := json.Marshal(turnToSave); err == nil {
 		ctxKey := store.ContextKey(input.QQ, input.Group)
-		if appender, ok := p.kv.(interface {
-			AppendCappedList(context.Context, string, int64, time.Duration, ...string) error
-		}); ok {
-			if err := appender.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
-				slog.WarnContext(ctx, "save context pipeline failed", "qq", input.QQ, "group", input.Group, "err", err)
-			}
-		} else {
-			if err := p.kv.RPush(ctx, ctxKey, string(ctxJSON)); err != nil {
-				slog.WarnContext(ctx, "save context rpush failed", "qq", input.QQ, "group", input.Group, "err", err)
-			} else {
-				if err := p.kv.LTrim(ctx, ctxKey, -42, -1); err != nil {
-					slog.WarnContext(ctx, "save context ltrim failed", "qq", input.QQ, "group", input.Group, "err", err)
-				}
-				if err := p.kv.Expire(ctx, ctxKey, time.Hour); err != nil {
-					slog.WarnContext(ctx, "save context expire failed", "qq", input.QQ, "group", input.Group, "err", err)
-				}
-			}
+		if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
+			slog.WarnContext(ctx, "save context pipeline failed", "qq", input.QQ, "group", input.Group, "err", err)
 		}
 	}
 
@@ -492,35 +512,18 @@ func (p *Pipeline) postProcess(
 		}
 		joined := strings.Join(urls, "\n")
 		imagesUploaded = len(urls)
-		if p.memos != nil && p.memos.Configured() && memoName != "" {
-			memoBody := joined
-			if res.Text != "" {
-				memoBody = joined + "\n\n" + res.Text
-			}
-			if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
-				return p.memos.PatchContent(ctx, memoName, memoBody)
-			}); err != nil {
-				slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
-			} else {
-				memoPatched = true
-			}
+		memoBody := joined
+		if res.Text != "" {
+			memoBody = joined + "\n\n" + res.Text
 		}
+		memoPatched = p.patchMemoBestEffort(ctx, memoName, memoBody)
 		return model.Response{
-			Body:        joined,
-			ContentType: "text/plain; charset=utf-8",
-			Images:      len(urls),
+			Body:   joined,
+			Images: len(urls),
 		}, nil
 	}
 
-	if p.memos != nil && p.memos.Configured() && memoName != "" {
-		if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
-			return p.memos.PatchContent(ctx, memoName, res.Text)
-		}); err != nil {
-			slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
-		} else {
-			memoPatched = true
-		}
-	}
+	memoPatched = p.patchMemoBestEffort(ctx, memoName, res.Text)
 
 	if input.WantMemo && p.memos != nil {
 		memoURL := p.memos.MemoURL(memoName)
@@ -594,34 +597,43 @@ func (p *Pipeline) loadContext(ctx context.Context, inv *dsl.Invocation) (out []
 	}()
 
 	out = []model.Message{}
+	hasExplicitTag := inv.Context || inv.Tags.Has("context")
 	featKey := store.FeatureKey(inv.QQ)
-	featCtx, _, err := p.kv.HGet(ctx, featKey, "context")
-	if err != nil {
-		return nil, err
-	}
-	if featCtx != "true" && !inv.Tags.Has("context") {
-		return out, nil
+	if !hasExplicitTag {
+		featCtx, _, err := p.kv.HGet(ctx, featKey, "context")
+		if err != nil {
+			return nil, err
+		}
+		if featCtx != "true" {
+			return out, nil
+		}
 	}
 
-	featLen, _, err := p.kv.HGet(ctx, featKey, "length")
-	if err != nil {
-		return nil, err
-	}
-	var lenStr string
-	if vals := inv.Labels["context"]; len(vals) > 0 {
-		lenStr = vals[0]
-	} else {
-		lenStr = featLen
+	var explicitLen string
+	if inv.ContextLength != nil {
+		explicitLen = strconv.Itoa(*inv.ContextLength)
+	} else if v, ok := inv.Tags.First("context"); ok {
+		explicitLen = v
 	}
 	inv.Tags.Delete("context")
 
 	length := 7
-	if lenStr != "" {
-		if parsed, err := strconv.Atoi(lenStr); err == nil && parsed >= 0 && parsed <= 42 {
+	if explicitLen != "" {
+		if parsed, err := strconv.Atoi(explicitLen); err == nil && parsed >= 0 && parsed <= 42 {
 			length = parsed
 		}
 		if _, err := p.kv.HSet(ctx, featKey, "length", strconv.Itoa(length)); err != nil {
 			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "err", err)
+		}
+	} else {
+		featLen, _, err := p.kv.HGet(ctx, featKey, "length")
+		if err != nil {
+			return nil, err
+		}
+		if featLen != "" {
+			if parsed, err := strconv.Atoi(featLen); err == nil && parsed >= 0 && parsed <= 42 {
+				length = parsed
+			}
 		}
 	}
 
@@ -651,7 +663,7 @@ func (p *Pipeline) loadInstructions(ctx context.Context, inv *dsl.Invocation) (i
 	}()
 
 	var activeTags, keys []string
-	for _, tag := range inv.Tags.Values() {
+	for _, tag := range inv.Tags.BareKeys() {
 		if tag == "" || tag == "memo" {
 			continue
 		}
@@ -662,34 +674,17 @@ func (p *Pipeline) loadInstructions(ctx context.Context, inv *dsl.Invocation) (i
 		return nil, nil
 	}
 
-	instructions = make([]string, 0, len(keys))
-	if mg, ok := p.kv.(interface {
-		MGet(context.Context, ...string) ([]string, []bool, error)
-	}); ok {
-		vals, found, err := mg.MGet(ctx, keys...)
-		if err != nil {
-			return nil, err
-		}
-		for i, tag := range activeTags {
-			if !found[i] {
-				return nil, model.ErrMissing(fmt.Sprintf("key #%s not found", tag))
-			}
-			instructions = append(instructions, vals[i])
-		}
-	} else {
-		for i, key := range keys {
-			val, ok, err := p.kv.Get(ctx, key)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, model.ErrMissing(fmt.Sprintf("key #%s not found", activeTags[i]))
-			}
-			instructions = append(instructions, val)
-		}
+	vals, found, err := p.kv.MGet(ctx, keys...)
+	if err != nil {
+		return nil, err
 	}
-	// Match JS unshift ordering without O(n^2) slice prepends.
-	slices.Reverse(instructions)
+	instructions = make([]string, 0, len(keys))
+	for i, tag := range activeTags {
+		if !found[i] {
+			return nil, model.ErrMissing(fmt.Sprintf("key #%s not found", tag))
+		}
+		instructions = append(instructions, vals[i])
+	}
 	return instructions, nil
 }
 
@@ -718,7 +713,7 @@ func formatContextSummary(msgs []model.Message) string {
 }
 
 func textResp(s string) model.Response {
-	return model.Response{Body: s, ContentType: "text/plain; charset=utf-8"}
+	return model.Response{Body: s}
 }
 
 func extractImageOptions(spec provider.ModelSpec, inv *dsl.Invocation) *provider.ImageOptions {
@@ -736,18 +731,18 @@ func extractImageOptions(spec provider.ModelSpec, inv *dsl.Invocation) *provider
 		{keys: []string{"task"}, dst: &opts.Task},
 	}
 	hasAny := false
-	if inv.Tags.Has("search") {
+	if inv.Tags.HasBare("search") {
 		opts.Search = true
 		inv.Tags.Delete("search")
 		hasAny = true
 	}
 	for _, t := range targets {
 		for _, k := range t.keys {
-			vals := inv.Labels[k]
-			if len(vals) == 0 {
+			raw, ok := inv.Tags.First(k)
+			if !ok {
 				continue
 			}
-			v := strings.TrimSpace(vals[0])
+			v := strings.TrimSpace(raw)
 			if v == "" {
 				continue
 			}

@@ -16,6 +16,7 @@ func TestLoadDefaultsAndFallbacks(t *testing.T) {
 	t.Setenv("VALKEY_URL", "redis://valkey:6379")
 	t.Setenv("GOOGLE_GENERATIVE_AI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "gem-key")
+	t.Setenv("GOOGLE_GENAI_API_VERSION", " v1alpha ")
 	t.Setenv("MEMOS_URL", "https://memos.example.com/")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
 
@@ -31,6 +32,9 @@ func TestLoadDefaultsAndFallbacks(t *testing.T) {
 	}
 	if cfg.GoogleAPIKey != "gem-key" {
 		t.Fatalf("GoogleAPIKey = %q, want gem-key", cfg.GoogleAPIKey)
+	}
+	if cfg.GoogleGenAIAPIVersion != "v1alpha" {
+		t.Fatalf("GoogleGenAIAPIVersion = %q, want v1alpha", cfg.GoogleGenAIAPIVersion)
 	}
 	if cfg.MemosURL != "https://memos.example.com" {
 		t.Fatalf("MemosURL = %q, expected trailing slash trimmed", cfg.MemosURL)

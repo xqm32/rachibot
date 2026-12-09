@@ -34,6 +34,14 @@ func (m *memKV) Get(_ context.Context, key string) (string, bool, error) {
 	v, ok := m.kv[key]
 	return v, ok, nil
 }
+func (m *memKV) MGet(_ context.Context, keys ...string) ([]string, []bool, error) {
+	vals := make([]string, len(keys))
+	found := make([]bool, len(keys))
+	for i, k := range keys {
+		vals[i], found[i] = m.kv[k]
+	}
+	return vals, found, nil
+}
 func (m *memKV) Set(_ context.Context, key, value string) error {
 	m.kv[key] = value
 	return nil
@@ -51,6 +59,13 @@ func (m *memKV) Del(_ context.Context, key string) (int64, error) {
 }
 func (m *memKV) RPush(_ context.Context, key string, values ...string) error {
 	m.lists[key] = append(m.lists[key], values...)
+	return nil
+}
+func (m *memKV) AppendCappedList(_ context.Context, key string, maxLen int64, _ time.Duration, values ...string) error {
+	m.lists[key] = append(m.lists[key], values...)
+	if maxLen > 0 && int64(len(m.lists[key])) > maxLen {
+		m.lists[key] = m.lists[key][int64(len(m.lists[key]))-maxLen:]
+	}
 	return nil
 }
 func (m *memKV) LRange(_ context.Context, key string, _, _ int64) ([]string, error) {
@@ -125,6 +140,23 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatalf("get history = (%+v, %v, %v)", r, ok, err)
 	}
 
+	// explicit args take priority over Ref; empty args fall back to Ref
+	if _, _, err := run(model.Request{QQ: "u1", Msg: "set foo explicit", Ref: "from-ref"}); err != nil {
+		t.Fatal(err)
+	}
+	r, ok, err = run(model.Request{Msg: "get foo", Ref: "missing-ref-key"})
+	if err != nil || !ok || r.Body != "explicit" {
+		t.Fatalf("get explicit priority = (%+v, %v, %v)", r, ok, err)
+	}
+	r, ok, err = run(model.Request{Msg: "get", Ref: "foo"})
+	if err != nil || !ok || r.Body != "explicit" {
+		t.Fatalf("get ref fallback = (%+v, %v, %v)", r, ok, err)
+	}
+	r, ok, err = run(model.Request{Msg: "get history foo", Ref: "missing-ref-key"})
+	if err != nil || !ok || !strings.Contains(r.Body, "explicit") {
+		t.Fatalf("get history explicit priority = (%+v, %v, %v)", r, ok, err)
+	}
+
 	// list models & credits & aliyun balance
 	r, ok, err = run(model.Request{Msg: "#price list models gemini"})
 	if err != nil || !ok || !strings.Contains(r.Body, "google/gemini-2.5-pro") || !strings.Contains(r.Body, "$1.25/M") {
@@ -167,6 +199,98 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatalf("rooms = (%+v, %v, %v)", r, ok, err)
 	}
 }
+
+func TestWordBoundariesAndModelSkip(t *testing.T) {
+	ctx := context.Background()
+	d := &Deps{KV: newMemKV()}
+
+	// Word boundaries: normal English words starting with command names must not match.
+	for _, msg := range []string{
+		"setup a Go server",
+		"getting started with Redis",
+		"login page broken",
+		"memory leak analysis",
+		"compiler error",
+		"echoing",
+		"enablement",
+		"disabled",
+	} {
+		inv, err := dsl.Parse(model.Request{Msg: msg})
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", msg, err)
+		}
+		if _, handled, err := RunShortCircuit(ctx, d, &inv); err != nil || handled {
+			t.Fatalf("RunShortCircuit(%q) = (handled=%v, err=%v), want (false, nil)", msg, handled, err)
+		}
+	}
+
+	// Explicit /model skips pure utility short-circuit commands.
+	for _, msg := range []string{"/g ping", "/g 404", "/g set a b", "/g r", "/g credits"} {
+		inv, err := dsl.Parse(model.Request{Msg: msg})
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", msg, err)
+		}
+		if _, handled, err := RunShortCircuit(ctx, d, &inv); err != nil || handled {
+			t.Fatalf("RunShortCircuit(%q) = (handled=%v, err=%v), want (false, nil)", msg, handled, err)
+		}
+	}
+
+	// Stage 2 enrichers also respect word boundaries (helpful, lollipop).
+	for _, msg := range []string{"/g helpful tips", "/g lollipop"} {
+		inv, err := dsl.Parse(model.Request{Msg: msg})
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", msg, err)
+		}
+		parts, sr, err := RunEnrichers(ctx, d, &inv)
+		if err != nil || sr != nil || len(parts) != 0 {
+			t.Fatalf("RunEnrichers(%q) = (parts=%v, sr=%v, err=%v), want empty", msg, parts, sr, err)
+		}
+	}
+}
+
+func TestMemoArgPriorityOverRef(t *testing.T) {
+	var created string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/memos" {
+			_, _ = w.Write([]byte(`{"name":"memos/1"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	d := &Deps{
+		KV:         newMemKV(),
+		HTTPClient: srv.Client(),
+		Memos:      stubMemoClient{baseURL: srv.URL, onCreate: func(c string) { created = c }},
+	}
+
+	inv, _ := dsl.Parse(model.Request{Msg: "memo explicit text", Ref: "quoted text"})
+	if _, ok, err := RunShortCircuit(t.Context(), d, &inv); err != nil || !ok || created != "explicit text" {
+		t.Fatalf("memo explicit = (created=%q, ok=%v, err=%v)", created, ok, err)
+	}
+
+	inv, _ = dsl.Parse(model.Request{Msg: "memo", Ref: "quoted text"})
+	if _, ok, err := RunShortCircuit(t.Context(), d, &inv); err != nil || !ok || created != "quoted text" {
+		t.Fatalf("memo ref fallback = (created=%q, ok=%v, err=%v)", created, ok, err)
+	}
+}
+
+type stubMemoClient struct {
+	baseURL  string
+	onCreate func(string)
+}
+
+func (s stubMemoClient) BaseURL() string            { return s.baseURL }
+func (s stubMemoClient) Configured() bool           { return s.baseURL != "" }
+func (s stubMemoClient) MemoURL(name string) string { return s.baseURL + "/" + name }
+func (s stubMemoClient) Create(_ context.Context, content string) (string, error) {
+	if s.onCreate != nil {
+		s.onCreate(content)
+	}
+	return "memos/1", nil
+}
+func (s stubMemoClient) GetContent(context.Context, string) (string, error) { return "", nil }
 
 func TestClockInjection(t *testing.T) {
 	kv := newMemKV()

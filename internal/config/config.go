@@ -30,6 +30,7 @@ type Config struct {
 	LogsS3                 S3Config
 	OpenRouterAPIKey       string
 	GoogleAPIKey           string
+	GoogleGenAIAPIVersion  string
 	BotToken               string
 	FuzzyMatchURL          string
 	CER                    string
@@ -66,6 +67,7 @@ func Load() Config {
 			os.Getenv("GEMINI_API_KEY"),
 			os.Getenv("GOOGLE_API_KEY"),
 		),
+		GoogleGenAIAPIVersion:  strings.TrimSpace(os.Getenv("GOOGLE_GENAI_API_VERSION")),
 		BotToken:               os.Getenv("BOT_TOKEN"),
 		FuzzyMatchURL:          os.Getenv("FUZZY_MATCH_URL"),
 		CER:                    os.Getenv("CER"),

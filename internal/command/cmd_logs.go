@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,24 +15,22 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-var (
-	logsEnvRe = regexp.MustCompile(`(?s)^logs\s+(\S+)`)
-	logIdxRe  = regexp.MustCompile(`(?s)^log\s+(\d+)`)
-)
-
 func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	if d.LogsS3 == nil {
 		return model.Response{}, model.ErrServiceUnavailable("logs s3 is not configured")
 	}
-	m := logsEnvRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, "logs")
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid logs command")
 	}
-	env := m[1]
+	env, _ := splitArg(rest)
+	if env == "" {
+		return model.Response{}, model.ErrBadInput("invalid logs command")
+	}
 
 	now := d.now().UTC()
-	if whenVals := inv.Labels["when"]; len(whenVals) > 0 && whenVals[0] != "" {
-		if t, err := parseFlexibleTime(whenVals[0]); err == nil {
+	if when, ok := inv.Tags.First("when"); ok && when != "" {
+		if t, err := parseFlexibleTime(when); err == nil {
 			now = t.UTC()
 		}
 	}
@@ -123,11 +120,12 @@ func handleLog(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respons
 	if d.LogsS3 == nil {
 		return model.Response{}, model.ErrServiceUnavailable("logs s3 is not configured")
 	}
-	m := logIdxRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, "log")
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid log command")
 	}
-	idx, err := strconv.Atoi(m[1])
+	rawIdx, _ := splitArg(rest)
+	idx, err := strconv.Atoi(rawIdx)
 	if err != nil {
 		return model.Response{}, model.ErrBadInput("invalid log command")
 	}

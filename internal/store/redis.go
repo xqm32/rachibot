@@ -34,6 +34,8 @@ type RedisStore struct {
 	client *redis.Client
 }
 
+var _ KVStore = (*RedisStore)(nil)
+
 // NewRedisStore parses url and initializes a RedisStore with bounded timeouts and pool defaults.
 func NewRedisStore(url string) (*RedisStore, error) {
 	opts, err := redis.ParseURL(url)

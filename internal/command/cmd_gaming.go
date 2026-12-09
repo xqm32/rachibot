@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -17,10 +16,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-var (
-	esportsGID   = map[string]string{"lol": "2", "cs": "7", "val": "48"}
-	esportsCmdRe = regexp.MustCompile(`(?s)^(lol|cs|val)m\s*(\S*)\s*(\S*)`)
-)
+var esportsGID = map[string]string{"lol": "2", "cs": "7", "val": "48"}
 
 func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
@@ -98,7 +94,7 @@ func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respo
 	}
 	_ = g.Wait()
 
-	if inv.Tags.Has("raw") {
+	if rawMode {
 		rawOut := make([][]any, len(results))
 		for i, r := range results {
 			rawOut[i] = []any{r.label, r.raw}
@@ -124,11 +120,24 @@ func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respo
 }
 
 func handleEsportsMatches(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	m := esportsCmdRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	var game, rest string
+	for _, g := range []string{"lol", "cs", "val"} {
+		if r, ok := matchWord(inv.Msg, g+"m"); ok {
+			game, rest = g, r
+			break
+		}
+	}
+	if game == "" {
 		return model.Response{}, model.ErrBadInput("invalid m command")
 	}
-	game, start, end := m[1], m[2], m[3]
+	fields := strings.Fields(rest)
+	var start, end string
+	if len(fields) > 0 {
+		start = fields[0]
+	}
+	if len(fields) > 1 {
+		end = fields[1]
+	}
 	if start == "" {
 		start = d.now().In(shanghaiLoc).Format("2006-01-02")
 	}

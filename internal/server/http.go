@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telegram"
@@ -89,10 +90,8 @@ type Server struct {
 	pipeline         PipelineHandler
 	bot              TelegramWebhookHandler
 	httpClient       *http.Client
-	baseCtx          context.Context
 	proxyURL         string
-	sem              chan struct{}
-	wg               sync.WaitGroup
+	pool             *bg.Pool
 }
 
 // New constructs an HTTP Server.
@@ -100,10 +99,6 @@ func New(opts Options) *Server {
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = http.DefaultClient
-	}
-	baseCtx := opts.BaseContext
-	if baseCtx == nil {
-		baseCtx = context.Background()
 	}
 	pinger := opts.Pinger
 	if pinger == nil && opts.KV != nil {
@@ -120,22 +115,19 @@ func New(opts Options) *Server {
 		pipeline:         opts.Pipeline,
 		bot:              opts.Bot,
 		httpClient:       httpClient,
-		baseCtx:          baseCtx,
 		proxyURL:         "https://openrouter.ai/api/v1/chat/completions",
-		sem:              make(chan struct{}, maxServerBGJobs),
+		pool:             bg.New(opts.BaseContext, maxServerBGJobs, 10*time.Minute),
 	}
 }
 
 // SetBaseContext sets the parent lifecycle context for detached webhook goroutines.
 func (s *Server) SetBaseContext(ctx context.Context) {
-	if ctx != nil {
-		s.baseCtx = ctx
-	}
+	s.pool.SetBaseContext(ctx)
 }
 
 // Wait blocks until all detached webhook tasks complete.
 func (s *Server) Wait() {
-	s.wg.Wait()
+	s.pool.Wait()
 }
 
 // Handler returns the configured http.Handler with Go 1.22+ method-aware routing.
@@ -308,55 +300,38 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if payload.ActivityType == "memos.memo.created" && strings.HasPrefix(payload.Memo.Content, "/") {
-		select {
-		case s.sem <- struct{}{}:
-		default:
+		started := s.pool.TrySpawn(
+			r.Context(),
+			serverTracer,
+			"memos.webhook",
+			[]attribute.KeyValue{attribute.String("rachibot.memo", payload.Memo.Name)},
+			func(bgCtx context.Context) {
+				resp, err := s.pipeline.Handle(bgCtx, model.Request{
+					QQ:  payload.Creator,
+					Msg: strings.TrimPrefix(payload.Memo.Content, "/"),
+				})
+				var text string
+				switch {
+				case err != nil:
+					text = err.Error()
+				case resp.JSON != nil:
+					if raw, mErr := json.Marshal(resp.JSON); mErr == nil {
+						text = string(raw)
+					}
+				default:
+					text = resp.Body
+				}
+				if s.memos != nil {
+					if cErr := s.memos.CreateComment(bgCtx, payload.Memo.Name, text); cErr != nil {
+						slog.ErrorContext(bgCtx, "memos comment failed", "memo", payload.Memo.Name, "err", cErr)
+					}
+				}
+			},
+		)
+		if !started {
 			http.Error(w, "too many concurrent webhook tasks", http.StatusServiceUnavailable)
 			return
 		}
-		parentLink := trace.LinkFromContext(r.Context())
-		base := s.baseCtx
-		if base == nil {
-			base = context.Background()
-		}
-		bgCtx, cancel := context.WithTimeout(base, 10*time.Minute)
-		s.wg.Add(1)
-		go func() {
-			defer func() { <-s.sem }()
-			defer s.wg.Done()
-			defer cancel()
-			bgCtx, bgSpan := serverTracer.Start(bgCtx, "memos.webhook",
-				trace.WithLinks(parentLink),
-				trace.WithAttributes(attribute.String("rachibot.memo", payload.Memo.Name)),
-			)
-			defer bgSpan.End()
-			defer func() {
-				if rec := recover(); rec != nil {
-					slog.ErrorContext(bgCtx, "memos webhook panic", "memo", payload.Memo.Name, "panic", rec)
-				}
-			}()
-
-			resp, err := s.pipeline.Handle(bgCtx, model.Request{
-				QQ:  payload.Creator,
-				Msg: strings.TrimPrefix(payload.Memo.Content, "/"),
-			})
-			var text string
-			switch {
-			case err != nil:
-				text = err.Error()
-			case resp.JSON != nil:
-				if raw, mErr := json.Marshal(resp.JSON); mErr == nil {
-					text = string(raw)
-				}
-			default:
-				text = resp.Body
-			}
-			if s.memos != nil {
-				if cErr := s.memos.CreateComment(bgCtx, payload.Memo.Name, text); cErr != nil {
-					slog.ErrorContext(bgCtx, "memos comment failed", "memo", payload.Memo.Name, "err", cErr)
-				}
-			}
-		}()
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -465,8 +440,7 @@ func formToRequest(values url.Values) model.Request {
 }
 
 func httpStatusForError(err error) int {
-	var he *model.HTTPError
-	if errors.As(err, &he) {
+	if he, ok := errors.AsType[*model.HTTPError](err); ok {
 		return he.Code
 	}
 	switch {

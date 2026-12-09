@@ -1,23 +1,22 @@
 # rachibot Command & Syntax Reference
 
 ## Syntax
-- `/<name|provider/model>` — route to a Redis alias or provider model:
+- `/<name|provider/model>[#<tag>[:<val>]...][> | <N>] [msg]` — single whitespace-free header before the first space; everything after is the message verbatim:
   - `gemini/<model>[$variant]` — Google AI Studio (search, URL context, code execution enabled)
-  - `opencode/<provider>/<model>[/<variant>]` — OpenCode v2 server session
+  - `opencode/<provider>/<model>[$variant]` — OpenCode v2 server session (legacy `/<variant>` also supported)
   - `agent/<model>[@provider][$variant]` — OpenRouter with server tools (`web_search`, `web_fetch`, `datetime`)
   - `jev/<model>` — OpenRouter Alpha Decisions (requires `#tag` YAML questions)
   - `<model>[@provider][$variant]` — OpenRouter chat completions
-- `#<tag>` / `#<key>:<val>` — attach system instruction (`key:#<tag>`) or label options; bare `#` escapes command matching
-- `> [msg]` — enable context with default/saved length (`feature:length`, default 7)
-- `<N> [msg]` — enable context with length `N` (0..42)
+- `#<tag>` / `#<key>:<val>` — attach system instruction (`key:#<tag>`) or label options (`#k:v` is options-only); bare `#` (or `/g#`) escapes command matching
+- `>` / `<N>` (at header tail, e.g. `> msg`, `/g> msg`, `/g<12> msg`) — enable context (`0..42`, default `7`); `<N>` persists the new default length
 
 ## Built-in Commands
 - `ping`, `snapshot`, `tags`, `labels`, `name`, `chain`, `usage`, `credits`
-- `set <key> <value>` (or reply), `get <key>`, `get history <key>`, `echo <msg>`
+- `set <key> [value]` (or reply), `get [key]` (or reply), `get history [key]` (or reply), `echo <msg>`
 - `enable <feature>`, `disable <feature>`, `features` (`#reset`, `#raw`)
 - `context`, `clear`
 - `logs <env>` (`#all`, `#when:<date>`), `log <index>`
-- `memo <msg>`, `m` (`#now` on memo URL)
+- `memo [msg]` (or reply), `m` (`#now` on memo URL)
 - `compile <source>` (`#compiler:<id>`, `#args:<arg>`, `#raw`)
 - `rooms` / `r`, `guyu` / `gy`, `3-digit` HTTP cat, `.ip <addr>` (`#z`), `.resolve <host>`
 - `list models [filter]` (`#price`, `#raw`, `#gemini`)

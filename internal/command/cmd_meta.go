@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,19 +19,16 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-var (
-	memoMsgRe    = regexp.MustCompile(`(?s)^memo\s+(.+)$`)
-	listModelsRe = regexp.MustCompile(`(?s)^list models\s*(.*)$`)
-)
-
 func handleMemo(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	content := inv.Ref
+	content, ok := matchWord(inv.Msg, "memo")
+	if !ok {
+		return model.Response{}, model.ErrBadInput("invalid memo command")
+	}
 	if content == "" {
-		m := memoMsgRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return model.Response{}, model.ErrBadInput("invalid memo command")
-		}
-		content = m[1]
+		content = inv.Ref
+	}
+	if content == "" {
+		return model.Response{}, model.ErrBadInput("invalid memo command")
 	}
 	name, err := d.Memos.Create(ctx, content)
 	if err != nil {
@@ -42,11 +38,10 @@ func handleMemo(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 }
 
 func handleListModels(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	m := listModelsRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	filter, ok := matchWord(inv.Msg, "list models")
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid list models command")
 	}
-	filter := m[1]
 
 	if inv.Tags.Has("gemini") {
 		if d.GoogleAPIKey == "" {

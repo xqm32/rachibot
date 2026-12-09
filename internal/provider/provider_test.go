@@ -22,6 +22,20 @@ func TestParseModelSpec(t *testing.T) {
 			model:  "gemini-2.5-pro",
 		},
 		{
+			raw:      "opencode/anthropic/claude-sonnet-4$high",
+			prefix:   "opencode",
+			provider: "anthropic",
+			model:    "claude-sonnet-4",
+			variant:  "high",
+		},
+		{
+			raw:      "opencode/openrouter/openai/gpt-5$xhigh",
+			prefix:   "opencode",
+			provider: "openrouter",
+			model:    "openai/gpt-5",
+			variant:  "xhigh",
+		},
+		{
 			raw:      "opencode/anthropic/claude-sonnet-4/high",
 			prefix:   "opencode",
 			provider: "anthropic",

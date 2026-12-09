@@ -30,6 +30,8 @@ type S3Store struct {
 	presigner *s3.PresignClient
 }
 
+var _ ObjectStore = (*S3Store)(nil)
+
 // NewS3Store constructs an S3Store from cfg. If cfg is unconfigured, operations return ErrS3NotConfigured.
 func NewS3Store(cfg config.S3Config) *S3Store {
 	if !cfg.Configured() {

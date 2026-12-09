@@ -15,9 +15,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/telemetry"
 	"go.opentelemetry.io/otel"
@@ -83,9 +83,7 @@ type Bot struct {
 	cfg        Config
 	handler    Handler
 	httpClient *http.Client
-	baseCtx    context.Context
-	sem        chan struct{}
-	wg         sync.WaitGroup
+	pool       *bg.Pool
 }
 
 // NewBot constructs a Telegram Bot client.
@@ -93,31 +91,24 @@ func NewBot(cfg Config, handler Handler, httpClient *http.Client) *Bot {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	baseCtx := cfg.BaseContext
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
 	return &Bot{
 		token:      cfg.BotToken,
 		apiBase:    "https://api.telegram.org/bot" + cfg.BotToken,
 		cfg:        cfg,
 		handler:    handler,
 		httpClient: httpClient,
-		baseCtx:    baseCtx,
-		sem:        make(chan struct{}, maxBotBGJobs),
+		pool:       bg.New(cfg.BaseContext, maxBotBGJobs, 10*time.Minute),
 	}
 }
 
 // SetBaseContext sets the parent lifecycle context for spawned async handlers.
 func (b *Bot) SetBaseContext(ctx context.Context) {
-	if ctx != nil {
-		b.baseCtx = ctx
-	}
+	b.pool.SetBaseContext(ctx)
 }
 
 // Wait blocks until all in-flight asynchronous update handlers finish.
 func (b *Bot) Wait() {
-	b.wg.Wait()
+	b.pool.Wait()
 }
 
 // HandleUpdate routes a single Telegram Update to /7s, /card, or /x handlers.
@@ -170,7 +161,7 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 				return
 			}
 			if resp.Images > 0 {
-				for _, imgURL := range strings.Split(resp.Body, "\n") {
+				for imgURL := range strings.SplitSeq(resp.Body, "\n") {
 					if imgURL != "" {
 						if sendErr := b.sendPhotoURL(bgCtx, msg.Chat.ID, imgURL); sendErr != nil {
 							slog.ErrorContext(bgCtx, "telegram sendPhotoURL failed", "chat_id", msg.Chat.ID, "err", sendErr)
@@ -193,40 +184,9 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 }
 
 func (b *Bot) spawn(ctx context.Context, name string, chatID int64, fn func(context.Context)) {
-	if b.sem != nil {
-		select {
-		case b.sem <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-	}
-	parentLink := trace.LinkFromContext(ctx)
-	base := b.baseCtx
-	if base == nil {
-		base = context.Background()
-	}
-	bgCtx, cancel := context.WithTimeout(base, 10*time.Minute)
-	b.wg.Add(1)
-	go func() {
-		defer func() {
-			if b.sem != nil {
-				<-b.sem
-			}
-		}()
-		defer b.wg.Done()
-		defer cancel()
-		bgCtx, span := telegramTracer.Start(bgCtx, name,
-			trace.WithLinks(parentLink),
-			trace.WithAttributes(attribute.Int64("telegram.chat_id", chatID)),
-		)
-		defer span.End()
-		defer func() {
-			if r := recover(); r != nil {
-				slog.ErrorContext(bgCtx, "telegram handler panic", "chat_id", chatID, "panic", r)
-			}
-		}()
-		fn(bgCtx)
-	}()
+	_ = b.pool.Spawn(ctx, telegramTracer, name, []attribute.KeyValue{
+		attribute.Int64("telegram.chat_id", chatID),
+	}, fn)
 }
 
 // StartPolling runs long polling (getUpdates) until ctx is canceled.
@@ -580,8 +540,7 @@ func (b *Bot) redactError(err error) error {
 	if err == nil || b.token == "" {
 		return err
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		cp := *urlErr
 		cp.URL = strings.ReplaceAll(cp.URL, b.token, "[REDACTED]")
 		if !strings.Contains(cp.Error(), b.token) {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/dsl"
@@ -29,20 +30,6 @@ func mustLoadShanghai() *time.Location {
 		return time.FixedZone("CST", 8*3600)
 	}
 	return loc
-}
-
-// KVStore defines the minimal KV operations required by command handlers.
-type KVStore interface {
-	Get(ctx context.Context, key string) (string, bool, error)
-	Set(ctx context.Context, key, value string) error
-	SetEX(ctx context.Context, key, value string, ttl time.Duration) error
-	Del(ctx context.Context, key string) (int64, error)
-	RPush(ctx context.Context, key string, values ...string) error
-	LRange(ctx context.Context, key string, start, stop int64) ([]string, error)
-	LTrim(ctx context.Context, key string, start, stop int64) error
-	HGet(ctx context.Context, key, field string) (string, bool, error)
-	HSet(ctx context.Context, key, field, value string) (int64, error)
-	HGetAll(ctx context.Context, key string) (map[string]string, error)
 }
 
 // ObjectStore defines the object storage operations required by logs/log commands.
@@ -69,7 +56,7 @@ type OpenRouterMeta interface {
 
 // Deps bundles the narrow external ports and settings needed by command handlers.
 type Deps struct {
-	KV               KVStore
+	KV               store.KVStore
 	LogsS3           ObjectStore
 	Memos            MemoClient
 	OpenRouter       OpenRouterMeta
@@ -112,28 +99,28 @@ type ShortCommand struct {
 
 var defaultShortCommands = []ShortCommand{
 	{Name: "tags", AllowLong: true, Match: exactMsg("tags"), Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
-		return textResp(strings.Join(inv.Tags.Values(), ", ")), nil
+		return textResp(strings.Join(inv.Tags.Keys(), ", ")), nil
 	}},
 	{Name: "labels", AllowLong: true, Match: exactMsg("labels"), Run: handleLabels},
-	{Name: "set", AllowLong: true, Match: prefixMsg("set"), Run: handleSet},
-	{Name: "get_history", AllowLong: true, Match: prefixMsg("get history"), Run: handleGetHistory},
-	{Name: "get", AllowLong: true, Match: prefixMsg("get"), Run: handleGet},
-	{Name: "logs", AllowLong: true, Match: prefixMsg("logs"), Run: handleLogs},
-	{Name: "log", AllowLong: true, Match: prefixMsg("log"), Run: handleLog},
-	{Name: "memo", AllowLong: true, Match: prefixMsg("memo"), Run: handleMemo},
-	{Name: "echo", AllowLong: true, Match: prefixMsg("echo"), Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "set", AllowLong: true, Match: hasWord("set"), Run: handleSet},
+	{Name: "get_history", AllowLong: true, Match: hasWord("get history"), Run: handleGetHistory},
+	{Name: "get", AllowLong: true, Match: hasWord("get"), Run: handleGet},
+	{Name: "logs", AllowLong: true, Match: hasWord("logs"), Run: handleLogs},
+	{Name: "log", AllowLong: true, Match: hasWord("log"), Run: handleLog},
+	{Name: "memo", AllowLong: true, Match: hasWord("memo"), Run: handleMemo},
+	{Name: "echo", AllowLong: true, Match: hasWord("echo"), Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
 		return handleEcho(inv)
 	}},
-	{Name: "compile", AllowLong: true, Match: prefixMsg("compile"), Run: handleCompile},
+	{Name: "compile", AllowLong: true, Match: hasWord("compile"), Run: handleCompile},
 
 	{Name: "ping", Match: exactMsg("ping"), Run: func(_ context.Context, _ *Deps, _ *dsl.Invocation) (model.Response, error) {
 		return textResp("pong"), nil
 	}},
 	{Name: "snapshot", Match: exactMsg("snapshot"), Run: handleSnapshot},
-	{Name: "enable", Match: prefixMsg("enable"), Run: func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "enable", Match: hasWord("enable"), Run: func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 		return handleToggleFeature(ctx, d, inv, true)
 	}},
-	{Name: "disable", Match: prefixMsg("disable"), Run: func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "disable", Match: hasWord("disable"), Run: func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 		return handleToggleFeature(ctx, d, inv, false)
 	}},
 	{Name: "features", Match: exactMsg("features"), Run: handleFeatures},
@@ -141,14 +128,19 @@ var defaultShortCommands = []ShortCommand{
 	{Name: "guyu", Match: func(inv *dsl.Invocation) bool { return inv.Msg == "guyu" || inv.Msg == "gy" }, Run: func(ctx context.Context, d *Deps, _ *dsl.Invocation) (model.Response, error) {
 		return handleGuyu(ctx, d)
 	}},
-	{Name: "http_cat", Match: func(inv *dsl.Invocation) bool { return threeDigitRe.MatchString(inv.Msg) }, Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "http_cat", Match: func(inv *dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
 		return textResp("https://http.cat/" + inv.Msg + ".jpg"), nil
 	}},
-	{Name: "ip", Match: prefixMsg(".ip"), Run: handleIP},
-	{Name: "resolve", Match: prefixMsg(".resolve"), Run: handleResolve},
-	{Name: "list_models", Match: prefixMsg("list models"), Run: handleListModels},
+	{Name: "ip", Match: hasWord(".ip"), Run: handleIP},
+	{Name: "resolve", Match: hasWord(".resolve"), Run: handleResolve},
+	{Name: "list_models", Match: hasWord("list models"), Run: handleListModels},
 	{Name: "esports", Match: func(inv *dsl.Invocation) bool {
-		return strings.HasPrefix(inv.Msg, "lolm") || strings.HasPrefix(inv.Msg, "csm") || strings.HasPrefix(inv.Msg, "valm")
+		for _, p := range []string{"lolm", "csm", "valm"} {
+			if _, ok := matchWord(inv.Msg, p); ok {
+				return true
+			}
+		}
+		return false
 	}, Run: handleEsportsMatches},
 	{Name: "decks", Match: func(inv *dsl.Invocation) bool {
 		return inv.Msg == "来点儿牌组" || inv.Msg == "来点牌组" || inv.Msg == "牌组" || inv.Msg == "decks" || inv.Msg == "d"
@@ -169,14 +161,47 @@ func exactMsg(want string) func(*dsl.Invocation) bool {
 	return func(inv *dsl.Invocation) bool { return inv.Msg == want }
 }
 
-func prefixMsg(prefix string) func(*dsl.Invocation) bool {
-	return func(inv *dsl.Invocation) bool { return strings.HasPrefix(inv.Msg, prefix) }
+func hasWord(prefix string) func(*dsl.Invocation) bool {
+	return func(inv *dsl.Invocation) bool {
+		_, ok := matchWord(inv.Msg, prefix)
+		return ok
+	}
+}
+
+func matchWord(msg, prefix string) (string, bool) {
+	if !strings.HasPrefix(msg, prefix) {
+		return "", false
+	}
+	after := msg[len(prefix):]
+	if after == "" {
+		return "", true
+	}
+	r, _ := utf8.DecodeRuneInString(after)
+	if !unicode.IsSpace(r) {
+		return "", false
+	}
+	return strings.TrimLeftFunc(after, unicode.IsSpace), true
+}
+
+func splitArg(s string) (first, rest string) {
+	s = strings.TrimLeftFunc(s, unicode.IsSpace)
+	if idx := strings.IndexFunc(s, unicode.IsSpace); idx >= 0 {
+		return s[:idx], strings.TrimLeftFunc(s[idx:], unicode.IsSpace)
+	}
+	return s, ""
+}
+
+func isThreeDigits(s string) bool {
+	return len(s) == 3 &&
+		s[0] >= '0' && s[0] <= '9' &&
+		s[1] >= '0' && s[1] <= '9' &&
+		s[2] >= '0' && s[2] <= '9'
 }
 
 // RunShortCircuit executes Stage 1 commands that return immediately without invoking an AI model.
 // If handled is false, the pipeline proceeds to Stage 2 enrichers and AI generation.
 func RunShortCircuit(ctx context.Context, d *Deps, inv *dsl.Invocation) (resp model.Response, handled bool, err error) {
-	if inv.Escaped {
+	if inv.Escaped || inv.Name != "" {
 		return model.Response{}, false, nil
 	}
 	ctx, span := commandTracer.Start(ctx, "command.short_circuit")
@@ -200,9 +225,9 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv *dsl.Invocation) (resp mo
 }
 
 func textResp(s string) model.Response {
-	return model.Response{Body: s, ContentType: "text/plain; charset=utf-8"}
+	return model.Response{Body: s}
 }
 
 func jsonResp(v any) model.Response {
-	return model.Response{JSON: v, ContentType: "application/json; charset=utf-8"}
+	return model.Response{JSON: v}
 }

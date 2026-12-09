@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,16 +15,6 @@ import (
 	"github.com/xqm32/rachibot/internal/store"
 )
 
-var (
-	setRefRe     = regexp.MustCompile(`(?s)^set\s+(\S+)`)
-	setKeyValRe  = regexp.MustCompile(`(?s)^set\s+(\S+)\s+(.+)$`)
-	getHistoryRe = regexp.MustCompile(`(?s)^get history\s+(\S+)`)
-	getKeyRe     = regexp.MustCompile(`(?s)^get\s+(\S+)`)
-	echoRe       = regexp.MustCompile(`(?s)^echo\s*(.*)$`)
-	enableRe     = regexp.MustCompile(`(?s)^enable\s+(\S+)`)
-	disableRe    = regexp.MustCompile(`(?s)^disable\s+(\S+)`)
-)
-
 type historyEntry struct {
 	Value     string    `json:"value"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -33,8 +22,9 @@ type historyEntry struct {
 }
 
 func handleLabels(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
-	lines := make([]string, 0, len(inv.LabelOrder))
-	for _, entry := range inv.OrderedLabels() {
+	entries := inv.Tags.Entries()
+	lines := make([]string, 0, len(entries))
+	for _, entry := range entries {
 		if len(entry.Values) > 0 {
 			lines = append(lines, entry.Key+": "+strings.Join(entry.Values, ", "))
 		} else {
@@ -55,19 +45,16 @@ func handleSnapshot(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Resp
 }
 
 func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	var key, value string
-	if inv.Ref != "" {
-		m := setRefRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return model.Response{}, model.ErrBadInput("invalid set command")
-		}
-		key, value = m[1], inv.Ref
-	} else {
-		m := setKeyValRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return model.Response{}, model.ErrBadInput("invalid set command")
-		}
-		key, value = m[1], m[2]
+	rest, ok := matchWord(inv.Msg, "set")
+	if !ok {
+		return model.Response{}, model.ErrBadInput("invalid set command")
+	}
+	key, value := splitArg(rest)
+	if value == "" {
+		value = inv.Ref
+	}
+	if key == "" || value == "" {
+		return model.Response{}, model.ErrBadInput("invalid set command")
 	}
 
 	if err := d.KV.Set(ctx, store.Key(key), value); err != nil {
@@ -81,24 +68,23 @@ func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respons
 	if err != nil {
 		return model.Response{}, err
 	}
-	histKey := store.KeyHistory(key)
-	if err := d.KV.RPush(ctx, histKey, string(entryJSON)); err != nil {
-		return model.Response{}, err
-	}
-	if err := d.KV.LTrim(ctx, histKey, -42, -1); err != nil {
+	if err := d.KV.AppendCappedList(ctx, store.KeyHistory(key), 42, 0, string(entryJSON)); err != nil {
 		return model.Response{}, err
 	}
 	return textResp(key + ": " + value), nil
 }
 
 func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	key := inv.Ref
+	rest, ok := matchWord(inv.Msg, "get history")
+	if !ok {
+		return model.Response{}, model.ErrBadInput("invalid get history command")
+	}
+	key, _ := splitArg(rest)
 	if key == "" {
-		m := getHistoryRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return model.Response{}, model.ErrBadInput("invalid get history command")
-		}
-		key = m[1]
+		key = inv.Ref
+	}
+	if key == "" {
+		return model.Response{}, model.ErrBadInput("invalid get history command")
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
 	if err != nil {
@@ -111,9 +97,9 @@ func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.
 		return jsonResp(histories), nil
 	}
 	blocks := make([]string, 0, len(histories))
-	for i := len(histories) - 1; i >= 0; i-- {
+	for _, raw := range slices.Backward(histories) {
 		var entry historyEntry
-		if err := json.Unmarshal([]byte(histories[i]), &entry); err != nil {
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
 			return model.Response{}, err
 		}
 		blocks = append(blocks, strings.Join([]string{
@@ -126,13 +112,16 @@ func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.
 }
 
 func handleGet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	key := inv.Ref
+	rest, ok := matchWord(inv.Msg, "get")
+	if !ok {
+		return model.Response{}, model.ErrBadInput("invalid get command")
+	}
+	key, _ := splitArg(rest)
 	if key == "" {
-		m := getKeyRe.FindStringSubmatch(inv.Msg)
-		if m == nil {
-			return model.Response{}, model.ErrBadInput("invalid get command")
-		}
-		key = m[1]
+		key = inv.Ref
+	}
+	if key == "" {
+		return model.Response{}, model.ErrBadInput("invalid get command")
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
 	if err != nil {
@@ -151,23 +140,27 @@ func handleEcho(inv *dsl.Invocation) (model.Response, error) {
 	if inv.Tags.Has("ref") && inv.Ref != "" {
 		return textResp(inv.Ref), nil
 	}
-	m := echoRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, "echo")
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid echo command")
 	}
-	return textResp(m[1]), nil
+	return textResp(rest), nil
 }
 
 func handleToggleFeature(ctx context.Context, d *Deps, inv *dsl.Invocation, enable bool) (model.Response, error) {
-	re, verb, val := disableRe, "disable", "false"
+	verb, val := "disable", "false"
 	if enable {
-		re, verb, val = enableRe, "enable", "true"
+		verb, val = "enable", "true"
 	}
-	m := re.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, verb)
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid " + verb + " command")
 	}
-	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), m[1], val)
+	feature, _ := splitArg(rest)
+	if feature == "" {
+		return model.Response{}, model.ErrBadInput("invalid " + verb + " command")
+	}
+	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), feature, val)
 	if err != nil {
 		return model.Response{}, err
 	}

@@ -19,7 +19,7 @@ type ModelSpec struct {
 
 // ParseModelSpec parses a model specification such as:
 //   - gemini/<model>[$variant]
-//   - opencode/<provider>/<model>[/<variant>]
+//   - opencode/<provider>/<model>[$variant] (legacy /<variant> also supported)
 //   - agent/<model>[@provider][$variant]
 //   - jev/<model>
 //   - <model>[@provider][$variant]
@@ -29,8 +29,17 @@ func ParseModelSpec(raw string) ModelSpec {
 		m, v := splitVariant(strings.TrimPrefix(raw, "gemini/"))
 		return ModelSpec{Raw: raw, Prefix: "gemini", Model: m, Variant: v}
 	case strings.HasPrefix(raw, "opencode/"):
-		parts := strings.SplitN(strings.TrimPrefix(raw, "opencode/"), "/", 4)
-		spec := ModelSpec{Raw: raw, Prefix: "opencode"}
+		rest, variant := splitVariant(strings.TrimPrefix(raw, "opencode/"))
+		spec := ModelSpec{Raw: raw, Prefix: "opencode", Variant: variant}
+		if variant != "" {
+			if prov, mod, ok := strings.Cut(rest, "/"); ok {
+				spec.Provider, spec.Model = prov, mod
+			} else {
+				spec.Provider = rest
+			}
+			return spec
+		}
+		parts := strings.SplitN(rest, "/", 4)
 		if len(parts) >= 1 {
 			spec.Provider = parts[0]
 		}
@@ -53,16 +62,16 @@ func ParseModelSpec(raw string) ModelSpec {
 }
 
 func splitVariant(s string) (modelName, variant string) {
-	if idx := strings.IndexByte(s, '$'); idx >= 0 {
-		return s[:idx], s[idx+1:]
+	if modelName, variant, ok := strings.Cut(s, "$"); ok {
+		return modelName, variant
 	}
 	return s, ""
 }
 
 func splitModelProviderVariant(s string) (modelName, provider, variant string) {
 	base, variant := splitVariant(s)
-	if idx := strings.IndexByte(base, '@'); idx >= 0 {
-		return base[:idx], base[idx+1:], variant
+	if modelName, provider, ok := strings.Cut(base, "@"); ok {
+		return modelName, provider, variant
 	}
 	return base, "", variant
 }

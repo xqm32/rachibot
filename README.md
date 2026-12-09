@@ -8,10 +8,10 @@ Multi-provider AI & utility bot written in Go (`1.27.4`), exposing a unified HTT
 
 1. **Parse, Don't Validate** — Incoming requests are parsed upfront into typed `dsl.Invocation` (`internal/dsl/parse.go`) and `provider.ModelSpec` (`internal/provider/provider.go`) values rather than mutating raw strings across handlers.
 2. **Pipes and Filters** — Every `POST /` request flows through a linear pipeline (`internal/pipeline/pipeline.go`):
-   `Parse → #tag→/#tag override → ShortCircuitCommands → PromptEnrichers → AliasResolution → Context & Instructions → Provider.Generate → PostProcess (Usage / Context / S3 Images / Memos)`.
-3. **Hexagonal Architecture & Fitness Tests** — Consumers depend strictly on narrow interfaces (`pipeline.KVStore`, `server.KVGetter`, `command.KVStore`, `provider.Provider`, `provider.Decider`, `command.OpenRouterMeta`) instead of concrete adapters or global config, enforced continuously by `arch_test.go`. Domain errors (`model.DomainError`) map cleanly to HTTP status codes (`httpStatusForError`) at the transport boundary.
-4. **Functional Core, Imperative Shell** — `internal/dsl` parsing, URL extraction, HTML text extraction, model spec parsing, and formatting are pure, zero-I/O functions covered by table-driven unit tests and native Go fuzz tests (`FuzzParse`, `FuzzExtractURLs`, `FuzzExtractText`, `FuzzDecodeDataURL`).
-5. **Structured Concurrency, Resilience & Bulkheads** — If an AI generation exceeds 90 seconds, the pipeline returns the placeholder Memos URL immediately while the background goroutine continues under a unified lifecycle `BaseContext` with `10*time.Minute` timeout, capped by a 64-slot bulkhead semaphore, `panic` recovery, and `sync.WaitGroup` draining (`app.Drain`) on `SIGTERM`. Public URL fetching (`#links`, `#image`, user image URLs) uses an SSRF-hardened `NewSafePublicHTTPClient` that blocks private/loopback/link-local IPs at dial time and limits redirects; `GET /readyz` verifies live Redis connectivity.
+   `Parse → #tag→/#tag override → ShortCircuitCommands (when no /model) → Context/Clear → PromptEnrichers → AliasResolution → Instructions → Provider.Generate (with concurrent Memos archival) → PostProcess (Usage / Context / S3 Images / Memos)`.
+3. **Hexagonal Architecture & Fitness Tests** — Consumers depend strictly on narrow interfaces (`store.KVStore`, `server.KVGetter`, `provider.Provider`, `provider.Decider`, `command.OpenRouterMeta`) instead of concrete adapters or global config, enforced continuously by `arch_test.go`. Domain errors (`model.DomainError`) map cleanly to HTTP status codes (`httpStatusForError`) at the transport boundary.
+4. **Functional Core, Imperative Shell** — `internal/dsl` zero-regex parsing (`TagSet`, `Invocation`), URL extraction, HTML text extraction, model spec parsing, and formatting are pure, zero-I/O functions covered by table-driven unit tests and native Go fuzz tests (`FuzzParse`, `FuzzExtractURLs`, `FuzzExtractText`, `FuzzDecodeDataURL`).
+5. **Structured Concurrency, Resilience & Bulkheads** — Every AI request creates a Memos archive entry concurrently with provider generation (patching errors on failure) and returns the Memos URL immediately if generation exceeds 90 seconds. Detached pipeline, webhook, and Telegram workers share `internal/bg.Pool` (64-slot bulkhead semaphore, `10*time.Minute` timeout, `panic` recovery, OTel span links, and `app.Drain` shutdown draining). Public URL fetching (`#links`, `#image`, user image URLs) uses an SSRF-hardened `NewSafePublicHTTPClient` that blocks private/loopback/link-local IPs at dial time and limits redirects; `GET /readyz` verifies live Redis connectivity.
 
 ### Performance & Memory Engineering
 
@@ -28,13 +28,14 @@ cmd/
   bot/                Telegram long-polling entrypoint
 internal/
   config/             Environment variable loading + isolated & SSRF-safe HTTP client factories
+  bg/                 Shared bounded background worker pool with span linking & panic recovery
   model/              Shared DTOs, semantic DomainError, HTTPError, UUIDv7, ANSI stripping, TruncateRunes, DrainBody
-  dsl/                Pure zero-I/O DSL parser & streaming HTML extractor (unit + fuzz tested)
+  dsl/                Pure zero-I/O zero-regex DSL parser (TagSet) & streaming HTML extractor (unit + fuzz tested)
   store/              KVStore / ObjectStore ports, Redis key builders, pipelined Redis & S3 adapters
   memos/              Memos /api REST client
   provider/           ModelSpec parser + Gemini / OpenRouter / OpenCode adapters
-  command/            Declarative Stage 1 short-circuit registry, Stage 2 enrichers, Clock injection, help.md
-  pipeline/           Core orchestration & 90s Memos fallback race
+  command/            Declarative word-boundary Stage 1 registry, Stage 2 enrichers, Clock injection, help.md
+  pipeline/           Core orchestration & concurrent Memos archival / 90s fallback race
   telegram/           Telegram Bot API client (/7s, /card, /x)
   server/             net/http ServeMux router, /readyz readiness probe, webhooks, HTTP error mapping
   telemetry/          Structured JSON log/slog setup & OTLP/HTTP OpenTelemetry tracing
@@ -61,16 +62,17 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 
 ## Model Routing & Command DSL
 
-- `/<alias>` — Recursively resolves `key:/<alias>` in Redis (up to depth 42) until a `<prefix>/<model>` is reached.
-- `#<tag>` / `#<key>:<value>` — Attaches system instructions (`key:#<tag>`) or command labels. If no `/alias` is given, `#tag` first checks `key:/#<tag>`. A bare `#` escapes short-circuit commands.
-- `> [msg]` / `<N> [msg]` — Enables multi-turn Redis conversation context (`0..42`, default `7`).
+- **Single whitespace-free header**: Everything before the first whitespace (when starting with `/`, `#`, `>`, or `<...>`) is the DSL header `[/<route>][#<tag>[:<val>]...][> | <N>]`; everything after the first whitespace is the message verbatim.
+- `/<alias>` — Recursively resolves `key:/<alias>` in Redis (up to depth 42, tolerating leading `/`) until a `<prefix>/<model>` is reached. Specifying `/<route>` skips Stage 1 pure utility short-circuit commands.
+- `#<tag>` / `#<key>:<value>` — Bare `#<tag>` attaches system instructions (`key:#<tag>`) in writing order, or routes via `key:/#<tag>` when no `/alias` is given; `#<key>:<value>` supplies command/provider options without querying Redis `key:#<key>`. Bare `#` (or `/g#`) escapes command matching.
+- `>` / `<N>` — Placed at header tail (e.g. `> msg`, `/g> msg`, `/g#concise<12> msg`) to enable multi-turn Redis conversation context (`0..42`, default `7`). `<N>` persists `feature:<qq>.length`.
 
 ### Supported Model Prefixes
 
 | Prefix | Backend | Notes |
 |---|---|---|
 | `gemini/<model>[$variant]` | Google AI Studio (`genai`, `v1beta`) | Enables `GoogleSearch`, `URLContext`, `CodeExecution` for text models; auto-enables `TEXT`+`IMAGE` output and optional `#ratio:` / `#size:` / `#bg:` / `#task:` / `#search` tags for native image models (`gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `nano-banana-pro-preview`, `*-image*`); maps `$variant` (`minimal`..`xhigh`) to `ThinkingConfig` |
-| `opencode/<provider>/<model>[/<variant>]` | OpenCode v2 server | Creates `piovium` session, sends prompt (`ref\n---\nmsg`), waits, reads latest assistant message |
+| `opencode/<provider>/<model>[$variant]` | OpenCode v2 server | Creates `piovium` session, sends prompt (`ref\n---\nmsg`), waits, reads latest assistant message (legacy `/<variant>` also supported) |
 | `agent/<model>[@provider][$variant]` | OpenRouter | Enables OpenRouter server tools (`openrouter:web_search`, `openrouter:web_fetch`, `openrouter:datetime`) |
 | `jev/<model>` | OpenRouter Alpha Decisions | Evaluates YAML questions from `#tag` instruction against `ref` / `msg` state |
 | `<model>[@provider][$variant]` | OpenRouter | Standard chat completions with optional `provider.only` and `reasoning.effort` |
@@ -106,7 +108,7 @@ The included [Dockerfile](Dockerfile) builds a static `CGO_ENABLED=0` binary int
 
 ## CI & Verification
 
-GitHub Actions (`.github/workflows/ci.yml`) runs `go vet`, `go test -race -coverprofile=coverage.out ./...`, `go build ./cmd/server ./cmd/bot`, and `golangci-lint` (configured via `.golangci.yml`).
+GitHub Actions (`.github/workflows/ci.yml`) runs `go mod verify`, `go vet`, `go test -race -covermode=atomic -coverprofile=coverage.out ./...`, 2s fuzz smoke runs, `go build -trimpath ./cmd/server ./cmd/bot`, `golangci-lint` (configured via `.golangci.yml`), and `govulncheck ./...`.
 
 ```bash
 go run ./cmd/server

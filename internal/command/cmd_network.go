@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
@@ -15,29 +14,19 @@ import (
 	"github.com/xqm32/rachibot/internal/store"
 )
 
-var (
-	compileRe    = regexp.MustCompile(`(?s)^compile\s+(.+)$`)
-	threeDigitRe = regexp.MustCompile(`^\d{3}$`)
-	ipCmdRe      = regexp.MustCompile(`(?s)^\.ip\s*(\S*)`)
-	resolveCmdRe = regexp.MustCompile(`(?s)^\.resolve\s*(\S+)`)
-)
-
 func handleCompile(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	m := compileRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	source, ok := matchWord(inv.Msg, "compile")
+	if !ok || source == "" {
 		return model.Response{}, model.ErrBadInput("invalid compile command")
 	}
-	source := m[1]
 
-	var compiler string
-	if vals := inv.Labels["compiler"]; len(vals) > 0 && vals[0] != "" {
-		compiler = vals[0]
-	} else {
-		val, ok, err := d.KV.Get(ctx, store.Key("$compiler"))
+	compiler, ok := inv.Tags.First("compiler")
+	if !ok || compiler == "" {
+		val, found, err := d.KV.Get(ctx, store.Key("$compiler"))
 		if err != nil {
 			return model.Response{}, err
 		}
-		if ok {
+		if found {
 			compiler = val
 		}
 	}
@@ -50,7 +39,7 @@ func handleCompile(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Res
 			"executorRequest": true,
 		},
 	}
-	if vals := inv.Labels["args"]; len(vals) > 0 {
+	if vals := inv.Tags.Values("args"); len(vals) > 0 {
 		options["userArguments"] = strings.Join(vals, " ")
 	} else if args, ok, err := d.KV.Get(ctx, store.Key("$args")); err == nil && ok && args != "" {
 		options["userArguments"] = args
@@ -129,11 +118,11 @@ func handleGuyu(ctx context.Context, d *Deps) (model.Response, error) {
 }
 
 func handleIP(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	m := ipCmdRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, ".ip")
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid .ip command")
 	}
-	host := m[1]
+	host, _ := splitArg(rest)
 	if net.ParseIP(host) == nil {
 		return model.Response{}, model.ErrBadInput("invalid ip address")
 	}
@@ -188,11 +177,14 @@ func handleIP(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response
 }
 
 func handleResolve(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
-	m := resolveCmdRe.FindStringSubmatch(inv.Msg)
-	if m == nil {
+	rest, ok := matchWord(inv.Msg, ".resolve")
+	if !ok {
 		return model.Response{}, model.ErrBadInput("invalid .resolve command")
 	}
-	name := m[1]
+	name, _ := splitArg(rest)
+	if name == "" {
+		return model.Response{}, model.ErrBadInput("invalid .resolve command")
+	}
 	if parsed, err := url.Parse(name); err == nil && parsed.Hostname() != "" {
 		name = parsed.Hostname()
 	}

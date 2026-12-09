@@ -419,8 +419,8 @@ func extractAssistantText(opt optionalnullable.OptionalNullable[components.ChatA
 }
 
 func (p *Provider) resolveImageURL(ctx context.Context, raw string) (model.ImageFile, error) {
-	if strings.HasPrefix(raw, "data:") {
-		meta, b64, ok := strings.Cut(strings.TrimPrefix(raw, "data:"), ",")
+	if rest, ok := strings.CutPrefix(raw, "data:"); ok {
+		meta, b64, ok := strings.Cut(rest, ",")
 		if !ok {
 			return model.ImageFile{}, errors.New("invalid data URL image")
 		}

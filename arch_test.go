@@ -30,6 +30,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			name:      "dsl must remain pure and zero-I/O",
 			forbidden: []string{"net/http"},
 		},
+		"internal/bg": {
+			name:      "bg must not depend on internal packages",
+			forbidden: []string{moduleInternalPrefix},
+		},
 		"internal/provider": {
 			name: "provider port must not depend on outer adapters or application layers",
 			forbidden: []string{

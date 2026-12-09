@@ -19,10 +19,9 @@ type Request struct {
 
 // Response represents the unified result of handling a Request.
 type Response struct {
-	Body        string
-	ContentType string
-	Images      int
-	JSON        any
+	Body   string
+	Images int
+	JSON   any
 }
 
 // HTTPError represents an error with an explicit HTTP status code.
