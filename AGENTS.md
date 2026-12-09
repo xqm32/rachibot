@@ -30,7 +30,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 - `internal/store` — `KVStore` / `ObjectStore` ports, centralized Redis key builders (`keys.go`), and `go-redis/v9` (pipelined `MGet` / `AppendCappedList`) + AWS SDK v2 S3 adapters.
 - `internal/memos` — Memos `/api` REST client.
 - `internal/provider` — Sealed `Target` Sum Types (`GeminiTarget`, `OpenRouterTarget`, `OpenCodeTarget`, `JevTarget`), `ImageOptions` monoid & narrow provider ports (`GeminiProvider`, `OpenRouterProvider`, `OpenCodeProvider`, `Decider`).
-- `internal/command` — Value-immutable Stage 1 short-circuit registry (`registry.go`, `cmd_*.go`), `EnrichResult` monoid (`enrich.go`), pure LOL query/filter core (`lol.go`), shared HTTP helpers (`http.go`), embedded `help.md`, and deterministic `Clock` injection.
+- `internal/command` — Value-immutable Stage 1 short-circuit registry (`registry.go`, `cmd_*.go`), `EnrichResult` monoid (`enrich.go`), pure cores (`lol.go`, `market.go`, `util.go`, `dev.go`), shared HTTP helpers (`http.go`), embedded `help.md`, and deterministic `Clock` injection.
 - `internal/pipeline` — Multi-pass immutable IR orchestrator (`pipeline.go`, `plan.go`, `eval.go`) with `ResolvedAIPlan`, `O(cycle)` alias guard, safe retry filtering, exhaustive `Target` dispatch, and concurrent Memos archival / 90s fallback.
 - `internal/telegram` — Zero-regex Telegram Bot API client (`/7s`, `/card`, `/x`, webhook & polling) with `UpdateID` deduplication via `bg.Deduper`.
 - `internal/server` — `net/http` router, readiness probe (`/readyz`), idempotent webhooks (`bg.Deduper`), and HTTP `DomainError` mapping.

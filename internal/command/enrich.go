@@ -113,6 +113,26 @@ func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (res EnrichR
 			return EnrichResult{}, err
 		}
 		res = res.Merge(linkRes)
+		if res.ShortResp != nil {
+			return res, nil
+		}
+	}
+
+	if !inv.Escaped {
+		if tickers := extractMarketTokens(res.effectiveMsg(inv.Msg), maxEnrichTickers); len(tickers) > 0 {
+			span.SetAttributes(attribute.Int("rachibot.market_tokens", len(tickers)))
+			if quotes, _ := fetchMarketQuotes(ctx, d, tickers, false); len(quotes) > 0 {
+				blocks := make([]string, len(quotes))
+				for i, q := range quotes {
+					blocks[i] = formatMarketQuote(q)
+				}
+				res = res.Merge(EnrichResult{
+					Parts: []model.Part{model.TextPart{
+						Text: "<market-quotes>\n" + strings.Join(blocks, "\n\n") + "\n</market-quotes>",
+					}},
+				})
+			}
+		}
 	}
 
 	return res, nil
@@ -213,6 +233,30 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			MsgOverride: &empty,
 			ExtraTags:   []string{"ask"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
+		}, nil
+
+	case hasPrefixWord(msg, "arxiv"):
+		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
+		rest, _ := matchWord(msg, "arxiv")
+		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
+		if !ok {
+			return EnrichResult{}, model.ErrBadInput("usage: arxiv <id|url>")
+		}
+		paper, err := fetchArxivPaper(ctx, d, id)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		if inv.Tags.Has("card") {
+			return EnrichResult{ShortResp: textResp(formatArxivPaperCard(paper))}, nil
+		}
+		parts := []model.Part{model.TextPart{Text: formatArxivEnrichPart(paper)}}
+		if inv.Tags.Has("pdf") && paper.PDFURL != "" {
+			parts = append(parts, model.FilePart{MediaType: "application/pdf", URL: paper.PDFURL})
+		}
+		return EnrichResult{
+			MsgOverride:  &tail,
+			ConsumedTags: []string{"pdf", "card"},
+			Parts:        parts,
 		}, nil
 
 	default:

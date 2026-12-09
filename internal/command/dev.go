@@ -1,0 +1,290 @@
+package command
+
+import (
+	"encoding/xml"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/xqm32/rachibot/internal/model"
+)
+
+type githubRepoCard struct {
+	FullName      string
+	Description   string
+	Language      string
+	Stars         int
+	Forks         int
+	OpenIssues    int
+	License       string
+	LatestRelease string
+	UpdatedAt     string
+	HTMLURL       string
+}
+
+type arxivPaper struct {
+	ID        string
+	Title     string
+	Authors   []string
+	Summary   string
+	Category  string
+	Published string
+	AbsURL    string
+	PDFURL    string
+}
+
+func parseGitHubRepo(arg string) (owner, repo string, ok bool) {
+	s := strings.TrimSpace(arg)
+	if s == "" {
+		return "", "", false
+	}
+	if strings.Contains(s, "github.com/") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", "", false
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) < 2 {
+			return "", "", false
+		}
+		owner, repo = parts[0], strings.TrimSuffix(parts[1], ".git")
+	} else {
+		var found bool
+		owner, repo, found = strings.Cut(s, "/")
+		if !found || strings.Contains(repo, "/") {
+			return "", "", false
+		}
+		repo = strings.TrimSuffix(repo, ".git")
+	}
+	if !isSafeSlug(owner) || !isSafeSlug(repo) {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+func isSafeSlug(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isValid := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.'
+		if !isValid {
+			return false
+		}
+	}
+	return true
+}
+
+func formatGitHubRepoCard(r githubRepoCard) string {
+	lines := []string{fmt.Sprintf("📦 %s", r.FullName)}
+	if r.Description != "" {
+		lines = append(lines, model.TruncateRunes(r.Description, 200))
+	}
+	stats := []string{
+		fmt.Sprintf("⭐ %s", formatCompactCount(r.Stars)),
+		fmt.Sprintf("🍴 %s", formatCompactCount(r.Forks)),
+	}
+	if r.Language != "" {
+		stats = append(stats, "💻 "+r.Language)
+	}
+	if r.License != "" {
+		stats = append(stats, "📄 "+r.License)
+	}
+	lines = append(lines, strings.Join(stats, " | "))
+
+	var meta []string
+	if r.LatestRelease != "" {
+		meta = append(meta, "🏷️ "+r.LatestRelease)
+	}
+	if r.OpenIssues > 0 {
+		meta = append(meta, fmt.Sprintf("🐛 %d issues", r.OpenIssues))
+	}
+	if len(r.UpdatedAt) >= 10 {
+		meta = append(meta, "🕒 "+r.UpdatedAt[:10])
+	}
+	if len(meta) > 0 {
+		lines = append(lines, strings.Join(meta, " | "))
+	}
+	if r.HTMLURL != "" {
+		lines = append(lines, r.HTMLURL)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatCompactCount(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fm", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func parseArxivID(arg string) (string, bool) {
+	s := strings.TrimSpace(arg)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(strings.ToLower(s), "arxiv:") {
+		s = s[len("arxiv:"):]
+	}
+	if strings.Contains(s, "arxiv.org/") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", false
+		}
+		path := strings.Trim(u.Path, "/")
+		switch {
+		case strings.HasPrefix(path, "abs/"):
+			s = strings.TrimPrefix(path, "abs/")
+		case strings.HasPrefix(path, "pdf/"):
+			s = strings.TrimSuffix(strings.TrimPrefix(path, "pdf/"), ".pdf")
+		default:
+			return "", false
+		}
+	}
+	s = strings.TrimSpace(s)
+	if isModernArxivID(s) || isLegacyArxivID(s) {
+		return s, true
+	}
+	return "", false
+}
+
+func isModernArxivID(s string) bool {
+	base, ver, hasVer := strings.Cut(s, "v")
+	if hasVer && !isASCIIAlnumDigitsOnly(ver) {
+		return false
+	}
+	yymm, num, hasDot := strings.Cut(base, ".")
+	if !hasDot || len(yymm) != 4 || (len(num) != 4 && len(num) != 5) {
+		return false
+	}
+	return isASCIIAlnumDigitsOnly(yymm) && isASCIIAlnumDigitsOnly(num)
+}
+
+func isLegacyArxivID(s string) bool {
+	cat, num, hasSlash := strings.Cut(s, "/")
+	if !hasSlash || cat == "" || len(num) < 7 {
+		return false
+	}
+	for i := 0; i < len(cat); i++ {
+		c := cat[i]
+		if (c < 'a' || c > 'z') && c != '-' {
+			return false
+		}
+	}
+	base, ver, hasVer := strings.Cut(num, "v")
+	if hasVer && !isASCIIAlnumDigitsOnly(ver) {
+		return false
+	}
+	return len(base) == 7 && isASCIIAlnumDigitsOnly(base)
+}
+
+func decodeArxivAtom(xmlData []byte, fallbackID string) (arxivPaper, error) {
+	var feed struct {
+		Entries []struct {
+			ID        string `xml:"id"`
+			Published string `xml:"published"`
+			Title     string `xml:"title"`
+			Summary   string `xml:"summary"`
+			Authors   []struct {
+				Name string `xml:"name"`
+			} `xml:"author"`
+			PrimaryCategory struct {
+				Term string `xml:"term,attr"`
+			} `xml:"primary_category"`
+			Links []struct {
+				Href  string `xml:"href,attr"`
+				Rel   string `xml:"rel,attr"`
+				Title string `xml:"title,attr"`
+			} `xml:"link"`
+		} `xml:"entry"`
+	}
+	if err := xml.Unmarshal(xmlData, &feed); err != nil {
+		return arxivPaper{}, err
+	}
+	if len(feed.Entries) == 0 {
+		return arxivPaper{}, model.ErrMissing("arxiv paper not found")
+	}
+	e := feed.Entries[0]
+	title := collapseWhitespace(e.Title)
+	summary := collapseWhitespace(e.Summary)
+	if title == "" {
+		return arxivPaper{}, model.ErrMissing("arxiv paper not found: " + fallbackID)
+	}
+
+	authors := make([]string, 0, len(e.Authors))
+	for _, a := range e.Authors {
+		if n := collapseWhitespace(a.Name); n != "" {
+			authors = append(authors, n)
+		}
+	}
+
+	absURL := "https://arxiv.org/abs/" + fallbackID
+	pdfURL := "https://arxiv.org/pdf/" + fallbackID
+	for _, l := range e.Links {
+		switch {
+		case l.Title == "pdf" && l.Href != "":
+			pdfURL = l.Href
+		case l.Rel == "alternate" && l.Href != "":
+			absURL = l.Href
+		}
+	}
+
+	return arxivPaper{
+		ID:        fallbackID,
+		Title:     title,
+		Authors:   authors,
+		Summary:   summary,
+		Category:  e.PrimaryCategory.Term,
+		Published: e.Published,
+		AbsURL:    absURL,
+		PDFURL:    pdfURL,
+	}, nil
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func formatArxivPaperCard(p arxivPaper) string {
+	lines := []string{fmt.Sprintf("📑 %s", p.Title)}
+	if len(p.Authors) > 0 {
+		shown := p.Authors
+		suffix := ""
+		if len(shown) > 5 {
+			shown = shown[:5]
+			suffix = fmt.Sprintf(" (+%d)", len(p.Authors)-5)
+		}
+		lines = append(lines, "✍️ "+strings.Join(shown, ", ")+suffix)
+	}
+	var meta []string
+	if p.Category != "" {
+		meta = append(meta, "🏷️ "+p.Category)
+	}
+	if len(p.Published) >= 10 {
+		meta = append(meta, "📅 "+p.Published[:10])
+	}
+	if len(meta) > 0 {
+		lines = append(lines, strings.Join(meta, " | "))
+	}
+	if p.Summary != "" {
+		lines = append(lines, model.TruncateRunes(p.Summary, 420))
+	}
+	if p.AbsURL != "" {
+		lines = append(lines, p.AbsURL)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatArxivEnrichPart(p arxivPaper) string {
+	return fmt.Sprintf("<arxiv-paper id=\"%s\">\nTitle: %s\nAuthors: %s\nCategory: %s\nPublished: %s\nAbstract: %s\n</arxiv-paper>",
+		p.ID, p.Title, strings.Join(p.Authors, ", "), p.Category, p.Published, p.Summary,
+	)
+}

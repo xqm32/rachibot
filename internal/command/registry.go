@@ -155,6 +155,15 @@ var defaultShortCommands = []ShortCommand{
 		return inv.Msg == "💰💰" || inv.Msg == "ly" || inv.Msg == "yy"
 	}, Run: handleAliyunBalance},
 	{Name: "memo_poll", Match: func(inv dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, Run: handleMemoPoll},
+	{Name: "market_quotes", AllowLong: true, Match: isMarketQuery, Run: handleMarketQuotes},
+	{Name: "fx", Match: isFXQuery, Run: handleFX},
+	{Name: "weather", Match: isWeatherCommand, Run: handleWeather},
+	{Name: "timestamp", Match: hasWord("ts"), Run: handleTimestamp},
+	{Name: "world_clock", Match: isWorldClockQuery, Run: handleWorldClock},
+	{Name: "roll", Match: isRollQuery, Run: handleRoll},
+	{Name: "pick", AllowLong: true, Match: hasWord("pick"), Run: handlePick},
+	{Name: "github_repo", Match: hasWord("gh"), Run: handleGitHubRepo},
+	{Name: "arxiv", Match: hasWord("arxiv"), Run: handleArxiv},
 }
 
 func exactMsg(want string) func(dsl.Invocation) bool {

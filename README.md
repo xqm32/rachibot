@@ -34,7 +34,7 @@ internal/
   store/              KVStore / ObjectStore ports, Redis key builders, pipelined Redis & S3 adapters
   memos/              Memos /api REST client
   provider/           Typed Target Sum Types, narrow provider ports & Gemini / OpenRouter / OpenCode adapters
-  command/            Value-immutable Stage 1 registry, EnrichResult monoid, pure LOL core (lol.go), Clock injection
+  command/            Value-immutable Stage 1 registry (quotes/FX/weather/dev/util), EnrichResult monoid & pure cores
   pipeline/           Multi-pass immutable IR pipeline (pipeline.go, plan.go, eval.go), cycle/range invariants & Memos race
   telegram/           Zero-regex Telegram Bot API client (/7s, /card, /x) with UpdateID deduplication
   server/             net/http ServeMux router, optional auth, /readyz probe, idempotent webhooks, HTTP error mapping
