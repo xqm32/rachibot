@@ -154,12 +154,16 @@ func handleCredits(ctx context.Context, d *Deps) (model.Response, error) {
 }
 
 func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-	fn := d.BalanceFn
-	if fn == nil {
-		fn = QueryAliyunBalance
+	spanCtx, balSpan := commandTracer.Start(ctx, "aliyun.query_balance", trace.WithSpanKind(trace.SpanKindClient))
+	var (
+		bal string
+		err error
+	)
+	if d.BalanceFn != nil {
+		bal, err = d.BalanceFn()
+	} else {
+		bal, err = queryAliyunBalance(spanCtx, d.http(), d.now())
 	}
-	_, balSpan := commandTracer.Start(ctx, "aliyun.query_balance", trace.WithSpanKind(trace.SpanKindClient))
-	bal, err := fn()
 	telemetry.EndSpan(balSpan, err)
 	if err != nil {
 		return nil, err

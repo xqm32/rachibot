@@ -57,7 +57,7 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 | Google AI Studio (Gemini) | `google.golang.org/genai` |
 | OpenRouter (Chat, Server Tools, Alpha Decisions, Credits, Models) | `github.com/OpenRouterTeam/go-sdk` |
 | OpenCode v2 (`@opencode/client` v2.x wire protocol) | Stdlib `net/http` adapter (`internal/provider/opencode`) |
-| Alibaba Cloud Account Balance (`ly` / `yy` / `💰💰`) | `github.com/alibabacloud-go/bssopenapi-20171214/v4` |
+| Alibaba Cloud Account Balance (`ly` / `yy` / `💰💰`) | Go stdlib (`net/http`, `crypto/hmac`, `ACS3-HMAC-SHA256`) |
 | Structured Logging & Distributed Tracing | Go stdlib `log/slog`, `go.opentelemetry.io/otel/...`, `otelhttp` |
 
 ## Model Routing & Command DSL

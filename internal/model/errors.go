@@ -202,7 +202,7 @@ func extractFromJSONValue(v any, depth int) string {
 				return msg
 			}
 		}
-		for _, k := range []string{"msg", "detail", "error_description", "title", "reason", "status"} {
+		for _, k := range []string{"Message", "msg", "detail", "error_description", "title", "reason", "status"} {
 			if sub, ok := val[k]; ok {
 				if msg := extractFromJSONValue(sub, depth+1); msg != "" {
 					return msg

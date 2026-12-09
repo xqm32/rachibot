@@ -17,8 +17,8 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 - Storage & Config: `github.com/redis/go-redis/v9`, `github.com/aws/aws-sdk-go-v2/...`, `go.yaml.in/yaml/v3`
 - AI Providers: `google.golang.org/genai`, `github.com/OpenRouterTeam/go-sdk`
-- Utilities, Telemetry & Cloud: `github.com/google/uuid`, `golang.org/x/net`, `golang.org/x/sync`, `github.com/alibabacloud-go/bssopenapi-20171214/v4`, `go.opentelemetry.io/otel/...`, `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp`
-- Stdlib `net/http` is used intentionally for the HTTP server, Telegram Bot API, Memos API, GitHub API, and OpenCode v2 HTTP API (`@opencode/client` v2 wire protocol, since `sst/opencode-sdk-go` targets OpenCode v1).
+- Utilities & Telemetry: `github.com/google/uuid`, `golang.org/x/net`, `golang.org/x/sync`, `go.opentelemetry.io/otel/...`, `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp`
+- Stdlib `net/http` is used intentionally for the HTTP server, Telegram Bot API, Memos API, GitHub API, Alibaba Cloud BSS OpenAPI (`ACS3-HMAC-SHA256`), and OpenCode v2 HTTP API (`@opencode/client` v2 wire protocol, since `sst/opencode-sdk-go` targets OpenCode v1).
 
 ## Architecture & Package Map
 
