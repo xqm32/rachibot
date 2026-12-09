@@ -19,6 +19,7 @@ const (
 	hoyoGenshin hoyoGameID = "ys"
 	hoyoHSR     hoyoGameID = "sr"
 	hoyoZZZ     hoyoGameID = "zzz"
+	hoyoHYG     hoyoGameID = "hyg"
 	hoyoBH3     hoyoGameID = "bh3"
 )
 
@@ -77,7 +78,7 @@ type hoyoAnnItem struct {
 	TagLabel  string `json:"tag_label"`
 }
 
-var defaultHoyoGames = []hoyoGameID{hoyoGenshin, hoyoHSR, hoyoZZZ, hoyoBH3}
+var defaultHoyoGames = []hoyoGameID{hoyoGenshin, hoyoHSR, hoyoZZZ, hoyoHYG, hoyoBH3}
 
 var hoyoGameAliases = map[string]hoyoGameID{
 	"ys":      hoyoGenshin,
@@ -95,6 +96,14 @@ var hoyoGameAliases = map[string]hoyoGameID{
 	"zzz": hoyoZZZ,
 	"jql": hoyoZZZ,
 	"绝区零": hoyoZZZ,
+
+	"hyg":         hoyoHYG,
+	"xbgd":        hoyoHYG,
+	"pp":          hoyoHYG,
+	"petitplanet": hoyoHYG,
+	"星布谷地":        hoyoHYG,
+	"星布":          hoyoHYG,
+	"谷地":          hoyoHYG,
 
 	"bh3": hoyoBH3,
 	"hi3": hoyoBH3,
@@ -125,7 +134,7 @@ var hoyoCategoryAliases = map[string]hoyoCategory{
 	"活动":      hoyoCatEvent,
 }
 
-var hoyoBPKeywords = []string{"纪行", "无名勋礼", "丽都城募", "作战凭证"}
+var hoyoBPKeywords = []string{"纪行", "无名勋礼", "丽都城募", "作战凭证", "络米足迹", "旅行季卡", "奇物相遇卡"}
 
 var hoyoBannerKeywords = []string{"祈愿", "跃迁", "频段", "补给", "调频", "奇域秘藏", "卓越搭档"}
 
@@ -159,7 +168,15 @@ var hoyoNoiseKeywords = []string{
 	"小程序",
 	"每日签到",
 	"商城",
+	"外挂",
+	"违规行为",
+	"常见问题答疑",
+	"社区友好公约",
+	"内容创作指引",
+	"设备推荐清单",
 }
+
+const hoyoUsageMsg = "usage: hoyo [ys|sr|zzz|hyg|bh3] [bp|banner|ver|event] [Nd]"
 
 func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 	q := hoyoQuery{
@@ -173,7 +190,7 @@ func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 	if rawDays, ok := inv.Tags.First("days"); ok {
 		days, err := strconv.Atoi(strings.TrimSpace(rawDays))
 		if err != nil || days < 1 || days > 365 {
-			return hoyoQuery{}, model.ErrBadInput("usage: hoyo [ys|sr|zzz|bh3] [bp|banner|ver|event] [Nd]")
+			return hoyoQuery{}, model.ErrBadInput(hoyoUsageMsg)
 		}
 		q.MaxDays = days
 	}
@@ -199,7 +216,7 @@ func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 			q.MaxDays = days
 			continue
 		}
-		return hoyoQuery{}, model.ErrBadInput("usage: hoyo [ys|sr|zzz|bh3] [bp|banner|ver|event] [Nd]")
+		return hoyoQuery{}, model.ErrBadInput(hoyoUsageMsg)
 	}
 
 	if len(q.Games) == 0 {

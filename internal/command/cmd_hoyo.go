@@ -39,6 +39,12 @@ var mhyGameSpecs = []mhyGameSpec{
 		URL:   "https://announcement-static.mihoyo.com/common/nap_cn/announcement/api/getAnnList?game=nap&game_biz=nap_cn&lang=zh-cn&bundle_id=nap_cn&channel_id=1&platform=pc&region=prod_gf_cn&level=50&uid=10000000",
 	},
 	{
+		ID:    hoyoHYG,
+		Name:  "星布谷地",
+		Emoji: "🪐",
+		URL:   "https://hyg-ann-api.mihoyo.com/common/hyg_cn/announcement/api/getAnnList?game=hyg&game_biz=hyg_cn&lang=zh-cn&bundle_id=hyg_cn&channel_id=1&platform=pc&region=prod_gf_cn&level=60&uid=100000000",
+	},
+	{
 		ID:    hoyoBH3,
 		Name:  "崩坏3",
 		Emoji: "☄️",
@@ -67,7 +73,7 @@ func handleHoyoCalendar(ctx context.Context, d *Deps, inv dsl.Invocation, rest s
 	errs := make([]error, len(q.Games))
 
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(4)
+	g.SetLimit(5)
 	for i, gid := range q.Games {
 		idx, gameID, targetURL := i, gid, specMap[gid].URL
 		g.Go(func() error {

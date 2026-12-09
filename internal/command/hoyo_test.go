@@ -19,19 +19,19 @@ func TestParseHoyoQuery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHoyoQuery empty err: %v", err)
 	}
-	if !reflect.DeepEqual(q.Games, []hoyoGameID{hoyoGenshin, hoyoHSR, hoyoZZZ, hoyoBH3}) {
+	if !reflect.DeepEqual(q.Games, []hoyoGameID{hoyoGenshin, hoyoHSR, hoyoZZZ, hoyoHYG, hoyoBH3}) {
 		t.Fatalf("default games = %v", q.Games)
 	}
 
 	tags := dsl.NewTagSet()
 	tags.AddBare("all")
-	q, err = parseHoyoQuery("原神 星铁 bp 14d", dsl.Invocation{
+	q, err = parseHoyoQuery("原神 星铁 星布谷地 xbgd bp 14d", dsl.Invocation{
 		Tags: tags,
 	})
 	if err != nil {
 		t.Fatalf("parseHoyoQuery err: %v", err)
 	}
-	if !reflect.DeepEqual(q.Games, []hoyoGameID{hoyoGenshin, hoyoHSR}) {
+	if !reflect.DeepEqual(q.Games, []hoyoGameID{hoyoGenshin, hoyoHSR, hoyoHYG}) {
 		t.Fatalf("games = %v", q.Games)
 	}
 	if q.Category != hoyoCatBP || q.MaxDays != 14 || !q.IncludeAll {
@@ -153,6 +153,25 @@ func TestExtractAndFormatHoyoEvents(t *testing.T) {
 	if len(selected) != 6 || !slices.ContainsFunc(selected, func(e hoyoEvent) bool { return e.Category == hoyoCatBP }) {
 		t.Fatalf("expected BP event preserved under overview cap: %+v", selected)
 	}
+
+	hygResp := hoyoAnnResponse{}
+	hygResp.Data.List = []hoyoAnnGroup{
+		{
+			List: []hoyoAnnItem{
+				{AnnID: 456, Title: "《星布谷地》公测常见问题答疑（12月4日更新）", StartTime: "2026-12-01 08:00:00", EndTime: "2027-01-31 00:00:00"},
+				{AnnID: 501, Title: "关于近期外挂违规行为的处理公示", StartTime: "2026-12-09 15:00:00", EndTime: "2027-04-30 00:00:00"},
+				{AnnID: 487, Title: "「致种星人的一封信」活动说明", StartTime: "2026-12-04 09:00:00", EndTime: "2027-01-03 05:59:59"},
+				{AnnID: 499, Title: "旅行季卡「络米足迹」上线说明", StartTime: "2026-12-04 09:00:00", EndTime: "2027-01-13 05:59:59"},
+			},
+		},
+	}
+	hygEvents := extractHoyoEvents(hoyoHYG, hygResp, now, false)
+	if len(hygEvents) != 2 {
+		t.Fatalf("hyg filtered events = %+v, want 2", hygEvents)
+	}
+	if hygEvents[0].AnnID != 487 || hygEvents[1].Category != hoyoCatBP {
+		t.Fatalf("unexpected hyg events: %+v", hygEvents)
+	}
 }
 
 func TestHandleHoyoCalendarIntegration(t *testing.T) {
@@ -212,6 +231,26 @@ func TestHandleHoyoCalendarIntegration(t *testing.T) {
 			})
 		case "/zzz":
 			w.WriteHeader(http.StatusInternalServerError)
+		case "/hyg":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retcode": 0,
+				"message": "OK",
+				"data": map[string]any{
+					"list": []map[string]any{
+						{
+							"type_id": 6,
+							"list": []map[string]any{
+								{
+									"ann_id":     301,
+									"title":      "「致种星人的一封信」活动说明",
+									"start_time": "2026-12-04 09:00:00",
+									"end_time":   "2027-01-03 05:59:59",
+								},
+							},
+						},
+					},
+				},
+			})
 		case "/bh3":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"retcode": 0,
@@ -242,6 +281,7 @@ func TestHandleHoyoCalendarIntegration(t *testing.T) {
 		{ID: hoyoGenshin, Name: "原神", Emoji: "✨", URL: srv.URL + "/ys"},
 		{ID: hoyoHSR, Name: "崩坏：星穹铁道", Emoji: "🚂", URL: srv.URL + "/sr"},
 		{ID: hoyoZZZ, Name: "绝区零", Emoji: "📺", URL: srv.URL + "/zzz"},
+		{ID: hoyoHYG, Name: "星布谷地", Emoji: "🪐", URL: srv.URL + "/hyg"},
 		{ID: hoyoBH3, Name: "崩坏3", Emoji: "☄️", URL: srv.URL + "/bh3"},
 	}
 
@@ -262,7 +302,7 @@ func TestHandleHoyoCalendarIntegration(t *testing.T) {
 		t.Fatalf("RunShortCircuit = (%+v, handled=%v, err=%v)", resp, handled, err)
 	}
 	textRespVal := model.ResponseText(resp)
-	for _, want := range []string{"原神", "灵圣纪行", "崩坏：星穹铁道", "无名勋礼", "⚠️ 公告拉取失败", "V9.2作战凭证开启"} {
+	for _, want := range []string{"原神", "灵圣纪行", "崩坏：星穹铁道", "无名勋礼", "⚠️ 公告拉取失败", "星布谷地", "致种星人的一封信", "V9.2作战凭证开启"} {
 		if !strings.Contains(textRespVal, want) {
 			t.Fatalf("overview missing %q in:\n%s", want, textRespVal)
 		}
