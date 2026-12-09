@@ -17,11 +17,11 @@ import (
 
 func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d.LogsS3 == nil {
-		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
+		return nil, model.ErrServiceUnavailable("未配置日志对象存储（Logs S3）")
 	}
 	env, _ := splitArg(rest)
 	if env == "" {
-		return nil, model.ErrBadInput("invalid logs command")
+		return nil, usageError("logs <环境名>（可选 #all / #when:<日期>）", "logs prod")
 	}
 
 	now := d.now().UTC()
@@ -54,7 +54,7 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		}
 	}
 	if len(allLogs) == 0 {
-		return nil, model.ErrMissing(fmt.Sprintf("logs %s not found", env))
+		return nil, model.ErrMissing(fmt.Sprintf("未找到环境 %s 近两日的对局日志", env))
 	}
 	slices.SortFunc(allLogs, func(a, b store.ObjectInfo) int {
 		return b.LastModified.Compare(a.LastModified)
@@ -114,26 +114,26 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 
 func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d.LogsS3 == nil {
-		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
+		return nil, model.ErrServiceUnavailable("未配置日志对象存储（Logs S3）")
 	}
 	rawIdx, _ := splitArg(rest)
 	idx, err := strconv.Atoi(rawIdx)
 	if err != nil {
-		return nil, model.ErrBadInput("invalid log command")
+		return nil, usageError("log <序号>（需先用 logs <环境名> 获取列表）", "log 1")
 	}
 	raw, ok, err := d.KV.Get(ctx, store.LogsKey(inv.Group))
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing("logs not found")
+		return nil, model.ErrMissing("当前没有缓存的日志列表，请先发 logs <环境名>")
 	}
 	var keys []string
 	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
 		return nil, err
 	}
 	if idx < 1 || idx > len(keys) {
-		return nil, model.ErrMissing(fmt.Sprintf("log %d not found", idx))
+		return nil, model.ErrMissing(fmt.Sprintf("日志序号 %d 超出范围（可选 1~%d）", idx, len(keys)))
 	}
 	presigned, err := d.LogsS3.PresignGet(ctx, keys[idx-1], time.Hour)
 	if err != nil {

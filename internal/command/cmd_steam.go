@@ -26,7 +26,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	}
 	appID, term, ok := parseSteamQuery(rest)
 	if !ok {
-		return nil, model.ErrBadInput("usage: steam <game|appid>")
+		return nil, usageError("steam <游戏名|AppID|商店链接>", "steam 艾尔登法环")
 	}
 
 	headers := map[string]string{
@@ -45,7 +45,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		if len(searchResp.Items) == 0 || searchResp.Items[0].ID <= 0 {
-			return nil, model.ErrMissing("steam game not found: " + term)
+			return nil, model.ErrMissing("未找到 Steam 游戏：" + term)
 		}
 		appID = searchResp.Items[0].ID
 	}
@@ -83,7 +83,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		}
 		entry, ok := rawMap[idStr]
 		if !ok || !entry.Success || entry.Data.Name == "" {
-			return model.ErrMissing("steam app not found: " + idStr)
+			return model.ErrMissing("未找到 Steam 应用（AppID：" + idStr + "）")
 		}
 		name = entry.Data.Name
 		isFree = entry.Data.IsFree

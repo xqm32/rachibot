@@ -116,7 +116,7 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 		city = strings.TrimSpace(inv.Ref)
 	}
 	if city == "" {
-		return nil, model.ErrBadInput("city is required")
+		return nil, usageError("weather <城市名> 或 天气 <城市名>", "天气 上海")
 	}
 
 	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=zh&format=json", openMeteoGeoURL, url.QueryEscape(city))
@@ -133,7 +133,7 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 		return nil, err
 	}
 	if len(geo.Results) == 0 {
-		return nil, model.ErrMissing("city not found: " + city)
+		return nil, model.ErrMissing("未找到城市：" + city)
 	}
 	loc := geo.Results[0]
 	place := loc.Name
@@ -192,7 +192,7 @@ func handleJWT(_ context.Context, d *Deps, inv dsl.Invocation, rest string) (mod
 		tok = strings.TrimSpace(inv.Ref)
 	}
 	if tok == "" {
-		return nil, model.ErrBadInput("usage: jwt <token>")
+		return nil, usageError("jwt <Token>（或回复 Token 发送 jwt）", "jwt eyJhbGciOi...")
 	}
 	out, err := decodeJWTInspection(tok, d.now())
 	if err != nil {

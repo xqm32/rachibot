@@ -52,7 +52,7 @@ func parseLOLQuery(rest string, now time.Time) (lolQuery, error) {
 	if start != "" {
 		t, err := time.ParseInLocation("2006-01-02", start, shanghaiLoc)
 		if err != nil {
-			return lolQuery{}, model.ErrBadInput("invalid start date")
+			return lolQuery{}, model.ErrBadInput("开始日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）")
 		}
 		stime = t
 	}
@@ -60,7 +60,7 @@ func parseLOLQuery(rest string, now time.Time) (lolQuery, error) {
 	if end != "" {
 		t, err := time.ParseInLocation("2006-01-02", end, shanghaiLoc)
 		if err != nil {
-			return lolQuery{}, model.ErrBadInput("invalid end date")
+			return lolQuery{}, model.ErrBadInput("结束日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）")
 		}
 		etime = t
 	}
@@ -168,7 +168,7 @@ func decodeLOLNewsTitles(rawNews string) ([]string, error) {
 		return nil, err
 	}
 	if detailObj.SExt4 == nil || *detailObj.SExt4 == "" {
-		return nil, model.ErrMissing("news not found")
+		return nil, model.ErrMissing("暂无该场比赛的战报资讯")
 	}
 	var news []struct {
 		Title string `json:"title"`

@@ -176,7 +176,14 @@ var hoyoNoiseKeywords = []string{
 	"设备推荐清单",
 }
 
-const hoyoUsageMsg = "usage: hoyo [ys|sr|zzz|hyg|bh3] [bp|banner|ver|event] [Nd]"
+func hoyoUsageError() error {
+	return usageError(
+		"hoyo [游戏] [分类] [天数]",
+		"hoyo bp · hoyo 原神 卡池 · hoyo sr zzz 7d",
+		"游戏：ys/原神、sr/星铁、zzz/绝区零、hyg/星布谷地、bh3/崩坏3（默认全选）",
+		"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（加 #all 可看常驻公告）",
+	)
+}
 
 func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 	q := hoyoQuery{
@@ -190,7 +197,7 @@ func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 	if rawDays, ok := inv.Tags.First("days"); ok {
 		days, err := strconv.Atoi(strings.TrimSpace(rawDays))
 		if err != nil || days < 1 || days > 365 {
-			return hoyoQuery{}, model.ErrBadInput(hoyoUsageMsg)
+			return hoyoQuery{}, hoyoUsageError()
 		}
 		q.MaxDays = days
 	}
@@ -216,7 +223,7 @@ func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 			q.MaxDays = days
 			continue
 		}
-		return hoyoQuery{}, model.ErrBadInput(hoyoUsageMsg)
+		return hoyoQuery{}, hoyoUsageError()
 	}
 
 	if len(q.Games) == 0 {

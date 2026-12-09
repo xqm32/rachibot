@@ -274,7 +274,7 @@ func Parse(req model.Request) (Invocation, error) {
 			numStr := head[ltIdx+1 : len(head)-1]
 			n, ok := parseNonNegDigits(numStr)
 			if !ok {
-				return Invocation{}, model.ErrBadInput("invalid <> command")
+				return Invocation{}, model.ErrBadInput("上下文长度格式有误，请使用 <数字>（0~42）\n示例：/g<10> 总结一下")
 			}
 			inv.Context = ContextWithLength(n)
 			head = head[:ltIdx]
@@ -288,7 +288,7 @@ func Parse(req model.Request) (Invocation, error) {
 	}
 
 	if strings.ContainsAny(head, "<>") {
-		return Invocation{}, model.ErrBadInput("invalid <> command")
+		return Invocation{}, model.ErrBadInput("上下文长度格式有误，请使用 <数字>（0~42）\n示例：/g<10> 总结一下")
 	}
 
 	if head != "" {

@@ -39,7 +39,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing("urls not found")
+		return nil, model.ErrMissing("未配置房间数据源（请先设置 $urls）")
 	}
 
 	var root yaml.Node

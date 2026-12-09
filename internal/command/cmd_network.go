@@ -18,7 +18,7 @@ import (
 
 func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation, source string) (model.Response, error) {
 	if source == "" {
-		return nil, model.ErrBadInput("invalid compile command")
+		return nil, usageError("compile [#compiler:<id>] [#args:<参数>] <源代码>", "compile #compiler:g142 int main(){return 0;}")
 	}
 
 	compiler, ok := inv.Tags.First("compiler")
@@ -32,7 +32,7 @@ func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation, source stri
 		}
 	}
 	if compiler == "" {
-		return nil, model.ErrMissing("compiler not found")
+		return nil, model.ErrMissing("未指定编译器（请加 #compiler:<id> 或用 set $compiler <id>）")
 	}
 
 	options := map[string]any{
@@ -117,7 +117,7 @@ func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response,
 		return nil, err
 	}
 	if len(pulls) == 0 {
-		return nil, model.ErrMissing("no pull requests found")
+		return nil, model.ErrMissing("暂无匹配的 Pull Request")
 	}
 	return textResp(pulls[0].Title + "\n" + pulls[0].HTMLURL), nil
 }
@@ -125,7 +125,7 @@ func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response,
 func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	host, _ := splitArg(rest)
 	if net.ParseIP(host) == nil {
-		return nil, model.ErrBadInput("invalid ip address")
+		return nil, usageError(".ip <IPv4/IPv6 地址>（加 #z 使用国内库）", ".ip 1.1.1.1")
 	}
 
 	if inv.Tags.Has("z") {
@@ -163,7 +163,7 @@ func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (mo
 	if ip.Status != "success" {
 		msg := ip.Message
 		if msg == "" {
-			msg = "ip lookup failed"
+			msg = "IP 归属地查询失败"
 		}
 		return nil, model.ErrBadInput(msg)
 	}
@@ -180,7 +180,7 @@ func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (mo
 func handleResolve(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	name, _ := splitArg(rest)
 	if name == "" {
-		return nil, model.ErrBadInput("invalid .resolve command")
+		return nil, usageError(".resolve <域名或URL>", ".resolve example.com")
 	}
 	if parsed, err := url.Parse(name); err == nil && parsed.Hostname() != "" {
 		name = parsed.Hostname()
@@ -212,7 +212,7 @@ func handleResolve(ctx context.Context, d *Deps, inv dsl.Invocation, rest string
 	if len(data.Answer) == 0 {
 		msg := data.Comment
 		if msg == "" {
-			msg = fmt.Sprintf("no DNS records found for %s (status %d)", name, data.Status)
+			msg = fmt.Sprintf("未查到 %s 的 DNS 解析记录 (status %d)", name, data.Status)
 			return nil, model.WrapDomainError(model.ErrNotFound, msg, errors.New(strings.TrimSpace(string(bodyBytes))))
 		}
 		return nil, model.ErrMissing(msg)

@@ -50,7 +50,7 @@ func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		value = inv.Ref
 	}
 	if key == "" || value == "" {
-		return nil, model.ErrBadInput("invalid set command")
+		return nil, usageError("set <键名> <内容>（或回复消息发 set <键名>）", "set /g gemini/gemini-2.5-pro")
 	}
 
 	if err := d.KV.Set(ctx, store.Key(key), value); err != nil {
@@ -76,14 +76,14 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 		key = inv.Ref
 	}
 	if key == "" {
-		return nil, model.ErrBadInput("invalid get history command")
+		return nil, usageError("get history <键名>（或回复键名）", "get history /g")
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
 	if err != nil {
 		return nil, err
 	}
 	if len(histories) == 0 {
-		return nil, model.ErrMissing(fmt.Sprintf("key %s history not found", key))
+		return nil, model.ErrMissing(fmt.Sprintf("未找到 %s 的修改历史", key))
 	}
 	if inv.Tags.Has("raw") {
 		return jsonResp(histories), nil
@@ -109,14 +109,14 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		key = inv.Ref
 	}
 	if key == "" {
-		return nil, model.ErrBadInput("invalid get command")
+		return nil, usageError("get <键名>（或回复键名）", "get /g")
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing(fmt.Sprintf("key %s not found", key))
+		return nil, model.ErrMissing(fmt.Sprintf("未找到键 %s", key))
 	}
 	return textResp(val), nil
 }
@@ -139,9 +139,9 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest 
 	feature, _ := splitArg(rest)
 	if feature == "" {
 		if enable {
-			return nil, model.ErrBadInput("invalid enable command")
+			return nil, usageError("enable <功能名>", "enable context")
 		}
-		return nil, model.ErrBadInput("invalid disable command")
+		return nil, usageError("disable <功能名>", "disable context")
 	}
 	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), feature, val)
 	if err != nil {

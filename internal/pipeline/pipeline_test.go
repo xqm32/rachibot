@@ -407,14 +407,14 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	// cycle guard (fast O(cycle) exit + >42 depth guard)
 	_ = kv.Set(ctx, "key:/loop", "loop")
 	_, err = p.Handle(ctx, model.Request{Msg: "/loop hi"})
-	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "cyclic") {
+	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "循环引用") {
 		t.Fatalf("expected ErrInvalidInput cyclic error, got %v", err)
 	}
 
 	_ = kv.Set(ctx, "key:/cyca", "cycb")
 	_ = kv.Set(ctx, "key:/cycb", "cyca")
 	_, err = p.Handle(ctx, model.Request{Msg: "/cyca hi"})
-	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "cyclic") {
+	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "循环引用") {
 		t.Fatalf("expected 2-node cyclic error, got %v", err)
 	}
 
@@ -423,7 +423,7 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	}
 	_ = kv.Set(ctx, "key:/d43", "openai/gpt-5")
 	_, err = p.Handle(ctx, model.Request{Msg: "/d0 hi"})
-	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "too deep") {
+	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "层级过深") {
 		t.Fatalf("expected too deep key chain error, got %v", err)
 	}
 }

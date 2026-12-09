@@ -414,7 +414,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 	switch t := plan.Target.(type) {
 	case provider.GeminiTarget:
 		if p.gemini == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("gemini provider is not configured")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 Gemini 服务（缺少 API Key）")
 		}
 		return p.gemini.Generate(ctx, provider.GeminiRequest{
 			Target:       t,
@@ -426,7 +426,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 
 	case provider.OpenCodeTarget:
 		if p.openCode == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("opencode provider is not configured")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 OpenCode 服务（缺少 OPENCODE_URL）")
 		}
 		return p.openCode.Generate(ctx, provider.OpenCodeRequest{
 			Target: t,
@@ -437,10 +437,10 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 
 	case provider.JevTarget:
 		if p.decider == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("jev decider is not configured")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置决策模型服务（缺少 OpenRouter Key）")
 		}
 		if len(plan.Instructions) == 0 {
-			return provider.GenerateResult{}, model.ErrBadInput("no instructions")
+			return provider.GenerateResult{}, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/jev/openai/gpt-5#judge 待评估内容")
 		}
 		state := plan.RawMsg
 		if plan.RawRef != "" {
@@ -450,7 +450,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 
 	case provider.OpenRouterTarget:
 		if p.openRouter == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("openrouter provider is not configured")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
 		}
 		return p.openRouter.Generate(ctx, provider.OpenRouterRequest{
 			Target:       t,
@@ -460,7 +460,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 		})
 
 	default:
-		return provider.GenerateResult{}, model.ErrBadInput("unsupported provider target")
+		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
 	}
 }
 

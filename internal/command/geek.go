@@ -265,7 +265,7 @@ func (p *calcParser) parseTerm() (float64, error) {
 				return 0, err
 			}
 			if right == 0 {
-				return 0, model.ErrBadInput("division by zero")
+				return 0, model.ErrBadInput("除数不能为 0")
 			}
 			left /= right
 		case tokMod:
@@ -275,7 +275,7 @@ func (p *calcParser) parseTerm() (float64, error) {
 				return 0, err
 			}
 			if right == 0 {
-				return 0, model.ErrBadInput("modulo by zero")
+				return 0, model.ErrBadInput("取模运算的除数不能为 0")
 			}
 			left = math.Mod(left, right)
 		default:
@@ -320,7 +320,7 @@ func (p *calcParser) parsePower() (float64, error) {
 func (p *calcParser) parsePrimary() (float64, error) {
 	p.depth++
 	if p.depth > 64 {
-		return 0, model.ErrBadInput("expression nesting too deep")
+		return 0, model.ErrBadInput("表达式括号嵌套过深（最多 64 层）")
 	}
 	defer func() { p.depth-- }()
 
@@ -334,7 +334,7 @@ func (p *calcParser) parsePrimary() (float64, error) {
 			return 0, err
 		}
 		if p.next().kind != tokRParen {
-			return 0, model.ErrBadInput("missing closing parenthesis")
+			return 0, model.ErrBadInput("缺少右括号 )")
 		}
 		return v, nil
 	case tokIdent:
@@ -345,7 +345,7 @@ func (p *calcParser) parsePrimary() (float64, error) {
 				return 0, err
 			}
 			if p.next().kind != tokRParen {
-				return 0, model.ErrBadInput("missing closing parenthesis")
+				return 0, model.ErrBadInput("缺少右括号 )")
 			}
 			return evalCalcFunc(tok.text, arg)
 		}
@@ -355,10 +355,10 @@ func (p *calcParser) parsePrimary() (float64, error) {
 		case "e":
 			return math.E, nil
 		default:
-			return 0, model.ErrBadInput("unknown identifier: " + tok.text)
+			return 0, model.ErrBadInput("未知常量或标识符：" + tok.text)
 		}
 	default:
-		return 0, model.ErrBadInput("unexpected syntax in expression")
+		return 0, model.ErrBadInput("表达式语法有误，请检查运算符或括号")
 	}
 }
 
@@ -366,7 +366,7 @@ func evalCalcFunc(name string, arg float64) (float64, error) {
 	switch name {
 	case "sqrt":
 		if arg < 0 {
-			return 0, model.ErrBadInput("sqrt of negative number")
+			return 0, model.ErrBadInput("负数不能开平方 (sqrt)")
 		}
 		return math.Sqrt(arg), nil
 	case "abs":
@@ -379,12 +379,12 @@ func evalCalcFunc(name string, arg float64) (float64, error) {
 		return math.Tan(arg), nil
 	case "log":
 		if arg <= 0 {
-			return 0, model.ErrBadInput("log of non-positive number")
+			return 0, model.ErrBadInput("对数 log 的参数必须大于 0")
 		}
 		return math.Log10(arg), nil
 	case "ln":
 		if arg <= 0 {
-			return 0, model.ErrBadInput("ln of non-positive number")
+			return 0, model.ErrBadInput("自然对数 ln 的参数必须大于 0")
 		}
 		return math.Log(arg), nil
 	case "ceil":
@@ -394,14 +394,14 @@ func evalCalcFunc(name string, arg float64) (float64, error) {
 	case "round":
 		return math.Round(arg), nil
 	default:
-		return 0, model.ErrBadInput("unknown function: " + name)
+		return 0, model.ErrBadInput("不支持的函数：" + name)
 	}
 }
 
 func evalCalcExpr(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", model.ErrBadInput("usage: calc <expression>")
+		return "", usageError("calc <数学表达式>", "calc (2^10 + 15) * 3")
 	}
 	tokens, err := tokenizeCalc(trimmed)
 	if err != nil {
@@ -413,10 +413,10 @@ func evalCalcExpr(raw string) (string, error) {
 		return "", err
 	}
 	if parser.peek().kind != tokEOF {
-		return "", model.ErrBadInput("unexpected trailing expression")
+		return "", model.ErrBadInput("表达式末尾存在多余内容")
 	}
 	if math.IsNaN(val) || math.IsInf(val, 0) {
-		return "", model.ErrBadInput("result is undefined or infinite")
+		return "", model.ErrBadInput("计算结果超出范围或未定义")
 	}
 
 	if math.Abs(val-math.Round(val)) < 1e-12 && math.Abs(val) < 1e15 {
@@ -445,11 +445,11 @@ func evalCalcExpr(raw string) (string, error) {
 func formatCIDRInfo(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", model.ErrBadInput("usage: cidr <ip/prefix>")
+		return "", usageError("cidr <IP/前缀长度>", "cidr 192.168.1.0/24")
 	}
 	pfx, err := netip.ParsePrefix(trimmed)
 	if err != nil {
-		return "", model.ErrBadInput("invalid CIDR prefix: " + err.Error())
+		return "", model.WrapDomainError(model.ErrInvalidInput, "CIDR 网段格式无效，请检查 IP 与掩码长度\n示例：cidr 192.168.1.0/24", err)
 	}
 	netPfx := pfx.Masked()
 	bits := netPfx.Bits()
@@ -654,7 +654,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 	}
 	fields := strings.Fields(trimmed)
 	if len(fields) != 5 {
-		return cronSpec{}, model.ErrBadInput("usage: cron <min hour dom month dow> (e.g. */5 * * * *)")
+		return cronSpec{}, usageError("cron <分 时 日 月 周>", "cron */5 * * * *")
 	}
 	minute, err := parseCronField(fields[0], 0, 59, nil, false)
 	if err != nil {
@@ -730,7 +730,7 @@ func formatCronSchedule(expr string, now time.Time) (string, error) {
 	}
 	runs := spec.nextRuns(now, 5)
 	if len(runs) == 0 {
-		return "", model.ErrBadInput("no trigger times found within next 4 years")
+		return "", model.ErrBadInput("该 Cron 表达式在未来 4 年内没有匹配的触发时间")
 	}
 	fields := strings.Fields(spec.raw)
 	lines := []string{
@@ -753,7 +753,7 @@ func encodeBase64(text string) string {
 func decodeBase64Flexible(raw string) (string, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
-		return "", model.ErrBadInput("usage: b64d <base64>")
+		return "", usageError("b64d <Base64字符串>", "b64d aGVsbG8=")
 	}
 	for _, enc := range []*base64.Encoding{
 		base64.StdEncoding,
@@ -765,7 +765,7 @@ func decodeBase64Flexible(raw string) (string, error) {
 			return string(b), nil
 		}
 	}
-	return "", model.ErrBadInput("invalid base64 input")
+	return "", model.ErrBadInput("无效的 Base64 编码内容")
 }
 
 func computeHash(algo, text string) (string, error) {
@@ -782,7 +782,7 @@ func computeHash(algo, text string) (string, error) {
 	case "crc32":
 		return fmt.Sprintf("%08x", crc32.ChecksumIEEE([]byte(text))), nil
 	default:
-		return "", model.ErrBadInput("unsupported hash algorithm (use sha256, sha384, sha512, or crc32)")
+		return "", model.ErrBadInput("不支持的摘要算法（仅支持 sha256、sha384、sha512、crc32）")
 	}
 }
 
@@ -798,7 +798,7 @@ func generateUUIDs(arg string) (string, error) {
 		default:
 			n, err := strconv.Atoi(field)
 			if err != nil || n < 1 || n > 10 {
-				return "", model.ErrBadInput("usage: uuid [v4|v7] [1..10]")
+				return "", usageError("uuid [v4|v7] [数量 1~10]", "uuid v7 3")
 			}
 			count = n
 		}
@@ -827,11 +827,4 @@ func firstNonEmptyArg(rest, ref string) string {
 		return s
 	}
 	return strings.TrimSpace(ref)
-}
-
-func mustNonEmptyArg(rest, ref, usage string) (string, error) {
-	if v := firstNonEmptyArg(rest, ref); v != "" {
-		return v, nil
-	}
-	return "", model.ErrBadInput("usage: " + usage)
 }

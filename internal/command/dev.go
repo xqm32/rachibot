@@ -210,13 +210,13 @@ func decodeArxivAtom(xmlData []byte, fallbackID string) (arxivPaper, error) {
 		return arxivPaper{}, err
 	}
 	if len(feed.Entries) == 0 {
-		return arxivPaper{}, model.ErrMissing("arxiv paper not found")
+		return arxivPaper{}, model.ErrMissing("未找到该 arXiv 论文")
 	}
 	e := feed.Entries[0]
 	title := collapseWhitespace(e.Title)
 	summary := collapseWhitespace(e.Summary)
 	if title == "" {
-		return arxivPaper{}, model.ErrMissing("arxiv paper not found: " + fallbackID)
+		return arxivPaper{}, model.ErrMissing("未找到 arXiv 论文：" + fallbackID)
 	}
 
 	authors := make([]string, 0, len(e.Authors))

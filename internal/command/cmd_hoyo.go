@@ -96,7 +96,11 @@ func handleHoyoCalendar(ctx context.Context, d *Deps, inv dsl.Invocation, rest s
 	}
 
 	if len(failed) == len(q.Games) {
-		return nil, model.ErrServiceUnavailable("mihoyo calendar unavailable: " + strings.Join(errMsgs, "; "))
+		return nil, model.WrapDomainError(
+			model.ErrUnavailable,
+			"米哈游日历暂时不可用，请稍后再试",
+			fmt.Errorf("%s", strings.Join(errMsgs, "; ")),
+		)
 	}
 	if inv.Tags.Has("raw") {
 		return jsonResp(byGame), nil

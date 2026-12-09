@@ -21,13 +21,13 @@ import (
 
 func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string) (model.Response, error) {
 	if d.Memos == nil || !d.Memos.Configured() {
-		return nil, model.ErrServiceUnavailable("memos is not configured")
+		return nil, model.ErrServiceUnavailable("未配置 Memos 服务")
 	}
 	if content == "" {
 		content = inv.Ref
 	}
 	if content == "" {
-		return nil, model.ErrBadInput("invalid memo command")
+		return nil, usageError("memo <内容>（或回复消息发 memo）", "memo 明天记得更新依赖")
 	}
 	name, err := d.Memos.Create(ctx, content)
 	if err != nil {
@@ -39,7 +39,7 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter string) (model.Response, error) {
 	if inv.Tags.Has("gemini") {
 		if d.GoogleAPIKey == "" {
-			return nil, model.ErrServiceUnavailable("GOOGLE_GENERATIVE_AI_API_KEY is not set")
+			return nil, model.ErrServiceUnavailable("未配置 Gemini 服务（缺少 API Key）")
 		}
 		bodyBytes, err := fetchBytes(ctx, d.http(), http.MethodGet,
 			"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
@@ -74,7 +74,7 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 	}
 
 	if d.OpenRouter == nil {
-		return nil, model.ErrServiceUnavailable("openrouter is not configured")
+		return nil, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
 	}
 	models, err := d.OpenRouter.ListModels(ctx)
 	if err != nil {
@@ -118,7 +118,7 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing("usage not found")
+		return nil, model.ErrMissing("当前会话还没有用量记录（请先发起一次模型对话）")
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
@@ -134,7 +134,7 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 
 func handleCredits(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	if d.OpenRouter == nil {
-		return nil, model.ErrServiceUnavailable("openrouter is not configured")
+		return nil, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
 	}
 	totalCredits, totalUsage, err := d.OpenRouter.GetCredits(ctx)
 	if err != nil {
@@ -167,14 +167,14 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.
 
 func handleMemoPoll(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	if d.Memos == nil || !d.Memos.Configured() {
-		return nil, model.ErrBadInput("invalid m command")
+		return nil, usageError("回复一条 Memos 链接发送 m（需配置 Memos 服务，加 #now 立即拉取）", "m")
 	}
 	link, err := url.Parse(inv.Ref)
 	memosBase, baseErr := url.Parse(d.Memos.BaseURL())
 	if err != nil || baseErr != nil ||
 		link.Hostname() != memosBase.Hostname() ||
 		!strings.HasPrefix(link.Path, "/memos/") {
-		return nil, model.ErrBadInput("invalid m command")
+		return nil, usageError("回复一条 Memos 链接发送 m（加 #now 立即拉取）", "m")
 	}
 	name := strings.TrimLeft(link.Path, "/")
 	deadline := d.now().Add(90 * time.Second)

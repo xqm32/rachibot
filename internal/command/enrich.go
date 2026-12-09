@@ -250,7 +250,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
 		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return EnrichResult{}, model.ErrBadInput("usage: arxiv <id|url>")
+			return EnrichResult{}, usageError("arxiv <论文ID或链接> [提问]", "arxiv 2401.00001")
 		}
 		paper, err := fetchArxivPaper(ctx, d, id)
 		if err != nil {
@@ -273,7 +273,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "bv"))
 		bvid, tail, ok := resolveBVIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return EnrichResult{}, model.ErrBadInput("usage: bv <BV...|url>")
+			return EnrichResult{}, usageError("bv <BV号或视频链接> [提问]", "bv BV1xx411c7mD")
 		}
 		v, err := fetchBilibiliVideo(ctx, d, bvid)
 		if err != nil {
@@ -286,7 +286,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 	}
 	if rest, ok := matchWord(msg, "wiki"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))
-		query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <title>")
+		query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <词条>（可选 #zh / #en）", "wiki Go (programming language)")
 		if err != nil {
 			return EnrichResult{}, err
 		}
@@ -380,7 +380,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 		return nil, textResp(strings.Join(lines, "\n")), nil
 	}
 	if len(selected) == 0 {
-		return nil, nil, model.ErrMissing(fmt.Sprintf("match %s not found", q.Filter))
+		return nil, nil, model.ErrMissing(fmt.Sprintf("未找到匹配的 LOL 赛程：%s", q.Filter))
 	}
 	last := selected[0]
 
@@ -405,7 +405,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 		return nil, nil, err
 	}
 	if !ok || auth == "" {
-		return nil, nil, model.ErrDenied("lol authorization not set")
+		return nil, nil, model.ErrDenied("未配置 LOL 数据接口授权（$lol）")
 	}
 	detailURL := "https://open.tjstats.com/match-auth-app/open/v1/compound/matchDetail?matchId=" + url.QueryEscape(last.BMatchID)
 	detail, err := fetchText(ctx, d.http(), detailURL, map[string]string{"authorization": auth})
@@ -445,7 +445,7 @@ func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 	imgURL, ok := dsl.ExtractOGImage(io.LimitReader(resp.Body, maxEnrichRespBytes))
 	if !ok {
-		return nil, "", nil, model.ErrServiceUnavailable("xkcd image not found")
+		return nil, "", nil, model.ErrServiceUnavailable("未获取到 xkcd 漫画图片")
 	}
 	if inv.Tags.Has("image") {
 		return nil, tail, textResp(imgURL), nil

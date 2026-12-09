@@ -41,7 +41,7 @@ func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 	}
 	owner, repo, ok := parseGitHubRepo(arg)
 	if !ok {
-		return nil, model.ErrBadInput("usage: gh <owner/repo>")
+		return nil, usageError("gh <owner/repo>（或仓库 URL）", "gh golang/go")
 	}
 
 	headers := map[string]string{
@@ -129,7 +129,7 @@ func fetchArxivPaper(ctx context.Context, d *Deps, id string) (arxivPaper, error
 func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	id, _, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 	if !ok {
-		return nil, model.ErrBadInput("usage: arxiv <id|url>")
+		return nil, usageError("arxiv <论文ID或链接>", "arxiv 2401.00001")
 	}
 	paper, err := fetchArxivPaper(ctx, d, id)
 	if err != nil {
@@ -141,7 +141,7 @@ func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 func handleTLDR(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (model.Response, error) {
 	platform, cmd, ok := parseTLDRCommand(rest)
 	if !ok {
-		return nil, model.ErrBadInput("usage: tldr <command>")
+		return nil, usageError("tldr [linux|osx|common] <命令名>", "tldr tar")
 	}
 	platforms := []string{"common", "linux", "osx"}
 	if platform != "" {
@@ -159,7 +159,7 @@ func handleTLDR(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (mo
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, model.ErrMissing("tldr page not found: " + cmd)
+	return nil, model.ErrMissing("未找到命令手册：" + cmd)
 }
 
 func fetchV2EXHot(ctx context.Context, d *Deps) ([]v2exTopic, error) {

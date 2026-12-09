@@ -120,7 +120,7 @@ func formatTimestampQuery(arg string, now time.Time) (string, error) {
 		}
 	}
 
-	return "", model.ErrBadInput("invalid timestamp or datetime")
+	return "", usageError("ts [秒或毫秒时间戳 | 日期时间 | now]", "ts 1700000000 · ts 2026-12-10 08:00:00")
 }
 
 func formatRelativeTime(d time.Duration) string {
@@ -177,7 +177,7 @@ func formatWorldClock(arg string, now time.Time) (string, error) {
 	}
 	loc, err := time.LoadLocation(zone)
 	if err != nil {
-		return "", model.ErrBadInput("unknown city or timezone: " + trimmed)
+		return "", model.ErrBadInput("未知城市或时区：" + trimmed + "（支持如 北京、东京、UTC、America/New_York）")
 	}
 	return fmt.Sprintf("🕒 %s (%s)\n%s", label, zone, now.In(loc).Format("2006-01-02 15:04:05 Mon MST (Z07:00)")), nil
 }
@@ -206,7 +206,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 	if !strings.Contains(s, "d") {
 		sides, err := strconv.Atoi(s)
 		if err != nil || sides < 2 || sides > maxDiceSides {
-			return "", model.ErrBadInput("dice sides must be between 2 and 10000")
+			return "", model.ErrBadInput("骰子面数需在 2~10000 之间")
 		}
 		roll := randIntn(sides) + 1
 		return fmt.Sprintf("🎲 1d%d = %d", sides, roll), nil
@@ -217,7 +217,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 	if countStr != "" {
 		parsed, err := strconv.Atoi(countStr)
 		if err != nil || parsed < 1 || parsed > maxDiceCount {
-			return "", model.ErrBadInput("dice count must be between 1 and 20")
+			return "", model.ErrBadInput("骰子数量需在 1~20 之间")
 		}
 		count = parsed
 	}
@@ -230,7 +230,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 		sidesStr, modStr, _ = strings.Cut(rest, "+")
 		parsedMod, err := strconv.Atoi(modStr)
 		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
-			return "", model.ErrBadInput("invalid dice modifier")
+			return "", model.ErrBadInput("骰子加值格式有误（范围 -10000~10000）")
 		}
 		mod = parsedMod
 	case strings.Contains(rest, "-"):
@@ -238,14 +238,14 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 		sidesStr, modStr, _ = strings.Cut(rest, "-")
 		parsedMod, err := strconv.Atoi(modStr)
 		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
-			return "", model.ErrBadInput("invalid dice modifier")
+			return "", model.ErrBadInput("骰子加值格式有误（范围 -10000~10000）")
 		}
 		mod = -parsedMod
 	}
 
 	sides, err := strconv.Atoi(sidesStr)
 	if err != nil || sides < 2 || sides > maxDiceSides {
-		return "", model.ErrBadInput("dice sides must be between 2 and 10000")
+		return "", model.ErrBadInput("骰子面数需在 2~10000 之间")
 	}
 
 	rolls := make([]string, count)
@@ -298,7 +298,7 @@ func splitPickCandidates(raw string) []string {
 
 func pickItems(items []string, randIntn func(int) int) (string, error) {
 	if len(items) == 0 {
-		return "", model.ErrBadInput("no options provided")
+		return "", usageError("pick <选项1> <选项2>...（或 pick <键名>）", "pick 火锅 烧烤 寿司")
 	}
 	if randIntn == nil {
 		randIntn = cryptoRandIntn
@@ -417,25 +417,25 @@ func decodeJWTInspection(raw string, now time.Time) (string, error) {
 	}
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {
-		return "", model.ErrBadInput("invalid jwt format (expected header.payload.signature)")
+		return "", model.ErrBadInput("JWT 格式有误，应为 header.payload.signature 三段式")
 	}
 
 	hdrBytes, err := decodeBase64URLSegment(parts[0])
 	if err != nil {
-		return "", model.ErrBadInput("invalid jwt header base64")
+		return "", model.ErrBadInput("JWT Header Base64 解码失败")
 	}
 	payBytes, err := decodeBase64URLSegment(parts[1])
 	if err != nil {
-		return "", model.ErrBadInput("invalid jwt payload base64")
+		return "", model.ErrBadInput("JWT Payload Base64 解码失败")
 	}
 
 	var hdr map[string]any
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		return "", model.ErrBadInput("invalid jwt header json")
+		return "", model.ErrBadInput("JWT Header 不是合法 JSON")
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(payBytes, &payload); err != nil {
-		return "", model.ErrBadInput("invalid jwt payload json")
+		return "", model.ErrBadInput("JWT Payload 不是合法 JSON")
 	}
 
 	var lines []string

@@ -113,11 +113,11 @@ func fetchYahooQuote(ctx context.Context, client *http.Client, q quoteQuery) (ma
 		return marketQuote{}, model.ErrMissing(payload.Chart.Error.Description)
 	}
 	if len(payload.Chart.Result) == 0 {
-		return marketQuote{}, model.ErrMissing("quote not found: " + q.Symbol)
+		return marketQuote{}, model.ErrMissing("未找到该标的行情：" + q.Symbol)
 	}
 	m := payload.Chart.Result[0].Meta
 	if m.RegularMarketPrice == 0 && m.ChartPreviousClose == 0 {
-		return marketQuote{}, model.ErrMissing("quote unavailable: " + q.Symbol)
+		return marketQuote{}, model.ErrMissing("暂无该标的报价：" + q.Symbol)
 	}
 
 	prev := m.PreviousClose
@@ -177,11 +177,11 @@ func fetchEastMoneyQuote(ctx context.Context, client *http.Client, q quoteQuery)
 		return marketQuote{}, err
 	}
 	if payload.Data == nil {
-		return marketQuote{}, model.ErrMissing("quote not found: " + q.Symbol)
+		return marketQuote{}, model.ErrMissing("未找到该标的行情：" + q.Symbol)
 	}
 	price, ok := asFloat64(payload.Data.Price)
 	if !ok || price == 0 {
-		return marketQuote{}, model.ErrMissing("quote unavailable: " + q.Symbol)
+		return marketQuote{}, model.ErrMissing("暂无该标的报价：" + q.Symbol)
 	}
 	prev, _ := asFloat64(payload.Data.PrevClose)
 	chg, _ := asFloat64(payload.Data.Change)
@@ -241,7 +241,7 @@ func handleFX(ctx context.Context, d *Deps, _ dsl.Invocation, q fxQuery) (model.
 	}
 	rate, ok := payload.Rates[q.To]
 	if !ok || rate <= 0 {
-		return nil, model.ErrMissing("fx rate not found for " + q.To)
+		return nil, model.ErrMissing("未找到目标币种汇率：" + q.To)
 	}
 	dateTag := ""
 	if fields := strings.Fields(payload.TimeLastUpdate); len(fields) >= 4 {

@@ -42,7 +42,7 @@ func groupScope(inv dsl.Invocation) string {
 
 func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("kv store is not configured")
+		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 	key := store.WatchKey(watchOwner(inv))
 	sub, tail := splitArg(rest)
@@ -59,7 +59,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		}
 		queries, ok := parseMarketQuery(strings.Join(list, " "))
 		if !ok {
-			return nil, model.ErrBadInput("saved watchlist contains invalid symbols")
+			return nil, model.ErrBadInput("已保存的自选列表包含无效代码，请用 watch clear 重置")
 		}
 		quotes, err := fetchMarketQuotes(ctx, d, queries, true)
 		if err != nil {
@@ -90,7 +90,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	case "add":
 		tokens := normalizeWatchInputs(tail)
 		if len(tokens) == 0 {
-			return nil, model.ErrBadInput("usage: watch add <ticker>...")
+			return nil, usageError("watch add <标的代码...>", "watch add NVDA 600519 btc")
 		}
 		list, err := loadStringSlice(ctx, d.KV, key)
 		if err != nil {
@@ -106,7 +106,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 				continue
 			}
 			if len(list) >= maxWatchTickers {
-				return nil, model.ErrBadInput(fmt.Sprintf("watchlist limit reached (%d max)", maxWatchTickers))
+				return nil, model.ErrBadInput(fmt.Sprintf("自选列表已达上限（最多 %d 个）", maxWatchTickers))
 			}
 			seen[upper] = struct{}{}
 			list = append(list, tok)
@@ -119,7 +119,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	case "rm", "del", "remove":
 		tokens := normalizeWatchInputs(tail)
 		if len(tokens) == 0 {
-			return nil, model.ErrBadInput("usage: watch rm <ticker>...")
+			return nil, usageError("watch rm <标的代码...>", "watch rm btc")
 		}
 		drop := make(map[string]struct{}, len(tokens))
 		for _, tok := range tokens {
@@ -147,7 +147,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return textResp("✅ 当前自选: " + strings.Join(kept, " ")), nil
 
 	default:
-		return nil, model.ErrBadInput("usage: watch [add|rm|list|clear] [tickers...]")
+		return nil, usageError("watch [add|rm|list|clear] [代码...]", "watch add NVDA · watch list")
 	}
 }
 
@@ -200,7 +200,7 @@ type groupPoll struct {
 
 func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("kv store is not configured")
+		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 	key := store.VoteKey(groupScope(inv))
 	trimmed := strings.TrimSpace(rest)
@@ -223,7 +223,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			return nil, model.ErrMissing("no active poll found")
+			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：vote 今晚吃啥 | 火锅 | 烧烤")
 		}
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
@@ -241,7 +241,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			}
 		}
 		if topic == "" || len(options) < 2 || len(options) > 8 {
-			return nil, model.ErrBadInput("usage: vote <topic> | <opt1> | <opt2> [| ...] (2..8 options)")
+			return nil, usageError("vote <主题> | <选项1> | <选项2>（支持 2~8 个选项）", "vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳")
 		}
 		poll := groupPoll{
 			Topic:     topic,
@@ -258,17 +258,17 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	default:
 		choice, err := strconv.Atoi(trimmed)
 		if err != nil {
-			return nil, model.ErrBadInput("usage: vote <number> 或 vote <topic> | <opt1> | <opt2>")
+			return nil, usageError("vote <编号> 或 vote <主题> | <选项1> | <选项2>", "vote 1 · vote 今晚吃啥 | 火锅 | 烧烤")
 		}
 		poll, ok, err := loadPoll(ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
-			return nil, model.ErrMissing("no active poll found")
+			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：vote 今晚吃啥 | 火锅 | 烧烤")
 		}
 		if choice < 1 || choice > len(poll.Options) {
-			return nil, model.ErrBadInput(fmt.Sprintf("choice must be between 1 and %d", len(poll.Options)))
+			return nil, model.ErrBadInput(fmt.Sprintf("选项编号需在 1~%d 之间", len(poll.Options)))
 		}
 		if poll.Votes == nil {
 			poll.Votes = make(map[string]int)
@@ -342,7 +342,7 @@ type groupQuote struct {
 
 func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("kv store is not configured")
+		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 	key := store.QuotesKey(groupScope(inv))
 	sub, tail := splitArg(rest)
@@ -351,7 +351,7 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	if subLower == "add" {
 		text := firstNonEmptyArg(tail, inv.Ref)
 		if text == "" {
-			return nil, model.ErrBadInput("usage: quote add <text> (or reply to a message)")
+			return nil, usageError("quote add <语录文本>（或回复一条消息发 quote add）", "quote add 先跑通测试再重构")
 		}
 		raw, err := json.Marshal(groupQuote{
 			Text:    text,

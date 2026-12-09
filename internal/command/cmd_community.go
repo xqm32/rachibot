@@ -36,7 +36,7 @@ func fetchBilibiliVideo(ctx context.Context, d *Deps, bvid string) (bilibiliVide
 	if payload.Code != 0 || payload.Data.BVID == "" {
 		msg := strings.TrimSpace(payload.Message)
 		if msg == "" {
-			msg = "bilibili video not found: " + bvid
+			msg = "未找到该 B站视频：" + bvid
 		}
 		return bilibiliVideo{}, model.ErrMissing(msg)
 	}
@@ -46,7 +46,7 @@ func fetchBilibiliVideo(ctx context.Context, d *Deps, bvid string) (bilibiliVide
 func handleBilibili(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	bvid, _, ok := resolveBVIDFromArgs(rest, inv.Ref)
 	if !ok {
-		return nil, model.ErrBadInput("usage: bv <BV...|url>")
+		return nil, usageError("bv <BV号或视频链接>", "bv BV1xx411c7mD")
 	}
 	v, err := fetchBilibiliVideo(ctx, d, bvid)
 	if err != nil {
@@ -71,7 +71,7 @@ func handleEpicFree(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Respo
 }
 
 func handleBangumi(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	keyword, err := mustNonEmptyArg(rest, inv.Ref, "bgm <keyword>")
+	keyword, err := mustNonEmptyArg(rest, inv.Ref, "bgm <作品关键词>", "bgm 葬送的芙莉莲")
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,7 @@ func handleBangumi(ctx context.Context, d *Deps, inv dsl.Invocation, rest string
 		return nil, err
 	}
 	if len(res.Data) == 0 {
-		return nil, model.ErrMissing("bangumi subject not found: " + keyword)
+		return nil, model.ErrMissing("未找到 Bangumi 词条：" + keyword)
 	}
 	return textResp(formatBangumiResults(res.Data)), nil
 }
@@ -109,14 +109,14 @@ func fetchWikiSummary(ctx context.Context, d *Deps, query string, tags *dsl.TagS
 		return wikiSummary{}, err
 	}
 	if summary.Title == "" && summary.Extract == "" {
-		return wikiSummary{}, model.ErrMissing("wikipedia page not found: " + query)
+		return wikiSummary{}, model.ErrMissing("未找到维基百科词条：" + query)
 	}
 	summary.Lang = lang
 	return summary, nil
 }
 
 func handleWiki(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <title>")
+	query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <词条>（可选 #zh / #en）", "wiki Go (programming language)")
 	if err != nil {
 		return nil, err
 	}

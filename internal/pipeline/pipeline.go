@@ -139,7 +139,7 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 	)
 
 	if p.limiter != nil && !p.limiter.Allow(req.QQ) {
-		err = model.ErrDenied("rate limit exceeded")
+		err = model.ErrDenied("请求过于频繁，请稍后再试")
 		slog.WarnContext(ctx, "request rate limited", "qq", req.QQ, "group", req.Group, "err", err)
 		span.SetAttributes(attribute.String("rachibot.outcome", "rate_limited"))
 		telemetry.RecordPipelineRequest(ctx, "rate_limited", "", 0)
@@ -380,7 +380,7 @@ func (p *Pipeline) resolveEvalMode(ctx context.Context, primary provider.Target,
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
 	cleaned := strings.TrimPrefix(strings.TrimSpace(spec), "/")
 	if cleaned == "" {
-		return nil, model.ErrBadInput("empty target spec")
+		return nil, model.ErrBadInput("模型配置为空，请检查别名设置")
 	}
 	if strings.Contains(cleaned, "/") {
 		return provider.ParseTarget(cleaned), nil
@@ -454,25 +454,26 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 	}()
 
 	if len(chain) == 0 {
-		return "", nil, model.ErrBadInput("no model specified")
+		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/g 你好")
 	}
 	name = chain[len(chain)-1]
 	seen := map[string]struct{}{name: {}}
 	for !strings.Contains(name, "/") {
 		if len(chain) > maxContextLength {
-			return "", nil, model.ErrBadInput("too deep key chain")
+			return "", nil, model.ErrBadInput("模型别名跳转层级过深（最多 42 层），请检查 set 配置")
 		}
 		val, ok, err := p.kv.Get(ctx, store.AliasKey(name))
 		if err != nil {
 			return "", nil, err
 		}
 		if !ok {
-			return "", nil, model.ErrMissing(fmt.Sprintf("key chain %s not found", formatChain(chain)))
+			last := chain[len(chain)-1]
+			return "", nil, model.ErrMissing(fmt.Sprintf("未找到模型别名 %s（调用链：%s），可用 set /%s <provider/model> 设置，或发 list models 查看可用模型", last, formatChain(chain), last))
 		}
 		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
 		chain = append(chain, next)
 		if _, dup := seen[next]; dup {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("cyclic key chain %s", formatChain(chain)))
+			return "", nil, model.ErrBadInput(fmt.Sprintf("检测到模型别名循环引用：%s，请用 set 修改", formatChain(chain)))
 		}
 		seen[next] = struct{}{}
 		name = next
@@ -565,7 +566,7 @@ func (p *Pipeline) loadInstructions(
 	instructions = make([]string, 0, len(keys))
 	for i, tag := range activeTags {
 		if !found[i] {
-			return nil, model.ErrMissing(fmt.Sprintf("key #%s not found", tag))
+			return nil, model.ErrMissing(fmt.Sprintf("未找到提示词标签 #%s，可用 set #%s <提示词内容> 设置", tag, tag))
 		}
 		instructions = append(instructions, vals[i])
 	}
