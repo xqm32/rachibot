@@ -191,9 +191,14 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *memoFuture) (model.Response, error) {
 	var res provider.GenerateResult
 	var err error
-	if len(plan.VersusTargets) > 0 {
-		res, err = p.generateVersus(ctx, plan)
-	} else {
+	switch mode := plan.Mode.(type) {
+	case versusMode:
+		res, err = p.generateVersus(ctx, plan, mode)
+	case debateMode:
+		res, err = p.generateDebate(ctx, plan, mode)
+	case pipeMode:
+		res, err = p.generatePipe(ctx, plan, mode)
+	default:
 		res, err = p.generate(ctx, plan)
 	}
 	if err != nil {
@@ -207,15 +212,15 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 	return p.postProcess(ctx, res, plan, memoName)
 }
 
-func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
+func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode versusMode) (provider.GenerateResult, error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.versus",
-		trace.WithAttributes(attribute.Int("rachibot.versus_count", 1+len(plan.VersusTargets))),
+		trace.WithAttributes(attribute.Int("rachibot.versus_count", 1+len(mode.Opponents))),
 	)
 	defer span.End()
 
-	contenders := make([]provider.Target, 0, 1+len(plan.VersusTargets))
+	contenders := make([]provider.Target, 0, 1+len(mode.Opponents))
 	contenders = append(contenders, plan.Target)
-	contenders = append(contenders, plan.VersusTargets...)
+	contenders = append(contenders, mode.Opponents...)
 
 	entries := make([]versusEntry, len(contenders))
 	grp, grpCtx := errgroup.WithContext(ctx)
@@ -224,8 +229,7 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan) (pro
 		grp.Go(func() error {
 			subPlan := plan
 			subPlan.Target = contender
-			subPlan.VersusTargets = nil
-			subPlan.JudgeTarget = nil
+			subPlan.Mode = nil
 
 			started := time.Now()
 			out, genErr := p.generate(grpCtx, subPlan)
@@ -256,12 +260,11 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan) (pro
 	}
 
 	var judgeLabel, judgeVerdict string
-	if plan.JudgeTarget != nil && succeeded >= 2 {
-		judgeLabel = plan.JudgeTarget.RawSpec()
+	if mode.Judge != nil && succeeded >= 2 {
+		judgeLabel = mode.Judge.RawSpec()
 		judgePlan := plan
-		judgePlan.Target = plan.JudgeTarget
-		judgePlan.VersusTargets = nil
-		judgePlan.JudgeTarget = nil
+		judgePlan.Target = mode.Judge
+		judgePlan.Mode = nil
 		judgePlan.Instructions = nil
 		judgePrompt := buildJudgePrompt(plan.RawMsg, entries)
 		judgePlan.RawMsg = judgePrompt
@@ -281,6 +284,128 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan) (pro
 	return provider.GenerateResult{
 		Text:     combined,
 		ModelID:  "arena:" + strings.Join(modelIDs, "+"),
+		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
+	}, nil
+}
+
+func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode debateMode) (provider.GenerateResult, error) {
+	ctx, span := p.tracer.Start(ctx, "pipeline.debate",
+		trace.WithAttributes(attribute.Int("rachibot.debate_rounds", mode.Rounds)),
+	)
+	defer span.End()
+
+	sides := []struct {
+		side   string
+		target provider.Target
+	}{
+		{side: "正方", target: plan.Target},
+		{side: "反方", target: mode.Opponent},
+	}
+
+	turns := make([]debateTurn, 0, mode.Rounds*2)
+	for round := 1; round <= mode.Rounds; round++ {
+		for _, s := range sides {
+			prompt := buildDebateTurnPrompt(plan.RawMsg, s.side, round, mode.Rounds, turns)
+			turnPlan := plan
+			turnPlan.Target = s.target
+			turnPlan.Mode = nil
+			turnPlan.Instructions = nil
+			turnPlan.RawMsg = prompt
+			turnPlan.RawRef = ""
+			turnPlan.AllMessages = []model.Message{{
+				Role:  "user",
+				Parts: []model.Part{model.TextPart{Text: prompt}},
+			}}
+
+			started := time.Now()
+			out, genErr := p.generate(ctx, turnPlan)
+			if genErr != nil {
+				return provider.GenerateResult{}, fmt.Errorf("debate round %d (%s %s): %w", round, s.side, s.target.RawSpec(), genErr)
+			}
+			turns = append(turns, debateTurn{
+				Round:   round,
+				Side:    s.side,
+				Model:   s.target.RawSpec(),
+				Text:    out.Text,
+				Latency: time.Since(started),
+			})
+		}
+	}
+
+	var judgeLabel, judgeVerdict string
+	if mode.Judge != nil {
+		judgeLabel = mode.Judge.RawSpec()
+		judgePrompt := buildDebateJudgePrompt(plan.RawMsg, turns)
+		judgePlan := plan
+		judgePlan.Target = mode.Judge
+		judgePlan.Mode = nil
+		judgePlan.Instructions = nil
+		judgePlan.RawMsg = judgePrompt
+		judgePlan.RawRef = ""
+		judgePlan.AllMessages = []model.Message{{
+			Role:  "user",
+			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
+		}}
+		if jRes, jErr := p.generate(ctx, judgePlan); jErr == nil {
+			judgeVerdict = jRes.Text
+		} else {
+			slog.WarnContext(ctx, "debate judge failed", "judge", judgeLabel, "err", jErr)
+		}
+	}
+
+	combined := formatDebateResult(turns, judgeLabel, judgeVerdict)
+	return provider.GenerateResult{
+		Text:     combined,
+		ModelID:  "debate:" + plan.Target.RawSpec() + "+vs+" + mode.Opponent.RawSpec(),
+		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
+	}, nil
+}
+
+func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode pipeMode) (provider.GenerateResult, error) {
+	ctx, span := p.tracer.Start(ctx, "pipeline.pipe",
+		trace.WithAttributes(attribute.Int("rachibot.pipe_stages", 1+len(mode.Stages))),
+	)
+	defer span.End()
+
+	started := time.Now()
+	firstPlan := plan
+	firstPlan.Mode = nil
+	res, err := p.generate(ctx, firstPlan)
+	if err != nil {
+		return provider.GenerateResult{}, fmt.Errorf("pipe stage 1 (%s): %w", plan.Target.RawSpec(), err)
+	}
+
+	labels := make([]string, 0, 1+len(mode.Stages))
+	labels = append(labels, plan.Target.RawSpec())
+	prevModel := plan.Target.RawSpec()
+	totalStages := 1 + len(mode.Stages)
+
+	for i, stageTarget := range mode.Stages {
+		stagePrompt := buildPipeStagePrompt(plan.RawMsg, prevModel, res.Text, i+2, totalStages)
+		stagePlan := plan
+		stagePlan.Target = stageTarget
+		stagePlan.Mode = nil
+		stagePlan.Instructions = nil
+		stagePlan.RawMsg = stagePrompt
+		stagePlan.RawRef = ""
+		stagePlan.AllMessages = []model.Message{{
+			Role:  "user",
+			Parts: []model.Part{model.TextPart{Text: stagePrompt}},
+		}}
+
+		res, err = p.generate(ctx, stagePlan)
+		if err != nil {
+			return provider.GenerateResult{}, fmt.Errorf("pipe stage %d (%s): %w", i+2, stageTarget.RawSpec(), err)
+		}
+		prevModel = stageTarget.RawSpec()
+		labels = append(labels, prevModel)
+	}
+
+	combined := formatPipeResult(labels, time.Since(started), res.Text)
+	return provider.GenerateResult{
+		Text:     combined,
+		Usage:    res.Usage,
+		ModelID:  "pipe:" + strings.Join(labels, "+"),
 		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
 	}, nil
 }

@@ -269,6 +269,38 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			Parts:        parts,
 		}, nil
 	}
+	if rest, ok := matchWord(msg, "bv"); ok {
+		span.SetAttributes(attribute.String("rachibot.enricher", "bv"))
+		bvid, tail, ok := resolveBVIDFromArgs(rest, inv.Ref)
+		if !ok {
+			return EnrichResult{}, model.ErrBadInput("usage: bv <BV...|url>")
+		}
+		v, err := fetchBilibiliVideo(ctx, d, bvid)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		return EnrichResult{
+			MsgOverride: &tail,
+			Parts:       []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(v)}},
+		}, nil
+	}
+	if rest, ok := matchWord(msg, "wiki"); ok {
+		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))
+		query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <title>")
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		summary, err := fetchWikiSummary(ctx, d, query, inv.Tags)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		empty := ""
+		return EnrichResult{
+			MsgOverride:  &empty,
+			ConsumedTags: []string{"zh", "en"},
+			Parts:        []model.Part{model.TextPart{Text: formatWikiEnrichPart(summary)}},
+		}, nil
+	}
 	return EnrichResult{}, nil
 }
 

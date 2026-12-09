@@ -270,19 +270,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return nil, "error", target.Backend(), err
 	}
 
-	versusTargets, err := p.resolveVersusTargets(ctx, target, inv.Tags.Values("vs"))
+	mode, err := p.resolveEvalMode(ctx, target, inv.Tags)
 	if err != nil {
 		return nil, "error", target.Backend(), err
-	}
-	var judgeTarget provider.Target
-	if len(versusTargets) > 0 {
-		if rawJudge, ok := inv.Tags.First("judge"); ok && strings.TrimSpace(rawJudge) != "" {
-			jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
-			if jErr != nil {
-				return nil, "error", target.Backend(), jErr
-			}
-			judgeTarget = jt
-		}
 	}
 
 	ref := inv.Ref
@@ -303,21 +293,88 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 
 	plan := ResolvedAIPlan{
-		QQ:            inv.QQ,
-		Group:         inv.Group,
-		Target:        target,
-		VersusTargets: versusTargets,
-		JudgeTarget:   judgeTarget,
-		Instructions:  instructions,
-		AllMessages:   allMessages,
-		TurnMessages:  turnMessages,
-		RawMsg:        msg,
-		RawRef:        ref,
-		WantMemo:      inv.Tags.Has("memo"),
-		ImageOpts:     imageOpts,
+		QQ:           inv.QQ,
+		Group:        inv.Group,
+		Target:       target,
+		Mode:         mode,
+		Instructions: instructions,
+		AllMessages:  allMessages,
+		TurnMessages: turnMessages,
+		RawMsg:       msg,
+		RawRef:       ref,
+		WantMemo:     inv.Tags.Has("memo"),
+		ImageOpts:    imageOpts,
 	}
 	resp, outcome, err := p.evalAIPlan(ctx, plan)
 	return resp, outcome, target.Backend(), err
+}
+
+func (p *Pipeline) resolveEvalMode(ctx context.Context, primary provider.Target, tags *dsl.TagSet) (evalMode, error) {
+	if pipeSpecs := tags.Values("pipe"); len(pipeSpecs) > 0 {
+		var stages []provider.Target
+		for _, spec := range pipeSpecs {
+			if len(stages) >= 3 {
+				break
+			}
+			if strings.TrimSpace(spec) == "" {
+				continue
+			}
+			t, err := p.resolveTargetSpec(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+			stages = append(stages, t)
+		}
+		if len(stages) > 0 {
+			return pipeMode{Stages: stages}, nil
+		}
+	}
+
+	if rawOpponent, ok := tags.First("debate"); ok && strings.TrimSpace(rawOpponent) != "" {
+		opp, err := p.resolveTargetSpec(ctx, rawOpponent)
+		if err != nil {
+			return nil, err
+		}
+		rounds := 2
+		if rawRounds, hasRounds := tags.First("rounds"); hasRounds {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(rawRounds)); convErr == nil {
+				rounds = min(max(n, 1), 3)
+			}
+		}
+		var judgeTarget provider.Target
+		if rawJudge, hasJudge := tags.First("judge"); hasJudge && strings.TrimSpace(rawJudge) != "" {
+			jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
+			if jErr != nil {
+				return nil, jErr
+			}
+			judgeTarget = jt
+		}
+		return debateMode{
+			Opponent: opp,
+			Rounds:   rounds,
+			Judge:    judgeTarget,
+		}, nil
+	}
+
+	versusTargets, err := p.resolveVersusTargets(ctx, primary, tags.Values("vs"))
+	if err != nil {
+		return nil, err
+	}
+	if len(versusTargets) > 0 {
+		var judgeTarget provider.Target
+		if rawJudge, ok := tags.First("judge"); ok && strings.TrimSpace(rawJudge) != "" {
+			jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
+			if jErr != nil {
+				return nil, jErr
+			}
+			judgeTarget = jt
+		}
+		return versusMode{
+			Opponents: versusTargets,
+			Judge:     judgeTarget,
+		}, nil
+	}
+	return nil, nil
 }
 
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {

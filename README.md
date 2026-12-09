@@ -64,7 +64,7 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 
 - **Single whitespace-free header**: Everything before the first whitespace (when starting with `/`, `#`, `>`, or `<...>`) is the DSL header `[/<route>][#<tag>[:<val>]...][> | <N>]`; everything after the first whitespace is the message verbatim.
 - `/<alias>` — Recursively resolves `key:/<alias>` in Redis (up to depth 42, tolerating leading `/`) until a `<prefix>/<model>` is reached. Specifying `/<route>` skips Stage 1 pure utility short-circuit commands.
-- `#<tag>` / `#<key>:<value>` — Bare `#<tag>` attaches system instructions (`key:#<tag>`) in writing order, or routes via `key:/#<tag>` when no `/alias` is given; `#<key>:<value>` supplies command/provider options (`#vs:<alias>` & `#judge:<alias>` run a concurrent multi-model PK arena) without querying Redis `key:#<key>`. Bare `#` (or `/g#`) escapes command matching.
+- `#<tag>` / `#<key>:<value>` — Bare `#<tag>` attaches system instructions (`key:#<tag>`) in writing order, or routes via `key:/#<tag>` when no `/alias` is given; `#<key>:<value>` supplies command/provider options (`#vs:<alias>`, `#debate:<alias>` + `#rounds:<1..3>`, `#pipe:<alias>`, `#judge:<alias>`) without querying Redis `key:#<key>`. Bare `#` (or `/g#`) escapes command matching.
 - `>` / `<N>` — Placed at header tail (e.g. `> msg`, `/g> msg`, `/g#concise<12> msg`) to enable multi-turn Redis conversation context (`0..42`, default `7`). `<N>` persists `feature:<qq>.length`.
 
 ### Supported Model Prefixes

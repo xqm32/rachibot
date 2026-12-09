@@ -1,0 +1,372 @@
+package command
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/xqm32/rachibot/internal/dsl"
+)
+
+// ---------- Bilibili Video ----------
+
+type bilibiliVideo struct {
+	BVID     string `json:"bvid"`
+	Title    string `json:"title"`
+	TName    string `json:"tname"`
+	Desc     string `json:"desc"`
+	Duration int    `json:"duration"`
+	Owner    struct {
+		Name string `json:"name"`
+	} `json:"owner"`
+	Stat struct {
+		View     int `json:"view"`
+		Danmaku  int `json:"danmaku"`
+		Reply    int `json:"reply"`
+		Favorite int `json:"favorite"`
+		Coin     int `json:"coin"`
+		Like     int `json:"like"`
+	} `json:"stat"`
+}
+
+func isBVIDChar(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func findBVID(s string) (string, bool) {
+	for i := 0; i+12 <= len(s); i++ {
+		if (s[i] == 'B' || s[i] == 'b') && (s[i+1] == 'V' || s[i+1] == 'v') && s[i+2] == '1' {
+			valid := true
+			for j := i + 3; j < i+12; j++ {
+				if !isBVIDChar(s[j]) {
+					valid = false
+					break
+				}
+			}
+			if valid && (i+12 == len(s) || !isBVIDChar(s[i+12])) {
+				return "BV" + s[i+2:i+12], true
+			}
+		}
+	}
+	return "", false
+}
+
+func resolveBVIDFromArgs(rest, ref string) (bvid, prompt string, ok bool) {
+	first, tail := splitArg(rest)
+	if id, valid := findBVID(first); valid {
+		return id, tail, true
+	}
+	if id, valid := findBVID(rest); valid {
+		return id, "", true
+	}
+	if id, valid := findBVID(ref); valid {
+		return id, strings.TrimSpace(rest), true
+	}
+	return "", "", false
+}
+
+func formatCNCount(n int) string {
+	if n >= 100_000_000 {
+		return fmt.Sprintf("%.1f亿", float64(n)/100_000_000)
+	}
+	if n >= 10_000 {
+		return fmt.Sprintf("%.1f万", float64(n)/10_000)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatDurationClock(sec int) string {
+	if sec < 0 {
+		sec = 0
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+func formatBilibiliCard(v bilibiliVideo) string {
+	lines := []string{
+		fmt.Sprintf("📺 %s (%s)", v.Title, v.BVID),
+		fmt.Sprintf("👤 UP: %s · 🏷️ %s · ⏱️ %s", v.Owner.Name, v.TName, formatDurationClock(v.Duration)),
+		fmt.Sprintf("▶️ %s · 💬 %s · 👍 %s · 🪙 %s · ⭐ %s",
+			formatCNCount(v.Stat.View),
+			formatCNCount(v.Stat.Danmaku),
+			formatCNCount(v.Stat.Like),
+			formatCNCount(v.Stat.Coin),
+			formatCNCount(v.Stat.Favorite),
+		),
+	}
+	if desc := strings.TrimSpace(v.Desc); desc != "" && desc != "-" {
+		lines = append(lines, modelTruncateSingleLine(desc, 140))
+	}
+	lines = append(lines, "🔗 https://www.bilibili.com/video/"+v.BVID)
+	return strings.Join(lines, "\n")
+}
+
+func formatBilibiliEnrichPart(v bilibiliVideo) string {
+	return fmt.Sprintf(
+		"<bilibili-video bvid=\"%s\">\nTitle: %s\nUP: %s\nCategory: %s\nDuration: %s\nStats: views=%s danmaku=%s likes=%s coins=%s favorites=%s\nDescription: %s\n</bilibili-video>",
+		v.BVID, v.Title, v.Owner.Name, v.TName, formatDurationClock(v.Duration),
+		formatCNCount(v.Stat.View), formatCNCount(v.Stat.Danmaku), formatCNCount(v.Stat.Like),
+		formatCNCount(v.Stat.Coin), formatCNCount(v.Stat.Favorite),
+		strings.TrimSpace(v.Desc),
+	)
+}
+
+// ---------- Epic Free Games ----------
+
+type epicFreeGame struct {
+	Title string
+	Start time.Time
+	End   time.Time
+	URL   string
+}
+
+type epicOfferGroup struct {
+	PromotionalOffers []struct {
+		StartDate       string `json:"startDate"`
+		EndDate         string `json:"endDate"`
+		DiscountSetting struct {
+			DiscountPercentage int `json:"discountPercentage"`
+		} `json:"discountSetting"`
+	} `json:"promotionalOffers"`
+}
+
+func decodeEpicFreeGames(raw []byte, now time.Time) (current, upcoming []epicFreeGame, err error) {
+	var payload struct {
+		Data struct {
+			Catalog struct {
+				SearchStore struct {
+					Elements []struct {
+						Title       string `json:"title"`
+						ProductSlug string `json:"productSlug"`
+						URLSlug     string `json:"urlSlug"`
+						CatalogNS   struct {
+							Mappings []struct {
+								PageSlug string `json:"pageSlug"`
+								PageType string `json:"pageType"`
+							} `json:"mappings"`
+						} `json:"catalogNs"`
+						Promotions *struct {
+							PromotionalOffers         []epicOfferGroup `json:"promotionalOffers"`
+							UpcomingPromotionalOffers []epicOfferGroup `json:"upcomingPromotionalOffers"`
+						} `json:"promotions"`
+					} `json:"elements"`
+				} `json:"searchStore"`
+			} `json:"Catalog"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, nil, err
+	}
+
+	findFreeWindow := func(groups []epicOfferGroup) (time.Time, time.Time, bool) {
+		for _, g := range groups {
+			for _, o := range g.PromotionalOffers {
+				if o.DiscountSetting.DiscountPercentage != 0 {
+					continue
+				}
+				st, err1 := time.Parse(time.RFC3339, o.StartDate)
+				ed, err2 := time.Parse(time.RFC3339, o.EndDate)
+				if err1 == nil && err2 == nil {
+					return st, ed, true
+				}
+			}
+		}
+		return time.Time{}, time.Time{}, false
+	}
+
+	for _, el := range payload.Data.Catalog.SearchStore.Elements {
+		if el.Promotions == nil {
+			continue
+		}
+		slug := el.ProductSlug
+		for _, mp := range el.CatalogNS.Mappings {
+			if mp.PageSlug != "" {
+				slug = mp.PageSlug
+				if mp.PageType == "productHome" {
+					break
+				}
+			}
+		}
+		if slug == "" {
+			slug = el.URLSlug
+		}
+		slug = strings.TrimSuffix(slug, "/home")
+		gameURL := "https://store.epicgames.com/p/" + slug
+		if slug == "" {
+			gameURL = "https://store.epicgames.com/free-games"
+		}
+
+		if st, ed, ok := findFreeWindow(el.Promotions.PromotionalOffers); ok && (now.IsZero() || ed.After(now)) {
+			current = append(current, epicFreeGame{Title: el.Title, Start: st, End: ed, URL: gameURL})
+			continue
+		}
+		if st, ed, ok := findFreeWindow(el.Promotions.UpcomingPromotionalOffers); ok {
+			upcoming = append(upcoming, epicFreeGame{Title: el.Title, Start: st, End: ed, URL: gameURL})
+		}
+	}
+	return current, upcoming, nil
+}
+
+func formatEpicFreeGames(current, upcoming []epicFreeGame) string {
+	var blocks []string
+	if len(current) > 0 {
+		lines := []string{"🎁 本周 Epic 喜加一:"}
+		for _, g := range current {
+			lines = append(lines, fmt.Sprintf("• %s (截至 %s)\n  %s",
+				g.Title, g.End.In(shanghaiLoc).Format("01-02 15:04"), g.URL))
+		}
+		blocks = append(blocks, strings.Join(lines, "\n"))
+	}
+	if len(upcoming) > 0 {
+		lines := []string{"🔜 下期即将免费:"}
+		for _, g := range upcoming {
+			lines = append(lines, fmt.Sprintf("• %s (%s ~ %s)",
+				g.Title,
+				g.Start.In(shanghaiLoc).Format("01-02 15:04"),
+				g.End.In(shanghaiLoc).Format("01-02 15:04"),
+			))
+		}
+		blocks = append(blocks, strings.Join(lines, "\n"))
+	}
+	if len(blocks) == 0 {
+		return "暂无 Epic 免费游戏信息"
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+// ---------- Bangumi ACG Subject ----------
+
+type bgmSubject struct {
+	ID      int    `json:"id"`
+	Type    int    `json:"type"`
+	Name    string `json:"name"`
+	NameCN  string `json:"name_cn"`
+	Summary string `json:"summary"`
+	Date    string `json:"date"`
+	Eps     int    `json:"eps"`
+	Rating  struct {
+		Rank  int     `json:"rank"`
+		Total int     `json:"total"`
+		Score float64 `json:"score"`
+	} `json:"rating"`
+}
+
+func bgmTypeLabel(t int) string {
+	switch t {
+	case 1:
+		return "📚 书籍"
+	case 2:
+		return "🎬 动画"
+	case 3:
+		return "🎵 音乐"
+	case 4:
+		return "🎮 游戏"
+	case 6:
+		return "📺 三次元"
+	default:
+		return "🔖 条目"
+	}
+}
+
+func formatBangumiResults(items []bgmSubject) string {
+	top := items[0]
+	title := top.NameCN
+	if title == "" {
+		title = top.Name
+	}
+	if top.Name != "" && top.Name != title {
+		title += " (" + top.Name + ")"
+	}
+	lines := []string{
+		fmt.Sprintf("%s %s", bgmTypeLabel(top.Type), title),
+	}
+	var meta []string
+	if top.Rating.Score > 0 {
+		meta = append(meta, fmt.Sprintf("⭐ %.1f (%d评)", top.Rating.Score, top.Rating.Total))
+	}
+	if top.Rating.Rank > 0 {
+		meta = append(meta, fmt.Sprintf("🏆 #%d", top.Rating.Rank))
+	}
+	if top.Eps > 0 {
+		meta = append(meta, fmt.Sprintf("📀 %d话", top.Eps))
+	}
+	if top.Date != "" {
+		meta = append(meta, "📅 "+top.Date)
+	}
+	if len(meta) > 0 {
+		lines = append(lines, strings.Join(meta, " · "))
+	}
+	if s := strings.TrimSpace(top.Summary); s != "" {
+		lines = append(lines, modelTruncateSingleLine(s, 140))
+	}
+	lines = append(lines, fmt.Sprintf("🔗 https://bgm.tv/subject/%d", top.ID))
+
+	if len(items) > 1 {
+		var others []string
+		for _, it := range items[1:min(len(items), 4)] {
+			name := it.NameCN
+			if name == "" {
+				name = it.Name
+			}
+			others = append(others, fmt.Sprintf("• %s (⭐ %.1f) https://bgm.tv/subject/%d", name, it.Rating.Score, it.ID))
+		}
+		lines = append(lines, "相关条目:\n"+strings.Join(others, "\n"))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ---------- Wikipedia Summary ----------
+
+type wikiSummary struct {
+	Lang        string
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Extract     string `json:"extract"`
+	ContentURLs struct {
+		Desktop struct {
+			Page string `json:"page"`
+		} `json:"desktop"`
+	} `json:"content_urls"`
+}
+
+func detectWikiLang(query string, tags *dsl.TagSet) string {
+	if tags.Has("en") {
+		return "en"
+	}
+	if tags.Has("zh") {
+		return "zh"
+	}
+	for _, r := range query {
+		if unicode.Is(unicode.Han, r) {
+			return "zh"
+		}
+	}
+	return "en"
+}
+
+func formatWikiCard(w wikiSummary) string {
+	lines := []string{"📖 " + w.Title}
+	if w.Description != "" {
+		lines = append(lines, "🏷️ "+w.Description)
+	}
+	if ext := strings.TrimSpace(w.Extract); ext != "" {
+		lines = append(lines, modelTruncateSingleLine(ext, 320))
+	}
+	if w.ContentURLs.Desktop.Page != "" {
+		lines = append(lines, "🔗 "+w.ContentURLs.Desktop.Page)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatWikiEnrichPart(w wikiSummary) string {
+	return fmt.Sprintf("<wikipedia lang=\"%s\" title=\"%s\">\n%s\n%s\n</wikipedia>",
+		w.Lang, w.Title, w.Description, strings.TrimSpace(w.Extract))
+}

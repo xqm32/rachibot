@@ -25,3 +25,12 @@ func UsageKey(qq, group string) string { return fmt.Sprintf("usage:%s:%s:last", 
 
 // LogsKey returns the Redis key caching recent log keys for a group.
 func LogsKey(group string) string { return "logs:" + group }
+
+// WatchKey returns the Redis key storing a user's market watchlist.
+func WatchKey(qq string) string { return "watch:" + qq }
+
+// VoteKey returns the Redis key storing an active group poll.
+func VoteKey(group string) string { return "vote:" + group }
+
+// QuotesKey returns the Redis list key storing saved group quotes.
+func QuotesKey(group string) string { return "quotes:" + group }

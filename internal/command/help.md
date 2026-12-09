@@ -28,6 +28,9 @@
 - `weather <city>` / `天气 <city>`, `ts [epoch|datetime|now]`, `time [city|tz]`, `roll [NdM+K]`, `pick <items|key>`
 - `gh <owner/repo>`, `arxiv <id|url>` (`#card`, `#pdf` with `/model`), `tldr <cmd>`
 - `steam <game|appid>`, `jrrp` / `今日人品`, `jwt <token>` (local decode)
-- `#vs:<alias>` (`#judge:<alias>`) with `/model` — parallel multi-model PK arena
+- `bv <BV...|url>` (Bilibili card, or enricher with `/model`), `free` / `喜加一` (Epic free games), `bgm <keyword>` (Bangumi ACG ratings), `wiki <title>` (`#zh`/`#en`, card or enricher with `/model`)
+- `watch` / `w` (`add|rm|list|clear`), `vote` (`<topic>|<opt1>|<opt2>` / `<num>` / `close`), `quote` (`add|list|<keyword>`)
+- `tls|cert <domain>`, `pkg <npm|pypi|crate|go> <name>`, `calc <expr>`, `cidr|subnet <ip/mask>`, `cron <5-field>`, `b64e`/`b64d`, `hash [sha256|sha384|sha512|crc32]`, `uuid [v4|v7] [1..10]`
+- `#vs:<alias>`, `#debate:<alias>` (`#rounds:1..3`), `#pipe:<alias>`, (`#judge:<alias>`) with `/model` — multi-model PK arena, debate, and sequential pipeline
 - `hacker news [prompt]`, `v2ex [prompt]`, `github trending`, `xkcd [comic]` (`#random`, `#image`), `ask` (reply), `help [prompt]`
 - `#links` (`#raw`, `#cheerio`) — fetch and attach URLs from message/reply

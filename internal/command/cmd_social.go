@@ -1,0 +1,418 @@
+package command
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
+)
+
+const (
+	maxWatchTickers = 12
+	voteTTL         = 24 * time.Hour
+	maxSavedQuotes  = 100
+)
+
+func watchOwner(inv dsl.Invocation) string {
+	if inv.QQ != "" {
+		return inv.QQ
+	}
+	return "_default"
+}
+
+func groupScope(inv dsl.Invocation) string {
+	if inv.Group != "" {
+		return inv.Group
+	}
+	if inv.QQ != "" {
+		return inv.QQ
+	}
+	return "_global"
+}
+
+// ---------- Personal Market Watchlist (watch / w) ----------
+
+func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if d == nil || d.KV == nil {
+		return nil, model.ErrServiceUnavailable("kv store is not configured")
+	}
+	key := store.WatchKey(watchOwner(inv))
+	sub, tail := splitArg(rest)
+	subLower := strings.ToLower(sub)
+
+	switch subLower {
+	case "":
+		list, err := loadStringSlice(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		if len(list) == 0 {
+			return textResp("自选股/币列表为空，添加示例: watch add NVDA 600519 00700 btc"), nil
+		}
+		queries, ok := parseMarketQuery(strings.Join(list, " "))
+		if !ok {
+			return nil, model.ErrBadInput("saved watchlist contains invalid symbols")
+		}
+		quotes, err := fetchMarketQuotes(ctx, d, queries, true)
+		if err != nil {
+			return nil, err
+		}
+		blocks := make([]string, len(quotes))
+		for i, q := range quotes {
+			blocks[i] = formatMarketQuote(q)
+		}
+		return textResp(strings.Join(blocks, "\n\n")), nil
+
+	case "list", "ls":
+		list, err := loadStringSlice(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		if len(list) == 0 {
+			return textResp("自选列表为空"), nil
+		}
+		return textResp("📋 当前自选 (" + strconv.Itoa(len(list)) + "): " + strings.Join(list, " ")), nil
+
+	case "clear":
+		if _, err := d.KV.Del(ctx, key); err != nil {
+			return nil, err
+		}
+		return textResp("已清空自选列表"), nil
+
+	case "add":
+		tokens := normalizeWatchInputs(tail)
+		if len(tokens) == 0 {
+			return nil, model.ErrBadInput("usage: watch add <ticker>...")
+		}
+		list, err := loadStringSlice(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[string]struct{}, len(list))
+		for _, item := range list {
+			seen[strings.ToUpper(item)] = struct{}{}
+		}
+		for _, tok := range tokens {
+			upper := strings.ToUpper(tok)
+			if _, ok := seen[upper]; ok {
+				continue
+			}
+			if len(list) >= maxWatchTickers {
+				return nil, model.ErrBadInput(fmt.Sprintf("watchlist limit reached (%d max)", maxWatchTickers))
+			}
+			seen[upper] = struct{}{}
+			list = append(list, tok)
+		}
+		if err := saveStringSlice(ctx, d.KV, key, list); err != nil {
+			return nil, err
+		}
+		return textResp("✅ 已更新自选: " + strings.Join(list, " ")), nil
+
+	case "rm", "del", "remove":
+		tokens := normalizeWatchInputs(tail)
+		if len(tokens) == 0 {
+			return nil, model.ErrBadInput("usage: watch rm <ticker>...")
+		}
+		drop := make(map[string]struct{}, len(tokens))
+		for _, tok := range tokens {
+			drop[strings.ToUpper(tok)] = struct{}{}
+		}
+		list, err := loadStringSlice(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		kept := make([]string, 0, len(list))
+		for _, item := range list {
+			if _, rm := drop[strings.ToUpper(item)]; !rm {
+				kept = append(kept, item)
+			}
+		}
+		if len(kept) == 0 {
+			if _, err := d.KV.Del(ctx, key); err != nil {
+				return nil, err
+			}
+			return textResp("已清空自选列表"), nil
+		}
+		if err := saveStringSlice(ctx, d.KV, key, kept); err != nil {
+			return nil, err
+		}
+		return textResp("✅ 当前自选: " + strings.Join(kept, " ")), nil
+
+	default:
+		return nil, model.ErrBadInput("usage: watch [add|rm|list|clear] [tickers...]")
+	}
+}
+
+func normalizeWatchInputs(raw string) []string {
+	var out []string
+	for field := range strings.FieldsSeq(raw) {
+		tok := strings.TrimSpace(field)
+		if tok == "" {
+			continue
+		}
+		if !strings.HasPrefix(tok, "$") {
+			tok = "$" + tok
+		}
+		if _, ok := parseMarketQuery(tok); ok {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func loadStringSlice(ctx context.Context, kv store.KVStore, key string) ([]string, error) {
+	raw, ok, err := kv.Get(ctx, key)
+	if err != nil || !ok || raw == "" {
+		return nil, err
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func saveStringSlice(ctx context.Context, kv store.KVStore, key string, items []string) error {
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	return kv.Set(ctx, key, string(raw))
+}
+
+// ---------- Group Polls (vote) ----------
+
+type groupPoll struct {
+	Topic     string         `json:"topic"`
+	Options   []string       `json:"options"`
+	Votes     map[string]int `json:"votes"`
+	CreatedBy string         `json:"createdBy"`
+	CreatedAt time.Time      `json:"createdAt"`
+}
+
+func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if d == nil || d.KV == nil {
+		return nil, model.ErrServiceUnavailable("kv store is not configured")
+	}
+	key := store.VoteKey(groupScope(inv))
+	trimmed := strings.TrimSpace(rest)
+	lower := strings.ToLower(trimmed)
+
+	switch {
+	case trimmed == "" || lower == "status":
+		poll, ok, err := loadPoll(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return textResp("当前没有进行中的投票\n发起示例: vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳"), nil
+		}
+		return textResp(formatPollResult(poll, false)), nil
+
+	case lower == "close" || lower == "clear" || lower == "end":
+		poll, ok, err := loadPoll(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, model.ErrMissing("no active poll found")
+		}
+		if _, err := d.KV.Del(ctx, key); err != nil {
+			return nil, err
+		}
+		return textResp(formatPollResult(poll, true)), nil
+
+	case strings.ContainsAny(trimmed, "|｜"):
+		normalized := strings.ReplaceAll(trimmed, "｜", "|")
+		parts := strings.Split(normalized, "|")
+		topic := strings.TrimSpace(parts[0])
+		var options []string
+		for _, p := range parts[1:] {
+			if opt := strings.TrimSpace(p); opt != "" {
+				options = append(options, opt)
+			}
+		}
+		if topic == "" || len(options) < 2 || len(options) > 8 {
+			return nil, model.ErrBadInput("usage: vote <topic> | <opt1> | <opt2> [| ...] (2..8 options)")
+		}
+		poll := groupPoll{
+			Topic:     topic,
+			Options:   options,
+			Votes:     make(map[string]int),
+			CreatedBy: watchOwner(inv),
+			CreatedAt: d.now().UTC(),
+		}
+		if err := savePoll(ctx, d.KV, key, poll); err != nil {
+			return nil, err
+		}
+		return textResp(formatPollResult(poll, false)), nil
+
+	default:
+		choice, err := strconv.Atoi(trimmed)
+		if err != nil {
+			return nil, model.ErrBadInput("usage: vote <number> 或 vote <topic> | <opt1> | <opt2>")
+		}
+		poll, ok, err := loadPoll(ctx, d.KV, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, model.ErrMissing("no active poll found")
+		}
+		if choice < 1 || choice > len(poll.Options) {
+			return nil, model.ErrBadInput(fmt.Sprintf("choice must be between 1 and %d", len(poll.Options)))
+		}
+		if poll.Votes == nil {
+			poll.Votes = make(map[string]int)
+		}
+		poll.Votes[watchOwner(inv)] = choice - 1
+		if err := savePoll(ctx, d.KV, key, poll); err != nil {
+			return nil, err
+		}
+		return textResp(formatPollResult(poll, false)), nil
+	}
+}
+
+func loadPoll(ctx context.Context, kv store.KVStore, key string) (groupPoll, bool, error) {
+	raw, ok, err := kv.Get(ctx, key)
+	if err != nil || !ok {
+		return groupPoll{}, false, err
+	}
+	var poll groupPoll
+	if err := json.Unmarshal([]byte(raw), &poll); err != nil {
+		return groupPoll{}, false, err
+	}
+	return poll, true, nil
+}
+
+func savePoll(ctx context.Context, kv store.KVStore, key string, poll groupPoll) error {
+	raw, err := json.Marshal(poll)
+	if err != nil {
+		return err
+	}
+	return kv.SetEX(ctx, key, string(raw), voteTTL)
+}
+
+func formatPollResult(poll groupPoll, closed bool) string {
+	counts := make([]int, len(poll.Options))
+	total := 0
+	for _, idx := range poll.Votes {
+		if idx >= 0 && idx < len(counts) {
+			counts[idx]++
+			total++
+		}
+	}
+
+	header := fmt.Sprintf("📊 投票: %s (共 %d 票)", poll.Topic, total)
+	if closed {
+		header = fmt.Sprintf("🏁 投票已结束: %s (共 %d 票)", poll.Topic, total)
+	}
+	lines := []string{header}
+	for i, opt := range poll.Options {
+		c := counts[i]
+		pct := 0.0
+		if total > 0 {
+			pct = float64(c) / float64(total) * 100
+		}
+		filled := min(int(pct/10+0.5), 10)
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", 10-filled)
+		lines = append(lines, fmt.Sprintf("%d. %s\n   [%s] %d票 (%.0f%%)", i+1, opt, bar, c, pct))
+	}
+	if !closed {
+		lines = append(lines, "发送 `vote <序号>` 投票/改票，`vote close` 结束")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ---------- Group Quote Board (quote) ----------
+
+type groupQuote struct {
+	Text    string    `json:"text"`
+	AddedBy string    `json:"addedBy"`
+	AddedAt time.Time `json:"addedAt"`
+}
+
+func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if d == nil || d.KV == nil {
+		return nil, model.ErrServiceUnavailable("kv store is not configured")
+	}
+	key := store.QuotesKey(groupScope(inv))
+	sub, tail := splitArg(rest)
+	subLower := strings.ToLower(sub)
+
+	if subLower == "add" {
+		text := firstNonEmptyArg(tail, inv.Ref)
+		if text == "" {
+			return nil, model.ErrBadInput("usage: quote add <text> (or reply to a message)")
+		}
+		raw, err := json.Marshal(groupQuote{
+			Text:    text,
+			AddedBy: watchOwner(inv),
+			AddedAt: d.now().UTC(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := d.KV.AppendCappedList(ctx, key, maxSavedQuotes, 0, string(raw)); err != nil {
+			return nil, err
+		}
+		return textResp("💬 已收录语录: " + modelTruncateSingleLine(text, 80)), nil
+	}
+
+	rawItems, err := d.KV.LRange(ctx, key, 0, -1)
+	if err != nil {
+		return nil, err
+	}
+	quotes := make([]groupQuote, 0, len(rawItems))
+	for _, raw := range rawItems {
+		var q groupQuote
+		if err := json.Unmarshal([]byte(raw), &q); err == nil && q.Text != "" {
+			quotes = append(quotes, q)
+		}
+	}
+	if len(quotes) == 0 {
+		return nil, model.ErrMissing("暂无语录，回复消息发送 `quote add` 即可收录")
+	}
+
+	if subLower == "list" || subLower == "ls" {
+		start := max(len(quotes)-10, 0)
+		var lines []string
+		for _, q := range slices.Backward(quotes[start:]) {
+			lines = append(lines, formatSingleQuote(q))
+		}
+		return textResp(strings.Join(lines, "\n─────\n")), nil
+	}
+
+	if kw := strings.TrimSpace(rest); kw != "" {
+		lowerKW := strings.ToLower(kw)
+		var matched []string
+		for _, q := range slices.Backward(quotes) {
+			if strings.Contains(strings.ToLower(q.Text), lowerKW) {
+				matched = append(matched, formatSingleQuote(q))
+				if len(matched) >= 5 {
+					break
+				}
+			}
+		}
+		if len(matched) == 0 {
+			return nil, model.ErrMissing("未找到包含该关键词的语录: " + kw)
+		}
+		return textResp(strings.Join(matched, "\n─────\n")), nil
+	}
+
+	picked := quotes[rand.IntN(len(quotes))] //nolint:gosec // Non-cryptographic random quote pick
+	return textResp(formatSingleQuote(picked)), nil
+}
+
+func formatSingleQuote(q groupQuote) string {
+	return fmt.Sprintf("💬 「%s」\n✍️ %s · %s",
+		q.Text, q.AddedBy, q.AddedAt.In(shanghaiLoc).Format("2006-01-02"))
+}

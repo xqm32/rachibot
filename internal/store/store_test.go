@@ -33,6 +33,15 @@ func TestKeyBuilders(t *testing.T) {
 	if got := LogsKey("g1"); got != "logs:g1" {
 		t.Fatalf("LogsKey = %q", got)
 	}
+	if got := WatchKey("u1"); got != "watch:u1" {
+		t.Fatalf("WatchKey = %q", got)
+	}
+	if got := VoteKey("g1"); got != "vote:g1" {
+		t.Fatalf("VoteKey = %q", got)
+	}
+	if got := QuotesKey("g1"); got != "quotes:g1" {
+		t.Fatalf("QuotesKey = %q", got)
+	}
 }
 
 func TestUnconfiguredS3Store(t *testing.T) {

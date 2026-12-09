@@ -49,7 +49,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 ## Compatibility Invariants
 
-- **Redis key schema**: `key:<k>`, `key:<k>:history` (capped to `-42..-1`), `key:/<alias>`, `key:#<tag>`, `feature:<qq>`, `context:<qq>:<group>` (capped `-42..-1`, TTL `3600s`), `usage:<qq>:<group>:last`, `logs:<group>` (TTL `3600s`).
+- **Redis key schema**: `key:<k>`, `key:<k>:history` (capped to `-42..-1`), `key:/<alias>`, `key:#<tag>`, `feature:<qq>`, `context:<qq>:<group>` (capped `-42..-1`, TTL `3600s`), `usage:<qq>:<group>:last`, `logs:<group>` (TTL `3600s`), `watch:<qq>`, `vote:<group>` (TTL `86400s`), `quotes:<group>` (capped `-100..-1`).
 - **Limits & defaults**: `42` max short-command rune length / alias chain depth / max context turns / history cap; default context length `7`; `137`-rune context summary truncation; `90s` Memos timeout race.
 - **Headers & encoding**: Set `X-Images` when returning generated image URLs; slice Telegram replies by **runes** (`<= 4096`), never bytes.
 - **Redis Nil**: `KVStore.Get` and `KVStore.HGet` return `("", false, nil)` on `redis.Nil`.

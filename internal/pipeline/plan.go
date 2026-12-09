@@ -26,19 +26,41 @@ var roleEmoji = map[string]string{
 
 // ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
 type ResolvedAIPlan struct {
-	QQ            string
-	Group         string
-	Target        provider.Target
-	VersusTargets []provider.Target
-	JudgeTarget   provider.Target
-	Instructions  []string
-	AllMessages   []model.Message
-	TurnMessages  []model.Message
-	RawMsg        string
-	RawRef        string
-	WantMemo      bool
-	ImageOpts     *provider.ImageOptions
+	QQ           string
+	Group        string
+	Target       provider.Target
+	Mode         evalMode
+	Instructions []string
+	AllMessages  []model.Message
+	TurnMessages []model.Message
+	RawMsg       string
+	RawRef       string
+	WantMemo     bool
+	ImageOpts    *provider.ImageOptions
 }
+
+type evalMode interface{ isEvalMode() }
+
+type versusMode struct {
+	Opponents []provider.Target
+	Judge     provider.Target
+}
+
+func (versusMode) isEvalMode() {}
+
+type debateMode struct {
+	Opponent provider.Target
+	Rounds   int
+	Judge    provider.Target
+}
+
+func (debateMode) isEvalMode() {}
+
+type pipeMode struct {
+	Stages []provider.Target
+}
+
+func (pipeMode) isEvalMode() {}
 
 type versusEntry struct {
 	Label   string
@@ -70,6 +92,84 @@ func formatVersusResult(entries []versusEntry, judgeLabel, judgeVerdict string) 
 		blocks = append(blocks, fmt.Sprintf("━━ ⚖️ 裁判 %s ━━\n%s", judgeLabel, strings.TrimSpace(judgeVerdict)))
 	}
 	return strings.Join(blocks, "\n\n")
+}
+
+type debateTurn struct {
+	Round   int
+	Side    string
+	Model   string
+	Text    string
+	Latency time.Duration
+}
+
+func buildDebateTurnPrompt(topic, side string, round, totalRounds int, history []debateTurn) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "你正在参加一场结构化技术/观点辩论（第 %d/%d 轮，你的立场：%s）。请紧扣议题，给出有理有据、逻辑锋利且简洁的陈述；如有前序发言，请针对性反驳对方论点。\n\n",
+		round, totalRounds, side)
+	if strings.TrimSpace(topic) != "" {
+		b.WriteString("<topic>\n")
+		b.WriteString(topic)
+		b.WriteString("\n</topic>\n\n")
+	}
+	if len(history) > 0 {
+		b.WriteString("<transcript>\n")
+		for _, t := range history {
+			fmt.Fprintf(&b, "[第%d轮 · %s · %s]\n%s\n\n", t.Round, t.Side, t.Model, strings.TrimSpace(t.Text))
+		}
+		b.WriteString("</transcript>\n")
+	}
+	return b.String()
+}
+
+func buildDebateJudgePrompt(topic string, turns []debateTurn) string {
+	var b strings.Builder
+	b.WriteString("请作为客观中立的辩论裁判，综合全部轮次的攻防交锋，从论点穿透力、证据扎实度与逻辑严密性进行简明点评，并给出最终胜方。\n\n")
+	if strings.TrimSpace(topic) != "" {
+		b.WriteString("<topic>\n")
+		b.WriteString(topic)
+		b.WriteString("\n</topic>\n\n")
+	}
+	for _, t := range turns {
+		fmt.Fprintf(&b, "<turn round=\"%d\" side=\"%s\" model=\"%s\">\n%s\n</turn>\n\n",
+			t.Round, t.Side, t.Model, strings.TrimSpace(t.Text))
+	}
+	return b.String()
+}
+
+func formatDebateResult(turns []debateTurn, judgeLabel, judgeVerdict string) string {
+	blocks := make([]string, 0, len(turns)+1)
+	for _, t := range turns {
+		icon := "🟦"
+		if t.Side == "反方" {
+			icon = "🟥"
+		}
+		hdr := fmt.Sprintf("━━ %s 第%d轮 · %s (%s) · %.2fs ━━", icon, t.Round, t.Side, t.Model, t.Latency.Seconds())
+		blocks = append(blocks, hdr+"\n"+strings.TrimSpace(t.Text))
+	}
+	if judgeVerdict != "" {
+		blocks = append(blocks, fmt.Sprintf("━━ ⚖️ 裁判 %s ━━\n%s", judgeLabel, strings.TrimSpace(judgeVerdict)))
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func buildPipeStagePrompt(originalMsg, prevModel, prevOutput string, stageIdx, totalStages int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "你处于多模型接力管道的第 %d/%d 阶段。请基于上一阶段模型（%s）的输出继续审查、深化、提炼或完成原始任务，直接输出高质量结果。\n\n",
+		stageIdx, totalStages, prevModel)
+	if strings.TrimSpace(originalMsg) != "" {
+		b.WriteString("<original_task>\n")
+		b.WriteString(originalMsg)
+		b.WriteString("\n</original_task>\n\n")
+	}
+	b.WriteString("<previous_output>\n")
+	b.WriteString(strings.TrimSpace(prevOutput))
+	b.WriteString("\n</previous_output>\n")
+	return b.String()
+}
+
+func formatPipeResult(stageLabels []string, totalLatency time.Duration, finalText string) string {
+	hdr := fmt.Sprintf("━━ 🔗 %s · %.2fs ━━", strings.Join(stageLabels, " → "), totalLatency.Seconds())
+	return hdr + "\n" + strings.TrimSpace(finalText)
 }
 
 func buildJudgePrompt(question string, entries []versusEntry) string {

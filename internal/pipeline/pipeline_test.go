@@ -920,3 +920,82 @@ func TestPipelineVersusArenaWithJudge(t *testing.T) {
 		}
 	}
 }
+
+type scriptOpenRouter struct{}
+
+func (scriptOpenRouter) Generate(_ context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	if req.Target.Model == "judge/referee" {
+		return provider.GenerateResult{Text: "正方论证更充分，判正方胜。"}, nil
+	}
+	var lastText string
+	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
+		if tp, ok := req.Messages[0].Parts[0].(model.TextPart); ok {
+			lastText = tp.Text
+		}
+	}
+	if strings.Contains(lastText, "<previous_output>") {
+		return provider.GenerateResult{Text: "REFINED[" + req.Target.Model + "]: " + lastText}, nil
+	}
+	return provider.GenerateResult{Text: "CRITIQUE(" + req.Target.Model + ")"}, nil
+}
+
+func TestPipelineDebateAndPipeModes(t *testing.T) {
+	kv := newFakeKV()
+	ctx := t.Context()
+	_ = kv.Set(ctx, "key:/g", "gemini/gemini-3-flash")
+	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
+	_ = kv.Set(ctx, "key:/r", "openai/gpt-5")
+	_ = kv.Set(ctx, "key:/ref", "judge/referee")
+
+	p := New(Options{
+		Deps:       &command.Deps{KV: kv},
+		KV:         kv,
+		Gemini:     arenaGemini{},
+		OpenRouter: scriptOpenRouter{},
+	})
+
+	// Multi-round debate with judge
+	debateResp, err := p.Handle(ctx, model.Request{
+		QQ:    "u1",
+		Group: "g1",
+		Msg:   "/g#debate:c#rounds:2#judge:ref Monolith vs Microservices",
+	})
+	if err != nil {
+		t.Fatalf("debate Handle failed: %v", err)
+	}
+	debateOut := model.ResponseText(debateResp)
+	for _, want := range []string{
+		"🟦 第1轮 · 正方 (gemini/gemini-3-flash)",
+		"🟥 第1轮 · 反方 (anthropic/claude-sonnet-4)",
+		"🟦 第2轮 · 正方 (gemini/gemini-3-flash)",
+		"🟥 第2轮 · 反方 (anthropic/claude-sonnet-4)",
+		"⚖️ 裁判 judge/referee",
+		"判正方胜",
+	} {
+		if !strings.Contains(debateOut, want) {
+			t.Fatalf("missing %q in debate output:\n%s", want, debateOut)
+		}
+	}
+
+	// Sequential 3-stage pipe
+	pipeResp, err := p.Handle(ctx, model.Request{
+		QQ:    "u1",
+		Group: "g1",
+		Msg:   "/g#pipe:c#pipe:r Draft a launch plan",
+	})
+	if err != nil {
+		t.Fatalf("pipe Handle failed: %v", err)
+	}
+	pipeOut := model.ResponseText(pipeResp)
+	for _, want := range []string{
+		"🔗 gemini/gemini-3-flash → anthropic/claude-sonnet-4 → openai/gpt-5",
+		"REFINED[openai/gpt-5]",
+		"REFINED[anthropic/claude-sonnet-4]",
+		"Gemini answer via gemini-3-flash",
+		"<original_task>\nDraft a launch plan",
+	} {
+		if !strings.Contains(pipeOut, want) {
+			t.Fatalf("missing %q in pipe output:\n%s", want, pipeOut)
+		}
+	}
+}
