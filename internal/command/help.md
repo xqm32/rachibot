@@ -26,6 +26,8 @@
 - `$<ticker>...` (US / A-share / HK / index / crypto quotes, e.g. `$NVDA $600519 $00700 $btc`; also enriches `/model` prompts)
 - `[fx] [amount] <from> [to <cur>]` (currency conversion, e.g. `100 usd`, `5000 jpy to cny`, `fx eur`)
 - `weather <city>` / `天气 <city>`, `ts [epoch|datetime|now]`, `time [city|tz]`, `roll [NdM+K]`, `pick <items|key>`
-- `gh <owner/repo>`, `arxiv <id|url>` (`#card`, `#pdf` with `/model`)
-- `hacker news [prompt]`, `github trending`, `xkcd [comic]` (`#random`, `#image`), `ask` (reply), `help [prompt]`
+- `gh <owner/repo>`, `arxiv <id|url>` (`#card`, `#pdf` with `/model`), `tldr <cmd>`
+- `steam <game|appid>`, `jrrp` / `今日人品`, `jwt <token>` (local decode)
+- `#vs:<alias>` (`#judge:<alias>`) with `/model` — parallel multi-model PK arena
+- `hacker news [prompt]`, `v2ex [prompt]`, `github trending`, `xkcd [comic]` (`#random`, `#image`), `ask` (reply), `help [prompt]`
 - `#links` (`#raw`, `#cheerio`) — fetch and attach URLs from message/reply

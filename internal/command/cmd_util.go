@@ -198,3 +198,26 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Resp
 		DailyPrecipProb: fc.Daily.PrecipProb,
 	})), nil
 }
+
+func handleJRRP(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	return textResp(computeJRRP(inv.QQ, d.now())), nil
+}
+
+func handleJWT(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	rest, ok := matchWord(inv.Msg, "jwt")
+	if !ok {
+		return nil, model.ErrBadInput("invalid jwt command")
+	}
+	tok := strings.TrimSpace(rest)
+	if tok == "" {
+		tok = strings.TrimSpace(inv.Ref)
+	}
+	if tok == "" {
+		return nil, model.ErrBadInput("usage: jwt <token>")
+	}
+	out, err := decodeJWTInspection(tok, d.now())
+	if err != nil {
+		return nil, err
+	}
+	return textResp(out), nil
+}

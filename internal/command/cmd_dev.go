@@ -15,6 +15,8 @@ import (
 var (
 	githubAPIBaseURL = "https://api.github.com"
 	arxivAPIBaseURL  = "https://export.arxiv.org/api/query"
+	tldrPagesBaseURL = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages"
+	v2exHotURL       = "https://www.v2ex.com/api/topics/hot.json"
 )
 
 func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
@@ -153,4 +155,47 @@ func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		return nil, err
 	}
 	return textResp(formatArxivPaperCard(paper)), nil
+}
+
+func handleTLDR(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	rest, ok := matchWord(inv.Msg, "tldr")
+	if !ok {
+		return nil, model.ErrBadInput("invalid tldr command")
+	}
+	platform, cmd, ok := parseTLDRCommand(rest)
+	if !ok {
+		return nil, model.ErrBadInput("usage: tldr <command>")
+	}
+	platforms := []string{"common", "linux", "osx"}
+	if platform != "" {
+		platforms = []string{platform}
+	}
+	var lastErr error
+	for _, p := range platforms {
+		u := fmt.Sprintf("%s/%s/%s.md", tldrPagesBaseURL, url.PathEscape(p), url.PathEscape(cmd))
+		body, err := fetchBytes(ctx, d.http(), http.MethodGet, u, nil, map[string]string{"User-Agent": "rachibot"})
+		if err == nil {
+			return textResp(strings.TrimSpace(string(body))), nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, model.ErrMissing("tldr page not found: " + cmd)
+}
+
+func fetchV2EXHot(ctx context.Context, d *Deps) ([]v2exTopic, error) {
+	return fetchJSON[[]v2exTopic](ctx, d.http(), http.MethodGet, v2exHotURL, nil, map[string]string{
+		"Accept":     "application/json",
+		"User-Agent": "rachibot",
+	}, maxShortRespBytes)
+}
+
+func handleV2EX(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
+	topics, err := fetchV2EXHot(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	return textResp(formatV2EXHot(topics, 10)), nil
 }

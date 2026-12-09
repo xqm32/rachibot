@@ -184,7 +184,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}, nil
 
-	case msg == "github trending":
+	case hasPrefixWord(msg, "github trending"), msg == "github trending":
 		span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
 		text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
 		if err != nil {
@@ -195,6 +195,20 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			MsgOverride: &empty,
 			ExtraTags:   []string{"github-trending"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
+		}, nil
+
+	case hasPrefixWord(msg, "v2ex"):
+		span.SetAttributes(attribute.String("rachibot.enricher", "v2ex"))
+		rest, _ := matchWord(msg, "v2ex")
+		topics, err := fetchV2EXHot(ctx, d)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		return EnrichResult{
+			MsgOverride: &rest,
+			Parts: []model.Part{model.TextPart{
+				Text: "<v2ex-hot>\n" + formatV2EXHot(topics, 15) + "\n</v2ex-hot>",
+			}},
 		}, nil
 
 	case hasPrefixWord(msg, "xkcd"):

@@ -888,3 +888,61 @@ func TestEvalAIPlanDetachedErrorAndBoundedHungMemo(t *testing.T) {
 		t.Fatalf("hung memo stalled detach for %v", elapsed)
 	}
 }
+
+type arenaOpenRouter struct{}
+
+func (arenaOpenRouter) Generate(_ context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	if req.Target.Model == "bad/fail" {
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("contender down")
+	}
+	if req.Target.Model == "judge/referee" {
+		return provider.GenerateResult{Text: "Gemini 胜出，覆盖更完整。"}, nil
+	}
+	return provider.GenerateResult{Text: "Answer from " + req.Target.Model}, nil
+}
+
+type arenaGemini struct{}
+
+func (arenaGemini) Generate(_ context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
+	return provider.GenerateResult{Text: "Gemini answer via " + req.Target.Model}, nil
+}
+
+func TestPipelineVersusArenaWithJudge(t *testing.T) {
+	kv := newFakeKV()
+	ctx := t.Context()
+	_ = kv.Set(ctx, "key:/g", "gemini/gemini-3-flash")
+	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
+	_ = kv.Set(ctx, "key:/fail", "bad/fail")
+	_ = kv.Set(ctx, "key:/ref", "judge/referee")
+
+	p := New(Options{
+		Deps:       &command.Deps{KV: kv},
+		KV:         kv,
+		Gemini:     arenaGemini{},
+		OpenRouter: arenaOpenRouter{},
+	})
+
+	resp, err := p.Handle(ctx, model.Request{
+		QQ:    "u1",
+		Group: "g1",
+		Msg:   "/g#vs:c#vs:fail#judge:ref Which concurrency primitive fits best?",
+	})
+	if err != nil {
+		t.Fatalf("arena Handle failed: %v", err)
+	}
+	out := model.ResponseText(resp)
+	for _, want := range []string{
+		"🅰️ gemini/gemini-3-flash",
+		"Gemini answer via gemini-3-flash",
+		"🅱️ anthropic/claude-sonnet-4",
+		"Answer from anthropic/claude-sonnet-4",
+		"🅲 bad/fail",
+		"❌ contender down",
+		"⚖️ 裁判 judge/referee",
+		"Gemini 胜出",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in arena output:\n%s", want, out)
+		}
+	}
+}

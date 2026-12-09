@@ -1,6 +1,7 @@
 package command
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -102,5 +103,35 @@ func TestWeatherCommand(t *testing.T) {
 	text := model.ResponseText(r)
 	if !strings.Contains(text, "上海, 上海市") || !strings.Contains(text, "23.5°C") || !strings.Contains(text, "☔80%") {
 		t.Fatalf("unexpected weather output:\n%s", text)
+	}
+}
+
+func TestJRRPAndJWTCommands(t *testing.T) {
+	fixed := time.Date(2026, time.May, 10, 4, 0, 0, 0, time.UTC)
+	d := &Deps{KV: newMemKV(), Clock: func() time.Time { return fixed }}
+
+	// JRRP determinism per user per Shanghai day
+	inv1, _ := dsl.Parse(model.Request{QQ: "user123", Msg: "jrrp"})
+	r1, ok, err := RunShortCircuit(t.Context(), d, inv1)
+	if err != nil || !ok {
+		t.Fatalf("jrrp = (%v, %v, %v)", r1, ok, err)
+	}
+	r2, _, _ := RunShortCircuit(t.Context(), d, inv1)
+	if model.ResponseText(r1) != model.ResponseText(r2) || !strings.Contains(model.ResponseText(r1), "/100") {
+		t.Fatalf("jrrp not deterministic or malformed: %q vs %q", model.ResponseText(r1), model.ResponseText(r2))
+	}
+
+	// JWT local decode + expiration check
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	pay := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u-42","iss":"rachibot","exp":1778392800}`))
+	tok := hdr + "." + pay + ".sig"
+	invJWT, _ := dsl.Parse(model.Request{Msg: "jwt Bearer " + tok})
+	jr, ok, err := RunShortCircuit(t.Context(), d, invJWT)
+	if err != nil || !ok {
+		t.Fatalf("jwt = (%v, %v, %v)", jr, ok, err)
+	}
+	jt := model.ResponseText(jr)
+	if !strings.Contains(jt, "alg=HS256") || !strings.Contains(jt, "sub=u-42") || !strings.Contains(jt, "✅ 有效") {
+		t.Fatalf("unexpected jwt decode output:\n%s", jt)
 	}
 }

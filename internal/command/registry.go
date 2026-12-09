@@ -164,6 +164,11 @@ var defaultShortCommands = []ShortCommand{
 	{Name: "pick", AllowLong: true, Match: hasWord("pick"), Run: handlePick},
 	{Name: "github_repo", Match: hasWord("gh"), Run: handleGitHubRepo},
 	{Name: "arxiv", Match: hasWord("arxiv"), Run: handleArxiv},
+	{Name: "steam", Match: hasWord("steam"), Run: handleSteam},
+	{Name: "jrrp", Match: func(inv dsl.Invocation) bool { return inv.Msg == "jrrp" || inv.Msg == "今日人品" }, Run: handleJRRP},
+	{Name: "jwt", AllowLong: true, Match: hasWord("jwt"), Run: handleJWT},
+	{Name: "tldr", Match: hasWord("tldr"), Run: handleTLDR},
+	{Name: "v2ex", Match: exactMsg("v2ex"), Run: handleV2EX},
 }
 
 func exactMsg(want string) func(dsl.Invocation) bool {

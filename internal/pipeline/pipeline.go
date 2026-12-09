@@ -270,6 +270,21 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return nil, "error", target.Backend(), err
 	}
 
+	versusTargets, err := p.resolveVersusTargets(ctx, target, inv.Tags.Values("vs"))
+	if err != nil {
+		return nil, "error", target.Backend(), err
+	}
+	var judgeTarget provider.Target
+	if len(versusTargets) > 0 {
+		if rawJudge, ok := inv.Tags.First("judge"); ok && strings.TrimSpace(rawJudge) != "" {
+			jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
+			if jErr != nil {
+				return nil, "error", target.Backend(), jErr
+			}
+			judgeTarget = jt
+		}
+	}
+
 	ref := inv.Ref
 	if ref != "" {
 		if prefix, ok, err := p.kv.Get(ctx, store.Key("$prefix")); err == nil && ok && prefix != "" && strings.HasPrefix(ref, prefix) {
@@ -285,19 +300,62 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 
 	plan := ResolvedAIPlan{
-		QQ:           inv.QQ,
-		Group:        inv.Group,
-		Target:       target,
-		Instructions: instructions,
-		AllMessages:  allMessages,
-		TurnMessages: turnMessages,
-		RawMsg:       msg,
-		RawRef:       ref,
-		WantMemo:     inv.Tags.Has("memo"),
-		ImageOpts:    imageOpts,
+		QQ:            inv.QQ,
+		Group:         inv.Group,
+		Target:        target,
+		VersusTargets: versusTargets,
+		JudgeTarget:   judgeTarget,
+		Instructions:  instructions,
+		AllMessages:   allMessages,
+		TurnMessages:  turnMessages,
+		RawMsg:        msg,
+		RawRef:        ref,
+		WantMemo:      inv.Tags.Has("memo"),
+		ImageOpts:     imageOpts,
 	}
 	resp, outcome, err := p.evalAIPlan(ctx, plan)
 	return resp, outcome, target.Backend(), err
+}
+
+func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
+	cleaned := strings.TrimPrefix(strings.TrimSpace(spec), "/")
+	if cleaned == "" {
+		return nil, model.ErrBadInput("empty target spec")
+	}
+	if strings.Contains(cleaned, "/") {
+		return provider.ParseTarget(cleaned), nil
+	}
+	resolved, _, err := p.resolveChain(ctx, []string{cleaned})
+	if err != nil {
+		return nil, err
+	}
+	return provider.ParseTarget(resolved), nil
+}
+
+func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Target, rawSpecs []string) ([]provider.Target, error) {
+	if len(rawSpecs) == 0 {
+		return nil, nil
+	}
+	seen := map[string]struct{}{primary.RawSpec(): {}}
+	var out []provider.Target
+	for _, spec := range rawSpecs {
+		if len(out) >= 3 {
+			break
+		}
+		if strings.TrimSpace(spec) == "" {
+			continue
+		}
+		t, err := p.resolveTargetSpec(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[t.RawSpec()]; dup {
+			continue
+		}
+		seen[t.RawSpec()] = struct{}{}
+		out = append(out, t)
+	}
+	return out, nil
 }
 
 func (p *Pipeline) findTagRoute(ctx context.Context, tags *dsl.TagSet) (string, error) {

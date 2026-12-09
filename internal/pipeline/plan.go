@@ -1,8 +1,10 @@
 package pipeline
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
@@ -24,16 +26,67 @@ var roleEmoji = map[string]string{
 
 // ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
 type ResolvedAIPlan struct {
-	QQ           string
-	Group        string
-	Target       provider.Target
-	Instructions []string
-	AllMessages  []model.Message
-	TurnMessages []model.Message
-	RawMsg       string
-	RawRef       string
-	WantMemo     bool
-	ImageOpts    *provider.ImageOptions
+	QQ            string
+	Group         string
+	Target        provider.Target
+	VersusTargets []provider.Target
+	JudgeTarget   provider.Target
+	Instructions  []string
+	AllMessages   []model.Message
+	TurnMessages  []model.Message
+	RawMsg        string
+	RawRef        string
+	WantMemo      bool
+	ImageOpts     *provider.ImageOptions
+}
+
+type versusEntry struct {
+	Label   string
+	Text    string
+	Latency time.Duration
+	Err     error
+}
+
+func formatContenderLabel(idx int, t provider.Target) string {
+	badges := []string{"🅰️", "🅱️", "🅲", "🅳"}
+	badge := "🤖"
+	if idx >= 0 && idx < len(badges) {
+		badge = badges[idx]
+	}
+	return fmt.Sprintf("%s %s (%s)", badge, t.RawSpec(), t.Backend())
+}
+
+func formatVersusResult(entries []versusEntry, judgeLabel, judgeVerdict string) string {
+	blocks := make([]string, 0, len(entries)+1)
+	for _, e := range entries {
+		hdr := fmt.Sprintf("━━ %s · %.2fs ━━", e.Label, e.Latency.Seconds())
+		body := strings.TrimSpace(e.Text)
+		if e.Err != nil {
+			body = "❌ " + model.UserErrorMessage(e.Err)
+		}
+		blocks = append(blocks, hdr+"\n"+body)
+	}
+	if judgeVerdict != "" {
+		blocks = append(blocks, fmt.Sprintf("━━ ⚖️ 裁判 %s ━━\n%s", judgeLabel, strings.TrimSpace(judgeVerdict)))
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func buildJudgePrompt(question string, entries []versusEntry) string {
+	var b strings.Builder
+	b.WriteString("请作为客观严谨的技术评审，对比以下多个模型对同一问题的回答质量，从准确性、完整性、简洁度与可执行性给出简明点评，并选出更优回答。\n\n")
+	if strings.TrimSpace(question) != "" {
+		b.WriteString("<question>\n")
+		b.WriteString(question)
+		b.WriteString("\n</question>\n\n")
+	}
+	for i, e := range entries {
+		if e.Err != nil {
+			continue
+		}
+		fmt.Fprintf(&b, "<candidate index=\"%d\" model=\"%s\">\n%s\n</candidate>\n\n", i+1, e.Label, e.Text)
+	}
+	return b.String()
 }
 
 func formatChain(chain []string) string {

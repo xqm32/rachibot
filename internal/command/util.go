@@ -2,6 +2,10 @@ package command
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -358,4 +362,111 @@ func formatWeatherReport(w weatherForecast) string {
 			w.DailyDates[i], de, dd, w.DailyMinC[i], w.DailyMaxC[i], prob))
 	}
 	return strings.Join(lines, "\n")
+}
+
+var jrrpActions = []string{
+	"写单测", "Refactor", "合并 PR", "上线", "摸鱼",
+	"买显卡", "抽卡", "清缓存", "调参", "早睡",
+	"Code Review", "加仓", "升级依赖", "吃火锅", "发版本",
+}
+
+func computeJRRP(userID string, now time.Time) string {
+	dateStr := now.In(shanghaiLoc).Format("2006-01-02")
+	sum := sha256.Sum256([]byte("jrrp:" + userID + ":" + dateStr))
+	score := int(binary.BigEndian.Uint16(sum[:2]) % 101)
+
+	var tier string
+	switch {
+	case score == 100:
+		tier = "👑 大吉 (SSR)"
+	case score >= 80:
+		tier = "🌟 大吉"
+	case score >= 60:
+		tier = "✨ 吉"
+	case score >= 40:
+		tier = "🌤️ 中平"
+	case score >= 20:
+		tier = "☁️ 小凶"
+	default:
+		tier = "💀 凶 (宜备份)"
+	}
+
+	goodIdx := int(sum[2]) % len(jrrpActions)
+	badIdx := int(sum[3]) % len(jrrpActions)
+	if badIdx == goodIdx {
+		badIdx = (badIdx + 1) % len(jrrpActions)
+	}
+
+	return strings.Join([]string{
+		fmt.Sprintf("🍀 今日人品 (%s): %d/100 · %s", dateStr, score, tier),
+		fmt.Sprintf("✅ 宜：%s  |  ❌ 忌：%s", jrrpActions[goodIdx], jrrpActions[badIdx]),
+	}, "\n")
+}
+
+func decodeBase64URLSegment(seg string) ([]byte, error) {
+	if b, err := base64.RawURLEncoding.DecodeString(seg); err == nil {
+		return b, nil
+	}
+	return base64.URLEncoding.DecodeString(seg)
+}
+
+func decodeJWTInspection(raw string, now time.Time) (string, error) {
+	tok := strings.TrimSpace(raw)
+	if len(tok) > 7 && strings.EqualFold(tok[:7], "Bearer ") {
+		tok = strings.TrimSpace(tok[7:])
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return "", model.ErrBadInput("invalid jwt format (expected header.payload.signature)")
+	}
+
+	hdrBytes, err := decodeBase64URLSegment(parts[0])
+	if err != nil {
+		return "", model.ErrBadInput("invalid jwt header base64")
+	}
+	payBytes, err := decodeBase64URLSegment(parts[1])
+	if err != nil {
+		return "", model.ErrBadInput("invalid jwt payload base64")
+	}
+
+	var hdr map[string]any
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return "", model.ErrBadInput("invalid jwt header json")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(payBytes, &payload); err != nil {
+		return "", model.ErrBadInput("invalid jwt payload json")
+	}
+
+	var lines []string
+	var meta []string
+	if alg, ok := hdr["alg"].(string); ok && alg != "" {
+		meta = append(meta, "alg="+alg)
+	}
+	if typ, ok := hdr["typ"].(string); ok && typ != "" {
+		meta = append(meta, "typ="+typ)
+	}
+	if iss, ok := payload["iss"].(string); ok && iss != "" {
+		meta = append(meta, "iss="+iss)
+	}
+	if sub, ok := payload["sub"].(string); ok && sub != "" {
+		meta = append(meta, "sub="+sub)
+	}
+	lines = append(lines, "🔐 JWT ("+strings.Join(meta, ", ")+")")
+
+	if expSec, ok := payload["exp"].(float64); ok {
+		expAt := time.Unix(int64(expSec), 0)
+		rel := formatRelativeTime(now.Sub(expAt))
+		status := "✅ 有效 (" + rel + ")"
+		if !expAt.After(now) {
+			status = "⚠️ 已过期 (" + rel + ")"
+		}
+		lines = append(lines, fmt.Sprintf("⏱️ exp: %s · %s", expAt.In(shanghaiLoc).Format("2006-01-02 15:04:05 MST"), status))
+	}
+
+	prettyPayload, err := json.MarshalIndent(payload, "", "  ")
+	if err == nil {
+		lines = append(lines, model.TruncateRunes(string(prettyPayload), 2048))
+	}
+	return strings.Join(lines, "\n"), nil
 }

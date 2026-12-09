@@ -96,3 +96,51 @@ func TestGitHubRepoAndArxivCommands(t *testing.T) {
 		t.Fatalf("expected attached PDF FilePart, got %#v", er.Parts[1])
 	}
 }
+
+func TestTLDRAndV2EXCommands(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tldr/common/tar.md":
+			_, _ = w.Write([]byte("# tar\n\n> Archiving utility.\n\n- Create an archive:\n\n`tar -cf target.tar file1 file2`"))
+		case "/v2ex":
+			_, _ = w.Write([]byte(`[{"title":"Go 1.27 发布体验","url":"https://www.v2ex.com/t/1","replies":42,"node":{"name":"go","title":"Go"}}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	origTLDR, origV2EX := tldrPagesBaseURL, v2exHotURL
+	tldrPagesBaseURL = srv.URL + "/tldr"
+	v2exHotURL = srv.URL + "/v2ex"
+	defer func() {
+		tldrPagesBaseURL = origTLDR
+		v2exHotURL = origV2EX
+	}()
+
+	d := &Deps{KV: newMemKV(), HTTPClient: srv.Client()}
+
+	// tldr common/tar
+	inv, _ := dsl.Parse(model.Request{Msg: "tldr tar"})
+	r, ok, err := RunShortCircuit(t.Context(), d, inv)
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "tar -cf target.tar") {
+		t.Fatalf("tldr = (%q, %v, %v)", model.ResponseText(r), ok, err)
+	}
+
+	// Stage 1 v2ex
+	inv, _ = dsl.Parse(model.Request{Msg: "v2ex"})
+	r, ok, err = RunShortCircuit(t.Context(), d, inv)
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "[Go] Go 1.27 发布体验 (💬 42)") {
+		t.Fatalf("v2ex = (%q, %v, %v)", model.ResponseText(r), ok, err)
+	}
+
+	// Stage 2 /g v2ex summarize
+	aiInv, _ := dsl.Parse(model.Request{Msg: "/g v2ex 总结热议"})
+	er, err := RunEnrichers(t.Context(), d, aiInv)
+	if err != nil || len(er.Parts) != 1 || er.MsgOverride == nil || *er.MsgOverride != "总结热议" {
+		t.Fatalf("v2ex enricher = (%+v, err=%v)", er, err)
+	}
+	if tp, ok := er.Parts[0].(model.TextPart); !ok || !strings.Contains(tp.Text, "<v2ex-hot>") {
+		t.Fatalf("expected <v2ex-hot> TextPart, got %#v", er.Parts[0])
+	}
+}

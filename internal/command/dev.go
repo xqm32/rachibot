@@ -288,3 +288,48 @@ func formatArxivEnrichPart(p arxivPaper) string {
 		p.ID, p.Title, strings.Join(p.Authors, ", "), p.Category, p.Published, p.Summary,
 	)
 }
+
+func parseTLDRCommand(arg string) (platform, cmd string, ok bool) {
+	s := strings.ToLower(strings.TrimSpace(arg))
+	if s == "" {
+		return "", "", false
+	}
+	if strings.Contains(s, "/") {
+		p, c, hasSlash := strings.Cut(s, "/")
+		if !hasSlash || strings.Contains(c, "/") || !isSafeSlug(p) || !isSafeSlug(c) {
+			return "", "", false
+		}
+		return p, c, true
+	}
+	slug := strings.Join(strings.Fields(s), "-")
+	if !isSafeSlug(slug) {
+		return "", "", false
+	}
+	return "", slug, true
+}
+
+type v2exTopic struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Replies int    `json:"replies"`
+	Node    struct {
+		Name  string `json:"name"`
+		Title string `json:"title"`
+	} `json:"node"`
+}
+
+func formatV2EXHot(topics []v2exTopic, limit int) string {
+	if limit <= 0 || limit > len(topics) {
+		limit = len(topics)
+	}
+	lines := make([]string, 0, limit)
+	for i := range limit {
+		t := topics[i]
+		node := t.Node.Title
+		if node == "" {
+			node = t.Node.Name
+		}
+		lines = append(lines, fmt.Sprintf("%d. [%s] %s (💬 %d)\n%s", i+1, node, t.Title, t.Replies, t.URL))
+	}
+	return strings.Join(lines, "\n")
+}

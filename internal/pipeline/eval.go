@@ -17,6 +17,7 @@ import (
 	"github.com/xqm32/rachibot/internal/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -188,7 +189,13 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 }
 
 func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *memoFuture) (model.Response, error) {
-	res, err := p.generate(ctx, plan)
+	var res provider.GenerateResult
+	var err error
+	if len(plan.VersusTargets) > 0 {
+		res, err = p.generateVersus(ctx, plan)
+	} else {
+		res, err = p.generate(ctx, plan)
+	}
 	if err != nil {
 		if memoName := memoFut.wait(ctx); memoName != "" {
 			p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
@@ -198,6 +205,84 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 
 	memoName := memoFut.wait(ctx)
 	return p.postProcess(ctx, res, plan, memoName)
+}
+
+func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
+	ctx, span := p.tracer.Start(ctx, "pipeline.versus",
+		trace.WithAttributes(attribute.Int("rachibot.versus_count", 1+len(plan.VersusTargets))),
+	)
+	defer span.End()
+
+	contenders := make([]provider.Target, 0, 1+len(plan.VersusTargets))
+	contenders = append(contenders, plan.Target)
+	contenders = append(contenders, plan.VersusTargets...)
+
+	entries := make([]versusEntry, len(contenders))
+	grp, grpCtx := errgroup.WithContext(ctx)
+	grp.SetLimit(4)
+	for i, contender := range contenders {
+		grp.Go(func() error {
+			subPlan := plan
+			subPlan.Target = contender
+			subPlan.VersusTargets = nil
+			subPlan.JudgeTarget = nil
+
+			started := time.Now()
+			out, genErr := p.generate(grpCtx, subPlan)
+			entries[i] = versusEntry{
+				Label:   formatContenderLabel(i, contender),
+				Text:    out.Text,
+				Latency: time.Since(started),
+				Err:     genErr,
+			}
+			return nil
+		})
+	}
+	_ = grp.Wait()
+
+	var succeeded int
+	var firstErr error
+	modelIDs := make([]string, len(contenders))
+	for i, e := range entries {
+		modelIDs[i] = contenders[i].RawSpec()
+		if e.Err == nil {
+			succeeded++
+		} else if firstErr == nil {
+			firstErr = e.Err
+		}
+	}
+	if succeeded == 0 {
+		return provider.GenerateResult{}, firstErr
+	}
+
+	var judgeLabel, judgeVerdict string
+	if plan.JudgeTarget != nil && succeeded >= 2 {
+		judgeLabel = plan.JudgeTarget.RawSpec()
+		judgePlan := plan
+		judgePlan.Target = plan.JudgeTarget
+		judgePlan.VersusTargets = nil
+		judgePlan.JudgeTarget = nil
+		judgePlan.Instructions = nil
+		judgePrompt := buildJudgePrompt(plan.RawMsg, entries)
+		judgePlan.RawMsg = judgePrompt
+		judgePlan.RawRef = ""
+		judgePlan.AllMessages = []model.Message{{
+			Role:  "user",
+			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
+		}}
+		if jRes, jErr := p.generate(ctx, judgePlan); jErr == nil {
+			judgeVerdict = jRes.Text
+		} else {
+			slog.WarnContext(ctx, "versus judge failed", "judge", judgeLabel, "err", jErr)
+		}
+	}
+
+	combined := formatVersusResult(entries, judgeLabel, judgeVerdict)
+	return provider.GenerateResult{
+		Text:     combined,
+		ModelID:  "arena:" + strings.Join(modelIDs, "+"),
+		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
+	}, nil
 }
 
 func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
