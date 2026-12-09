@@ -999,3 +999,131 @@ func TestPipelineDebateAndPipeModes(t *testing.T) {
 		}
 	}
 }
+
+type todoTestGemini struct {
+	mu       sync.Mutex
+	requests []provider.GeminiRequest
+}
+
+func (g *todoTestGemini) Generate(_ context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
+	g.mu.Lock()
+	g.requests = append(g.requests, req)
+	g.mu.Unlock()
+	return provider.GenerateResult{
+		Text:    `{"reply":"已帮你添加并拆解好任务","actions":[{"op":"add","title":"提交季度总结","priority":"high","due":"2026-12-11","tags":["工作"]}]}`,
+		ModelID: req.Target.Model,
+	}, nil
+}
+
+type todoTestOpenRouter struct {
+	mu       sync.Mutex
+	requests []provider.OpenRouterRequest
+}
+
+func (o *todoTestOpenRouter) Generate(_ context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	o.mu.Lock()
+	o.requests = append(o.requests, req)
+	o.mu.Unlock()
+	msg := ""
+	if len(req.Messages) > 0 {
+		for _, pt := range req.Messages[0].Parts {
+			if tp, ok := pt.(model.TextPart); ok {
+				msg += tp.Text + "\n"
+			}
+		}
+	}
+	if strings.Contains(msg, "今日/近期行动计划") {
+		return provider.GenerateResult{
+			Text:    "1. 优先处理 #1 提交季度总结。",
+			ModelID: req.Target.Model,
+		}, nil
+	}
+	if strings.Contains(msg, "拆解") {
+		return provider.GenerateResult{
+			Text:    `{"reply":"已拆解 #1 为2个子步骤","actions":[{"op":"add","title":"整理数据"},{"op":"add","title":"发送邮件"}]}`,
+			ModelID: req.Target.Model,
+		}, nil
+	}
+	return provider.GenerateResult{
+		Text:    `{"reply":"已标记 #1 为已完成","actions":[{"op":"done","id":1}]}`,
+		ModelID: req.Target.Model,
+	}, nil
+}
+
+func TestPipelineTodoAIAndDefaultModel(t *testing.T) {
+	kv := newFakeKV()
+	ctx := t.Context()
+	fixed := time.Date(2026, 12, 10, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	_ = kv.Set(ctx, "key:/g", "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, "key:/c", "anthropic/claude-sonnet-4")
+
+	gem := &todoTestGemini{}
+	or := &todoTestOpenRouter{}
+	p := New(Options{
+		Deps:       &command.Deps{KV: kv, Clock: func() time.Time { return fixed }},
+		KV:         kv,
+		Gemini:     gem,
+		OpenRouter: or,
+	})
+
+	// 1. Before setting a default model, `todo ai` asks user to configure one.
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 明天交季度总结"}); err == nil || !strings.Contains(err.Error(), "todo model") {
+		t.Fatalf("expected unconfigured todo model error, got %v", err)
+	}
+
+	// 2. Configure personal default model -> /g
+	resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo model g"})
+	if err != nil || !strings.Contains(model.ResponseText(resp), "gemini/gemini-2.5-flash") {
+		t.Fatalf("todo model g = (%q, %v)", model.ResponseText(resp), err)
+	}
+
+	// 3. Run `todo ai` using default model (Gemini)
+	resp, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 明天交季度总结"})
+	if err != nil {
+		t.Fatalf("todo ai failed: %v", err)
+	}
+	out := model.ResponseText(resp)
+	if !strings.Contains(out, "➕ #1 提交季度总结") || !strings.Contains(out, "gemini/gemini-2.5-flash") {
+		t.Fatalf("unexpected todo ai response:\n%s", out)
+	}
+
+	// 4. Verify persisted via Stage 1 `todo`
+	listResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo"})
+	if err != nil || !strings.Contains(model.ResponseText(listResp), "🔴 提交季度总结") {
+		t.Fatalf("todo list after AI add = (%q, %v)", model.ResponseText(listResp), err)
+	}
+
+	// 5. Switch default model to OpenRouter alias /c and run advisory `todo plan`
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo model c"}); err != nil {
+		t.Fatal(err)
+	}
+	planResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo plan"})
+	if err != nil {
+		t.Fatalf("todo plan failed: %v", err)
+	}
+	if !strings.Contains(model.ResponseText(planResp), "优先处理 #1") || !strings.Contains(model.ResponseText(planResp), "🤖 模型：anthropic/claude-sonnet-4") {
+		t.Fatalf("unexpected todo plan response:\n%s", model.ResponseText(planResp))
+	}
+
+	// 6. Preview split must NOT mutate stored items
+	previewResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "#preview todo split 1"})
+	if err != nil {
+		t.Fatalf("todo split preview failed: %v", err)
+	}
+	if !strings.Contains(model.ResponseText(previewResp), "👀 预览变更（未保存）") {
+		t.Fatalf("unexpected preview split response:\n%s", model.ResponseText(previewResp))
+	}
+	listAfterPreview, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo"})
+	if err != nil || !strings.Contains(model.ResponseText(listAfterPreview), "1 未完成 / 0 已完成") {
+		t.Fatalf("preview mutated board: %q, %v", model.ResponseText(listAfterPreview), err)
+	}
+
+	// 7. Explicit /model override works and applies `done`
+	doneResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/c todo ai 把1号标记完成"})
+	if err != nil {
+		t.Fatalf("explicit model todo ai failed: %v", err)
+	}
+	if !strings.Contains(model.ResponseText(doneResp), "✅ #1 提交季度总结") || !strings.Contains(model.ResponseText(doneResp), "0 未完成 / 1 已完成") {
+		t.Fatalf("unexpected done response:\n%s", model.ResponseText(doneResp))
+	}
+}

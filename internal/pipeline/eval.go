@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -198,6 +199,8 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 		res, err = p.generateDebate(ctx, plan, mode)
 	case pipeMode:
 		res, err = p.generatePipe(ctx, plan, mode)
+	case todoMode:
+		res, err = p.generateTodo(ctx, plan, mode)
 	default:
 		res, err = p.generate(ctx, plan)
 	}
@@ -407,6 +410,39 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 		Usage:    res.Usage,
 		ModelID:  "pipe:" + strings.Join(labels, "+"),
 		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: combined}}}},
+	}, nil
+}
+
+func (p *Pipeline) generateTodo(ctx context.Context, plan ResolvedAIPlan, mode todoMode) (provider.GenerateResult, error) {
+	ctx, span := p.tracer.Start(ctx, "pipeline.todo",
+		trace.WithAttributes(
+			attribute.Bool("rachibot.todo_apply", mode.Hook.Apply),
+			attribute.Bool("rachibot.todo_preview", mode.Hook.Preview),
+			attribute.Bool("rachibot.todo_group", mode.Hook.GroupMode),
+		),
+	)
+	defer span.End()
+
+	subPlan := plan
+	subPlan.Mode = nil
+	res, err := p.generate(ctx, subPlan)
+	if err != nil {
+		return provider.GenerateResult{}, err
+	}
+
+	now := time.Now()
+	if p.deps != nil && p.deps.Clock != nil {
+		now = p.deps.Clock()
+	}
+	formatted, err := command.ApplyTodoAIResponse(ctx, p.kv, mode.Hook, plan.QQ, res.Text, plan.Target.RawSpec(), now)
+	if err != nil {
+		return provider.GenerateResult{}, err
+	}
+	return provider.GenerateResult{
+		Text:     formatted,
+		Usage:    res.Usage,
+		ModelID:  res.ModelID,
+		Messages: []model.Message{{Role: "assistant", Parts: []model.Part{model.TextPart{Text: formatted}}}},
 	}, nil
 }
 

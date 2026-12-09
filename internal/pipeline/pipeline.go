@@ -269,10 +269,19 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if err != nil {
 		return nil, "error", target.Backend(), err
 	}
+	if len(er.InlineInstructions) > 0 {
+		combined := make([]string, 0, len(er.InlineInstructions)+len(instructions))
+		combined = append(combined, er.InlineInstructions...)
+		combined = append(combined, instructions...)
+		instructions = combined
+	}
 
 	mode, err := p.resolveEvalMode(ctx, target, inv.Tags)
 	if err != nil {
 		return nil, "error", target.Backend(), err
+	}
+	if er.TodoHook != nil && (mode == nil || er.TodoHook.Apply) {
+		mode = todoMode{Hook: *er.TodoHook}
 	}
 
 	ref := inv.Ref

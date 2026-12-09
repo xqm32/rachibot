@@ -1,0 +1,714 @@
+package command
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/xqm32/rachibot/internal/model"
+)
+
+const (
+	maxTodoItems     = 100
+	maxTodoTitleLen  = 200
+	maxTodoModelHops = 42
+)
+
+// TodoPriority represents the urgency level of a todo item.
+type TodoPriority string
+
+// Priority levels ordered from highest urgency to lowest.
+const (
+	TodoPrioHigh TodoPriority = "high"
+	TodoPrioMed  TodoPriority = "med"
+	TodoPrioLow  TodoPriority = "low"
+)
+
+// TodoItem represents a single task entry stored in a TodoBoard.
+type TodoItem struct {
+	ID        int          `json:"id"`
+	Title     string       `json:"title"`
+	Done      bool         `json:"done"`
+	Priority  TodoPriority `json:"priority,omitempty"`
+	Due       string       `json:"due,omitempty"`
+	Tags      []string     `json:"tags,omitempty"`
+	CreatedBy string       `json:"createdBy,omitempty"`
+	CreatedAt time.Time    `json:"createdAt"`
+	DoneAt    *time.Time   `json:"doneAt,omitempty"`
+}
+
+// TodoBoard stores an ordered list of tasks and the next monotonic item ID.
+type TodoBoard struct {
+	NextID int        `json:"nextId"`
+	Items  []TodoItem `json:"items"`
+}
+
+// TodoPostHook describes how pipeline evaluation should post-process an AI todo response.
+type TodoPostHook struct {
+	Scope     string
+	GroupMode bool
+	Apply     bool
+	Preview   bool
+}
+
+type todoAIAction struct {
+	Op       string   `json:"op"`
+	ID       int      `json:"id,omitempty"`
+	Title    string   `json:"title,omitempty"`
+	Priority string   `json:"priority,omitempty"`
+	Due      *string  `json:"due,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+}
+
+type todoAIResponse struct {
+	Reply   string         `json:"reply"`
+	Actions []todoAIAction `json:"actions"`
+}
+
+func (b *TodoBoard) normalize() {
+	maxID := 0
+	for _, it := range b.Items {
+		if it.ID > maxID {
+			maxID = it.ID
+		}
+	}
+	if b.NextID <= maxID {
+		b.NextID = maxID + 1
+	}
+	if b.NextID < 1 {
+		b.NextID = 1
+	}
+}
+
+func cleanTodoTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		cleaned := strings.TrimSpace(strings.TrimPrefix(t, "#"))
+		if cleaned == "" {
+			continue
+		}
+		cleaned = model.TruncateRunes(cleaned, 24)
+		lower := strings.ToLower(cleaned)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		out = append(out, cleaned)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeTodoTitle(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return model.TruncateRunes(trimmed, maxTodoTitleLen)
+}
+
+func normalizeTodoDue(raw string) string {
+	return model.TruncateRunes(strings.TrimSpace(raw), 40)
+}
+
+// Add appends a new pending item to the board with a monotonic ID.
+func (b *TodoBoard) Add(title string, prio TodoPriority, due string, tags []string, by string, now time.Time) (TodoItem, error) {
+	b.normalize()
+	cleaned := normalizeTodoTitle(title)
+	if cleaned == "" {
+		return TodoItem{}, model.ErrBadInput("待办内容不能为空")
+	}
+	if len(b.Items) >= maxTodoItems {
+		return TodoItem{}, model.ErrBadInput(fmt.Sprintf("待办列表已达上限（最多 %d 条），请先清理已完成条目：/xtodo clear", maxTodoItems))
+	}
+	item := TodoItem{
+		ID:        b.NextID,
+		Title:     cleaned,
+		Priority:  prio,
+		Due:       normalizeTodoDue(due),
+		Tags:      cleanTodoTags(tags),
+		CreatedBy: strings.TrimSpace(by),
+		CreatedAt: now.UTC(),
+	}
+	b.NextID++
+	b.Items = append(b.Items, item)
+	return item, nil
+}
+
+// Find returns the item matching id if present.
+func (b *TodoBoard) Find(id int) (TodoItem, bool) {
+	for _, it := range b.Items {
+		if it.ID == id {
+			return it, true
+		}
+	}
+	return TodoItem{}, false
+}
+
+// SetDone updates the completion state of the item matching id.
+func (b *TodoBoard) SetDone(id int, done bool, now time.Time) (TodoItem, bool) {
+	for i := range b.Items {
+		if b.Items[i].ID != id {
+			continue
+		}
+		b.Items[i].Done = done
+		if done {
+			ts := now.UTC()
+			b.Items[i].DoneAt = &ts
+		} else {
+			b.Items[i].DoneAt = nil
+		}
+		return b.Items[i], true
+	}
+	return TodoItem{}, false
+}
+
+// Remove deletes the item matching id from the board.
+func (b *TodoBoard) Remove(id int) (TodoItem, bool) {
+	for i := range b.Items {
+		if b.Items[i].ID == id {
+			removed := b.Items[i]
+			b.Items = slices.Delete(b.Items, i, i+1)
+			return removed, true
+		}
+	}
+	return TodoItem{}, false
+}
+
+// Edit updates selected fields on the item matching id.
+func (b *TodoBoard) Edit(id int, title *string, prio *TodoPriority, due *string, tags []string, replaceTags bool) (TodoItem, bool) {
+	for i := range b.Items {
+		if b.Items[i].ID != id {
+			continue
+		}
+		if title != nil {
+			if cleaned := normalizeTodoTitle(*title); cleaned != "" {
+				b.Items[i].Title = cleaned
+			}
+		}
+		if prio != nil {
+			b.Items[i].Priority = *prio
+		}
+		if due != nil {
+			b.Items[i].Due = normalizeTodoDue(*due)
+		}
+		if replaceTags {
+			b.Items[i].Tags = cleanTodoTags(tags)
+		}
+		return b.Items[i], true
+	}
+	return TodoItem{}, false
+}
+
+// ClearDone removes all completed items and returns the count removed.
+func (b *TodoBoard) ClearDone() int {
+	kept := make([]TodoItem, 0, len(b.Items))
+	removed := 0
+	for _, it := range b.Items {
+		if it.Done {
+			removed++
+			continue
+		}
+		kept = append(kept, it)
+	}
+	b.Items = kept
+	return removed
+}
+
+// ClearAll removes all items while preserving NextID and returns the count removed.
+func (b *TodoBoard) ClearAll() int {
+	b.normalize()
+	removed := len(b.Items)
+	b.Items = nil
+	return removed
+}
+
+// Counts returns the number of pending and completed items on the board.
+func (b *TodoBoard) Counts() (pending, done int) {
+	for _, it := range b.Items {
+		if it.Done {
+			done++
+		} else {
+			pending++
+		}
+	}
+	return pending, done
+}
+
+func parseTodoPriority(raw string) (TodoPriority, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "high", "h", "p1", "1", "高":
+		return TodoPrioHigh, true
+	case "med", "medium", "m", "p2", "2", "中":
+		return TodoPrioMed, true
+	case "low", "l", "p3", "3", "低":
+		return TodoPrioLow, true
+	case "none", "clear", "0", "无":
+		return "", true
+	default:
+		return "", false
+	}
+}
+
+func parseTodoIDs(raw string) ([]int, error) {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ',' || r == '，' || r == '、'
+	})
+	if len(fields) == 0 {
+		return nil, model.ErrBadInput("请提供待办编号")
+	}
+	seen := make(map[int]struct{}, len(fields))
+	ids := make([]int, 0, len(fields))
+	for _, f := range fields {
+		cleaned := strings.TrimPrefix(strings.TrimSpace(f), "#")
+		id, err := strconv.Atoi(cleaned)
+		if err != nil || id <= 0 {
+			return nil, model.ErrBadInput(fmt.Sprintf("无效的待办编号：%s（需为正整数，如 1 或 1 2）", f))
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func todoPriorityRank(p TodoPriority) int {
+	switch p {
+	case TodoPrioHigh:
+		return 0
+	case TodoPrioMed:
+		return 1
+	case TodoPrioLow:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func todoPriorityBadge(p TodoPriority) string {
+	switch p {
+	case TodoPrioHigh:
+		return "🔴"
+	case TodoPrioMed:
+		return "🟡"
+	case TodoPrioLow:
+		return "🟢"
+	default:
+		return ""
+	}
+}
+
+func todoDueBadge(due string, done bool, now time.Time) string {
+	if due == "" {
+		return ""
+	}
+	overdue := false
+	if !done && len(due) >= len("2006-01-02") {
+		if dueDate, err := time.ParseInLocation("2006-01-02", due[:10], shanghaiLoc); err == nil {
+			today := now.In(shanghaiLoc).Format("2006-01-02")
+			if dueDate.Format("2006-01-02") < today {
+				overdue = true
+			}
+		}
+	}
+	if overdue {
+		return "📅 " + due + " ⚠️已逾期"
+	}
+	return "📅 " + due
+}
+
+func formatTodoItemLine(it TodoItem, now time.Time) string {
+	status := "⬜"
+	if it.Done {
+		status = "✅"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s #%d ", status, it.ID)
+	if badge := todoPriorityBadge(it.Priority); badge != "" {
+		b.WriteString(badge)
+		b.WriteByte(' ')
+	}
+	b.WriteString(it.Title)
+	var meta []string
+	if dueStr := todoDueBadge(it.Due, it.Done, now); dueStr != "" {
+		meta = append(meta, dueStr)
+	}
+	for _, tag := range it.Tags {
+		meta = append(meta, "["+tag+"]")
+	}
+	if len(meta) > 0 {
+		b.WriteString(" · ")
+		b.WriteString(strings.Join(meta, " "))
+	}
+	return b.String()
+}
+
+func sortTodoItems(items []TodoItem, pendingFirst bool) []TodoItem {
+	out := slices.Clone(items)
+	slices.SortStableFunc(out, func(a, b TodoItem) int {
+		if pendingFirst && a.Done != b.Done {
+			if !a.Done {
+				return -1
+			}
+			return 1
+		}
+		if a.Done && b.Done {
+			return cmp.Compare(b.ID, a.ID)
+		}
+		if r := cmp.Compare(todoPriorityRank(a.Priority), todoPriorityRank(b.Priority)); r != 0 {
+			return r
+		}
+		if (a.Due != "") != (b.Due != "") {
+			if a.Due != "" {
+				return -1
+			}
+			return 1
+		}
+		if a.Due != "" && b.Due != "" {
+			if d := cmp.Compare(a.Due, b.Due); d != 0 {
+				return d
+			}
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+func formatTodoBoard(board TodoBoard, filter string, groupMode bool, now time.Time) string {
+	pendingCount, doneCount := board.Counts()
+	title := "📋 待办清单"
+	if groupMode {
+		title = "📋 群待办清单"
+	}
+	if len(board.Items) == 0 {
+		return title + "（空）\n添加示例：/xtodo add 买牛奶 · /xtodo ai 帮我把周报和交水电费加进待办"
+	}
+
+	var filtered []TodoItem
+	switch filter {
+	case "done":
+		for _, it := range sortTodoItems(board.Items, false) {
+			if it.Done {
+				filtered = append(filtered, it)
+			}
+		}
+	case "all":
+		filtered = sortTodoItems(board.Items, true)
+	default:
+		for _, it := range sortTodoItems(board.Items, true) {
+			if !it.Done {
+				filtered = append(filtered, it)
+			}
+		}
+	}
+
+	if len(filtered) == 0 {
+		switch filter {
+		case "done":
+			return fmt.Sprintf("%s（暂无已完成条目，当前 %d 条未完成）\n查看未完成：/xtodo", title, pendingCount)
+		default:
+			return fmt.Sprintf("%s（全部 %d 条已完成 🎉）\n查看全部：/xtodo all · 清理已完成：/xtodo clear", title, doneCount)
+		}
+	}
+
+	lines := []string{fmt.Sprintf("%s（%d 未完成 / %d 已完成）", title, pendingCount, doneCount)}
+	for _, it := range filtered {
+		lines = append(lines, formatTodoItemLine(it, now))
+	}
+	lines = append(lines, "💡 常用：/xtodo done <编号> · /xtodo ai <指令> · /xtodo plan · /xtodo model")
+	return strings.Join(lines, "\n")
+}
+
+func formatTodoBoardForPrompt(board TodoBoard, groupMode bool, now time.Time) string {
+	shNow := now.In(shanghaiLoc)
+	scope := "personal"
+	if groupMode {
+		scope = "group"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "<current-time>%s (%s)</current-time>\n", shNow.Format(time.RFC3339), shNow.Weekday().String())
+	fmt.Fprintf(&b, "<todo-list scope=%q count=%d>\n", scope, len(board.Items))
+	if len(board.Items) == 0 {
+		b.WriteString("(empty)\n")
+	} else {
+		for _, it := range sortTodoItems(board.Items, true) {
+			status := "pending"
+			if it.Done {
+				status = "done"
+			}
+			lineJSON, err := json.Marshal(struct {
+				ID       int          `json:"id"`
+				Status   string       `json:"status"`
+				Title    string       `json:"title"`
+				Priority TodoPriority `json:"priority,omitempty"`
+				Due      string       `json:"due,omitempty"`
+				Tags     []string     `json:"tags,omitempty"`
+			}{
+				ID:       it.ID,
+				Status:   status,
+				Title:    it.Title,
+				Priority: it.Priority,
+				Due:      it.Due,
+				Tags:     it.Tags,
+			})
+			if err != nil {
+				continue
+			}
+			b.Write(lineJSON)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("</todo-list>")
+	return b.String()
+}
+
+func todoAgentSystemPrompt(extractMode, splitMode bool) string {
+	var extra string
+	switch {
+	case extractMode:
+		extra = "\n特别要求：从用户提供的文本、聊天记录或图片中精准提炼可执行待办事项，去重后用 add 动作加入清单。"
+	case splitMode:
+		extra = "\n特别要求：将指定编号的父任务拆解为 3~6 个具体、可独立推进的子步骤并用 add 动作添加，可保留或更新原任务备注/标签，但不要擅自删除原任务（除非用户明确要求）。"
+	}
+	return `你是用户的智能待办清单（Todo List）助手。你必须只输出一个合法 JSON 对象（不要包含 Markdown 围栏以外的多余解释），格式严格如下：
+{
+  "reply": "给用户的简洁中文反馈",
+  "actions": [
+    {"op": "add", "title": "任务标题", "priority": "high|med|low|", "due": "YYYY-MM-DD 或 YYYY-MM-DD HH:MM", "tags": ["标签"]},
+    {"op": "done", "id": 1},
+    {"op": "undone", "id": 1},
+    {"op": "edit", "id": 1, "title": "新标题", "priority": "high|med|low|", "due": "YYYY-MM-DD", "tags": ["标签"]},
+    {"op": "remove", "id": 1},
+    {"op": "clear_done"}
+  ]
+}
+规则：
+1. 操作现有任务（done/undone/edit/remove）必须引用 <todo-list> 中真实存在的 id，严禁捏造 id。
+2. 结合 <current-time> 将“今天/明天/周五/下周一”等相对日期换算为标准 YYYY-MM-DD（精确到时间时用 YYYY-MM-DD HH:MM）。
+3. 如果用户只是询问或无需修改清单，actions 置为空数组 []，在 reply 中回答即可。
+4. edit 动作中只传需要修改的字段；若要清空 due，传 ""。` + extra
+}
+
+func todoAdvisorySystemPrompt(mode string) string {
+	switch mode {
+	case "plan":
+		return "你是高效的时间管理与任务规划助手。请结合 <current-time> 与 <todo-list> 中的未完成事项，按紧急重要度、截止时间与依赖关系排出今日/近期执行顺序，给出每一步的简短行动建议，语言简洁清晰（中文）。"
+	case "review":
+		return "你是效率复盘教练。请结合 <current-time> 与 <todo-list> 中的已完成与未完成待办，总结当前推进亮点、识别逾期/堆积瓶颈，并给出 2~3 条可落地的下一步建议（中文）。"
+	default:
+		return "你是用户的智能待办清单助手。请严格基于 <current-time> 与 <todo-list> 中的真实任务条目，用简洁清晰的中文回答用户的问题。"
+	}
+}
+
+func extractJSONObject(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && json.Valid([]byte(trimmed)) {
+		return trimmed, true
+	}
+
+	// Check markdown code fences first.
+	search := trimmed
+	for {
+		start := strings.Index(search, "```")
+		if start < 0 {
+			break
+		}
+		rest := search[start+3:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[nl+1:]
+		}
+		end := strings.Index(rest, "```")
+		if end < 0 {
+			break
+		}
+		candidate := strings.TrimSpace(rest[:end])
+		if strings.HasPrefix(candidate, "{") && json.Valid([]byte(candidate)) {
+			return candidate, true
+		}
+		search = rest[end+3:]
+	}
+
+	// Fall back to scanning for the first balanced JSON object.
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '{' {
+			continue
+		}
+		depth := 0
+		inString := false
+		escaped := false
+		for j := i; j < len(trimmed); j++ {
+			ch := trimmed[j]
+			if inString {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					candidate := trimmed[i : j+1]
+					if json.Valid([]byte(candidate)) {
+						return candidate, true
+					}
+					j = len(trimmed) // stop inner scan for this opening brace
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func parseTodoAIResponse(raw string) (todoAIResponse, bool) {
+	obj, ok := extractJSONObject(raw)
+	if !ok {
+		return todoAIResponse{}, false
+	}
+	var resp todoAIResponse
+	if err := json.Unmarshal([]byte(obj), &resp); err != nil {
+		return todoAIResponse{}, false
+	}
+	if strings.TrimSpace(resp.Reply) == "" && resp.Actions == nil {
+		return todoAIResponse{}, false
+	}
+	return resp, true
+}
+
+func applyTodoActions(board *TodoBoard, actions []todoAIAction, actor string, now time.Time) (logs, warnings []string, changed bool) {
+	for _, act := range actions {
+		op := strings.ToLower(strings.TrimSpace(act.Op))
+		switch op {
+		case "add":
+			prio, _ := parseTodoPriority(act.Priority)
+			due := ""
+			if act.Due != nil {
+				due = *act.Due
+			}
+			it, err := board.Add(act.Title, prio, due, act.Tags, actor, now)
+			if err != nil {
+				warnings = append(warnings, model.UserErrorMessage(err))
+				continue
+			}
+			changed = true
+			logs = append(logs, fmt.Sprintf("➕ #%d %s", it.ID, it.Title))
+
+		case "done":
+			it, ok := board.SetDone(act.ID, true, now)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过完成操作", act.ID))
+				continue
+			}
+			changed = true
+			logs = append(logs, fmt.Sprintf("✅ #%d %s", it.ID, it.Title))
+
+		case "undone":
+			it, ok := board.SetDone(act.ID, false, now)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过恢复未完成操作", act.ID))
+				continue
+			}
+			changed = true
+			logs = append(logs, fmt.Sprintf("↩️ #%d %s", it.ID, it.Title))
+
+		case "edit":
+			var titlePtr *string
+			if strings.TrimSpace(act.Title) != "" {
+				t := act.Title
+				titlePtr = &t
+			}
+			var prioPtr *TodoPriority
+			if act.Priority != "" {
+				if p, ok := parseTodoPriority(act.Priority); ok {
+					prioPtr = &p
+				}
+			}
+			it, ok := board.Edit(act.ID, titlePtr, prioPtr, act.Due, act.Tags, act.Tags != nil)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过编辑操作", act.ID))
+				continue
+			}
+			changed = true
+			logs = append(logs, fmt.Sprintf("✏️ #%d %s", it.ID, it.Title))
+
+		case "remove", "delete", "rm":
+			it, ok := board.Remove(act.ID)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过删除操作", act.ID))
+				continue
+			}
+			changed = true
+			logs = append(logs, fmt.Sprintf("🗑️ #%d %s", it.ID, it.Title))
+
+		case "clear_done":
+			n := board.ClearDone()
+			if n > 0 {
+				changed = true
+				logs = append(logs, fmt.Sprintf("🧹 清理了 %d 条已完成待办", n))
+			}
+
+		default:
+			if op != "" {
+				warnings = append(warnings, fmt.Sprintf("忽略未知动作：%s", op))
+			}
+		}
+	}
+	return logs, warnings, changed
+}
+
+func normalizeTodoModelSpec(raw string) (spec string, isDirect bool, err error) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" {
+		return "", false, model.ErrBadInput("模型名或别名不能为空\n示例：/xtodo model g · /xtodo model gemini/gemini-2.5-flash")
+	}
+	for _, r := range cleaned {
+		if unicode.IsSpace(r) {
+			return "", false, model.ErrBadInput("模型名或别名不能包含空格\n示例：/xtodo model gemini/gemini-2.5-flash")
+		}
+	}
+	if strings.Contains(cleaned, "/") {
+		for seg := range strings.SplitSeq(cleaned, "/") {
+			if seg == "" {
+				return "", false, model.ErrBadInput("模型路径格式无效：" + cleaned + "\n示例：/xtodo model gemini/gemini-2.5-flash")
+			}
+		}
+		if utf8.RuneCountInString(cleaned) > 160 {
+			return "", false, model.ErrBadInput("模型标识过长")
+		}
+		return cleaned, true, nil
+	}
+	return cleaned, false, nil
+}

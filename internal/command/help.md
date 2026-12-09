@@ -31,6 +31,7 @@
 - `steam <game|appid>`, `jrrp` / `今日人品`, `jwt <token>` (local decode)
 - `bv <BV...|url>` (Bilibili card, or enricher with `/model`), `free` / `喜加一` (Epic free games), `hoyo|mhy|米哈游日历 [ys|sr|zzz|hyg|bh3] [bp|banner|ver|event] [Nd]` (`#all`, `#bp`, `#banner`, `#days:N`, `#raw`), `bgm <keyword>` (Bangumi ACG ratings), `wiki <title>` (`#zh`/`#en`, card or enricher with `/model`)
 - `watch` / `w` (`add|rm|list|clear`), `vote` (`<topic>|<opt1>|<opt2>` / `<num>` / `close`), `quote` (`add|list|<keyword>`)
+- `todo` / `td` / `待办` (`[add|done|undone|edit|prio|due|rm|clear|all]` / `ai|extract|split|plan|review|ask` / `model [<alias|provider/model>|reset]`, tags: `#group`, `#preview`, `#global`, `#p1..#p3`, `#due:<date>`)
 - `tls|cert <domain>`, `pkg <npm|pypi|crate|go> <name>`, `calc <expr>`, `cidr|subnet <ip/mask>`, `cron <5-field>`, `b64e`/`b64d`, `hash [sha256|sha384|sha512|crc32]`, `uuid [v4|v7] [1..10]`
 - `#vs:<alias>`, `#debate:<alias>` (`#rounds:1..3`), `#pipe:<alias>`, (`#judge:<alias>`) with `/model` — multi-model PK arena, debate, and sequential pipeline
 - `hacker news [prompt]`, `v2ex [prompt]`, `github trending`, `xkcd [comic]` (`#random`, `#image`), `ask` (reply), `help [prompt]`

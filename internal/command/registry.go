@@ -161,6 +161,7 @@ var defaultShortCommands = []ShortCommand{
 	{Name: "v2ex", Bind: bindExact(handleV2EX, "v2ex")},
 	{Name: "watchlist", AllowLong: true, Bind: bindWord("watch", handleWatch)},
 	{Name: "watchlist_short", Bind: bindWord("w", handleWatch)},
+	{Name: "todo", AllowLong: true, Bind: bindParsed(parseTodoShortCmd, handleTodoShort)},
 	{Name: "vote", AllowLong: true, Bind: bindWord("vote", handleVote)},
 	{Name: "quote", AllowLong: true, Bind: bindWord("quote", handleQuote)},
 	{Name: "bilibili", AllowLong: true, Bind: bindWord("bv", handleBilibili)},

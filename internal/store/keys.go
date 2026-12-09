@@ -34,3 +34,9 @@ func VoteKey(group string) string { return "vote:" + group }
 
 // QuotesKey returns the Redis list key storing saved group quotes.
 func QuotesKey(group string) string { return "quotes:" + group }
+
+// TodoKey returns the Redis key storing a user or group todo board ("todo:<scope>").
+func TodoKey(scope string) string { return "todo:" + scope }
+
+// TodoModelKey returns the Redis key storing the default AI model for a todo scope ("todo:model:<scope>").
+func TodoModelKey(scope string) string { return "todo:model:" + scope }

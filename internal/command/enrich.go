@@ -32,30 +32,37 @@ var helpMarkdown string
 // EnrichResult captures immutable prompt enrichments and deltas produced by Stage 2
 // without mutating the parsed dsl.Invocation in place. It forms an associative Monoid under Merge.
 type EnrichResult struct {
-	Parts         []model.Part
-	ExtraTags     []string
-	ConsumedTags  []string
-	RouteOverride string
-	MsgOverride   *string
-	ShortResp     model.Response
+	Parts              []model.Part
+	ExtraTags          []string
+	InlineInstructions []string
+	ConsumedTags       []string
+	RouteOverride      string
+	MsgOverride        *string
+	ShortResp          model.Response
+	TodoHook           *TodoPostHook
 }
 
 // Merge combines two EnrichResult values associatively (identity = zero EnrichResult{}):
-// Parts/ExtraTags/ConsumedTags concatenate, RouteOverride/ShortResp are left-biased First,
-// and MsgOverride is right-biased Last.
+// Parts/ExtraTags/InlineInstructions/ConsumedTags concatenate, RouteOverride/ShortResp/TodoHook
+// are left-biased First, and MsgOverride is right-biased Last.
 func (r EnrichResult) Merge(other EnrichResult) EnrichResult {
 	out := EnrichResult{
-		Parts:         concatCloned(r.Parts, other.Parts),
-		ExtraTags:     concatCloned(r.ExtraTags, other.ExtraTags),
-		ConsumedTags:  concatCloned(r.ConsumedTags, other.ConsumedTags),
-		RouteOverride: r.RouteOverride,
-		ShortResp:     r.ShortResp,
+		Parts:              concatCloned(r.Parts, other.Parts),
+		ExtraTags:          concatCloned(r.ExtraTags, other.ExtraTags),
+		InlineInstructions: concatCloned(r.InlineInstructions, other.InlineInstructions),
+		ConsumedTags:       concatCloned(r.ConsumedTags, other.ConsumedTags),
+		RouteOverride:      r.RouteOverride,
+		ShortResp:          r.ShortResp,
+		TodoHook:           cloneTodoHook(r.TodoHook),
 	}
 	if out.RouteOverride == "" {
 		out.RouteOverride = other.RouteOverride
 	}
 	if out.ShortResp == nil {
 		out.ShortResp = other.ShortResp
+	}
+	if out.TodoHook == nil {
+		out.TodoHook = cloneTodoHook(other.TodoHook)
 	}
 	if other.MsgOverride != nil {
 		v := *other.MsgOverride
@@ -65,6 +72,14 @@ func (r EnrichResult) Merge(other EnrichResult) EnrichResult {
 		out.MsgOverride = &v
 	}
 	return out
+}
+
+func cloneTodoHook(h *TodoPostHook) *TodoPostHook {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	return &cp
 }
 
 func concatCloned[T any](a, b []T) []T {
@@ -283,6 +298,10 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			MsgOverride: &tail,
 			Parts:       []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(v)}},
 		}, nil
+	}
+	if rest, ok := matchTodoTrigger(msg); ok {
+		span.SetAttributes(attribute.String("rachibot.enricher", "todo"))
+		return enrichTodo(ctx, d, inv, rest)
 	}
 	if rest, ok := matchWord(msg, "wiki"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))

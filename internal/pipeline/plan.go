@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
@@ -61,6 +62,12 @@ type pipeMode struct {
 }
 
 func (pipeMode) isEvalMode() {}
+
+type todoMode struct {
+	Hook command.TodoPostHook
+}
+
+func (todoMode) isEvalMode() {}
 
 type versusEntry struct {
 	Label   string
