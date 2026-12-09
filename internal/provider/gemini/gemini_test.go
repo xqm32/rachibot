@@ -136,8 +136,8 @@ func TestBuildContentsDownloadsFiles(t *testing.T) {
 func TestGenerateRequiresAPIKey(t *testing.T) {
 	p := NewProvider("", nil)
 	_, err := p.Generate(context.Background(), provider.GeminiRequest{Target: provider.GeminiTarget{Model: "gemini-4-neon"}})
-	if err == nil {
-		t.Fatal("expected error when API key is missing")
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("expected model.ErrUnavailable when API key is missing, got %v", err)
 	}
 }
 

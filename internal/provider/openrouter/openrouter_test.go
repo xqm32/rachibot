@@ -82,6 +82,33 @@ func TestResolveImageURL(t *testing.T) {
 	if img2.MediaType != "image/jpeg" || string(img2.Data) != "jpeg-bytes" {
 		t.Fatalf("unexpected http URL result: %+v", img2)
 	}
+
+	// Parameterized data: URL MIME normalization and size cap
+	jpgDataURL := "data:image/jpg;charset=utf-8;base64," + base64.StdEncoding.EncodeToString(payload)
+	img3, err := p.resolveImageURL(context.Background(), jpgDataURL)
+	if err != nil || img3.MediaType != "image/jpeg" || string(img3.Data) != string(payload) {
+		t.Fatalf("normalized data URL = (%+v, %v)", img3, err)
+	}
+
+	oversized := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, maxImageDownloadBytes+10))
+	if _, err := p.resolveImageURL(context.Background(), oversized); err == nil {
+		t.Fatal("expected error for oversized data URL")
+	}
+
+	// WithDownloadHTTPClient isolates image downloads from API httpClient
+	usedDownload := false
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		usedDownload = true
+		w.Header().Set("Content-Type", "image/x-png")
+		_, _ = w.Write([]byte("dl-bytes"))
+	}))
+	defer dlSrv.Close()
+
+	p.WithDownloadHTTPClient(dlSrv.Client())
+	img4, err := p.resolveImageURL(context.Background(), dlSrv.URL+"/pic.png")
+	if err != nil || !usedDownload || img4.MediaType != "image/png" || string(img4.Data) != "dl-bytes" {
+		t.Fatalf("download client result = (%+v, used=%v, err=%v)", img4, usedDownload, err)
+	}
 }
 
 func TestExtractAssistantTextArray(t *testing.T) {

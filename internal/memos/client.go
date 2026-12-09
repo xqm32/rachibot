@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,7 +20,7 @@ import (
 var memosTracer = otel.Tracer("rachibot/memos")
 
 // ErrNotConfigured is returned when MEMOS_URL is empty.
-var ErrNotConfigured = errors.New("memos is not configured")
+var ErrNotConfigured = model.ErrServiceUnavailable("memos is not configured")
 
 // Client communicates with a Memos instance via its unversioned /api REST endpoints.
 type Client struct {

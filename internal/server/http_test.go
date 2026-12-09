@@ -126,6 +126,14 @@ func TestServerRoutes(t *testing.T) {
 		t.Fatalf("proxy disabled = %d, want 403", rec.Code)
 	}
 
+	// POST /api/v1/chat/completions enabled but unconfigured OpenRouter key -> 503
+	delete(kv.vals, "key:$/api/v1/chat/completions")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/chat/completions", strings.NewReader(`{}`)))
+	if rec.Code != 503 {
+		t.Fatalf("proxy missing api key = %d, want 503", rec.Code)
+	}
+
 	// POST /<BOT_TOKEN> with colon in path
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/123456:ABC-token", strings.NewReader(`{"update_id":1}`)))

@@ -358,14 +358,16 @@ func (p *Pipeline) postProcess(
 
 	usagePayload := map[string]any{"modelId": res.ModelID}
 	maps.Copy(usagePayload, res.Usage)
-	if usageJSON, err := json.Marshal(usagePayload); err == nil {
-		if err := p.kv.Set(ctx, store.UsageKey(plan.QQ, plan.Group), string(usageJSON)); err != nil {
-			slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
-		}
+	if usageJSON, err := json.Marshal(usagePayload); err != nil {
+		slog.WarnContext(ctx, "marshal usage payload failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+	} else if err := p.kv.Set(ctx, store.UsageKey(plan.QQ, plan.Group), string(usageJSON)); err != nil {
+		slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
 	}
 
 	turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), res.Messages...))
-	if ctxJSON, err := json.Marshal(turnToSave); err == nil {
+	if ctxJSON, err := json.Marshal(turnToSave); err != nil {
+		slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+	} else {
 		ctxKey := store.ContextKey(plan.QQ, plan.Group)
 		if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
 			slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", err)

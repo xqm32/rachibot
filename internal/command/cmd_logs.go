@@ -15,13 +15,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d.LogsS3 == nil {
 		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
-	}
-	rest, ok := matchWord(inv.Msg, "logs")
-	if !ok {
-		return nil, model.ErrBadInput("invalid logs command")
 	}
 	env, _ := splitArg(rest)
 	if env == "" {
@@ -116,13 +112,9 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respons
 	return textResp(strings.Join(results, "\n\n")), nil
 }
 
-func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d.LogsS3 == nil {
 		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
-	}
-	rest, ok := matchWord(inv.Msg, "log")
-	if !ok {
-		return nil, model.ErrBadInput("invalid log command")
 	}
 	rawIdx, _ := splitArg(rest)
 	idx, err := strconv.Atoi(rawIdx)

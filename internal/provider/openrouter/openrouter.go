@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -34,9 +33,10 @@ const maxImageDownloadBytes = 25 << 20 // 25 MiB
 
 // Provider implements provider.Provider and provider.Decider using the official OpenRouter Go SDK.
 type Provider struct {
-	apiKey     string
-	client     *openrouter.OpenRouter
-	httpClient *http.Client
+	apiKey         string
+	client         *openrouter.OpenRouter
+	httpClient     *http.Client
+	downloadClient *http.Client
 }
 
 // NewProvider constructs an OpenRouter provider.
@@ -58,9 +58,18 @@ func NewProvider(apiKey string, httpClient *http.Client) *Provider {
 	}
 }
 
+// WithDownloadHTTPClient configures a separate HTTP client (e.g., SSRF-safe public client)
+// for fetching model-returned external image URLs while keeping httpClient for OpenRouter API calls.
+func (p *Provider) WithDownloadHTTPClient(c *http.Client) *Provider {
+	if c != nil {
+		p.downloadClient = c
+	}
+	return p
+}
+
 func (p *Provider) ensureClient() (*openrouter.OpenRouter, error) {
 	if p.client == nil {
-		return nil, errors.New("OPENROUTER_API_KEY is not set")
+		return nil, model.ErrServiceUnavailable("OPENROUTER_API_KEY is not set")
 	}
 	return p.client, nil
 }
@@ -439,7 +448,7 @@ func extractAssistantText(opt optionalnullable.OptionalNullable[components.ChatA
 
 func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.ImageFile, err error) {
 	source := "http"
-	if strings.HasPrefix(raw, "data:") {
+	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
 		source = "data_url"
 	}
 	ctx, span := openrouterTracer.Start(ctx, "openrouter.resolve_image",
@@ -455,18 +464,14 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 		telemetry.EndSpan(span, err)
 	}()
 
-	if rest, ok := strings.CutPrefix(raw, "data:"); ok {
-		meta, b64, ok := strings.Cut(rest, ",")
-		if !ok {
-			return model.ImageFile{}, errors.New("invalid data URL image")
-		}
-		mediaType := strings.TrimSuffix(meta, ";base64")
-		if mediaType == "" {
-			mediaType = "image/png"
-		}
-		data, err := base64.StdEncoding.DecodeString(b64)
+	if source == "data_url" {
+		data, declaredMIME, err := model.DecodeDataURL(raw, maxImageDownloadBytes)
 		if err != nil {
 			return model.ImageFile{}, err
+		}
+		mediaType := model.NormalizeMIME(declaredMIME)
+		if mediaType == "" {
+			mediaType = "image/png"
 		}
 		return model.ImageFile{MediaType: mediaType, Data: data}, nil
 	}
@@ -475,7 +480,11 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 	if err != nil {
 		return model.ImageFile{}, err
 	}
-	resp, err := p.httpClient.Do(req)
+	client := p.downloadClient
+	if client == nil {
+		client = p.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return model.ImageFile{}, err
 	}
@@ -491,10 +500,8 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 		return model.ImageFile{}, err
 	}
 	mediaType := "image/png"
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		if parsed, _, err := mime.ParseMediaType(ct); err == nil && parsed != "" {
-			mediaType = parsed
-		}
+	if ct := model.NormalizeMIME(resp.Header.Get("Content-Type")); ct != "" {
+		mediaType = ct
 	}
 	return model.ImageFile{MediaType: mediaType, Data: data}, nil
 }

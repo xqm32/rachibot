@@ -65,7 +65,7 @@ type fuzzyMatchResponse struct {
 // RenderCard resolves query and returns either rendered WebP image bytes or fuzzy suggestions.
 func (r *Renderer) RenderCard(ctx context.Context, query string, isCHS bool) (imgBytes []byte, suggestions []string, err error) {
 	if r == nil || r.fuzzyMatchURL == "" {
-		return nil, nil, fmt.Errorf("FUZZY_MATCH_URL is not set")
+		return nil, nil, model.ErrServiceUnavailable("FUZZY_MATCH_URL is not set")
 	}
 	fuzzy, err := r.fuzzyMatchCard(ctx, query)
 	if err != nil {

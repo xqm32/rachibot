@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -140,10 +141,8 @@ func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (res EnrichR
 
 func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation) (EnrichResult, error) {
 	msg := inv.Msg
-	switch {
-	case hasPrefixWord(msg, "help"):
+	if rest, ok := matchWord(msg, "help"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "help"))
-		rest, _ := matchWord(msg, "help")
 		var route string
 		if inv.Name == "" {
 			route = "help"
@@ -154,10 +153,10 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			RouteOverride: route,
 			Parts:         []model.Part{model.TextPart{Text: helpMarkdown}},
 		}, nil
-
-	case hasPrefixWord(msg, "lol"):
+	}
+	if rest, ok := matchWord(msg, "lol"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
-		p, sr, err := enrichLOL(ctx, d, inv)
+		p, sr, err := enrichLOL(ctx, d, inv, rest)
 		if err != nil {
 			return EnrichResult{}, err
 		}
@@ -170,10 +169,9 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			ExtraTags:   []string{"lol"},
 			Parts:       p,
 		}, nil
-
-	case hasPrefixWord(msg, "hacker news"):
+	}
+	if rest, ok := matchWord(msg, "hacker news"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
-		rest, _ := matchWord(msg, "hacker news")
 		text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
 		if err != nil {
 			return EnrichResult{}, err
@@ -183,8 +181,8 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			ExtraTags:   []string{"hacker-news"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}, nil
-
-	case hasPrefixWord(msg, "github trending"), msg == "github trending":
+	}
+	if _, ok := matchWord(msg, "github trending"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
 		text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
 		if err != nil {
@@ -196,10 +194,9 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			ExtraTags:   []string{"github-trending"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}, nil
-
-	case hasPrefixWord(msg, "v2ex"):
+	}
+	if rest, ok := matchWord(msg, "v2ex"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "v2ex"))
-		rest, _ := matchWord(msg, "v2ex")
 		topics, err := fetchV2EXHot(ctx, d)
 		if err != nil {
 			return EnrichResult{}, err
@@ -210,10 +207,10 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 				Text: "<v2ex-hot>\n" + formatV2EXHot(topics, 15) + "\n</v2ex-hot>",
 			}},
 		}, nil
-
-	case hasPrefixWord(msg, "xkcd"):
+	}
+	if rest, ok := matchWord(msg, "xkcd"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
-		p, tail, sr, err := enrichXKCD(ctx, d, inv)
+		p, tail, sr, err := enrichXKCD(ctx, d, inv, rest)
 		if err != nil {
 			return EnrichResult{}, err
 		}
@@ -226,8 +223,8 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			ConsumedTags: []string{"random"},
 			Parts:        p,
 		}, nil
-
-	case msg == "ask" && inv.Ref != "":
+	}
+	if msg == "ask" && inv.Ref != "" {
 		span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
 		text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
 		if err != nil {
@@ -248,10 +245,9 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			ExtraTags:   []string{"ask"},
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}, nil
-
-	case hasPrefixWord(msg, "arxiv"):
+	}
+	if rest, ok := matchWord(msg, "arxiv"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
-		rest, _ := matchWord(msg, "arxiv")
 		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 		if !ok {
 			return EnrichResult{}, model.ErrBadInput("usage: arxiv <id|url>")
@@ -272,10 +268,8 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			ConsumedTags: []string{"pdf", "card"},
 			Parts:        parts,
 		}, nil
-
-	default:
-		return EnrichResult{}, nil
 	}
+	return EnrichResult{}, nil
 }
 
 func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (EnrichResult, error) {
@@ -299,16 +293,7 @@ func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (
 	}, nil
 }
 
-func hasPrefixWord(msg, prefix string) bool {
-	_, ok := matchWord(msg, prefix)
-	return ok
-}
-
-func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "lol")
-	if !ok {
-		return nil, nil, model.ErrBadInput("invalid lol command")
-	}
+func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([]model.Part, model.Response, error) {
 	q, err := parseLOLQuery(rest, d.now())
 	if err != nil {
 		return nil, nil, err
@@ -401,11 +386,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, 
 	return []model.Part{model.TextPart{Text: detail}}, nil, nil
 }
 
-func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, string, model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "xkcd")
-	if !ok {
-		return nil, "", nil, model.ErrBadInput("invalid xkcd command")
-	}
+func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([]model.Part, string, model.Response, error) {
 	comic, tail := splitArg(rest)
 
 	target := "https://xkcd.com"
@@ -446,8 +427,14 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
 
-	ua, _, _ := d.KV.Get(ctx, store.Key("$user-agent"))
-	featureCheerio, _, _ := d.KV.HGet(ctx, store.FeatureKey(inv.QQ), "cheerio")
+	ua, _, uaErr := d.KV.Get(ctx, store.Key("$user-agent"))
+	if uaErr != nil {
+		slog.WarnContext(ctx, "load $user-agent failed", "err", uaErr)
+	}
+	featureCheerio, _, chErr := d.KV.HGet(ctx, store.FeatureKey(inv.QQ), "cheerio")
+	if chErr != nil {
+		slog.WarnContext(ctx, "load cheerio feature failed", "qq", inv.QQ, "err", chErr)
+	}
 	useCheerio := featureCheerio == "true" || inv.Tags.Has("cheerio")
 
 	var memosHost string
@@ -506,33 +493,32 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 				return fmt.Errorf("fetch %s: status %d", rawLink, resp.StatusCode)
 			}
 
-			if resp.Header.Get("Content-Type") == "application/pdf" {
+			if model.NormalizeMIME(resp.Header.Get("Content-Type")) == "application/pdf" {
 				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "pdf"))
 				parts[i] = model.FilePart{URL: rawLink, MediaType: "application/pdf"}
 				return nil
 			}
 
-			limited := io.LimitReader(resp.Body, maxEnrichRespBytes)
 			var text string
 			mode := "raw"
 			switch {
 			case parsed.Hostname() == "mp.weixin.qq.com":
 				mode = "weixin_js_content"
-				extracted, err := dsl.ExtractElementTextByID(limited, "js_content")
+				extracted, err := dsl.ExtractElementTextByID(io.LimitReader(resp.Body, maxEnrichRespBytes), "js_content")
 				if err != nil {
 					return err
 				}
 				text = extracted
 			case parsed.Hostname() == "tc39.es":
 				mode = "compact_html"
-				extracted, err := dsl.ExtractCompactText(limited)
+				extracted, err := dsl.ExtractCompactText(io.LimitReader(resp.Body, maxEnrichRespBytes))
 				if err != nil {
 					return err
 				}
 				text = extracted
 			case useCheerio:
 				mode = "cheerio_text"
-				extracted, err := dsl.ExtractText(limited)
+				extracted, err := dsl.ExtractText(io.LimitReader(resp.Body, maxEnrichRespBytes))
 				if err != nil {
 					return err
 				}

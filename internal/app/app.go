@@ -24,17 +24,16 @@ import (
 
 // App holds the initialized runtime components shared by server and bot commands.
 type App struct {
-	Cfg              config.Config
-	KV               *store.RedisStore
-	HTTPClient       *http.Client
-	httpClients      []*http.Client
-	Memos            *memos.Client
-	Pipeline         *pipeline.Pipeline
-	Bot              *telegram.Bot
-	Server           *server.Server
-	cancelBG         context.CancelFunc
-	shutdownOTel     func(context.Context) error
-	publicHTTPClient *http.Client
+	Cfg          config.Config
+	KV           *store.RedisStore
+	HTTPClient   *http.Client
+	httpClients  []*http.Client
+	Memos        *memos.Client
+	Pipeline     *pipeline.Pipeline
+	Bot          *telegram.Bot
+	Server       *server.Server
+	cancelBG     context.CancelFunc
+	shutdownOTel func(context.Context) error
 }
 
 // New loads configuration and constructs all stores, HTTP clients, AI providers, and handlers.
@@ -70,7 +69,8 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 	publicHTTPClient.Transport = telemetry.WrapTransport(publicHTTPClient.Transport)
 
 	memosClient := memos.NewClient(cfg.MemosURL, cfg.MemosToken, apiHTTPClient)
-	orProvider := openrouter.NewProvider(cfg.OpenRouterAPIKey, aiHTTPClient)
+	orProvider := openrouter.NewProvider(cfg.OpenRouterAPIKey, aiHTTPClient).
+		WithDownloadHTTPClient(publicHTTPClient)
 	gemProvider := gemini.NewProvider(cfg.GoogleAPIKey, aiHTTPClient).
 		WithAPIVersion(cfg.GoogleGenAIAPIVersion).
 		WithDownloadHTTPClient(publicHTTPClient)
@@ -123,17 +123,16 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 	})
 
 	return &App{
-		Cfg:              cfg,
-		KV:               kv,
-		HTTPClient:       aiHTTPClient,
-		httpClients:      []*http.Client{aiHTTPClient, publicHTTPClient},
-		publicHTTPClient: publicHTTPClient,
-		Memos:            memosClient,
-		Pipeline:         pipe,
-		Bot:              bot,
-		Server:           srv,
-		cancelBG:         cancelBG,
-		shutdownOTel:     shutdownOTel,
+		Cfg:          cfg,
+		KV:           kv,
+		HTTPClient:   aiHTTPClient,
+		httpClients:  []*http.Client{aiHTTPClient, publicHTTPClient},
+		Memos:        memosClient,
+		Pipeline:     pipe,
+		Bot:          bot,
+		Server:       srv,
+		cancelBG:     cancelBG,
+		shutdownOTel: shutdownOTel,
 	}, nil
 }
 

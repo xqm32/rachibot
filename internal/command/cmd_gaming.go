@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +18,20 @@ import (
 )
 
 var esportsGID = map[string]string{"lol": "2", "cs": "7", "val": "48"}
+
+type esportsQuery struct {
+	game string
+	rest string
+}
+
+func parseEsportsMatchCmd(inv dsl.Invocation) (esportsQuery, bool) {
+	for _, g := range []string{"lol", "cs", "val"} {
+		if r, ok := matchWord(inv.Msg, g+"m"); ok {
+			return esportsQuery{game: g, rest: r}, true
+		}
+	}
+	return esportsQuery{}, false
+}
 
 func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
@@ -103,7 +118,9 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	}
 
 	var lines []string
-	if ann, ok, err := d.KV.Get(ctx, store.TagKey("announcement")); err == nil && ok && ann != "🈚️" {
+	if ann, ok, err := d.KV.Get(ctx, store.TagKey("announcement")); err != nil {
+		slog.WarnContext(ctx, "load rooms announcement failed", "err", err)
+	} else if ok && ann != "🈚️" {
 		lines = append(lines, ann)
 	}
 	for _, r := range results {
@@ -119,18 +136,8 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	var game, rest string
-	for _, g := range []string{"lol", "cs", "val"} {
-		if r, ok := matchWord(inv.Msg, g+"m"); ok {
-			game, rest = g, r
-			break
-		}
-	}
-	if game == "" {
-		return nil, model.ErrBadInput("invalid m command")
-	}
-	fields := strings.Fields(rest)
+func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq esportsQuery) (model.Response, error) {
+	fields := strings.Fields(eq.rest)
 	var start, end string
 	if len(fields) > 0 {
 		start = fields[0]
@@ -144,7 +151,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation) (mod
 	if end == "" {
 		end = start
 	}
-	gid := esportsGID[game]
+	gid := esportsGID[eq.game]
 	u, err := url.Parse("https://api.bilibili.com/x/esports/matchs/list")
 	if err != nil {
 		return nil, err
@@ -214,7 +221,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation) (mod
 	return textResp(strings.Join(out, "\n")), nil
 }
 
-func handleDecks(ctx context.Context, d *Deps) (model.Response, error) {
+func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	out, err := fetchJSON[struct {
 		Data struct {
 			List []struct {

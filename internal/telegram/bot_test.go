@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
 )
@@ -188,4 +189,45 @@ func TestBotHandleUpdateDeduplicatesRetries(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("Handle called %d times for duplicate UpdateID, want 1", got)
 	}
+}
+
+func TestBotHandleUpdateNonBlockingOnSlowChatAction(t *testing.T) {
+	typingStarted := make(chan struct{})
+	releaseTyping := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sendChatAction" {
+			close(typingStarted)
+			<-releaseTyping
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	h := stubHandler{
+		fn: func(_ context.Context, _ model.Request) (model.Response, error) {
+			return model.TextResponse{Text: "done"}, nil
+		},
+	}
+
+	bot := NewBot(Config{BotToken: "tok"}, h, srv.Client())
+	bot.apiBase = srv.URL
+
+	done := make(chan struct{})
+	go func() {
+		bot.HandleUpdate(t.Context(), Update{
+			UpdateID: 888,
+			Message:  &Message{From: &User{ID: 1}, Chat: Chat{ID: 2}, Text: "/x fast"},
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		close(releaseTyping)
+		t.Fatal("HandleUpdate blocked waiting for slow sendChatAction")
+	}
+	<-typingStarted
+	close(releaseTyping)
+	bot.Wait()
 }

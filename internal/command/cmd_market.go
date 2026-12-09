@@ -21,21 +21,7 @@ var (
 	fxRatesBaseURL    = "https://open.er-api.com/v6/latest"
 )
 
-func isMarketQuery(inv dsl.Invocation) bool {
-	_, ok := parseMarketQuery(inv.Msg)
-	return ok
-}
-
-func isFXQuery(inv dsl.Invocation) bool {
-	_, ok := parseFXQuery(inv.Msg)
-	return ok
-}
-
-func handleMarketQuotes(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	queries, ok := parseMarketQuery(inv.Msg)
-	if !ok {
-		return nil, model.ErrBadInput("invalid market query")
-	}
+func handleMarketQuotes(ctx context.Context, d *Deps, _ dsl.Invocation, queries []quoteQuery) (model.Response, error) {
 	quotes, err := fetchMarketQuotes(ctx, d, queries, true)
 	if err != nil {
 		return nil, err
@@ -238,11 +224,7 @@ func asFloat64(v any) (float64, bool) {
 	}
 }
 
-func handleFX(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	q, ok := parseFXQuery(inv.Msg)
-	if !ok {
-		return nil, model.ErrBadInput("invalid fx query")
-	}
+func handleFX(ctx context.Context, d *Deps, _ dsl.Invocation, q fxQuery) (model.Response, error) {
 	if q.From == q.To {
 		return textResp(formatFXResult(q, 1.0, "")), nil
 	}

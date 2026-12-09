@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xqm32/rachibot/internal/config"
+	"github.com/xqm32/rachibot/internal/model"
 )
 
 func TestKeyBuilders(t *testing.T) {
@@ -36,8 +37,8 @@ func TestKeyBuilders(t *testing.T) {
 
 func TestUnconfiguredS3Store(t *testing.T) {
 	s3 := NewS3Store(config.S3Config{})
-	if _, err := s3.List(t.Context(), "p/"); !errors.Is(err, ErrS3NotConfigured) {
-		t.Fatalf("List err = %v, want ErrS3NotConfigured", err)
+	if _, err := s3.List(t.Context(), "p/"); !errors.Is(err, ErrS3NotConfigured) || !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("List err = %v, want ErrS3NotConfigured + ErrUnavailable", err)
 	}
 	var dst any
 	if err := s3.GetJSON(t.Context(), "k", &dst); !errors.Is(err, ErrS3NotConfigured) {

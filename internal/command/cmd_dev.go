@@ -19,11 +19,22 @@ var (
 	v2exHotURL       = "https://www.v2ex.com/api/topics/hot.json"
 )
 
-func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "gh")
-	if !ok {
-		return nil, model.ErrBadInput("invalid gh command")
-	}
+type ghRepoPayload struct {
+	FullName        string `json:"full_name"`
+	Description     string `json:"description"`
+	Language        string `json:"language"`
+	StargazersCount int    `json:"stargazers_count"`
+	ForksCount      int    `json:"forks_count"`
+	OpenIssuesCount int    `json:"open_issues_count"`
+	PushedAt        string `json:"pushed_at"`
+	HTMLURL         string `json:"html_url"`
+	License         *struct {
+		SPDXID string `json:"spdx_id"`
+		Name   string `json:"name"`
+	} `json:"license"`
+}
+
+func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	arg, _ := splitArg(rest)
 	if arg == "" {
 		arg = strings.TrimSpace(inv.Ref)
@@ -44,38 +55,12 @@ func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation) (model.R
 
 	basePath := fmt.Sprintf("%s/repos/%s/%s", githubAPIBaseURL, url.PathEscape(owner), url.PathEscape(repo))
 
-	var repoPayload struct {
-		FullName        string `json:"full_name"`
-		Description     string `json:"description"`
-		Language        string `json:"language"`
-		StargazersCount int    `json:"stargazers_count"`
-		ForksCount      int    `json:"forks_count"`
-		OpenIssuesCount int    `json:"open_issues_count"`
-		PushedAt        string `json:"pushed_at"`
-		HTMLURL         string `json:"html_url"`
-		License         *struct {
-			SPDXID string `json:"spdx_id"`
-			Name   string `json:"name"`
-		} `json:"license"`
-	}
+	var repoPayload ghRepoPayload
 	var latestTag string
 
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		out, err := fetchJSON[struct {
-			FullName        string `json:"full_name"`
-			Description     string `json:"description"`
-			Language        string `json:"language"`
-			StargazersCount int    `json:"stargazers_count"`
-			ForksCount      int    `json:"forks_count"`
-			OpenIssuesCount int    `json:"open_issues_count"`
-			PushedAt        string `json:"pushed_at"`
-			HTMLURL         string `json:"html_url"`
-			License         *struct {
-				SPDXID string `json:"spdx_id"`
-				Name   string `json:"name"`
-			} `json:"license"`
-		}](gCtx, d.http(), http.MethodGet, basePath, nil, headers, maxShortRespBytes)
+		out, err := fetchJSON[ghRepoPayload](gCtx, d.http(), http.MethodGet, basePath, nil, headers, maxShortRespBytes)
 		if err != nil {
 			return err
 		}
@@ -141,11 +126,7 @@ func fetchArxivPaper(ctx context.Context, d *Deps, id string) (arxivPaper, error
 	return decodeArxivAtom(xmlData, id)
 }
 
-func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "arxiv")
-	if !ok {
-		return nil, model.ErrBadInput("invalid arxiv command")
-	}
+func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	id, _, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 	if !ok {
 		return nil, model.ErrBadInput("usage: arxiv <id|url>")
@@ -157,11 +138,7 @@ func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	return textResp(formatArxivPaperCard(paper)), nil
 }
 
-func handleTLDR(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "tldr")
-	if !ok {
-		return nil, model.ErrBadInput("invalid tldr command")
-	}
+func handleTLDR(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (model.Response, error) {
 	platform, cmd, ok := parseTLDRCommand(rest)
 	if !ok {
 		return nil, model.ErrBadInput("usage: tldr <command>")

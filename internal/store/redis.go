@@ -171,17 +171,6 @@ func (s *RedisStore) Close() error {
 	return s.client.Close()
 }
 
-// Exists reports whether key exists in Redis.
-func (s *RedisStore) Exists(ctx context.Context, key string) (bool, error) {
-	ctx, span := startRedisSpan(ctx, "EXISTS", key)
-	n, err := s.client.Exists(ctx, key).Result()
-	if err == nil {
-		span.SetAttributes(attribute.Bool("redis.hit", n > 0))
-	}
-	telemetry.EndSpan(span, err)
-	return n > 0, err
-}
-
 // Get retrieves key from Redis, returning ("", false, nil) on redis.Nil.
 func (s *RedisStore) Get(ctx context.Context, key string) (string, bool, error) {
 	ctx, span := startRedisSpan(ctx, "GET", key)
@@ -216,35 +205,12 @@ func (s *RedisStore) SetEX(ctx context.Context, key, value string, ttl time.Dura
 	return err
 }
 
-// Expire sets a timeout ttl on key.
-func (s *RedisStore) Expire(ctx context.Context, key string, ttl time.Duration) error {
-	ctx, span := startRedisSpan(ctx, "EXPIRE", key)
-	err := s.client.Expire(ctx, key, ttl).Err()
-	telemetry.EndSpan(span, err)
-	return err
-}
-
 // Del removes key and returns the number of keys deleted.
 func (s *RedisStore) Del(ctx context.Context, key string) (int64, error) {
 	ctx, span := startRedisSpan(ctx, "DEL", key)
 	n, err := s.client.Del(ctx, key).Result()
 	telemetry.EndSpan(span, err)
 	return n, err
-}
-
-// RPush appends values to the tail of the list at key.
-func (s *RedisStore) RPush(ctx context.Context, key string, values ...string) error {
-	if len(values) == 0 {
-		return nil
-	}
-	ctx, span := startRedisSpan(ctx, "RPUSH", key, attribute.Int("redis.count", len(values)))
-	args := make([]any, len(values))
-	for i, v := range values {
-		args[i] = v
-	}
-	err := s.client.RPush(ctx, key, args...).Err()
-	telemetry.EndSpan(span, err)
-	return err
 }
 
 // LRange returns elements in the list at key from start to stop inclusive.
@@ -256,14 +222,6 @@ func (s *RedisStore) LRange(ctx context.Context, key string, start, stop int64) 
 	}
 	telemetry.EndSpan(span, err)
 	return out, err
-}
-
-// LTrim trims the list at key to elements between start and stop inclusive.
-func (s *RedisStore) LTrim(ctx context.Context, key string, start, stop int64) error {
-	ctx, span := startRedisSpan(ctx, "LTRIM", key)
-	err := s.client.LTrim(ctx, key, start, stop).Err()
-	telemetry.EndSpan(span, err)
-	return err
 }
 
 // HGet retrieves field from hash key, returning ("", false, nil) on redis.Nil.

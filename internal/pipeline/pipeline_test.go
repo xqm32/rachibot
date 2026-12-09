@@ -37,13 +37,6 @@ func newFakeKV() *fakeKV {
 	}
 }
 
-func (f *fakeKV) Exists(_ context.Context, key string) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	_, ok := f.kv[key]
-	return ok, nil
-}
-
 func (f *fakeKV) Get(_ context.Context, key string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -60,10 +53,6 @@ func (f *fakeKV) Set(_ context.Context, key, value string) error {
 
 func (f *fakeKV) SetEX(_ context.Context, key, value string, _ time.Duration) error {
 	return f.Set(context.Background(), key, value)
-}
-
-func (f *fakeKV) Expire(_ context.Context, _ string, _ time.Duration) error {
-	return nil
 }
 
 func (f *fakeKV) Del(_ context.Context, key string) (int64, error) {
@@ -83,13 +72,6 @@ func (f *fakeKV) Del(_ context.Context, key string) (int64, error) {
 		n++
 	}
 	return n, nil
-}
-
-func (f *fakeKV) RPush(_ context.Context, key string, values ...string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lists[key] = append(f.lists[key], values...)
-	return nil
 }
 
 func (f *fakeKV) LRange(_ context.Context, key string, start, stop int64) ([]string, error) {
@@ -118,14 +100,6 @@ func (f *fakeKV) LRange(_ context.Context, key string, start, stop int64) ([]str
 	out := make([]string, stop-start+1)
 	copy(out, list[start:stop+1])
 	return out, nil
-}
-
-func (f *fakeKV) LTrim(_ context.Context, key string, start, stop int64) error {
-	sub, _ := f.LRange(context.Background(), key, start, stop)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lists[key] = sub
-	return nil
 }
 
 func (f *fakeKV) HGet(_ context.Context, key, field string) (string, bool, error) {
@@ -172,12 +146,12 @@ func (f *fakeKV) MGet(_ context.Context, keys ...string) ([]string, []bool, erro
 	return vals, found, nil
 }
 
-func (f *fakeKV) AppendCappedList(ctx context.Context, key string, maxLen int64, _ time.Duration, values ...string) error {
-	if err := f.RPush(ctx, key, values...); err != nil {
-		return err
-	}
-	if maxLen > 0 {
-		return f.LTrim(ctx, key, -maxLen, -1)
+func (f *fakeKV) AppendCappedList(_ context.Context, key string, maxLen int64, _ time.Duration, values ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lists[key] = append(f.lists[key], values...)
+	if maxLen > 0 && int64(len(f.lists[key])) > maxLen {
+		f.lists[key] = f.lists[key][int64(len(f.lists[key]))-maxLen:]
 	}
 	return nil
 }

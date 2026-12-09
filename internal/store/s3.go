@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -22,7 +22,7 @@ import (
 var s3Tracer = otel.Tracer("rachibot/store/s3")
 
 // ErrS3NotConfigured is returned when S3 operations are invoked without bucket/credentials.
-var ErrS3NotConfigured = errors.New("s3 storage is not configured")
+var ErrS3NotConfigured = model.ErrServiceUnavailable("s3 storage is not configured")
 
 // S3Store implements ObjectStore using the official AWS SDK v2 for Go.
 type S3Store struct {
@@ -121,6 +121,8 @@ func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, er
 	return out, nil
 }
 
+const maxS3JSONBytes = 16 << 20 // 16 MiB
+
 // GetJSON fetches the JSON object at key and decodes it into dst.
 func (s *S3Store) GetJSON(ctx context.Context, key string, dst any) (err error) {
 	if err := s.ready(); err != nil {
@@ -146,7 +148,7 @@ func (s *S3Store) GetJSON(ctx context.Context, key string, dst any) (err error) 
 		model.DrainBody(resp.Body)
 		_ = resp.Body.Close()
 	}()
-	return json.NewDecoder(resp.Body).Decode(dst)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxS3JSONBytes)).Decode(dst)
 }
 
 // Put uploads data to key with an optional contentType.

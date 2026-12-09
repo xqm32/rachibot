@@ -4,6 +4,7 @@ package command
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -89,96 +90,120 @@ func (d *Deps) now() time.Time {
 	return time.Now()
 }
 
+type shortRunner func(ctx context.Context, d *Deps) (model.Response, error)
+
 // ShortCommand defines a declarative Stage 1 command entry in the dispatch registry.
+// Bind parses inv once and returns a bound runner carrying the typed arguments.
 type ShortCommand struct {
 	Name      string
 	AllowLong bool
-	Match     func(inv dsl.Invocation) bool
-	Run       func(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error)
+	Bind      func(inv dsl.Invocation) (shortRunner, bool)
 }
 
 var defaultShortCommands = []ShortCommand{
-	{Name: "tags", AllowLong: true, Match: exactMsg("tags"), Run: func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+	{Name: "tags", AllowLong: true, Bind: bindExact(func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 		return textResp(strings.Join(inv.Tags.Keys(), ", ")), nil
-	}},
-	{Name: "labels", AllowLong: true, Match: exactMsg("labels"), Run: handleLabels},
-	{Name: "set", AllowLong: true, Match: hasWord("set"), Run: handleSet},
-	{Name: "get_history", AllowLong: true, Match: hasWord("get history"), Run: handleGetHistory},
-	{Name: "get", AllowLong: true, Match: hasWord("get"), Run: handleGet},
-	{Name: "logs", AllowLong: true, Match: hasWord("logs"), Run: handleLogs},
-	{Name: "log", AllowLong: true, Match: hasWord("log"), Run: handleLog},
-	{Name: "memo", AllowLong: true, Match: hasWord("memo"), Run: handleMemo},
-	{Name: "echo", AllowLong: true, Match: hasWord("echo"), Run: func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
-		return handleEcho(inv)
-	}},
-	{Name: "compile", AllowLong: true, Match: hasWord("compile"), Run: handleCompile},
+	}, "tags")},
+	{Name: "labels", AllowLong: true, Bind: bindExact(handleLabels, "labels")},
+	{Name: "set", AllowLong: true, Bind: bindWord("set", handleSet)},
+	{Name: "get_history", AllowLong: true, Bind: bindWord("get history", handleGetHistory)},
+	{Name: "get", AllowLong: true, Bind: bindWord("get", handleGet)},
+	{Name: "logs", AllowLong: true, Bind: bindWord("logs", handleLogs)},
+	{Name: "log", AllowLong: true, Bind: bindWord("log", handleLog)},
+	{Name: "memo", AllowLong: true, Bind: bindWord("memo", handleMemo)},
+	{Name: "echo", AllowLong: true, Bind: bindWord("echo", handleEcho)},
+	{Name: "compile", AllowLong: true, Bind: bindWord("compile", handleCompile)},
 
-	{Name: "ping", Match: exactMsg("ping"), Run: func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
+	{Name: "ping", Bind: bindExact(func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
 		return textResp("pong"), nil
-	}},
-	{Name: "snapshot", Match: exactMsg("snapshot"), Run: handleSnapshot},
-	{Name: "enable", Match: hasWord("enable"), Run: func(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-		return handleToggleFeature(ctx, d, inv, true)
-	}},
-	{Name: "disable", Match: hasWord("disable"), Run: func(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-		return handleToggleFeature(ctx, d, inv, false)
-	}},
-	{Name: "features", Match: exactMsg("features"), Run: handleFeatures},
-	{Name: "rooms", Match: func(inv dsl.Invocation) bool { return inv.Msg == "rooms" || inv.Msg == "r" }, Run: handleRooms},
-	{Name: "guyu", Match: func(inv dsl.Invocation) bool { return inv.Msg == "guyu" || inv.Msg == "gy" }, Run: func(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-		return handleGuyu(ctx, d)
-	}},
-	{Name: "http_cat", Match: func(inv dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, Run: func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+	}, "ping")},
+	{Name: "snapshot", Bind: bindExact(handleSnapshot, "snapshot")},
+	{Name: "enable", Bind: bindWord("enable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+		return handleToggleFeature(ctx, d, inv, rest, true)
+	})},
+	{Name: "disable", Bind: bindWord("disable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+		return handleToggleFeature(ctx, d, inv, rest, false)
+	})},
+	{Name: "features", Bind: bindExact(handleFeatures, "features")},
+	{Name: "rooms", Bind: bindExact(handleRooms, "rooms", "r")},
+	{Name: "guyu", Bind: bindExact(handleGuyu, "guyu", "gy")},
+	{Name: "http_cat", Bind: bindCond(func(inv dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 		return textResp("https://http.cat/" + inv.Msg + ".jpg"), nil
-	}},
-	{Name: "ip", Match: hasWord(".ip"), Run: handleIP},
-	{Name: "resolve", Match: hasWord(".resolve"), Run: handleResolve},
-	{Name: "list_models", Match: hasWord("list models"), Run: handleListModels},
-	{Name: "esports", Match: func(inv dsl.Invocation) bool {
-		for _, p := range []string{"lolm", "csm", "valm"} {
-			if _, ok := matchWord(inv.Msg, p); ok {
-				return true
-			}
+	})},
+	{Name: "ip", Bind: bindWord(".ip", handleIP)},
+	{Name: "resolve", Bind: bindWord(".resolve", handleResolve)},
+	{Name: "list_models", Bind: bindWord("list models", handleListModels)},
+	{Name: "esports", Bind: bindParsed(parseEsportsMatchCmd, handleEsportsMatches)},
+	{Name: "decks", Bind: bindExact(handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks", "d")},
+	{Name: "usage", Bind: bindExact(handleUsage, "usage")},
+	{Name: "credits", Bind: bindExact(handleCredits, "credits")},
+	{Name: "aliyun_balance", Bind: bindExact(handleAliyunBalance, "💰💰", "ly", "yy")},
+	{Name: "memo_poll", Bind: bindCond(func(inv dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, handleMemoPoll)},
+	{Name: "market_quotes", AllowLong: true, Bind: bindParsed(func(inv dsl.Invocation) ([]quoteQuery, bool) {
+		return parseMarketQuery(inv.Msg)
+	}, handleMarketQuotes)},
+	{Name: "fx", Bind: bindParsed(func(inv dsl.Invocation) (fxQuery, bool) {
+		return parseFXQuery(inv.Msg)
+	}, handleFX)},
+	{Name: "weather", Bind: bindParsed(func(inv dsl.Invocation) (string, bool) {
+		return matchWeatherPrefix(inv.Msg)
+	}, handleWeather)},
+	{Name: "timestamp", Bind: bindWord("ts", handleTimestamp)},
+	{Name: "world_clock", Bind: bindParsed(parseWorldClockCmd, handleWorldClock)},
+	{Name: "roll", Bind: bindParsed(parseRollCmd, handleRoll)},
+	{Name: "pick", AllowLong: true, Bind: bindWord("pick", handlePick)},
+	{Name: "github_repo", Bind: bindWord("gh", handleGitHubRepo)},
+	{Name: "arxiv", Bind: bindWord("arxiv", handleArxiv)},
+	{Name: "steam", Bind: bindWord("steam", handleSteam)},
+	{Name: "jrrp", Bind: bindExact(handleJRRP, "jrrp", "今日人品")},
+	{Name: "jwt", AllowLong: true, Bind: bindWord("jwt", handleJWT)},
+	{Name: "tldr", Bind: bindWord("tldr", handleTLDR)},
+	{Name: "v2ex", Bind: bindExact(handleV2EX, "v2ex")},
+}
+
+func bindExact(fn func(context.Context, *Deps, dsl.Invocation) (model.Response, error), words ...string) func(dsl.Invocation) (shortRunner, bool) {
+	return func(inv dsl.Invocation) (shortRunner, bool) {
+		if !slices.Contains(words, inv.Msg) {
+			return nil, false
 		}
-		return false
-	}, Run: handleEsportsMatches},
-	{Name: "decks", Match: func(inv dsl.Invocation) bool {
-		return inv.Msg == "来点儿牌组" || inv.Msg == "来点牌组" || inv.Msg == "牌组" || inv.Msg == "decks" || inv.Msg == "d"
-	}, Run: func(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-		return handleDecks(ctx, d)
-	}},
-	{Name: "usage", Match: exactMsg("usage"), Run: handleUsage},
-	{Name: "credits", Match: exactMsg("credits"), Run: func(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-		return handleCredits(ctx, d)
-	}},
-	{Name: "aliyun_balance", Match: func(inv dsl.Invocation) bool {
-		return inv.Msg == "💰💰" || inv.Msg == "ly" || inv.Msg == "yy"
-	}, Run: handleAliyunBalance},
-	{Name: "memo_poll", Match: func(inv dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, Run: handleMemoPoll},
-	{Name: "market_quotes", AllowLong: true, Match: isMarketQuery, Run: handleMarketQuotes},
-	{Name: "fx", Match: isFXQuery, Run: handleFX},
-	{Name: "weather", Match: isWeatherCommand, Run: handleWeather},
-	{Name: "timestamp", Match: hasWord("ts"), Run: handleTimestamp},
-	{Name: "world_clock", Match: isWorldClockQuery, Run: handleWorldClock},
-	{Name: "roll", Match: isRollQuery, Run: handleRoll},
-	{Name: "pick", AllowLong: true, Match: hasWord("pick"), Run: handlePick},
-	{Name: "github_repo", Match: hasWord("gh"), Run: handleGitHubRepo},
-	{Name: "arxiv", Match: hasWord("arxiv"), Run: handleArxiv},
-	{Name: "steam", Match: hasWord("steam"), Run: handleSteam},
-	{Name: "jrrp", Match: func(inv dsl.Invocation) bool { return inv.Msg == "jrrp" || inv.Msg == "今日人品" }, Run: handleJRRP},
-	{Name: "jwt", AllowLong: true, Match: hasWord("jwt"), Run: handleJWT},
-	{Name: "tldr", Match: hasWord("tldr"), Run: handleTLDR},
-	{Name: "v2ex", Match: exactMsg("v2ex"), Run: handleV2EX},
+		return func(ctx context.Context, d *Deps) (model.Response, error) {
+			return fn(ctx, d, inv)
+		}, true
+	}
 }
 
-func exactMsg(want string) func(dsl.Invocation) bool {
-	return func(inv dsl.Invocation) bool { return inv.Msg == want }
+func bindCond(match func(dsl.Invocation) bool, fn func(context.Context, *Deps, dsl.Invocation) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
+	return func(inv dsl.Invocation) (shortRunner, bool) {
+		if !match(inv) {
+			return nil, false
+		}
+		return func(ctx context.Context, d *Deps) (model.Response, error) {
+			return fn(ctx, d, inv)
+		}, true
+	}
 }
 
-func hasWord(prefix string) func(dsl.Invocation) bool {
-	return func(inv dsl.Invocation) bool {
-		_, ok := matchWord(inv.Msg, prefix)
-		return ok
+func bindWord(prefix string, fn func(context.Context, *Deps, dsl.Invocation, string) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
+	return func(inv dsl.Invocation) (shortRunner, bool) {
+		rest, ok := matchWord(inv.Msg, prefix)
+		if !ok {
+			return nil, false
+		}
+		return func(ctx context.Context, d *Deps) (model.Response, error) {
+			return fn(ctx, d, inv, rest)
+		}, true
+	}
+}
+
+func bindParsed[T any](parse func(dsl.Invocation) (T, bool), fn func(context.Context, *Deps, dsl.Invocation, T) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
+	return func(inv dsl.Invocation) (shortRunner, bool) {
+		parsed, ok := parse(inv)
+		if !ok {
+			return nil, false
+		}
+		return func(ctx context.Context, d *Deps) (model.Response, error) {
+			return fn(ctx, d, inv, parsed)
+		}, true
 	}
 }
 
@@ -229,9 +254,9 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp mod
 		if !cmd.AllowLong && !isShort {
 			continue
 		}
-		if cmd.Match(inv) {
+		if run, ok := cmd.Bind(inv); ok {
 			span.SetAttributes(attribute.String("rachibot.command", cmd.Name))
-			r, runErr := cmd.Run(ctx, d, inv)
+			r, runErr := run(ctx, d)
 			return r, true, runErr
 		}
 	}

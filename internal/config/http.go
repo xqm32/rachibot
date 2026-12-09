@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"syscall"
 	"time"
 )
@@ -38,7 +39,7 @@ func NewHTTPClientWithTransport(timeout time.Duration, rt http.RoundTripper) *ht
 func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: newTransport(blockPrivateNetworkControl, 8, 2, 16, 30*time.Second),
+		Transport: newTransport(nil, blockPrivateNetworkControl, 8, 2, 16, 30*time.Second),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -54,7 +55,7 @@ func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
 // NewBaseTransport constructs a compact HTTP/1.1+HTTP/2 transport suitable for sharing
 // across trusted API clients while bounding idle socket memory.
 func NewBaseTransport() *http.Transport {
-	return newTransport(nil, 24, 4, 32, 45*time.Second)
+	return newTransport(http.ProxyFromEnvironment, nil, 24, 4, 32, 45*time.Second)
 }
 
 // IsBlockedIP reports whether addr is a loopback, private, link-local, CGNAT,
@@ -77,6 +78,7 @@ func IsBlockedIP(addr netip.Addr) bool {
 }
 
 func newTransport(
+	proxy func(*http.Request) (*url.URL, error),
 	control func(network, address string, c syscall.RawConn) error,
 	maxIdle, maxIdlePerHost, maxConnsPerHost int,
 	idleTimeout time.Duration,
@@ -87,7 +89,7 @@ func newTransport(
 		Control:   control,
 	}
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxy,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          maxIdle,

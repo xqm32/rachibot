@@ -133,3 +133,16 @@ func TestSafePublicHTTPClientBlocksLoopback(t *testing.T) {
 		t.Fatalf("expected ssrf blocked error, got %v", err)
 	}
 }
+
+func TestSafePublicHTTPClientDisablesProxy(t *testing.T) {
+	safeTr, ok := NewSafePublicHTTPClient(time.Second).Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("expected *http.Transport for safe client")
+	}
+	if safeTr.Proxy != nil {
+		t.Fatal("expected safe public HTTP transport to disable environment proxy")
+	}
+	if baseTr := NewBaseTransport(); baseTr.Proxy == nil {
+		t.Fatal("expected base transport to support environment proxy")
+	}
+}

@@ -44,11 +44,7 @@ func handleSnapshot(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Respo
 	}), nil
 }
 
-func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "set")
-	if !ok {
-		return nil, model.ErrBadInput("invalid set command")
-	}
+func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	key, value := splitArg(rest)
 	if value == "" {
 		value = inv.Ref
@@ -74,11 +70,7 @@ func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response
 	return textResp(key + ": " + value), nil
 }
 
-func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "get history")
-	if !ok {
-		return nil, model.ErrBadInput("invalid get history command")
-	}
+func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	key, _ := splitArg(rest)
 	if key == "" {
 		key = inv.Ref
@@ -111,11 +103,7 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation) (model.R
 	return textResp(strings.Join(blocks, "\n=====\n")), nil
 }
 
-func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "get")
-	if !ok {
-		return nil, model.ErrBadInput("invalid get command")
-	}
+func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	key, _ := splitArg(rest)
 	if key == "" {
 		key = inv.Ref
@@ -133,32 +121,27 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response
 	return textResp(val), nil
 }
 
-func handleEcho(inv dsl.Invocation) (model.Response, error) {
+func handleEcho(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if inv.Tags.Has("image") && inv.Image != "" {
 		return textResp(inv.Image), nil
 	}
 	if inv.Tags.Has("ref") && inv.Ref != "" {
 		return textResp(inv.Ref), nil
 	}
-	rest, ok := matchWord(inv.Msg, "echo")
-	if !ok {
-		return nil, model.ErrBadInput("invalid echo command")
-	}
 	return textResp(rest), nil
 }
 
-func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, enable bool) (model.Response, error) {
-	verb, val := "disable", "false"
+func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest string, enable bool) (model.Response, error) {
+	val := "false"
 	if enable {
-		verb, val = "enable", "true"
-	}
-	rest, ok := matchWord(inv.Msg, verb)
-	if !ok {
-		return nil, model.ErrBadInput("invalid " + verb + " command")
+		val = "true"
 	}
 	feature, _ := splitArg(rest)
 	if feature == "" {
-		return nil, model.ErrBadInput("invalid " + verb + " command")
+		if enable {
+			return nil, model.ErrBadInput("invalid enable command")
+		}
+		return nil, model.ErrBadInput("invalid disable command")
 	}
 	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), feature, val)
 	if err != nil {

@@ -19,10 +19,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	content, ok := matchWord(inv.Msg, "memo")
-	if !ok {
-		return nil, model.ErrBadInput("invalid memo command")
+func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string) (model.Response, error) {
+	if d.Memos == nil || !d.Memos.Configured() {
+		return nil, model.ErrServiceUnavailable("memos is not configured")
 	}
 	if content == "" {
 		content = inv.Ref
@@ -37,15 +36,10 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respons
 	return textResp(d.Memos.MemoURL(name)), nil
 }
 
-func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	filter, ok := matchWord(inv.Msg, "list models")
-	if !ok {
-		return nil, model.ErrBadInput("invalid list models command")
-	}
-
+func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter string) (model.Response, error) {
 	if inv.Tags.Has("gemini") {
 		if d.GoogleAPIKey == "" {
-			return nil, model.ErrDenied("GOOGLE_GENERATIVE_AI_API_KEY is not set")
+			return nil, model.ErrServiceUnavailable("GOOGLE_GENERATIVE_AI_API_KEY is not set")
 		}
 		bodyBytes, err := fetchBytes(ctx, d.http(), http.MethodGet,
 			"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
@@ -138,7 +132,7 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func handleCredits(ctx context.Context, d *Deps) (model.Response, error) {
+func handleCredits(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	if d.OpenRouter == nil {
 		return nil, model.ErrServiceUnavailable("openrouter is not configured")
 	}
@@ -172,9 +166,12 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.
 }
 
 func handleMemoPoll(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	if d.Memos == nil || !d.Memos.Configured() {
+		return nil, model.ErrBadInput("invalid m command")
+	}
 	link, err := url.Parse(inv.Ref)
 	memosBase, baseErr := url.Parse(d.Memos.BaseURL())
-	if err != nil || baseErr != nil || !d.Memos.Configured() ||
+	if err != nil || baseErr != nil ||
 		link.Hostname() != memosBase.Hostname() ||
 		!strings.HasPrefix(link.Path, "/memos/") {
 		return nil, model.ErrBadInput("invalid m command")

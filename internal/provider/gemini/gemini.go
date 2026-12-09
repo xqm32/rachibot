@@ -3,13 +3,10 @@ package gemini
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 
@@ -69,7 +66,7 @@ func (p *Provider) WithDownloadHTTPClient(c *http.Client) *Provider {
 
 func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
 	if p.apiKey == "" {
-		return nil, errors.New("GOOGLE_GENERATIVE_AI_API_KEY is not set")
+		return nil, model.ErrServiceUnavailable("GOOGLE_GENERATIVE_AI_API_KEY is not set")
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,7 +134,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 				textBuilder.WriteString(part.Text)
 			}
 			if part.InlineData != nil && len(part.InlineData.Data) > 0 {
-				ct := normalizeMIME(part.InlineData.MIMEType)
+				ct := model.NormalizeMIME(part.InlineData.MIMEType)
 				if strings.HasPrefix(ct, "image/") {
 					images = append(images, model.ImageFile{
 						MediaType: ct,
@@ -263,65 +260,9 @@ func (p *Provider) loadFile(ctx context.Context, targetURL, fallbackMIME string)
 }
 
 func decodeDataURL(rawURL, fallbackMIME string) ([]byte, string, error) {
-	if len(rawURL) < 5 || !strings.EqualFold(rawURL[:5], "data:") {
-		return nil, "", errors.New("invalid data url: missing data: prefix")
-	}
-	meta, payload, ok := strings.Cut(rawURL[len("data:"):], ",")
-	if !ok {
-		return nil, "", errors.New("invalid data url: missing comma")
-	}
-	var declaredMIME string
-	isBase64 := false
-	for i, seg := range strings.Split(meta, ";") {
-		seg = strings.TrimSpace(seg)
-		if i == 0 {
-			declaredMIME = seg
-			continue
-		}
-		if strings.EqualFold(seg, "base64") {
-			isBase64 = true
-		}
-	}
-
-	var data []byte
-	if isBase64 {
-		cleaned := payload
-		if strings.ContainsAny(payload, "\r\n \t") {
-			cleaned = strings.Map(func(r rune) rune {
-				switch r {
-				case '\r', '\n', ' ', '\t':
-					return -1
-				default:
-					return r
-				}
-			}, payload)
-		}
-		if base64.StdEncoding.DecodedLen(len(cleaned)) > maxDownloadBytes+4 {
-			return nil, "", fmt.Errorf("data url exceeds %d bytes", maxDownloadBytes)
-		}
-		var err error
-		for _, enc := range []*base64.Encoding{
-			base64.StdEncoding,
-			base64.RawStdEncoding,
-			base64.URLEncoding,
-			base64.RawURLEncoding,
-		} {
-			if data, err = enc.DecodeString(cleaned); err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, "", fmt.Errorf("decode data url base64: %w", err)
-		}
-	} else {
-		unescaped, err := url.PathUnescape(payload)
-		if err != nil {
-			return nil, "", fmt.Errorf("decode data url payload: %w", err)
-		}
-		data = []byte(unescaped)
-	}
-	if len(data) > maxDownloadBytes {
-		return nil, "", fmt.Errorf("data url exceeds %d bytes", maxDownloadBytes)
+	data, declaredMIME, err := model.DecodeDataURL(rawURL, maxDownloadBytes)
+	if err != nil {
+		return nil, "", err
 	}
 	return data, resolveMIMEType(declaredMIME, fallbackMIME, data), nil
 }
@@ -356,36 +297,15 @@ func (p *Provider) downloadURL(ctx context.Context, targetURL, fallbackMIME stri
 }
 
 func resolveMIMEType(headerCT, fallback string, data []byte) string {
-	if ct := normalizeMIME(headerCT); isUsableMIME(ct, fallback) {
+	if ct := model.NormalizeMIME(headerCT); isUsableMIME(ct, fallback) {
 		return ct
 	}
 	if strings.Contains(fallback, "/") {
-		if fb := normalizeMIME(fallback); isUsableMIME(fb, fallback) {
+		if fb := model.NormalizeMIME(fallback); isUsableMIME(fb, fallback) {
 			return fb
 		}
 	}
-	return normalizeMIME(http.DetectContentType(data))
-}
-
-func normalizeMIME(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	mediaType, _, err := mime.ParseMediaType(trimmed)
-	if err != nil {
-		mediaType = strings.ToLower(trimmed)
-	} else {
-		mediaType = strings.ToLower(mediaType)
-	}
-	switch mediaType {
-	case "image/jpg", "image/pjpeg":
-		return "image/jpeg"
-	case "image/x-png":
-		return "image/png"
-	default:
-		return mediaType
-	}
+	return model.NormalizeMIME(http.DetectContentType(data))
 }
 
 func isUsableMIME(ct, fallback string) bool {

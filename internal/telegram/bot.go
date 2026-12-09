@@ -192,10 +192,8 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 
 	switch cmd := parsed.(type) {
 	case cardCommand:
-		if err := b.sendChatAction(ctx, cmd.ChatID, "typing"); err != nil {
-			slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", cmd.ChatID, "err", err)
-		}
 		if err := b.spawn(ctx, "telegram.card", cmd.ChatID, func(bgCtx context.Context) {
+			b.sendTypingAsync(bgCtx, cmd.ChatID)
 			if err := b.handleCard(bgCtx, cmd.ChatID, cmd.IsCHS, cmd.Query); err != nil {
 				slog.ErrorContext(bgCtx, "telegram card command failed", "chat_id", cmd.ChatID, "is_chs", cmd.IsCHS, "query", cmd.Query, "err", err)
 				if sendErr := b.sendMessage(bgCtx, cmd.ChatID, model.UserErrorMessage(err)); sendErr != nil {
@@ -206,10 +204,8 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 			b.dedup.Release(dedupKey)
 		}
 	case xCommand:
-		if err := b.sendChatAction(ctx, cmd.ChatID, "typing"); err != nil {
-			slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", cmd.ChatID, "err", err)
-		}
 		if err := b.spawn(ctx, "telegram.x", cmd.ChatID, func(bgCtx context.Context) {
+			b.sendTypingAsync(bgCtx, cmd.ChatID)
 			resp, err := b.handler.Handle(bgCtx, cmd.Req)
 			if err != nil {
 				if sendErr := b.sendMessage(bgCtx, cmd.ChatID, model.UserErrorMessage(err)); sendErr != nil {
@@ -322,13 +318,28 @@ func (b *Bot) getUpdates(ctx context.Context, offset int64, timeoutSec int) ([]U
 		return nil, fmt.Errorf("telegram getUpdates status %d", resp.StatusCode)
 	}
 	var out struct {
-		OK     bool     `json:"ok"`
-		Result []Update `json:"result"`
+		OK          bool     `json:"ok"`
+		Description string   `json:"description"`
+		Result      []Update `json:"result"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramRespBytes)).Decode(&out); err != nil {
 		return nil, err
 	}
+	if !out.OK {
+		return nil, fmt.Errorf("telegram getUpdates failed: %s", out.Description)
+	}
 	return out.Result, nil
+}
+
+func (b *Bot) sendTypingAsync(ctx context.Context, chatID int64) {
+	if b.token == "" {
+		return
+	}
+	typingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := b.sendChatAction(typingCtx, chatID, "typing"); err != nil {
+		slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", chatID, "err", err)
+	}
 }
 
 func (b *Bot) sendChatAction(ctx context.Context, chatID int64, action string) error {
@@ -353,6 +364,9 @@ func (b *Bot) sendPhotoURL(ctx context.Context, chatID int64, photoURL string) e
 }
 
 func (b *Bot) sendPhotoBytes(ctx context.Context, chatID int64, filename string, data []byte) (err error) {
+	if b.token == "" {
+		return nil
+	}
 	ctx, span := telegramTracer.Start(ctx, "telegram.api.sendPhoto",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attribute.Int64("telegram.chat_id", chatID)),

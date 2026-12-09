@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,9 +16,8 @@ import (
 	"github.com/xqm32/rachibot/internal/store"
 )
 
-func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	source, ok := matchWord(inv.Msg, "compile")
-	if !ok || source == "" {
+func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation, source string) (model.Response, error) {
+	if source == "" {
 		return nil, model.ErrBadInput("invalid compile command")
 	}
 
@@ -42,8 +42,13 @@ func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Resp
 	}
 	if vals := inv.Tags.Values("args"); len(vals) > 0 {
 		options["userArguments"] = strings.Join(vals, " ")
-	} else if args, ok, err := d.KV.Get(ctx, store.Key("$args")); err == nil && ok && args != "" {
-		options["userArguments"] = args
+	} else {
+		args, ok, err := d.KV.Get(ctx, store.Key("$args"))
+		if err != nil {
+			slog.WarnContext(ctx, "load default compiler args failed", "err", err)
+		} else if ok && args != "" {
+			options["userArguments"] = args
+		}
 	}
 
 	payload, err := json.Marshal(map[string]any{
@@ -93,7 +98,7 @@ func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Resp
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func handleGuyu(ctx context.Context, d *Deps) (model.Response, error) {
+func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	headers := map[string]string{
 		"Accept":               "application/vnd.github+json",
 		"X-GitHub-Api-Version": "2022-11-28",
@@ -117,11 +122,7 @@ func handleGuyu(ctx context.Context, d *Deps) (model.Response, error) {
 	return textResp(pulls[0].Title + "\n" + pulls[0].HTMLURL), nil
 }
 
-func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, ".ip")
-	if !ok {
-		return nil, model.ErrBadInput("invalid .ip command")
-	}
+func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	host, _ := splitArg(rest)
 	if net.ParseIP(host) == nil {
 		return nil, model.ErrBadInput("invalid ip address")
@@ -176,11 +177,7 @@ func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response,
 	}, "\n")), nil
 }
 
-func handleResolve(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, ".resolve")
-	if !ok {
-		return nil, model.ErrBadInput("invalid .resolve command")
-	}
+func handleResolve(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	name, _ := splitArg(rest)
 	if name == "" {
 		return nil, model.ErrBadInput("invalid .resolve command")

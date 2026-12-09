@@ -287,7 +287,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 
 	ref := inv.Ref
 	if ref != "" {
-		if prefix, ok, err := p.kv.Get(ctx, store.Key("$prefix")); err == nil && ok && prefix != "" && strings.HasPrefix(ref, prefix) {
+		prefix, ok, err := p.kv.Get(ctx, store.Key("$prefix"))
+		if err != nil {
+			slog.WarnContext(ctx, "load $prefix failed", "err", err)
+		} else if ok && prefix != "" && strings.HasPrefix(ref, prefix) {
 			ref = strings.TrimSpace(strings.TrimPrefix(ref, prefix))
 		}
 	}
@@ -473,6 +476,7 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 	for _, item := range rawItems {
 		var turn []model.Message
 		if err := json.Unmarshal([]byte(item), &turn); err != nil {
+			slog.WarnContext(ctx, "skip corrupt context entry", "qq", inv.QQ, "group", inv.Group, "err", err)
 			continue
 		}
 		out = append(out, turn...)

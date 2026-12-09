@@ -199,14 +199,14 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.WarnContext(r.Context(), "decode command request failed", "format", bodyFormat, "err", err)
-		var maxErr *http.MaxBytesError
-		var he *model.HTTPError
 		switch {
-		case errors.As(err, &maxErr):
+		case isMaxBytesError(err):
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-		case errors.As(err, &he):
-			http.Error(w, model.UserErrorMessage(he), he.Code)
 		default:
+			if he, ok := errors.AsType[*model.HTTPError](err); ok {
+				http.Error(w, model.UserErrorMessage(he), he.Code)
+				return
+			}
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 		}
 		return
@@ -270,6 +270,10 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "endpoint disabled", http.StatusForbidden)
 		return
 	}
+	if s.openRouterAPIKey == "" {
+		http.Error(w, "openrouter is not configured", http.StatusServiceUnavailable)
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.proxyURL, r.Body)
@@ -283,7 +287,7 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 
 	upResp, err := s.httpClient.Do(upReq)
 	if err != nil {
-		if _, maxErr := errors.AsType[*http.MaxBytesError](err); maxErr {
+		if isMaxBytesError(err) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -511,22 +515,16 @@ func decodeCommandRequest(w http.ResponseWriter, r *http.Request) (model.Request
 }
 
 func detectImageMIME(headerCT string, data []byte) string {
-	mediaType := ""
-	if headerCT != "" {
-		if parsed, _, err := mime.ParseMediaType(headerCT); err == nil {
-			mediaType = strings.ToLower(parsed)
-		}
-	}
-	switch mediaType {
-	case "image/jpg", "image/pjpeg":
-		return "image/jpeg"
-	case "image/x-png":
-		return "image/png"
-	}
+	mediaType := model.NormalizeMIME(headerCT)
 	if !strings.HasPrefix(mediaType, "image/") {
 		return http.DetectContentType(data)
 	}
 	return mediaType
+}
+
+func isMaxBytesError(err error) bool {
+	_, ok := errors.AsType[*http.MaxBytesError](err)
+	return ok
 }
 
 func formToRequest(values url.Values) model.Request {

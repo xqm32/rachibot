@@ -20,11 +20,7 @@ var (
 	steamPlayerCountURL = "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/"
 )
 
-func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "steam")
-	if !ok {
-		return nil, model.ErrBadInput("invalid steam command")
-	}
+func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if strings.TrimSpace(rest) == "" {
 		rest = strings.TrimSpace(inv.Ref)
 	}

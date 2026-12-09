@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -92,7 +91,7 @@ type messagePart struct {
 // Generate creates a session, submits a prompt, waits for idle, and returns the assistant text.
 func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (out provider.GenerateResult, err error) {
 	if p.baseURL == "" {
-		return provider.GenerateResult{}, errors.New("OPENCODE_URL is not set")
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("OPENCODE_URL is not set")
 	}
 	if req.Target.Model == "" {
 		return provider.GenerateResult{}, model.ErrBadInput("no model specified")

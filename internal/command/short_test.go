@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -27,10 +28,6 @@ func newMemKV() *memKV {
 	}
 }
 
-func (m *memKV) Exists(_ context.Context, key string) (bool, error) {
-	_, ok := m.kv[key]
-	return ok, nil
-}
 func (m *memKV) Get(_ context.Context, key string) (string, bool, error) {
 	v, ok := m.kv[key]
 	return v, ok, nil
@@ -51,16 +48,11 @@ func (m *memKV) SetEX(_ context.Context, key, value string, _ time.Duration) err
 	m.kv[key] = value
 	return nil
 }
-func (m *memKV) Expire(_ context.Context, _ string, _ time.Duration) error { return nil }
 func (m *memKV) Del(_ context.Context, key string) (int64, error) {
 	delete(m.kv, key)
 	delete(m.lists, key)
 	delete(m.hashes, key)
 	return 1, nil
-}
-func (m *memKV) RPush(_ context.Context, key string, values ...string) error {
-	m.lists[key] = append(m.lists[key], values...)
-	return nil
 }
 func (m *memKV) AppendCappedList(_ context.Context, key string, maxLen int64, _ time.Duration, values ...string) error {
 	m.lists[key] = append(m.lists[key], values...)
@@ -72,7 +64,6 @@ func (m *memKV) AppendCappedList(_ context.Context, key string, maxLen int64, _ 
 func (m *memKV) LRange(_ context.Context, key string, _, _ int64) ([]string, error) {
 	return m.lists[key], nil
 }
-func (m *memKV) LTrim(_ context.Context, _ string, _, _ int64) error { return nil }
 func (m *memKV) HGet(_ context.Context, key, field string) (string, bool, error) {
 	v, ok := m.hashes[key][field]
 	return v, ok, nil
@@ -357,5 +348,53 @@ func TestEnrichResultMonoidLaws(t *testing.T) {
 	}
 	if lhs.RouteOverride != "r1" || lhs.effectiveMsg("orig") != "m3" || model.ResponseText(lhs.ShortResp) != "shortB" {
 		t.Fatalf("unexpected monoid fold semantics: %#v", lhs)
+	}
+}
+
+func TestNilMemosGuards(t *testing.T) {
+	d := &Deps{KV: newMemKV()}
+
+	memoInv, err := dsl.Parse(model.Request{Msg: "memo hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, handled, err := RunShortCircuit(t.Context(), d, memoInv); !handled || !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("memo with nil Memos = (handled=%v, err=%v), want ErrUnavailable", handled, err)
+	}
+
+	pollInv, err := dsl.Parse(model.Request{Msg: "m", Ref: "https://memos.example.com/memos/123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, handled, err := RunShortCircuit(t.Context(), d, pollInv); !handled || !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("m with nil Memos = (handled=%v, err=%v), want ErrInvalidInput", handled, err)
+	}
+}
+
+func TestFetchLinksParameterizedPDFContentType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf; charset=utf-8")
+		_, _ = w.Write([]byte("%PDF-1.4"))
+	}))
+	defer srv.Close()
+
+	d := &Deps{
+		KV:               newMemKV(),
+		PublicHTTPClient: srv.Client(),
+	}
+	inv, err := dsl.Parse(model.Request{QQ: "u1", Msg: "#links " + srv.URL + "/paper"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	er, err := RunEnrichers(t.Context(), d, inv)
+	if err != nil {
+		t.Fatalf("RunEnrichers error: %v", err)
+	}
+	if len(er.Parts) != 1 {
+		t.Fatalf("expected 1 part, got %d", len(er.Parts))
+	}
+	fp, ok := er.Parts[0].(model.FilePart)
+	if !ok || fp.MediaType != "application/pdf" || fp.URL != srv.URL+"/paper" {
+		t.Fatalf("unexpected link part: %#v", er.Parts[0])
 	}
 }

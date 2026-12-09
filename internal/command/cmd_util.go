@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,40 +20,40 @@ var (
 	openMeteoForecastURL = "https://api.open-meteo.com/v1/forecast"
 )
 
-func isWorldClockQuery(inv dsl.Invocation) bool {
+func parseWorldClockCmd(inv dsl.Invocation) (string, bool) {
 	arg, ok := matchWord(inv.Msg, "time")
 	if !ok {
-		return false
+		return "", false
 	}
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "" {
-		return true
+		return arg, true
 	}
 	key := strings.ToLower(strings.ReplaceAll(trimmed, " ", ""))
 	if _, known := cityTimezones[key]; known {
-		return true
+		return arg, true
 	}
 	if !strings.ContainsFunc(trimmed, unicode.IsSpace) {
-		_, err := time.LoadLocation(trimmed)
-		return err == nil
+		if _, err := time.LoadLocation(trimmed); err == nil {
+			return arg, true
+		}
 	}
-	return false
+	return "", false
 }
 
-func isRollQuery(inv dsl.Invocation) bool {
+func parseRollCmd(inv dsl.Invocation) (string, bool) {
 	expr, ok := matchWord(inv.Msg, "roll")
 	if !ok {
-		return false
+		return "", false
 	}
 	trimmed := strings.TrimSpace(expr)
-	return trimmed == "" || strings.ContainsFunc(trimmed, unicode.IsDigit)
+	if trimmed == "" || strings.ContainsFunc(trimmed, unicode.IsDigit) {
+		return expr, true
+	}
+	return "", false
 }
 
-func handleTimestamp(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	arg, ok := matchWord(inv.Msg, "ts")
-	if !ok {
-		return nil, model.ErrBadInput("invalid ts command")
-	}
+func handleTimestamp(_ context.Context, d *Deps, inv dsl.Invocation, arg string) (model.Response, error) {
 	if arg == "" {
 		arg = strings.TrimSpace(inv.Ref)
 	}
@@ -63,11 +64,7 @@ func handleTimestamp(_ context.Context, d *Deps, inv dsl.Invocation) (model.Resp
 	return textResp(out), nil
 }
 
-func handleWorldClock(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	arg, ok := matchWord(inv.Msg, "time")
-	if !ok {
-		return nil, model.ErrBadInput("invalid time command")
-	}
+func handleWorldClock(_ context.Context, d *Deps, _ dsl.Invocation, arg string) (model.Response, error) {
 	out, err := formatWorldClock(arg, d.now())
 	if err != nil {
 		return nil, err
@@ -75,11 +72,7 @@ func handleWorldClock(_ context.Context, d *Deps, inv dsl.Invocation) (model.Res
 	return textResp(out), nil
 }
 
-func handleRoll(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
-	expr, ok := matchWord(inv.Msg, "roll")
-	if !ok {
-		return nil, model.ErrBadInput("invalid roll command")
-	}
+func handleRoll(_ context.Context, _ *Deps, _ dsl.Invocation, expr string) (model.Response, error) {
 	out, err := parseAndRollDice(expr, nil)
 	if err != nil {
 		return nil, err
@@ -87,14 +80,13 @@ func handleRoll(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response,
 	return textResp(out), nil
 }
 
-func handlePick(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "pick")
-	if !ok {
-		return nil, model.ErrBadInput("invalid pick command")
-	}
+func handlePick(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	candidates := splitPickCandidates(rest)
 	if len(candidates) == 1 && d != nil && d.KV != nil {
-		if stored, found, err := d.KV.Get(ctx, store.Key(candidates[0])); err == nil && found {
+		stored, found, err := d.KV.Get(ctx, store.Key(candidates[0]))
+		if err != nil {
+			slog.WarnContext(ctx, "load pick list failed", "key", candidates[0], "err", err)
+		} else if found {
 			if fromKV := splitPickCandidates(stored); len(fromKV) > 0 {
 				candidates = fromKV
 			}
@@ -119,16 +111,7 @@ func matchWeatherPrefix(msg string) (city string, ok bool) {
 	return "", false
 }
 
-func isWeatherCommand(inv dsl.Invocation) bool {
-	_, ok := matchWeatherPrefix(inv.Msg)
-	return ok
-}
-
-func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	city, ok := matchWeatherPrefix(inv.Msg)
-	if !ok {
-		return nil, model.ErrBadInput("invalid weather command")
-	}
+func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string) (model.Response, error) {
 	if city == "" {
 		city = strings.TrimSpace(inv.Ref)
 	}
@@ -203,11 +186,7 @@ func handleJRRP(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response,
 	return textResp(computeJRRP(inv.QQ, d.now())), nil
 }
 
-func handleJWT(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	rest, ok := matchWord(inv.Msg, "jwt")
-	if !ok {
-		return nil, model.ErrBadInput("invalid jwt command")
-	}
+func handleJWT(_ context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	tok := strings.TrimSpace(rest)
 	if tok == "" {
 		tok = strings.TrimSpace(inv.Ref)
