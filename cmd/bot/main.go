@@ -34,6 +34,11 @@ func run() error {
 	defer application.Close()
 
 	slog.Info("starting rachibot telegram polling")
+	menuCtx, menuCancel := context.WithTimeout(ctx, 5*time.Second)
+	if menuErr := application.Bot.SetMyCommands(menuCtx); menuErr != nil {
+		slog.Warn("telegram setMyCommands failed", "err", menuErr)
+	}
+	menuCancel()
 	if err := application.Bot.StartPolling(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
