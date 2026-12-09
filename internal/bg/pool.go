@@ -4,11 +4,13 @@ package bg
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -142,15 +144,27 @@ func (p *Pool) launch(
 		taskCtx := bgCtx
 		var span trace.Span
 		if tracer != nil && spanName != "" {
+			spanAttrs := make([]attribute.KeyValue, 0, len(attrs)+2)
+			spanAttrs = append(spanAttrs, attrs...)
+			spanAttrs = append(spanAttrs,
+				attribute.Int("bg.pool.active", len(p.sem)),
+				attribute.Int("bg.pool.capacity", cap(p.sem)),
+			)
 			taskCtx, span = tracer.Start(bgCtx, spanName,
 				trace.WithLinks(parentLink),
-				trace.WithAttributes(attrs...),
+				trace.WithAttributes(spanAttrs...),
 			)
 			defer span.End()
 		}
 
 		defer func() {
 			if r := recover(); r != nil {
+				if span != nil {
+					panicErr := fmt.Errorf("panic: %v", r)
+					span.RecordError(panicErr)
+					span.SetStatus(codes.Error, panicErr.Error())
+					span.AddEvent("bg.panic")
+				}
 				if onPanic != nil {
 					onPanic(taskCtx, r)
 				} else {

@@ -199,9 +199,14 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	span := trace.SpanFromContext(r.Context())
 	resp, err := s.pipeline.Handle(r.Context(), req)
 	if err != nil {
 		code := httpStatusForError(err)
+		span.SetAttributes(
+			attribute.Int("rachibot.http.status", code),
+			attribute.String("rachibot.response.type", "error"),
+		)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(code)
@@ -209,16 +214,22 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	span.SetAttributes(
+		attribute.Int("rachibot.http.status", http.StatusOK),
+		attribute.Int("rachibot.response.images", resp.Images),
+	)
 	if resp.Images > 0 {
 		w.Header().Set("X-Images", strconv.Itoa(resp.Images))
 	}
 	if resp.JSON != nil {
+		span.SetAttributes(attribute.String("rachibot.response.type", "json"))
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if err := json.NewEncoder(w).Encode(resp.JSON); err != nil {
 			slog.ErrorContext(r.Context(), "encode json response failed", "err", err)
 		}
 		return
 	}
+	span.SetAttributes(attribute.String("rachibot.response.type", "text"))
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write([]byte(resp.Body))
@@ -256,16 +267,22 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 	if ct := upResp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int("rachibot.proxy_status", upResp.StatusCode))
+	span := trace.SpanFromContext(r.Context())
+	span.SetAttributes(attribute.Int("rachibot.proxy_status", upResp.StatusCode))
 	w.WriteHeader(upResp.StatusCode)
 
 	rc := http.NewResponseController(w)
 	bufPtr := proxyBufPool.Get().(*[]byte)
 	defer proxyBufPool.Put(bufPtr)
 	buf := *bufPtr
+	var totalBytes int64
+	defer func() {
+		span.SetAttributes(attribute.Int64("rachibot.proxy_bytes", totalBytes))
+	}()
 	for {
 		n, readErr := upResp.Body.Read(buf)
 		if n > 0 {
+			totalBytes += int64(n)
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				return
 			}
@@ -306,7 +323,13 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if payload.ActivityType == "memos.memo.created" && strings.HasPrefix(payload.Memo.Content, "/") {
+	dispatched := payload.ActivityType == "memos.memo.created" && strings.HasPrefix(payload.Memo.Content, "/")
+	trace.SpanFromContext(r.Context()).SetAttributes(
+		attribute.String("rachibot.memo", payload.Memo.Name),
+		attribute.String("rachibot.memo.activity_type", payload.ActivityType),
+		attribute.Bool("rachibot.memo.dispatched", dispatched),
+	)
+	if dispatched {
 		started := s.pool.TrySpawn(
 			r.Context(),
 			serverTracer,

@@ -30,7 +30,7 @@ func TestExtractCompactText(t *testing.T) {
 }
 
 func TestExtractElementTextByID(t *testing.T) {
-	html := `<html><body><div id="nav">ignore</div><div id="js_content"><p>Article</p><span>Body</span></div></body></html>`
+	html := `<html><body><div id="nav">ignore</div><div id="js_content"><p>Article<br><img src="a.png"></p><span>Body</span></div><div>tail</div></body></html>`
 	got, err := ExtractElementTextByID(strings.NewReader(html), "js_content")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -42,13 +42,18 @@ func TestExtractElementTextByID(t *testing.T) {
 }
 
 func TestExtractOGImage(t *testing.T) {
-	html := `<html><head><meta property="og:title" content="x"><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png"></head></html>`
+	html := `<html><head><meta property="og:title" content="x"><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png" /></head><body>ignored</body></html>`
 	got, ok := ExtractOGImage(strings.NewReader(html))
 	if !ok {
 		t.Fatalf("expected ok=true")
 	}
 	if got != "https://imgs.xkcd.com/comics/test.png" {
 		t.Fatalf("ExtractOGImage = %q", got)
+	}
+
+	noOG := `<html><head><title>x</title></head><body><meta property="og:image" content="https://late.example/a.png"></body></html>`
+	if _, ok := ExtractOGImage(strings.NewReader(noOG)); ok {
+		t.Fatalf("expected early stop at </head>")
 	}
 }
 

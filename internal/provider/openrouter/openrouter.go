@@ -147,6 +147,9 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	var text string
 	var images []model.ImageFile
 	if len(result.Choices) > 0 {
+		if result.Choices[0].FinishReason != nil && *result.Choices[0].FinishReason != "" {
+			span.SetAttributes(attribute.String("gen_ai.response.finish_reason", string(*result.Choices[0].FinishReason)))
+		}
 		msg := result.Choices[0].Message
 		text = extractAssistantText(msg.Content)
 		if text == "" {
@@ -419,7 +422,24 @@ func extractAssistantText(opt optionalnullable.OptionalNullable[components.ChatA
 	return sb.String()
 }
 
-func (p *Provider) resolveImageURL(ctx context.Context, raw string) (model.ImageFile, error) {
+func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.ImageFile, err error) {
+	source := "http"
+	if strings.HasPrefix(raw, "data:") {
+		source = "data_url"
+	}
+	ctx, span := openrouterTracer.Start(ctx, "openrouter.resolve_image",
+		trace.WithAttributes(attribute.String("file.source", source)),
+	)
+	defer func() {
+		if err == nil {
+			span.SetAttributes(
+				attribute.String("file.mime_type", img.MediaType),
+				attribute.Int("file.bytes", len(img.Data)),
+			)
+		}
+		telemetry.EndSpan(span, err)
+	}()
+
 	if rest, ok := strings.CutPrefix(raw, "data:"); ok {
 		meta, b64, ok := strings.Cut(rest, ",")
 		if !ok {

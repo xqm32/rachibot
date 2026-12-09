@@ -3,6 +3,7 @@ package telemetry
 import (
 	"cmp"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -19,8 +20,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// SetupOTel configures W3C trace context propagation and, when an OTLP endpoint
-// is present and OTEL_SDK_DISABLED is not true, initializes an OTLP/HTTP trace exporter.
+// SetupOTel configures W3C trace context propagation and, when OTLP endpoints are
+// configured and OTEL_SDK_DISABLED is not true, initializes OTLP/HTTP trace and metric exporters.
 func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) error, error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
@@ -30,7 +31,10 @@ func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) e
 	if strings.EqualFold(os.Getenv("OTEL_SDK_DISABLED"), "true") {
 		return func(context.Context) error { return nil }, nil
 	}
-	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" && os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") == "" {
+
+	traceEnabled := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != ""
+	metEnabled := metricsEnabled()
+	if !traceEnabled && !metEnabled {
 		return func(context.Context) error { return nil }, nil
 	}
 
@@ -48,17 +52,45 @@ func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) e
 		return nil, err
 	}
 
-	exp, err := otlptracehttp.New(ctx)
-	if err != nil {
-		return nil, err
+	var shutdowns []func(context.Context) error
+	if traceEnabled {
+		exp, err := otlptracehttp.New(ctx)
+		if err != nil {
+			return nil, err
+		}
+		tp := sdktrace.NewTracerProvider(
+			sdktrace.WithBatcher(exp,
+				sdktrace.WithMaxQueueSize(512),
+				sdktrace.WithMaxExportBatchSize(128),
+			),
+			sdktrace.WithResource(res),
+		)
+		otel.SetTracerProvider(tp)
+		shutdowns = append(shutdowns, tp.Shutdown)
 	}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exp),
-		sdktrace.WithResource(res),
-	)
-	otel.SetTracerProvider(tp)
-	return tp.Shutdown, nil
+	if metEnabled {
+		mpShutdown, err := setupMetrics(ctx, res)
+		if err != nil {
+			for _, fn := range shutdowns {
+				_ = fn(ctx)
+			}
+			return nil, err
+		}
+		if mpShutdown != nil {
+			shutdowns = append(shutdowns, mpShutdown)
+		}
+	}
+
+	return func(shutCtx context.Context) error {
+		var errs []error
+		for _, fn := range shutdowns {
+			if err := fn(shutCtx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}, nil
 }
 
 // EndSpan records err on span if non-nil, marks the span status as Error, and ends it.

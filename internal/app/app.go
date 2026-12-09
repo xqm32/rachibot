@@ -56,17 +56,14 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 		return nil, err
 	}
 
-	mainS3 := store.NewS3Store(cfg.S3)
-	logsS3 := store.NewS3Store(cfg.LogsS3)
+	sharedTransport := telemetry.WrapTransport(config.NewBaseTransport())
 
-	aiHTTPClient := config.NewHTTPClient(10 * time.Minute)
-	aiHTTPClient.Transport = telemetry.WrapTransport(aiHTTPClient.Transport)
+	aiHTTPClient := config.NewHTTPClientWithTransport(10*time.Minute, sharedTransport)
+	apiHTTPClient := config.NewHTTPClientWithTransport(30*time.Second, sharedTransport)
+	tgHTTPClient := config.NewHTTPClientWithTransport(60*time.Second, sharedTransport)
 
-	apiHTTPClient := config.NewHTTPClient(30 * time.Second)
-	apiHTTPClient.Transport = telemetry.WrapTransport(apiHTTPClient.Transport)
-
-	tgHTTPClient := config.NewHTTPClient(60 * time.Second)
-	tgHTTPClient.Transport = telemetry.WrapTransport(tgHTTPClient.Transport)
+	mainS3 := store.NewS3StoreWithHTTPClient(cfg.S3, apiHTTPClient)
+	logsS3 := store.NewS3StoreWithHTTPClient(cfg.LogsS3, apiHTTPClient)
 
 	publicHTTPClient := config.NewSafePublicHTTPClient(20 * time.Second)
 	publicHTTPClient.Transport = telemetry.WrapTransport(publicHTTPClient.Transport)
@@ -124,7 +121,7 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 		Cfg:              cfg,
 		KV:               kv,
 		HTTPClient:       aiHTTPClient,
-		httpClients:      []*http.Client{aiHTTPClient, apiHTTPClient, tgHTTPClient, publicHTTPClient},
+		httpClients:      []*http.Client{aiHTTPClient, publicHTTPClient},
 		publicHTTPClient: publicHTTPClient,
 		Memos:            memosClient,
 		Pipeline:         pipe,

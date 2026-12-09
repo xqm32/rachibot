@@ -15,12 +15,20 @@ var (
 	benchPrefix = netip.MustParsePrefix("198.18.0.0/15")
 )
 
-// NewHTTPClient returns an *http.Client configured with HTTP/2 and bounded
-// connection pooling for outbound API calls.
+// NewHTTPClient returns an *http.Client configured with a compact HTTP/2
+// connection pool for outbound API calls.
 func NewHTTPClient(timeout time.Duration) *http.Client {
+	return NewHTTPClientWithTransport(timeout, NewBaseTransport())
+}
+
+// NewHTTPClientWithTransport returns an *http.Client using the supplied RoundTripper.
+func NewHTTPClientWithTransport(timeout time.Duration, rt http.RoundTripper) *http.Client {
+	if rt == nil {
+		rt = NewBaseTransport()
+	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: newBaseTransport(nil),
+		Transport: rt,
 	}
 }
 
@@ -30,7 +38,7 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: newBaseTransport(blockPrivateNetworkControl),
+		Transport: newTransport(blockPrivateNetworkControl, 8, 2, 16, 30*time.Second),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -41,6 +49,12 @@ func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
 			return nil
 		},
 	}
+}
+
+// NewBaseTransport constructs a compact HTTP/1.1+HTTP/2 transport suitable for sharing
+// across trusted API clients while bounding idle socket memory.
+func NewBaseTransport() *http.Transport {
+	return newTransport(nil, 24, 4, 32, 45*time.Second)
 }
 
 // IsBlockedIP reports whether addr is a loopback, private, link-local, CGNAT,
@@ -62,7 +76,11 @@ func IsBlockedIP(addr netip.Addr) bool {
 	return cgnatPrefix.Contains(addr) || benchPrefix.Contains(addr)
 }
 
-func newBaseTransport(control func(network, address string, c syscall.RawConn) error) *http.Transport {
+func newTransport(
+	control func(network, address string, c syscall.RawConn) error,
+	maxIdle, maxIdlePerHost, maxConnsPerHost int,
+	idleTimeout time.Duration,
+) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   15 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -72,10 +90,10 @@ func newBaseTransport(control func(network, address string, c syscall.RawConn) e
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   16,
-		MaxConnsPerHost:       64,
-		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          maxIdle,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
+		MaxConnsPerHost:       maxConnsPerHost,
+		IdleConnTimeout:       idleTimeout,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}

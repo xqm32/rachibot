@@ -52,10 +52,13 @@ func NewRedisStore(url string) (*RedisStore, error) {
 		opts.WriteTimeout = 3 * time.Second
 	}
 	if opts.PoolSize == 0 {
-		opts.PoolSize = 32
+		opts.PoolSize = 16
 	}
 	if opts.MinIdleConns == 0 {
-		opts.MinIdleConns = 4
+		opts.MinIdleConns = 1
+	}
+	if opts.ConnMaxIdleTime == 0 {
+		opts.ConnMaxIdleTime = 2 * time.Minute
 	}
 	return &RedisStore{client: redis.NewClient(opts)}, nil
 }

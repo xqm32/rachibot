@@ -16,9 +16,9 @@ Multi-provider AI & utility bot written in Go (`1.27.4`), exposing a unified HTT
 ### Performance & Memory Engineering
 
 - **Zero-allocation UTF-8 truncation**: `model.TruncateRunes` walks UTF-8 rune boundaries in-place without allocating `[]rune` slices.
-- **Streaming HTML extraction**: `ExtractText`, `ExtractCompactText`, and `ExtractElementTextByID` stream bounded `io.LimitReader` HTTP responses directly through `golang.org/x/net/html` without buffering full-page strings.
-- **Bounded concurrency, leak prevention & pooled I/O**: Concurrent fan-outs (`rooms`, `logs`, `lol`, `#links`) use `errgroup.SetLimit(8)`; background pipeline/webhook/Telegram goroutines are bounded by 64-slot semaphores with `panic` recovery; `model.DrainBody` drains HTTP bodies for persistent HTTP/1.1 connection reuse; SSE proxy copying reuses 32 KiB buffers via `sync.Pool`; `config.NewHTTPClient` tunes HTTP/2 connection pooling; `genai.Client` is cached and reused across requests.
-- **Container memory tuning**: Set `GOMEMLIMIT` (e.g. `GOMEMLIMIT=200MiB`) in container environments to keep Go's GC tightly aligned with memory limits.
+- **Streaming HTML extraction**: `ExtractText`, `ExtractCompactText`, `ExtractElementTextByID`, and `ExtractOGImage` stream bounded `io.LimitReader` HTTP responses through `html.NewTokenizer` in O(1) memory without allocating DOM trees or buffering full-page strings, and `fetchJSON` streams responses directly through `json.NewDecoder`.
+- **Bounded concurrency, leak prevention & pooled I/O**: Concurrent fan-outs (`rooms`, `logs`, `lol`, `#links`) use `errgroup.SetLimit(8)`; background pipeline/webhook/Telegram goroutines share `internal/bg.Pool` (64-slot bulkhead with `panic` recovery); `model.DrainBody` drains HTTP bodies for persistent HTTP/1.1 connection reuse; SSE proxy copying reuses 32 KiB buffers via `sync.Pool`; trusted outbound HTTP/S3 clients share one compact `config.NewBaseTransport` pool while `config.NewSafePublicHTTPClient` isolates untrusted fetches; Redis defaults to a compact 16-conn pool (`MinIdleConns=1`, `ConnMaxIdleTime=2m`); `genai.Client` is cached and reused across requests.
+- **Container memory tuning**: `Dockerfile` defaults to `GOGC=50 GOMEMLIMIT=64MiB` alongside Go 1.27's Green Tea GC (`greenteagc`) to keep container RSS low and stable (override via env vars when needed).
 
 ### Package Layout
 
@@ -96,6 +96,7 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION` | Main S3 bucket for generated images |
 | `LOGS_S3_ACCESS_KEY_ID`, `LOGS_S3_SECRET_ACCESS_KEY`, `LOGS_S3_BUCKET`, `LOGS_S3_ENDPOINT`, `LOGS_S3_REGION` | Logs S3 bucket for `logs` / `log` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Enables OTLP/HTTP trace export when set (disabled cleanly when unset) |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_METRICS_EXPORTER` | Enables OTLP/HTTP runtime memory & pipeline metrics export (`otlp`, 60s interval) |
 | `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED` | Optional OTLP auth headers, service name override, and SDK kill switch |
 
 ## Container Deployment (Google Distroless)

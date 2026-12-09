@@ -171,14 +171,22 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 		"image", model.TruncateRunes(req.Image, 42),
 	)
 
-	out, err = p.handle(ctx, req)
+	startedAt := time.Now()
+	var outcomeLabel, providerName string
+	out, outcomeLabel, providerName, err = p.handle(ctx, req)
 	if err != nil {
+		outcomeLabel = "error"
 		if isClientError(err) {
 			slog.WarnContext(ctx, "request failed", "qq", req.QQ, "group", req.Group, "err", err)
 		} else {
 			slog.ErrorContext(ctx, "request failed", "qq", req.QQ, "group", req.Group, "err", err)
 		}
 	}
+	span.SetAttributes(
+		attribute.String("rachibot.outcome", outcomeLabel),
+		attribute.String("rachibot.provider", providerName),
+	)
+	telemetry.RecordPipelineRequest(ctx, outcomeLabel, providerName, time.Since(startedAt))
 	return out, err
 }
 
@@ -195,18 +203,27 @@ func isClientError(err error) bool {
 	return false
 }
 
-func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Response, error) {
+func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Response, string, string, error) {
+	span := trace.SpanFromContext(ctx)
 	inv, err := dsl.Parse(req)
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", "", err
 	}
+	span.SetAttributes(
+		attribute.String("rachibot.route", inv.Name),
+		attribute.Int("rachibot.tags_count", len(inv.Tags.Keys())),
+		attribute.Bool("rachibot.has_image", strings.TrimSpace(inv.Image) != ""),
+		attribute.Bool("rachibot.has_ref", inv.Ref != ""),
+		attribute.Bool("rachibot.context_enabled", inv.Context),
+		attribute.Bool("rachibot.escaped", inv.Escaped),
+	)
 
 	if err := p.applyTagRoute(ctx, &inv); err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", "", err
 	}
 
 	if resp, handled, err := command.RunShortCircuit(ctx, p.deps, &inv); err != nil || handled {
-		return resp, err
+		return resp, "short_circuit", "", err
 	}
 
 	if !inv.Escaped {
@@ -214,52 +231,52 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		case "clear":
 			n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
 			if err != nil {
-				return model.Response{}, err
+				return model.Response{}, "error", "", err
 			}
-			return textResp(strconv.FormatInt(n, 10)), nil
+			return textResp(strconv.FormatInt(n, 10)), "builtin", "", nil
 		case "context":
 			inv.Context = true
 			convContext, err := p.loadContext(ctx, &inv)
 			if err != nil {
-				return model.Response{}, err
+				return model.Response{}, "error", "", err
 			}
 			if inv.Tags.Has("raw") {
-				return model.Response{JSON: convContext}, nil
+				return model.Response{JSON: convContext}, "builtin", "", nil
 			}
-			return textResp(formatContextSummary(convContext)), nil
+			return textResp(formatContextSummary(convContext)), "builtin", "", nil
 		}
 	}
 
 	enrichedParts, shortResp, err := command.RunEnrichers(ctx, p.deps, &inv)
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", "", err
 	}
 	if shortResp != nil {
-		return *shortResp, nil
+		return *shortResp, "enricher_short", "", nil
 	}
 
 	name, err := p.resolveChain(ctx, &inv)
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", "", err
 	}
 	spec := provider.ParseModelSpec(name)
 	imageOpts := extractImageOptions(spec, &inv)
 
 	if !inv.Escaped && (inv.Tags.HasBare("name") || inv.Msg == "name") {
-		return textResp(name), nil
+		return textResp(name), "builtin", spec.Prefix, nil
 	}
 	if !inv.Escaped && (inv.Tags.HasBare("chain") || inv.Msg == "chain") {
-		return textResp(formatChain(inv.Chain)), nil
+		return textResp(formatChain(inv.Chain)), "builtin", spec.Prefix, nil
 	}
 
 	convContext, err := p.loadContext(ctx, &inv)
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", spec.Prefix, err
 	}
 
 	instructions, err := p.loadInstructions(ctx, &inv)
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", spec.Prefix, err
 	}
 
 	// Build user message parts: enriched + image + ref + msg
@@ -297,7 +314,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		})
 	}
 	if len(messages) == 0 {
-		return textResp(formatChain(inv.Chain)), nil
+		return textResp(formatChain(inv.Chain)), "builtin", spec.Prefix, nil
 	}
 
 	allMessages := append(append([]model.Message(nil), convContext...), messages...)
@@ -337,6 +354,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 					defer close(memoFut.done)
 					if created, createErr := p.memos.Create(bgCtx, "少女祈祷中..."); createErr == nil {
 						memoFut.name = created
+						bgSpan := trace.SpanFromContext(bgCtx)
+						bgSpan.SetAttributes(attribute.String("rachibot.memo", created))
+						bgSpan.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", created)))
 					} else {
 						slog.WarnContext(bgCtx, "create placeholder memo failed", "err", createErr)
 					}
@@ -361,7 +381,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		},
 	)
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, "error", spec.Prefix, err
 	}
 
 	timer := time.NewTimer(p.raceTimeout)
@@ -371,19 +391,20 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	select {
 	case out := <-ch:
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
-		return out.resp, out.err
+		return out.resp, "ai", spec.Prefix, out.err
 	case <-timer.C:
 		detached.Store(true)
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
+		handleSpan.AddEvent("race.timeout_detached")
 		if p.memos != nil {
 			memoName := memoFut.wait(ctx)
-			return textResp(p.memos.MemoURL(memoName)), nil
+			return textResp(p.memos.MemoURL(memoName)), "ai_detached", spec.Prefix, nil
 		}
-		return textResp(""), nil
+		return textResp(""), "ai_detached", spec.Prefix, nil
 	case <-ctx.Done():
 		detached.Store(true)
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
-		return model.Response{}, ctx.Err()
+		return model.Response{}, "error", spec.Prefix, ctx.Err()
 	}
 }
 
@@ -409,6 +430,7 @@ func (p *Pipeline) applyTagRoute(ctx context.Context, inv *dsl.Invocation) error
 	for i, ok := range found {
 		if ok {
 			inv.Chain[0] = "#" + candidateTags[i]
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("rachibot.tag_route", inv.Chain[0]))
 			break
 		}
 	}

@@ -98,6 +98,8 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 			attribute.String("gen_ai.system", "gcp.gemini"),
 			attribute.String("gen_ai.request.model", req.Model),
 			attribute.String("rachibot.variant", req.Variant),
+			attribute.Bool("rachibot.gemini.image_model", provider.IsGeminiImageModel(req.Model)),
+			attribute.String("rachibot.gemini.api_version", p.apiVersion),
 			attribute.Int("rachibot.message_count", len(req.Messages)),
 		),
 	)
@@ -146,6 +148,9 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		}
 	}
 
+	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" {
+		span.SetAttributes(attribute.String("gen_ai.response.finish_reason", string(resp.Candidates[0].FinishReason)))
+	}
 	text := textBuilder.String()
 	if text == "" && len(images) == 0 && len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
 		if fr := resp.Candidates[0].FinishReason; fr != "" && fr != genai.FinishReasonStop {
@@ -274,14 +279,20 @@ func decodeDataURL(rawURL, fallbackMIME string) ([]byte, string, error) {
 
 	var data []byte
 	if isBase64 {
-		cleaned := strings.Map(func(r rune) rune {
-			switch r {
-			case '\r', '\n', ' ', '\t':
-				return -1
-			default:
-				return r
-			}
-		}, payload)
+		cleaned := payload
+		if strings.ContainsAny(payload, "\r\n \t") {
+			cleaned = strings.Map(func(r rune) rune {
+				switch r {
+				case '\r', '\n', ' ', '\t':
+					return -1
+				default:
+					return r
+				}
+			}, payload)
+		}
+		if base64.StdEncoding.DecodedLen(len(cleaned)) > maxDownloadBytes+4 {
+			return nil, "", fmt.Errorf("data url exceeds %d bytes", maxDownloadBytes)
+		}
 		var err error
 		for _, enc := range []*base64.Encoding{
 			base64.StdEncoding,

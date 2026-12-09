@@ -10,9 +10,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -170,5 +174,42 @@ func TestEndSpanRecordsError(t *testing.T) {
 	}
 	if spans[1].Status.Code != codes.Error || len(spans[1].Events) == 0 {
 		t.Fatalf("expected err-op error status + exception event, got status=%+v events=%d", spans[1].Status, len(spans[1].Events))
+	}
+}
+
+func TestRuntimeAndPipelineMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prevMP := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	defer func() {
+		otel.SetMeterProvider(prevMP)
+		_ = mp.Shutdown(context.Background())
+	}()
+
+	if err := registerRuntimeMetrics(mp.Meter("rachibot/runtime")); err != nil {
+		t.Fatalf("registerRuntimeMetrics error: %v", err)
+	}
+	RecordPipelineRequest(t.Context(), "ai", "gemini", 25*time.Millisecond)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("Collect error: %v", err)
+	}
+	names := make(map[string]bool)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			names[m.Name] = true
+		}
+	}
+	for _, want := range []string{
+		"process.runtime.go.mem.heap_alloc",
+		"process.runtime.go.goroutines",
+		"rachibot.requests",
+		"rachibot.request.duration",
+	} {
+		if !names[want] {
+			t.Fatalf("missing metric %q; got %v", want, names)
+		}
 	}
 }

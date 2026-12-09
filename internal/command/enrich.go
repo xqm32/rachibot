@@ -40,6 +40,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 		msg := inv.Msg
 		switch {
 		case hasPrefixWord(msg, "help"):
+			span.SetAttributes(attribute.String("rachibot.enricher", "help"))
 			rest, _ := matchWord(msg, "help")
 			inv.Msg = rest
 			inv.Tags.AddBare("help")
@@ -49,6 +50,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 			parts = append(parts, model.Part{Type: "text", Text: helpMarkdown})
 
 		case hasPrefixWord(msg, "lol"):
+			span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
 			p, sr, err := enrichLOL(ctx, d, inv)
 			if err != nil {
 				return nil, nil, err
@@ -59,6 +61,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 			parts = append(parts, p...)
 
 		case hasPrefixWord(msg, "hacker news"):
+			span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
 			rest, _ := matchWord(msg, "hacker news")
 			inv.Msg = rest
 			inv.Tags.AddBare("hacker-news")
@@ -69,6 +72,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 			parts = append(parts, model.Part{Type: "text", Text: text})
 
 		case msg == "github trending":
+			span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
 			inv.Msg = ""
 			inv.Tags.AddBare("github-trending")
 			text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
@@ -78,6 +82,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 			parts = append(parts, model.Part{Type: "text", Text: text})
 
 		case hasPrefixWord(msg, "xkcd"):
+			span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
 			p, sr, err := enrichXKCD(ctx, d, inv)
 			if err != nil {
 				return nil, nil, err
@@ -88,6 +93,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 			parts = append(parts, p...)
 
 		case msg == "ask" && inv.Ref != "":
+			span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
 			inv.Msg = ""
 			inv.Tags.AddBare("ask")
 			text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
@@ -108,6 +114,7 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 	}
 
 	if inv.Tags.Has("links") {
+		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
 		links := dsl.ExtractURLs(inv.Ref, inv.Msg)
 		if len(links) > 0 {
 			if inv.Tags.Has("raw") {
@@ -426,25 +433,33 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(8)
 	for i, rawLink := range links {
-		g.Go(func() error {
+		g.Go(func() (linkErr error) {
 			parsed, err := url.Parse(rawLink)
 			if err != nil {
 				return nil
 			}
+			linkCtx, linkSpan := commandTracer.Start(gCtx, "command.fetch_link",
+				trace.WithAttributes(attribute.String("url.domain", parsed.Hostname())),
+			)
+			defer func() { telemetry.EndSpan(linkSpan, linkErr) }()
+
 			if parsed.Hostname() == "arxiv.org" && strings.HasPrefix(parsed.Path, "/pdf/") {
+				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "arxiv_pdf"))
 				parts[i] = model.Part{Type: "file", URL: rawLink, MediaType: "application/pdf"}
 				return nil
 			}
 			if memosHost != "" && parsed.Hostname() == memosHost && strings.HasPrefix(parsed.Path, "/memos/") {
-				content, err := d.Memos.GetContent(gCtx, strings.TrimLeft(parsed.Path, "/"))
+				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "memos"))
+				content, err := d.Memos.GetContent(linkCtx, strings.TrimLeft(parsed.Path, "/"))
 				if err != nil {
 					return err
 				}
+				linkSpan.SetAttributes(attribute.Int("http.response.body.size", len(content)))
 				parts[i] = model.Part{Type: "text", Text: content}
 				return nil
 			}
 
-			req, err := http.NewRequestWithContext(gCtx, http.MethodGet, rawLink, nil)
+			req, err := http.NewRequestWithContext(linkCtx, http.MethodGet, rawLink, nil)
 			if err != nil {
 				return err
 			}
@@ -464,26 +479,31 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 			}
 
 			if resp.Header.Get("Content-Type") == "application/pdf" {
+				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "pdf"))
 				parts[i] = model.Part{Type: "file", URL: rawLink, MediaType: "application/pdf"}
 				return nil
 			}
 
 			limited := io.LimitReader(resp.Body, maxEnrichRespBytes)
 			var text string
+			mode := "raw"
 			switch {
 			case parsed.Hostname() == "mp.weixin.qq.com":
+				mode = "weixin_js_content"
 				extracted, err := dsl.ExtractElementTextByID(limited, "js_content")
 				if err != nil {
 					return err
 				}
 				text = extracted
 			case parsed.Hostname() == "tc39.es":
+				mode = "compact_html"
 				extracted, err := dsl.ExtractCompactText(limited)
 				if err != nil {
 					return err
 				}
 				text = extracted
 			case useCheerio:
+				mode = "cheerio_text"
 				extracted, err := dsl.ExtractText(limited)
 				if err != nil {
 					return err
@@ -496,6 +516,10 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 				}
 				text = string(bodyBytes)
 			}
+			linkSpan.SetAttributes(
+				attribute.String("rachibot.link.mode", mode),
+				attribute.Int("http.response.body.size", len(text)),
+			)
 
 			parts[i] = model.Part{
 				Type: "text",

@@ -6,7 +6,7 @@ Engineering guide for AI coding agents working on `rachibot`.
 
 - **Language & Version**: Go `1.27.4` (pinned in `mise.toml` and `go.mod`).
 - **Lint & CI**: Strict `golangci-lint` v2 rules in `.golangci.yml`; GitHub Actions workflow in `.github/workflows/ci.yml` (`test` including fuzz smoke tests, `lint`, `security` via `govulncheck`).
-- **Container**: Google Distroless multi-stage build in `Dockerfile` (`golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`).
+- **Container**: Google Distroless multi-stage build in `Dockerfile` (`golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`, default `GOGC=50 GOMEMLIMIT=64MiB`).
 - **Entrypoints**:
   - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /api/v1/chat/completions`, `POST /<BOT_TOKEN>`, `POST /memos`)
   - `cmd/bot` — Telegram Bot long-polling runner (`getUpdates`)
@@ -33,7 +33,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 - `internal/pipeline` — Pipes-and-Filters orchestrator (`Pipeline.Handle`) using narrow consumer interfaces and concurrent Memos archival / 90s fallback.
 - `internal/telegram` — Telegram Bot API client (`/7s`, `/card`, `/x`, webhook & polling) decoupled via `telegram.Config`.
 - `internal/server` — `net/http` router, readiness probe (`/readyz`), and webhooks decoupled via consumer interfaces and `DomainError` HTTP status mapping.
-- `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing.
+- `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing & runtime/request metrics.
 - `internal/app` — Shared composition root (`app.New`, `App.Drain`, `App.Close`) for `cmd/server` and `cmd/bot`.
 - `arch_test.go` — Architectural fitness tests enforcing Clean/Hexagonal import boundaries across `internal/*`.
 
@@ -44,7 +44,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 3. **Hexagonal Architecture (Ports & Adapters)** — Consumers define minimal ports (`store.KVStore`, `server.KVGetter`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.Provider`, `provider.Decider`), verified by `arch_test.go`.
 4. **Functional Core, Imperative Shell** — Keep `internal/dsl` parsing/HTML extraction, formatting, and model-spec splitting pure (`net/http`-free) with table-driven and fuzz tests.
 5. **Structured Concurrency & Bulkheads** — Detached background work passes immutable snapshots (`respondInput`) to `internal/bg.Pool` (`64` slots, `panic` recovery, `sync.WaitGroup` tracking, and lifecycle `BaseContext` drained with a grace timeout on shutdown).
-6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly into HTML parsers, cap fan-out concurrency with `errgroup.SetLimit(8)`, pool SSE proxy buffers with `sync.Pool`, and reuse cached SDK/HTTP clients.
+6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly through `html.NewTokenizer` / `json.NewDecoder`, share one compact `config.NewBaseTransport` across trusted HTTP/S3 clients, cap fan-out concurrency with `errgroup.SetLimit(8)`, pool SSE proxy buffers with `sync.Pool`, and reuse cached SDK/HTTP clients.
 
 ## Compatibility Invariants
 

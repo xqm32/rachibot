@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -34,6 +35,11 @@ var _ ObjectStore = (*S3Store)(nil)
 
 // NewS3Store constructs an S3Store from cfg. If cfg is unconfigured, operations return ErrS3NotConfigured.
 func NewS3Store(cfg config.S3Config) *S3Store {
+	return NewS3StoreWithHTTPClient(cfg, nil)
+}
+
+// NewS3StoreWithHTTPClient constructs an S3Store reusing httpClient when provided.
+func NewS3StoreWithHTTPClient(cfg config.S3Config, httpClient *http.Client) *S3Store {
 	if !cfg.Configured() {
 		return &S3Store{}
 	}
@@ -44,6 +50,9 @@ func NewS3Store(cfg config.S3Config) *S3Store {
 	awsCfg := aws.Config{
 		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+	}
+	if httpClient != nil {
+		awsCfg.HTTPClient = httpClient
 	}
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if cfg.Endpoint != "" {
