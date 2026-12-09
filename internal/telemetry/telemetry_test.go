@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/xqm32/rachibot/internal/model"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -68,6 +70,21 @@ func TestNewLoggerStructuredJSON(t *testing.T) {
 	}
 	if entry["qq"] != "123" || entry["err"] != "boom" {
 		t.Fatalf("unexpected attrs: %+v", entry)
+	}
+
+	buf.Reset()
+	domainErr := model.WrapDomainError(model.ErrUnavailable, "rate limited", errors.New(`raw: {"error":"429"}`))
+	logger.Error("request failed", "err", domainErr)
+	var errEntry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &errEntry); err != nil {
+		t.Fatalf("unmarshal structured err log: %v", err)
+	}
+	errGroup, ok := errEntry["err"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected err to be structured object, got %T (%v)", errEntry["err"], errEntry["err"])
+	}
+	if errGroup["message"] != "rate limited" || errGroup["kind"] != "unavailable" || errGroup["cause"] != `raw: {"error":"429"}` {
+		t.Fatalf("unexpected structured err fields: %+v", errGroup)
 	}
 }
 

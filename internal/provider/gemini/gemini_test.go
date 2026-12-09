@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -316,4 +317,22 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestNormalizeGeminiError(t *testing.T) {
+	raw := genai.APIError{
+		Code:    429,
+		Message: `{"error":{"message":"quota exceeded"}}`,
+		Status:  "RESOURCE_EXHAUSTED",
+	}
+	err := normalizeGeminiError(raw)
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("expected ErrUnavailable, got: %v", err)
+	}
+	if cause, ok := errors.AsType[genai.APIError](err); !ok || cause.Code != 429 {
+		t.Fatalf("expected underlying genai.APIError cause, got (%+v, %v)", cause, ok)
+	}
+	if err.Error() != "quota exceeded" {
+		t.Fatalf("Error() = %q, want %q", err.Error(), "quota exceeded")
+	}
 }

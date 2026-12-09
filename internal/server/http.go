@@ -170,6 +170,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := s.pinger.Ping(pingCtx); err != nil {
+			slog.WarnContext(r.Context(), "readiness check failed", "err", err)
 			http.Error(w, "redis unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -184,13 +185,14 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("http.request.body_format", bodyFormat))
 	}
 	if err != nil {
+		slog.WarnContext(r.Context(), "decode command request failed", "format", bodyFormat, "err", err)
 		var maxErr *http.MaxBytesError
 		var he *model.HTTPError
 		switch {
 		case errors.As(err, &maxErr):
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		case errors.As(err, &he):
-			http.Error(w, he.Message, he.Code)
+			http.Error(w, model.UserErrorMessage(he), he.Code)
 		default:
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 		}
@@ -203,7 +205,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte(err.Error())) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
+		_, _ = w.Write([]byte(model.UserErrorMessage(err))) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
 		return
 	}
 
@@ -225,7 +227,8 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 	enabled, ok, err := s.kv.Get(r.Context(), store.Key("$/api/v1/chat/completions"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		slog.ErrorContext(r.Context(), "openrouter proxy kv check failed", "err", err)
+		http.Error(w, model.UserErrorMessage(err), http.StatusInternalServerError)
 		return
 	}
 	if ok && enabled == "false" {
@@ -235,7 +238,8 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.proxyURL, io.LimitReader(r.Body, maxRequestBodyBytes))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		slog.ErrorContext(r.Context(), "openrouter proxy build request failed", "err", err)
+		http.Error(w, model.UserErrorMessage(err), http.StatusInternalServerError)
 		return
 	}
 	upReq.Header.Set("Authorization", "Bearer "+s.openRouterAPIKey)
@@ -243,7 +247,8 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 
 	upResp, err := s.httpClient.Do(upReq)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		slog.ErrorContext(r.Context(), "openrouter proxy upstream request failed", "err", err)
+		http.Error(w, model.UserErrorMessage(err), http.StatusBadGateway)
 		return
 	}
 	defer func() { _ = upResp.Body.Close() }()
@@ -278,6 +283,7 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 
 	var upd telegram.Update
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes)).Decode(&upd); err != nil {
+		slog.WarnContext(ctx, "invalid telegram webhook update", "err", err)
 		http.Error(w, "invalid telegram update", http.StatusBadRequest)
 		return
 	}
@@ -295,6 +301,7 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		ActivityType string `json:"activityType"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes)).Decode(&payload); err != nil {
+		slog.WarnContext(r.Context(), "invalid memos webhook payload", "err", err)
 		http.Error(w, "invalid memos webhook", http.StatusBadRequest)
 		return
 	}
@@ -313,7 +320,7 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 				var text string
 				switch {
 				case err != nil:
-					text = err.Error()
+					text = model.UserErrorMessage(err)
 				case resp.JSON != nil:
 					if raw, mErr := json.Marshal(resp.JSON); mErr == nil {
 						text = string(raw)

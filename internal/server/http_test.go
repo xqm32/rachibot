@@ -68,6 +68,8 @@ func TestServerRoutes(t *testing.T) {
 			switch req.Msg {
 			case "err":
 				return model.Response{}, model.NewHTTPError(404, "not found")
+			case "json-err":
+				return model.Response{}, model.WrapDomainError(model.ErrUnavailable, `{"error":{"message":"upstream busy"}}`, errors.New("raw cause"))
 			case "img":
 				return model.Response{Body: "https://example.com/a.png", Images: 1}, nil
 			default:
@@ -106,6 +108,13 @@ func TestServerRoutes(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"err"}`)))
 	if rec.Code != 404 || rec.Body.String() != "not found" {
 		t.Fatalf("POST / err = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	// POST / with JSON-wrapped error returns plain text, never JSON
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"json-err"}`)))
+	if rec.Code != 503 || rec.Body.String() != "upstream busy" || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("POST / json-err = (%d, ct=%q, body=%q)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
 	}
 
 	// POST /api/v1/chat/completions disabled

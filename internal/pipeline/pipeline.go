@@ -4,6 +4,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -170,7 +171,28 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 		"image", model.TruncateRunes(req.Image, 42),
 	)
 
-	return p.handle(ctx, req)
+	out, err = p.handle(ctx, req)
+	if err != nil {
+		if isClientError(err) {
+			slog.WarnContext(ctx, "request failed", "qq", req.QQ, "group", req.Group, "err", err)
+		} else {
+			slog.ErrorContext(ctx, "request failed", "qq", req.QQ, "group", req.Group, "err", err)
+		}
+	}
+	return out, err
+}
+
+func isClientError(err error) bool {
+	if errors.Is(err, model.ErrInvalidInput) ||
+		errors.Is(err, model.ErrNotFound) ||
+		errors.Is(err, model.ErrForbidden) ||
+		errors.Is(err, model.ErrUnprocessable) {
+		return true
+	}
+	if he, ok := errors.AsType[*model.HTTPError](err); ok && he.Code >= 400 && he.Code < 500 {
+		return true
+	}
+	return false
 }
 
 func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Response, error) {
@@ -436,7 +458,7 @@ func (p *Pipeline) respond(
 	res, err := p.generate(ctx, spec, instructions, allMessages, input)
 	if err != nil {
 		if memoName := memoFut.wait(ctx); memoName != "" {
-			p.patchMemoBestEffort(ctx, memoName, "❌ "+err.Error())
+			p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
 		}
 		return model.Response{}, err
 	}

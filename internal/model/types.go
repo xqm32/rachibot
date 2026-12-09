@@ -3,6 +3,7 @@ package model
 
 import (
 	"io"
+	"log/slog"
 	"regexp"
 
 	"github.com/google/uuid"
@@ -28,15 +29,39 @@ type Response struct {
 type HTTPError struct {
 	Code    int
 	Message string
+	Cause   error
 }
 
 func (e *HTTPError) Error() string {
 	return e.Message
 }
 
+// Unwrap returns the underlying cause error if present.
+func (e *HTTPError) Unwrap() error {
+	return e.Cause
+}
+
+// LogValue formats the HTTPError as a structured slog group for JSON logging.
+func (e *HTTPError) LogValue() slog.Value {
+	attrs := make([]slog.Attr, 0, 3)
+	attrs = append(attrs,
+		slog.Int("code", e.Code),
+		slog.String("message", e.Message),
+	)
+	if e.Cause != nil {
+		attrs = append(attrs, slog.Any("cause", e.Cause))
+	}
+	return slog.GroupValue(attrs...)
+}
+
 // NewHTTPError constructs an HTTPError.
 func NewHTTPError(code int, msg string) error {
 	return &HTTPError{Code: code, Message: msg}
+}
+
+// NewHTTPErrorWithCause constructs an HTTPError retaining the underlying cause for logging.
+func NewHTTPErrorWithCause(code int, msg string, cause error) error {
+	return &HTTPError{Code: code, Message: msg, Cause: cause}
 }
 
 // Part represents a single content part inside a conversation message.

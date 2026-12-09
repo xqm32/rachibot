@@ -126,7 +126,8 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 		}
 		b.spawn(ctx, "telegram.card", msg.Chat.ID, func(bgCtx context.Context) {
 			if err := b.handleCard(bgCtx, msg.Chat.ID, cmdName == "7s", args); err != nil {
-				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, err.Error()); sendErr != nil {
+				slog.ErrorContext(bgCtx, "telegram card command failed", "chat_id", msg.Chat.ID, "cmd", cmdName, "args", args, "err", err)
+				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, model.UserErrorMessage(err)); sendErr != nil {
 					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", msg.Chat.ID, "err", sendErr)
 				}
 			}
@@ -155,7 +156,7 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 				Ref:   ref,
 			})
 			if err != nil {
-				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, err.Error()); sendErr != nil {
+				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, model.UserErrorMessage(err)); sendErr != nil {
 					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", msg.Chat.ID, "err", sendErr)
 				}
 				return

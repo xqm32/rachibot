@@ -41,11 +41,13 @@ func fetchBytes(ctx context.Context, client *http.Client, method, targetURL stri
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		msg := strings.TrimSpace(string(data))
+		raw := strings.TrimSpace(string(data))
+		cause := fmt.Errorf("request %s failed with status %d: %s", targetURL, resp.StatusCode, raw)
+		msg := model.ExtractErrorMessage(raw)
 		if msg == "" {
-			msg = fmt.Sprintf("request %s failed with status %d", targetURL, resp.StatusCode)
+			msg = fmt.Sprintf("upstream request failed (status %d)", resp.StatusCode)
 		}
-		return nil, model.NewHTTPError(resp.StatusCode, msg)
+		return nil, model.NewHTTPErrorWithCause(resp.StatusCode, msg, cause)
 	}
 	return data, nil
 }

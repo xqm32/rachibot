@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -215,7 +216,8 @@ func handleResolve(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Res
 	if len(data.Answer) == 0 {
 		msg := data.Comment
 		if msg == "" {
-			msg = string(bodyBytes)
+			msg = fmt.Sprintf("no DNS records found for %s (status %d)", name, data.Status)
+			return model.Response{}, model.WrapDomainError(model.ErrNotFound, msg, errors.New(strings.TrimSpace(string(bodyBytes))))
 		}
 		return model.Response{}, model.ErrMissing(msg)
 	}

@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"log/slog"
 	"regexp"
 	"testing"
 )
@@ -60,6 +61,61 @@ func TestDomainError(t *testing.T) {
 			}
 			if tc.err.Error() != tc.msg {
 				t.Fatalf("Error() = %q, want %q", tc.err.Error(), tc.msg)
+			}
+		})
+	}
+
+	cause := errors.New("underlying cause")
+	wrapped := WrapDomainError(ErrUnavailable, "clean message", cause)
+	if !errors.Is(wrapped, ErrUnavailable) || !errors.Is(wrapped, cause) {
+		t.Fatalf("wrapped DomainError should match both kind and cause")
+	}
+	de, ok := errors.AsType[*DomainError](wrapped)
+	if !ok || de.LogValue().Kind() != slog.KindGroup {
+		t.Fatalf("expected slog.KindGroup from DomainError.LogValue()")
+	}
+	he, ok := errors.AsType[*HTTPError](NewHTTPErrorWithCause(502, "bad gateway", cause))
+	if !ok || !errors.Is(he, cause) || he.LogValue().Kind() != slog.KindGroup {
+		t.Fatalf("expected HTTPError unwrap and slog.KindGroup")
+	}
+}
+
+func TestExtractAndUserErrorMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		in   error
+		want string
+	}{
+		{
+			name: "plain text",
+			in:   errors.New("key #foo not found"),
+			want: "key #foo not found",
+		},
+		{
+			name: "openrouter nested provider raw json",
+			in:   errors.New(`API error occurred: Status 429` + "\n" + `{"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"quota exhausted\"}}"}}}`),
+			want: "quota exhausted",
+		},
+		{
+			name: "prefixed json error",
+			in:   errors.New(`opencode POST /api/session: status 500: {"error":{"message":"session crashed"}}`),
+			want: "opencode POST /api/session: status 500: session crashed",
+		},
+		{
+			name: "opaque json never returned raw",
+			in:   errors.New(`{"unexpected_code":999}`),
+			want: "upstream request failed",
+		},
+		{
+			name: "domain error with json message sanitized",
+			in:   ErrServiceUnavailable(`{"message":"service overloaded"}`),
+			want: "service overloaded",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UserErrorMessage(tc.in); got != tc.want {
+				t.Fatalf("UserErrorMessage(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}

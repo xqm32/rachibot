@@ -117,11 +117,11 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 
 	resp, err := client.Models.GenerateContent(ctx, req.Model, contents, cfg)
 	if err != nil {
-		return provider.GenerateResult{}, err
+		return provider.GenerateResult{}, normalizeGeminiError(err)
 	}
 
 	if len(resp.Candidates) == 0 && resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
-		return provider.GenerateResult{}, fmt.Errorf("gemini prompt blocked: %s", resp.PromptFeedback.BlockReason)
+		return provider.GenerateResult{}, model.ErrBadInput(fmt.Sprintf("gemini prompt blocked: %s", resp.PromptFeedback.BlockReason))
 	}
 
 	var textBuilder strings.Builder
@@ -505,4 +505,34 @@ func parseImageTask(raw string) genai.ImageTask {
 	default:
 		return ""
 	}
+}
+
+func normalizeGeminiError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var code int
+	var msg, status string
+	switch apiErr, ok := errors.AsType[genai.APIError](err); {
+	case ok:
+		code, msg, status = apiErr.Code, apiErr.Message, apiErr.Status
+	default:
+		if ptrErr, ok := errors.AsType[*genai.APIError](err); ok && ptrErr != nil {
+			code, msg, status = ptrErr.Code, ptrErr.Message, ptrErr.Status
+		}
+	}
+	if code != 0 || msg != "" || status != "" {
+		clean := model.ExtractErrorMessage(msg)
+		if clean == "" {
+			clean = status
+		}
+		if clean == "" {
+			clean = fmt.Sprintf("gemini error (%d)", code)
+		}
+		return model.WrapDomainError(model.DomainKindForStatus(code), clean, err)
+	}
+	if clean := model.ExtractErrorMessage(err.Error()); clean != err.Error() {
+		return model.WrapDomainError(model.ErrUnavailable, clean, err)
+	}
+	return err
 }

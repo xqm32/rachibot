@@ -3,11 +3,13 @@ package openrouter
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/OpenRouterTeam/go-sdk/models/components"
+	"github.com/OpenRouterTeam/go-sdk/models/sdkerrors"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -93,5 +95,21 @@ func TestExtractAssistantTextArray(t *testing.T) {
 	m.Content.Set(&c)
 	if got := extractAssistantText(m.Content); got != "hello world" {
 		t.Fatalf("got %q, want %q", got, "hello world")
+	}
+}
+
+func TestNormalizeOpenRouterError(t *testing.T) {
+	raw := sdkerrors.NewAPIError(
+		"API error occurred",
+		429,
+		`{"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"rate limited\"}}"}}}`,
+		nil,
+	)
+	err := normalizeError(raw)
+	if !errors.Is(err, model.ErrUnavailable) || !errors.Is(err, raw) {
+		t.Fatalf("unexpected error chain: %v", err)
+	}
+	if err.Error() != "rate limited" {
+		t.Fatalf("Error() = %q, want %q", err.Error(), "rate limited")
 	}
 }

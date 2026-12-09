@@ -17,6 +17,7 @@ import (
 
 	openrouter "github.com/OpenRouterTeam/go-sdk"
 	"github.com/OpenRouterTeam/go-sdk/models/components"
+	"github.com/OpenRouterTeam/go-sdk/models/sdkerrors"
 	"github.com/OpenRouterTeam/go-sdk/optionalnullable"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
@@ -136,7 +137,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 
 	resp, err := client.Chat.Send(ctx, chatReq, nil)
 	if err != nil {
-		return provider.GenerateResult{}, err
+		return provider.GenerateResult{}, normalizeError(err)
 	}
 	if resp == nil || resp.ChatResult == nil {
 		return provider.GenerateResult{}, errors.New("empty openrouter response")
@@ -240,7 +241,7 @@ func (p *Provider) Decide(ctx context.Context, modelID, state, questionsYAML, us
 
 	resp, err := client.Alpha.Decisions.Create(ctx, req)
 	if err != nil {
-		return provider.GenerateResult{}, err
+		return provider.GenerateResult{}, normalizeError(err)
 	}
 	if resp == nil {
 		return provider.GenerateResult{}, errors.New("empty decisions response")
@@ -297,7 +298,7 @@ func (p *Provider) ListModels(ctx context.Context) (entries []model.CatalogEntry
 	}
 	res, err := client.Models.List(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, normalizeError(err)
 	}
 	if res == nil {
 		return nil, nil
@@ -325,7 +326,7 @@ func (p *Provider) GetCredits(ctx context.Context) (totalCredits, totalUsage flo
 	}
 	res, err := client.Credits.GetCredits(ctx)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, normalizeError(err)
 	}
 	if res == nil {
 		return 0, 0, errors.New("empty credits response")
@@ -461,4 +462,27 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (model.Image
 		}
 	}
 	return model.ImageFile{MediaType: mediaType, Data: data}, nil
+}
+
+func normalizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if apiErr, ok := errors.AsType[*sdkerrors.APIError](err); ok {
+		msg := model.ExtractErrorMessage(apiErr.Body)
+		if msg == "" || msg == "upstream request failed" {
+			if m := model.ExtractErrorMessage(apiErr.Message); m != "" {
+				msg = m
+			}
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("openrouter error (%d)", apiErr.StatusCode)
+		}
+		return model.WrapDomainError(model.DomainKindForStatus(apiErr.StatusCode), msg, err)
+	}
+	msg := model.ExtractErrorMessage(err.Error())
+	if msg != err.Error() {
+		return model.WrapDomainError(model.ErrUnavailable, msg, err)
+	}
+	return err
 }

@@ -181,7 +181,15 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, o
 		return err
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("memos %s %s: status %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		raw := strings.TrimSpace(string(respBytes))
+		cause := fmt.Errorf("memos %s %s: status %d: %s", method, path, resp.StatusCode, raw)
+		msg := model.ExtractErrorMessage(raw)
+		if msg == "" {
+			msg = fmt.Sprintf("memos request failed (status %d)", resp.StatusCode)
+		} else {
+			msg = fmt.Sprintf("memos error (%d): %s", resp.StatusCode, msg)
+		}
+		return model.WrapDomainError(model.DomainKindForStatus(resp.StatusCode), msg, cause)
 	}
 	if out != nil && len(respBytes) > 0 {
 		return json.Unmarshal(respBytes, out)

@@ -223,7 +223,15 @@ func (p *Provider) doJSON(ctx context.Context, method, path string, reqBody any,
 		return err
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("opencode %s %s: status %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		raw := strings.TrimSpace(string(respBytes))
+		cause := fmt.Errorf("opencode %s %s: status %d: %s", method, path, resp.StatusCode, raw)
+		msg := model.ExtractErrorMessage(raw)
+		if msg == "" {
+			msg = fmt.Sprintf("opencode request failed (status %d)", resp.StatusCode)
+		} else {
+			msg = fmt.Sprintf("opencode error (%d): %s", resp.StatusCode, msg)
+		}
+		return model.WrapDomainError(model.DomainKindForStatus(resp.StatusCode), msg, cause)
 	}
 	if out != nil && len(respBytes) > 0 {
 		return json.Unmarshal(respBytes, out)
