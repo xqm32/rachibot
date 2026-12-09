@@ -187,9 +187,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	span.SetAttributes(
 		attribute.String("rachibot.route", inv.Name),
 		attribute.Int("rachibot.tags_count", len(inv.Tags.Keys())),
-		attribute.Bool("rachibot.has_image", strings.TrimSpace(inv.Image) != "" || len(inv.ImageData) > 0),
+		attribute.Bool("rachibot.has_image", inv.Attachment != nil),
 		attribute.Bool("rachibot.has_ref", inv.Ref != ""),
-		attribute.Bool("rachibot.context_enabled", inv.Context),
+		attribute.Bool("rachibot.context_enabled", inv.Context.Enabled()),
 		attribute.Bool("rachibot.escaped", inv.Escaped),
 	)
 
@@ -370,7 +370,7 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 	}()
 
 	out = []model.Message{}
-	hasExplicit := forceInspect || inv.Context || inv.Tags.Has("context")
+	hasExplicit := forceInspect || inv.Context.Enabled() || inv.Tags.Has("context")
 	featKey := store.FeatureKey(inv.QQ)
 	if !hasExplicit {
 		featCtx, _, err := p.kv.HGet(ctx, featKey, "context")
@@ -382,14 +382,16 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 		}
 	}
 
-	var explicitLen string
-	if inv.ContextLength != nil {
-		explicitLen = strconv.Itoa(*inv.ContextLength)
+	var length int
+	var hasExplicitLen bool
+	if n, ok := inv.Context.Length(); ok {
+		length = clampContextLength(n, defaultContext)
+		hasExplicitLen = true
 	} else if v, ok := inv.Tags.First("context"); ok {
-		explicitLen = v
+		length, hasExplicitLen = parseContextLength(v, defaultContext)
+	} else {
+		length = defaultContext
 	}
-
-	length, hasExplicitLen := parseContextLength(explicitLen, defaultContext)
 	if hasExplicitLen {
 		if _, err := p.kv.HSet(ctx, featKey, "length", strconv.Itoa(length)); err != nil {
 			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "err", err)

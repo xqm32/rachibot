@@ -93,15 +93,21 @@ func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) e
 	}, nil
 }
 
+// RecordSpanError records err on span if non-nil and marks the span status as Error without ending it.
+func RecordSpanError(span trace.Span, err error) {
+	if span == nil || err == nil {
+		return
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
+
 // EndSpan records err on span if non-nil, marks the span status as Error, and ends it.
 func EndSpan(span trace.Span, err error) {
 	if span == nil {
 		return
 	}
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-	}
+	RecordSpanError(span, err)
 	span.End()
 }
 

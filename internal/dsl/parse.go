@@ -1,6 +1,7 @@
 package dsl
 
 import (
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -181,22 +182,61 @@ func (t *TagSet) Entries() []TagEntry {
 	return out
 }
 
+type contextMode uint8
+
+const (
+	contextOff contextMode = iota
+	contextDefault
+	contextFixed
+)
+
+// ContextDirective is a zero-allocation value ADT representing the tail context
+// modifier of a DSL header: disabled, default length (">"), or fixed length ("<N>").
+type ContextDirective struct {
+	mode   contextMode
+	length int
+}
+
+// ContextDefault constructs an enabled ContextDirective with default length semantics (">").
+func ContextDefault() ContextDirective {
+	return ContextDirective{mode: contextDefault}
+}
+
+// ContextWithLength constructs an enabled ContextDirective with an explicit length ("<N>").
+func ContextWithLength(n int) ContextDirective {
+	if n < 0 {
+		n = 0
+	}
+	return ContextDirective{mode: contextFixed, length: n}
+}
+
+// Enabled reports whether the context directive was specified.
+func (c ContextDirective) Enabled() bool {
+	return c.mode != contextOff
+}
+
+// Length returns (n, true) when an explicit length ("<N>") was provided, or (0, false) otherwise.
+func (c ContextDirective) Length() (int, bool) {
+	if c.mode != contextFixed {
+		return 0, false
+	}
+	return c.length, true
+}
+
 // Invocation is the parsed representation of an incoming request ("Parse, don't validate").
 type Invocation struct {
-	QQ            string
-	Group         string
-	RawMsg        string
-	Msg           string
-	Ref           string
-	Image         string
-	ImageData     []byte
-	ImageMIME     string
-	Name          string
-	Chain         []string
-	Tags          *TagSet
-	Context       bool
-	ContextLength *int
-	Escaped       bool
+	QQ         string
+	Group      string
+	RawMsg     string
+	Msg        string
+	Ref        string
+	Image      string
+	Attachment model.Part
+	Name       string
+	Chain      []string
+	Tags       *TagSet
+	Context    ContextDirective
+	Escaped    bool
 }
 
 // Parse parses req into a typed Invocation.
@@ -210,16 +250,15 @@ type Invocation struct {
 // is preserved verbatim as Msg.
 func Parse(req model.Request) (Invocation, error) {
 	inv := Invocation{
-		QQ:        req.QQ,
-		Group:     req.Group,
-		RawMsg:    req.Msg,
-		Msg:       req.Msg,
-		Ref:       req.Ref,
-		Image:     req.Image,
-		ImageData: req.ImageData,
-		ImageMIME: req.ImageMIME,
-		Chain:     []string{""},
-		Tags:      NewTagSet(),
+		QQ:         req.QQ,
+		Group:      req.Group,
+		RawMsg:     req.Msg,
+		Msg:        req.Msg,
+		Ref:        req.Ref,
+		Image:      req.Image,
+		Attachment: parseAttachment(req.Image, req.ImageData, req.ImageMIME),
+		Chain:      []string{""},
+		Tags:       NewTagSet(),
 	}
 	if req.Msg == "" {
 		return inv, nil
@@ -237,11 +276,10 @@ func Parse(req model.Request) (Invocation, error) {
 			if !ok {
 				return Invocation{}, model.ErrBadInput("invalid <> command")
 			}
-			inv.Context = true
-			inv.ContextLength = &n
+			inv.Context = ContextWithLength(n)
 			head = head[:ltIdx]
 		} else {
-			inv.Context = true
+			inv.Context = ContextDefault()
 			head = head[:len(head)-1]
 			if tail == "" {
 				tail = "context"
@@ -279,6 +317,37 @@ func Parse(req model.Request) (Invocation, error) {
 	return inv, nil
 }
 
+func parseAttachment(rawURL string, data []byte, mimeType string) model.Part {
+	if len(data) > 0 {
+		ct := strings.TrimSpace(mimeType)
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		return model.InlineFilePart{
+			Data:      data,
+			MediaType: ct,
+		}
+	}
+	if img := strings.TrimSpace(rawURL); isSupportedImageURL(img) {
+		return model.FilePart{
+			MediaType: "image",
+			URL:       img,
+		}
+	}
+	return nil
+}
+
+func isSupportedImageURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
+		return strings.Contains(raw, ",")
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
 // FormatHeader renders the canonical whitespace-free DSL header for inv.
 // Returns "" when inv carries no route, tags, or context directive.
 func FormatHeader(inv Invocation) string {
@@ -299,14 +368,12 @@ func FormatHeader(inv Invocation) string {
 			b.WriteString(entry.Key)
 		}
 	}
-	if inv.Context {
-		if inv.ContextLength != nil {
-			b.WriteByte('<')
-			b.WriteString(strconv.Itoa(*inv.ContextLength))
-			b.WriteByte('>')
-		} else {
-			b.WriteByte('>')
-		}
+	if n, hasLen := inv.Context.Length(); hasLen {
+		b.WriteByte('<')
+		b.WriteString(strconv.Itoa(n))
+		b.WriteByte('>')
+	} else if inv.Context.Enabled() {
+		b.WriteByte('>')
 	}
 	return b.String()
 }

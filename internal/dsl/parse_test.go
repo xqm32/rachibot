@@ -19,8 +19,7 @@ func TestParse(t *testing.T) {
 		wantTags    []string
 		wantBare    []string
 		wantLabel   map[string][]string
-		wantContext bool
-		wantCtxLen  *int
+		wantContext ContextDirective
 		escaped     bool
 		wantErr     bool
 	}{
@@ -58,7 +57,7 @@ func TestParse(t *testing.T) {
 			req:         model.Request{Msg: ">"},
 			wantMsg:     "context",
 			wantTags:    []string{},
-			wantContext: true,
+			wantContext: ContextDefault(),
 		},
 		{
 			name:        "slash gt context bare",
@@ -66,7 +65,7 @@ func TestParse(t *testing.T) {
 			wantName:    "g",
 			wantMsg:     "context",
 			wantTags:    []string{},
-			wantContext: true,
+			wantContext: ContextDefault(),
 		},
 		{
 			name:        "gt context with prompt",
@@ -74,7 +73,7 @@ func TestParse(t *testing.T) {
 			wantName:    "g",
 			wantMsg:     "explain this",
 			wantTags:    []string{},
-			wantContext: true,
+			wantContext: ContextDefault(),
 		},
 		{
 			name:        "tag and gt context with prompt",
@@ -83,7 +82,7 @@ func TestParse(t *testing.T) {
 			wantMsg:     "explain this",
 			wantTags:    []string{"concise"},
 			wantBare:    []string{"concise"},
-			wantContext: true,
+			wantContext: ContextDefault(),
 		},
 		{
 			name:        "lt len context",
@@ -91,8 +90,7 @@ func TestParse(t *testing.T) {
 			wantName:    "g",
 			wantMsg:     "summarize",
 			wantTags:    []string{},
-			wantContext: true,
-			wantCtxLen:  new(12),
+			wantContext: ContextWithLength(12),
 		},
 		{
 			name:        "tag and lt len context",
@@ -101,8 +99,7 @@ func TestParse(t *testing.T) {
 			wantMsg:     "summarize",
 			wantTags:    []string{"concise"},
 			wantBare:    []string{"concise"},
-			wantContext: true,
-			wantCtxLen:  new(5),
+			wantContext: ContextWithLength(5),
 		},
 		{
 			name:    "invalid lt syntax with slash",
@@ -208,10 +205,7 @@ func TestParse(t *testing.T) {
 				t.Errorf("Escaped = %v, want %v", inv.Escaped, tc.escaped)
 			}
 			if inv.Context != tc.wantContext {
-				t.Errorf("Context = %v, want %v", inv.Context, tc.wantContext)
-			}
-			if !reflect.DeepEqual(inv.ContextLength, tc.wantCtxLen) {
-				t.Errorf("ContextLength = %v, want %v", inv.ContextLength, tc.wantCtxLen)
+				t.Errorf("Context = %+v, want %+v", inv.Context, tc.wantContext)
 			}
 			if gotTags := inv.Tags.Keys(); !slices.Equal(gotTags, tc.wantTags) {
 				t.Errorf("Tags.Keys() = %v, want %v", gotTags, tc.wantTags)
@@ -292,7 +286,6 @@ func FuzzParse(f *testing.F) {
 			if inv2.Name != inv.Name ||
 				inv2.Escaped != inv.Escaped ||
 				inv2.Context != inv.Context ||
-				!reflect.DeepEqual(inv2.ContextLength, inv.ContextLength) ||
 				!slices.Equal(inv2.Tags.Keys(), inv.Tags.Keys()) ||
 				!slices.Equal(inv2.Tags.BareKeys(), inv.Tags.BareKeys()) {
 				t.Fatalf("round-trip mismatch:\n orig=%#v\n  got=%#v", inv, inv2)
@@ -306,7 +299,7 @@ func FuzzParse(f *testing.F) {
 			if isoErr != nil {
 				t.Fatalf("body isolation failed for route=%q msg=%q: %v", inv.Name, msg, isoErr)
 			}
-			if iso.Name != inv.Name || iso.Msg != trimmed || iso.Context || iso.Escaped || len(iso.Tags.Keys()) != 0 {
+			if iso.Name != inv.Name || iso.Msg != trimmed || iso.Context.Enabled() || iso.Escaped || len(iso.Tags.Keys()) != 0 {
 				t.Fatalf("body leaked into header: route=%q msg=%q got=%#v", inv.Name, msg, iso)
 			}
 		}
@@ -363,5 +356,41 @@ func TestTagSetAlgebraicLaws(t *testing.T) {
 	}
 	if !lhs.Has("ratio") || !a.HasBare("concise") {
 		t.Fatal("Without/Merge mutated source TagSet")
+	}
+}
+
+func TestParseAttachmentAndContextDirective(t *testing.T) {
+	inv, err := Parse(model.Request{Msg: "/g hi", ImageData: []byte("png"), Image: "https://ignored.example/x.png"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inp, ok := inv.Attachment.(model.InlineFilePart); !ok || inp.MediaType != "application/octet-stream" {
+		t.Fatalf("inline Attachment = %#v, want InlineFilePart with default MIME", inv.Attachment)
+	}
+
+	inv, err = Parse(model.Request{Msg: "/g hi", Image: " https://example.com/a.png "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp, ok := inv.Attachment.(model.FilePart); !ok || fp.URL != "https://example.com/a.png" {
+		t.Fatalf("url Attachment = %#v", inv.Attachment)
+	}
+
+	inv, err = Parse(model.Request{Msg: "/g hi", Image: "javascript:alert(1)"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Attachment != nil {
+		t.Fatalf("unsupported URL scheme should yield nil Attachment, got %#v", inv.Attachment)
+	}
+
+	if (ContextDirective{}).Enabled() {
+		t.Fatal("zero ContextDirective must be disabled")
+	}
+	if _, ok := ContextDefault().Length(); ok {
+		t.Fatal("ContextDefault must not report explicit length")
+	}
+	if n, ok := ContextWithLength(-3).Length(); !ok || n != 0 {
+		t.Fatalf("ContextWithLength(-3) = (%d, %v), want (0, true)", n, ok)
 	}
 }

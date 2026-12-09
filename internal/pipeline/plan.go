@@ -1,7 +1,6 @@
 package pipeline
 
 import (
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -103,6 +102,14 @@ func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.Im
 	return &opts, consumed
 }
 
+// clampContextLength enforces the [0, 42] turn-count invariant for integer lengths.
+func clampContextLength(n, fallback int) int {
+	if n < 0 || n > maxContextLength {
+		return fallback
+	}
+	return n
+}
+
 // parseContextLength parses raw within [0, 42], returning (length, hasInput).
 func parseContextLength(raw string, fallback int) (int, bool) {
 	if raw == "" {
@@ -139,16 +146,8 @@ func planInstructionTags(tags *dsl.TagSet, extraTags, consumedTags []string) (ac
 func buildUserParts(inv dsl.Invocation, enrichedParts []model.Part, msg, ref string) []model.Part {
 	userParts := make([]model.Part, 0, len(enrichedParts)+3)
 	userParts = append(userParts, enrichedParts...)
-	if len(inv.ImageData) > 0 {
-		userParts = append(userParts, model.InlineFilePart{
-			Data:      inv.ImageData,
-			MediaType: inv.ImageMIME,
-		})
-	} else if img := strings.TrimSpace(inv.Image); isSupportedImageURL(img) {
-		userParts = append(userParts, model.FilePart{
-			MediaType: "image",
-			URL:       img,
-		})
+	if inv.Attachment != nil {
+		userParts = append(userParts, inv.Attachment)
 	}
 	if ref != "" {
 		userParts = append(userParts, model.TextPart{
@@ -161,17 +160,6 @@ func buildUserParts(inv dsl.Invocation, enrichedParts []model.Part, msg, ref str
 		})
 	}
 	return userParts
-}
-
-func isSupportedImageURL(raw string) bool {
-	if raw == "" {
-		return false
-	}
-	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
-		return strings.Contains(raw, ",")
-	}
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 const maxHistoryDataURLLen = 64 << 10 // 64 KiB

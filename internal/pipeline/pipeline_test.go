@@ -797,3 +797,94 @@ func TestRetryWithBackoffAndIsRetryableError(t *testing.T) {
 		t.Fatalf("transient 503 should retry and recover: calls=%d err=%v", calls, err)
 	}
 }
+
+func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
+	for range 1000 {
+		h := newRaceHandoff()
+		start := make(chan struct{})
+		var deliveredByWorker, returnedByDetach bool
+		var gotResp model.Response
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			<-start
+			deliveredByWorker = h.Deliver(raceOutcome{resp: model.TextResponse{Text: "done"}})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			var out raceOutcome
+			out, returnedByDetach = h.Detach()
+			gotResp = out.resp
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if deliveredByWorker {
+			// Worker won CAS -> Detach MUST receive completed result (never discard).
+			if !returnedByDetach || model.ResponseText(gotResp) != "done" {
+				t.Fatalf("Deliver won CAS but Detach failed to retrieve outcome: returned=%v resp=%#v", returnedByDetach, gotResp)
+			}
+		} else {
+			// Detach won CAS -> Deliver MUST return false so detached error logging runs.
+			if returnedByDetach {
+				t.Fatal("both Deliver and Detach reported exclusive ownership")
+			}
+		}
+	}
+}
+
+type blockingMemoClient struct {
+	gate chan struct{}
+}
+
+func (b blockingMemoClient) Configured() bool        { return true }
+func (b blockingMemoClient) MemoURL(n string) string { return "https://memos.test/" + n }
+func (b blockingMemoClient) PatchContent(context.Context, string, string) error {
+	return nil
+}
+func (b blockingMemoClient) Create(ctx context.Context, _ string) (string, error) {
+	select {
+	case <-b.gate:
+		return "memos/late", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestEvalAIPlanDetachedErrorAndBoundedHungMemo(t *testing.T) {
+	kv := newFakeKV()
+	gate := make(chan struct{})
+
+	p := New(Options{
+		Deps:        &command.Deps{KV: kv},
+		KV:          kv,
+		Memos:       blockingMemoClient{gate: gate},
+		OpenRouter:  &fakeOpenRouter{delay: 80 * time.Millisecond, reply: "late"},
+		RaceTimeout: 10 * time.Millisecond,
+	})
+
+	// Request cancels at 30ms while memos.Create is blocked on gate:
+	// timer detaches at 10ms and waitCtx unblocks cleanly at 30ms instead of stalling indefinitely.
+	reqCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	resp, err := p.Handle(reqCtx, model.Request{QQ: "u1", Msg: "/openai/gpt-5 slow"})
+	elapsed := time.Since(start)
+	close(gate)
+	p.Wait()
+
+	if err != nil {
+		t.Fatalf("expected clean detached fallback when memo hangs until reqCtx cancels, got err=%v", err)
+	}
+	if model.ResponseText(resp) != "https://memos.test/" {
+		t.Fatalf("detached empty memo url = %q", model.ResponseText(resp))
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("hung memo stalled detach for %v", elapsed)
+	}
+}

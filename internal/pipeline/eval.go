@@ -19,6 +19,52 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const (
+	memoCreateTimeout     = 15 * time.Second
+	memoDetachWaitTimeout = 5 * time.Second
+)
+
+const (
+	racePending int32 = iota
+	raceDelivered
+	raceDetached
+)
+
+type raceOutcome struct {
+	resp model.Response
+	err  error
+}
+
+// raceHandoff coordinates single-owner atomic handoff between the background
+// AI worker and the foreground 90s timeout/cancel path (zero TOCTOU lost updates).
+type raceHandoff struct {
+	state atomic.Int32
+	ch    chan raceOutcome
+}
+
+func newRaceHandoff() *raceHandoff {
+	return &raceHandoff{ch: make(chan raceOutcome, 1)}
+}
+
+// Deliver transfers out to the foreground requester if still attached.
+// Returns false iff the foreground has already detached.
+func (h *raceHandoff) Deliver(out raceOutcome) bool {
+	if !h.state.CompareAndSwap(racePending, raceDelivered) {
+		return false
+	}
+	h.ch <- out
+	return true
+}
+
+// Detach claims ownership of the timeout/cancel transition. If Deliver already won
+// the race, Detach returns the completed outcome and delivered=true.
+func (h *raceHandoff) Detach() (raceOutcome, bool) {
+	if h.state.CompareAndSwap(racePending, raceDetached) {
+		return raceOutcome{}, false
+	}
+	return <-h.ch, true
+}
+
 type memoFuture struct {
 	done chan struct{}
 	name string
@@ -48,7 +94,9 @@ func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
 				slog.ErrorContext(ctx, "create placeholder memo panic", "panic", r)
 			}
 		}()
-		if created, createErr := memos.Create(ctx, "少女祈祷中..."); createErr == nil {
+		createCtx, cancel := context.WithTimeout(ctx, memoCreateTimeout)
+		defer cancel()
+		if created, createErr := memos.Create(createCtx, "少女祈祷中..."); createErr == nil {
 			fut.name = created
 			span := trace.SpanFromContext(ctx)
 			span.SetAttributes(attribute.String("rachibot.memo", created))
@@ -62,15 +110,8 @@ func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
 
 func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	hasMemos := p.memos != nil && p.memos.Configured()
-	var memoFut *memoFuture
+	handoff := newRaceHandoff()
 	memoReady := make(chan *memoFuture, 1)
-
-	type outcome struct {
-		resp model.Response
-		err  error
-	}
-	ch := make(chan outcome, 1)
-	var detached atomic.Bool
 
 	attrs := []attribute.KeyValue{
 		attribute.String("rachibot.provider", plan.Target.Backend()),
@@ -89,11 +130,10 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			}
 
 			resp, genErr := p.respond(bgCtx, plan, mf)
-			if genErr != nil && detached.Load() {
+			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), genErr)
+			if !handoff.Deliver(raceOutcome{resp: resp, err: genErr}) && genErr != nil {
 				slog.ErrorContext(bgCtx, "detached respond failed", "memo", mf.wait(bgCtx), "err", genErr)
 			}
-			telemetry.EndSpan(trace.SpanFromContext(bgCtx), genErr)
-			ch <- outcome{resp: resp, err: genErr}
 		},
 		func(bgCtx context.Context, r any) {
 			select {
@@ -101,11 +141,10 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			default:
 			}
 			panicErr := fmt.Errorf("pipeline panic: %v", r)
-			telemetry.EndSpan(trace.SpanFromContext(bgCtx), panicErr)
-			if detached.Load() {
+			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), panicErr)
+			if !handoff.Deliver(raceOutcome{err: panicErr}) {
 				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
 			}
-			ch <- outcome{err: panicErr}
 		},
 	)
 	if err != nil {
@@ -117,24 +156,32 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 
 	handleSpan := trace.SpanFromContext(ctx)
 	select {
-	case out := <-ch:
+	case out := <-handoff.ch:
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
 		return out.resp, "ai", out.err
 	case <-timer.C:
-		detached.Store(true)
+		if out, delivered := handoff.Detach(); delivered {
+			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
+			return out.resp, "ai", out.err
+		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		handleSpan.AddEvent("race.timeout_detached")
 		if hasMemos {
+			waitCtx, cancel := context.WithTimeout(ctx, memoDetachWaitTimeout)
+			defer cancel()
+			var mf *memoFuture
 			select {
-			case memoFut = <-memoReady:
-			case <-ctx.Done():
+			case mf = <-memoReady:
+			case <-waitCtx.Done():
 			}
-			memoName := memoFut.wait(ctx)
-			return textResp(p.memos.MemoURL(memoName)), "ai_detached", nil
+			return textResp(p.memos.MemoURL(mf.wait(waitCtx))), "ai_detached", nil
 		}
 		return textResp(""), "ai_detached", nil
 	case <-ctx.Done():
-		detached.Store(true)
+		if out, delivered := handoff.Detach(); delivered {
+			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
+			return out.resp, "ai", out.err
+		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		return nil, "error", ctx.Err()
 	}
