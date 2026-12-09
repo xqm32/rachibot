@@ -24,6 +24,7 @@ type RateLimiter struct {
 	maxEntries int
 	staleAfter time.Duration
 	nowFn      func() time.Time
+	lastNow    time.Time
 	buckets    map[string]*bucket
 }
 
@@ -53,10 +54,10 @@ func (l *RateLimiter) Allow(key string) bool {
 		key = "_anonymous"
 	}
 
-	now := l.nowFn()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	now := l.nowLocked()
 	if len(l.buckets) >= l.maxEntries {
 		l.evictStaleLocked(now)
 	}
@@ -78,12 +79,23 @@ func (l *RateLimiter) Allow(key string) bool {
 	if elapsed > 0 {
 		b.tokens = min(l.burst, b.tokens+elapsed*l.ratePerSec)
 	}
-	b.lastSeen = now
+	if now.After(b.lastSeen) {
+		b.lastSeen = now
+	}
 	if b.tokens < 1 {
 		return false
 	}
 	b.tokens--
 	return true
+}
+
+func (l *RateLimiter) nowLocked() time.Time {
+	now := l.nowFn()
+	if !l.lastNow.IsZero() && now.Before(l.lastNow) {
+		return l.lastNow
+	}
+	l.lastNow = now
+	return now
 }
 
 func (l *RateLimiter) evictStaleLocked(now time.Time) {

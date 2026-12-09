@@ -3,10 +3,12 @@ package command
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 )
 
 type memKV struct {
+	mu     sync.Mutex
 	kv     map[string]string
 	lists  map[string][]string
 	hashes map[string]map[string]string
@@ -30,10 +33,14 @@ func newMemKV() *memKV {
 }
 
 func (m *memKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	v, ok := m.kv[string(key)]
 	return v, ok, nil
 }
 func (m *memKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	vals := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
@@ -42,14 +49,39 @@ func (m *memKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bo
 	return vals, found, nil
 }
 func (m *memKV) Set(_ context.Context, key store.ScalarKey, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.kv[string(key)] = value
 	return nil
 }
 func (m *memKV) SetEX(_ context.Context, key store.ScalarKey, value string, _ time.Duration) error {
-	m.kv[string(key)] = value
+	return m.Set(context.Background(), key, value)
+}
+func (m *memKV) Expire(_ context.Context, _ store.RedisKey, _ time.Duration) error {
+	return nil
+}
+func (m *memKV) UpdateScalar(
+	_ context.Context,
+	key store.ScalarKey,
+	_ time.Duration,
+	fn func(cur string, exists bool) (next string, write bool, err error),
+) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw := string(key)
+	cur, ok := m.kv[raw]
+	next, write, err := fn(cur, ok)
+	if err != nil {
+		return err
+	}
+	if write {
+		m.kv[raw] = next
+	}
 	return nil
 }
 func (m *memKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	raw := key.String()
 	delete(m.kv, raw)
 	delete(m.lists, raw)
@@ -57,6 +89,8 @@ func (m *memKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
 	return 1, nil
 }
 func (m *memKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	raw := string(key)
 	m.lists[raw] = append(m.lists[raw], values...)
 	if maxLen > 0 && int64(len(m.lists[raw])) > maxLen {
@@ -65,13 +99,21 @@ func (m *memKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen in
 	return nil
 }
 func (m *memKV) LRange(_ context.Context, key store.ListKey, _, _ int64) ([]string, error) {
-	return m.lists[string(key)], nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.lists[string(key)]))
+	copy(out, m.lists[string(key)])
+	return out, nil
 }
 func (m *memKV) HGet(_ context.Context, key store.HashKey, field string) (string, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	v, ok := m.hashes[string(key)][field]
 	return v, ok, nil
 }
 func (m *memKV) HSet(_ context.Context, key store.HashKey, field, value string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	raw := string(key)
 	if m.hashes[raw] == nil {
 		m.hashes[raw] = make(map[string]string)
@@ -80,7 +122,11 @@ func (m *memKV) HSet(_ context.Context, key store.HashKey, field, value string) 
 	return 1, nil
 }
 func (m *memKV) HGetAll(_ context.Context, key store.HashKey) (map[string]string, error) {
-	return m.hashes[string(key)], nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string, len(m.hashes[string(key)]))
+	maps.Copy(out, m.hashes[string(key)])
+	return out, nil
 }
 
 type fakeORMeta struct{}
@@ -324,23 +370,29 @@ func TestClockInjection(t *testing.T) {
 
 func TestPromptDeltaMonoidLaws(t *testing.T) {
 	msgA, msgB, msgC := "m1", "m2", "m3"
+	pp1 := fakePostProcessor{tag: "1"}
+	pp2 := fakePostProcessor{tag: "2"}
+	pp3 := fakePostProcessor{tag: "3"}
 	a := PromptDelta{
 		Parts:         []model.Part{model.TextPart{Text: "p1"}},
 		ExtraTags:     []string{"t1"},
 		ConsumedTags:  []string{"c1"},
 		RouteOverride: "r1",
 		MsgOverride:   &msgA,
+		PostProcess:   pp1,
 	}
 	b := PromptDelta{
 		Parts:         []model.Part{model.TextPart{Text: "p2"}},
 		ExtraTags:     []string{"t2"},
 		RouteOverride: "r2",
 		MsgOverride:   &msgB,
+		PostProcess:   pp2,
 	}
 	c := PromptDelta{
 		Parts:        []model.Part{model.TextPart{Text: "p3"}},
 		ConsumedTags: []string{"c2"},
 		MsgOverride:  &msgC,
+		PostProcess:  pp3,
 	}
 	var id PromptDelta
 
@@ -355,6 +407,16 @@ func TestPromptDeltaMonoidLaws(t *testing.T) {
 	if lhs.RouteOverride != "r1" || lhs.effectiveMsg("orig") != "m3" {
 		t.Fatalf("unexpected monoid fold semantics: %#v", lhs)
 	}
+	appliedL, err := lhs.PostProcess.Apply(t.Context(), "x", "m")
+	if err != nil || appliedL != "x->1->2->3" {
+		t.Fatalf("composed PostProcessor lossless law failed: (%q, %v)", appliedL, err)
+	}
+}
+
+type fakePostProcessor struct{ tag string }
+
+func (f fakePostProcessor) Apply(_ context.Context, rawText, _ string) (string, error) {
+	return rawText + "->" + f.tag, nil
 }
 
 func TestNilMemosGuards(t *testing.T) {

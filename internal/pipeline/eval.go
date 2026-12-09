@@ -3,7 +3,6 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -99,6 +98,18 @@ func (m *memoFuture) wait(ctx context.Context) string {
 	}
 }
 
+func (m *memoFuture) tryName() string {
+	if m == nil {
+		return ""
+	}
+	select {
+	case <-m.done:
+		return m.name
+	default:
+		return ""
+	}
+}
+
 func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
 	if memos == nil || !memos.Configured() {
 		return nil
@@ -140,16 +151,19 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		"pipeline.respond",
 		attrs,
 		func(bgCtx context.Context) {
-			mf := startMemoFuture(bgCtx, p.memos)
+			memoCtx, cancelMemo := context.WithCancel(bgCtx)
+			mf := startMemoFuture(memoCtx, p.memos)
 			memoReady <- mf
+			// Wait on mf.done before cancelMemo runs so LIFO defer cancels first if needed.
 			if mf != nil {
 				defer func() { <-mf.done }()
 			}
+			defer cancelMemo()
 
-			resp, genErr := p.respond(bgCtx, plan, mf)
+			resp, genErr := p.respond(bgCtx, plan, mf, cancelMemo)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), genErr)
 			if !sender.Deliver(raceOutcome{resp: resp, err: genErr}) && genErr != nil {
-				slog.ErrorContext(bgCtx, "detached respond failed", "memo", mf.wait(bgCtx), "err", genErr)
+				slog.ErrorContext(bgCtx, "detached respond failed", "memo", mf.tryName(), "err", genErr)
 			}
 		},
 		func(bgCtx context.Context, r any) {
@@ -204,7 +218,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 	}
 }
 
-func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *memoFuture) (model.Response, error) {
+func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *memoFuture, cancelMemo context.CancelFunc) (model.Response, error) {
 	var res provider.GenerateResult
 	var err error
 	switch mode := plan.Mode.(type) {
@@ -231,8 +245,15 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 		}
 	}
 	if err != nil {
-		if memoName := memoFut.wait(ctx); memoName != "" {
-			p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
+		if memoFut != nil {
+			patchCtx, cancelPatch := context.WithTimeout(ctx, 100*time.Millisecond)
+			memoName := memoFut.wait(patchCtx)
+			cancelPatch()
+			if memoName != "" {
+				p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
+			} else if cancelMemo != nil {
+				cancelMemo()
+			}
 		}
 		return nil, err
 	}
@@ -610,24 +631,7 @@ func imageExt(mediaType string) string {
 }
 
 func isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	if errors.Is(err, model.ErrInvalidInput) ||
-		errors.Is(err, model.ErrNotFound) ||
-		errors.Is(err, model.ErrForbidden) ||
-		errors.Is(err, model.ErrUnprocessable) {
-		return false
-	}
-	if he, ok := errors.AsType[*model.HTTPError](err); ok {
-		if he.Code >= 400 && he.Code < 500 && he.Code != 408 && he.Code != 429 {
-			return false
-		}
-	}
-	return true
+	return model.ClassifyError(err).Retryable
 }
 
 func retryWithBackoff(ctx context.Context, baseDelay time.Duration, fn func() error) error {

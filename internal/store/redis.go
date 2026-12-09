@@ -209,6 +209,74 @@ func (s *RedisStore) SetEX(ctx context.Context, key ScalarKey, value string, ttl
 	return err
 }
 
+// Expire sets a time-to-live duration on key.
+func (s *RedisStore) Expire(ctx context.Context, key RedisKey, ttl time.Duration) error {
+	if key == nil {
+		return nil
+	}
+	rawKey := key.String()
+	ctx, span := startRedisSpan(ctx, "EXPIRE", rawKey)
+	err := s.client.Expire(ctx, rawKey, ttl).Err()
+	telemetry.EndSpan(span, err)
+	return err
+}
+
+// UpdateScalar performs a linearizable read-modify-write on key using Redis WATCH/MULTI/EXEC
+// with bounded optimistic retries on concurrent modification.
+func (s *RedisStore) UpdateScalar(
+	ctx context.Context,
+	key ScalarKey,
+	ttl time.Duration,
+	fn func(cur string, exists bool) (next string, write bool, err error),
+) error {
+	const maxCASAttempts = 5
+	ctx, span := startRedisSpan(ctx, "CAS_UPDATE", string(key))
+	rawKey := string(key)
+	var err error
+	for attempt := range maxCASAttempts {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			break
+		}
+		err = s.client.Watch(ctx, func(tx *redis.Tx) error {
+			val, getErr := tx.Get(ctx, rawKey).Result()
+			exists := true
+			if errors.Is(getErr, redis.Nil) {
+				exists = false
+				val = ""
+			} else if getErr != nil {
+				return getErr
+			}
+			next, write, fnErr := fn(val, exists)
+			if fnErr != nil {
+				return fnErr
+			}
+			if !write {
+				return nil
+			}
+			_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, rawKey, next, ttl)
+				return nil
+			})
+			return pipeErr
+		}, rawKey)
+		if err == nil {
+			span.SetAttributes(attribute.Int("redis.cas_attempts", attempt+1))
+			telemetry.EndSpan(span, nil)
+			return nil
+		}
+		if !errors.Is(err, redis.TxFailedErr) {
+			telemetry.EndSpan(span, err)
+			return err
+		}
+	}
+	if errors.Is(err, redis.TxFailedErr) {
+		err = fmt.Errorf("redis cas conflict on %s: %w", rawKey, ErrCASConflict)
+	}
+	telemetry.EndSpan(span, err)
+	return err
+}
+
 // Del removes key and returns the number of keys deleted.
 func (s *RedisStore) Del(ctx context.Context, key RedisKey) (int64, error) {
 	if key == nil {

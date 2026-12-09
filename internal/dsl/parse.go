@@ -225,15 +225,20 @@ type ContextDirective struct {
 	length int
 }
 
+// MaxContextLength defines the upper bound for persisted conversation turns [0, 42].
+const MaxContextLength = 42
+
 // ContextDefault constructs an enabled ContextDirective with default length semantics (">").
 func ContextDefault() ContextDirective {
 	return ContextDirective{mode: contextDefault}
 }
 
-// ContextWithLength constructs an enabled ContextDirective with an explicit length ("<N>").
+// ContextWithLength constructs an enabled ContextDirective clamped to [0, MaxContextLength] ("<N>").
 func ContextWithLength(n int) ContextDirective {
 	if n < 0 {
 		n = 0
+	} else if n > MaxContextLength {
+		n = MaxContextLength
 	}
 	return ContextDirective{mode: contextFixed, length: n}
 }
@@ -303,6 +308,9 @@ func Parse(req model.Request) (Invocation, error) {
 			n, ok := parseNonNegDigits(numStr)
 			if !ok {
 				return Invocation{}, model.ErrBadInput("上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下")
+			}
+			if n > MaxContextLength {
+				return Invocation{}, model.ErrBadInput("上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下")
 			}
 			inv.Context = ContextWithLength(n)
 			head = head[:ltIdx]
@@ -406,6 +414,26 @@ func FormatHeader(inv Invocation) string {
 		b.WriteByte('>')
 	}
 	return b.String()
+}
+
+// FormatInvocation renders inv back into canonical DSL text satisfying the retract
+// invariant Parse(FormatInvocation(inv)) == inv for all parsed Invocations.
+func FormatInvocation(inv Invocation) string {
+	hdr := FormatHeader(inv)
+	if hdr == "" {
+		if inv.Msg == "" {
+			return ""
+		}
+		first, _ := splitHeader(inv.Msg)
+		if isHeaderToken(first) {
+			return "/ " + inv.Msg
+		}
+		return inv.Msg
+	}
+	if inv.Msg == "" {
+		return hdr
+	}
+	return hdr + " " + inv.Msg
 }
 
 func splitHeader(s string) (head, tail string) {

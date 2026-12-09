@@ -64,9 +64,9 @@ type MemoCommenter interface {
 	CreateComment(ctx context.Context, name, content string) error
 }
 
-// TelegramWebhookHandler handles decoded Telegram updates.
+// TelegramWebhookHandler handles decoded Telegram updates non-blockingly.
 type TelegramWebhookHandler interface {
-	HandleUpdate(ctx context.Context, upd telegram.Update)
+	TryHandleUpdate(ctx context.Context, upd telegram.Update) bool
 }
 
 // Options configures an HTTP Server.
@@ -342,7 +342,10 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid telegram update", http.StatusBadRequest)
 		return
 	}
-	s.bot.HandleUpdate(ctx, upd)
+	if !s.bot.TryHandleUpdate(ctx, upd) {
+		http.Error(w, "too many concurrent webhook tasks", http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -375,10 +378,12 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		attribute.Bool("rachibot.memo.dispatched", dispatched),
 	)
 	if dispatched {
-		var dedupKey string
+		var lease bg.ClaimLease
 		if payload.Memo.Name != "" {
-			dedupKey = payload.ActivityType + ":" + payload.Memo.Name
-			if !s.dedup.Claim(dedupKey) {
+			dedupKey := payload.ActivityType + ":" + payload.Memo.Name
+			var claimed bool
+			lease, claimed = s.dedup.Claim(dedupKey)
+			if !claimed {
 				trace.SpanFromContext(r.Context()).SetAttributes(attribute.Bool("rachibot.memo.duplicate", true))
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				_, _ = w.Write([]byte(`{"code":0}`))
@@ -407,7 +412,7 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 			},
 		)
 		if !started {
-			s.dedup.Release(dedupKey)
+			lease.Release()
 			http.Error(w, "too many concurrent webhook tasks", http.StatusServiceUnavailable)
 			return
 		}
@@ -538,21 +543,5 @@ func formToRequest(values url.Values) model.Request {
 }
 
 func httpStatusForError(err error) int {
-	if he, ok := errors.AsType[*model.HTTPError](err); ok {
-		return he.Code
-	}
-	switch {
-	case errors.Is(err, model.ErrInvalidInput):
-		return http.StatusBadRequest
-	case errors.Is(err, model.ErrForbidden):
-		return http.StatusForbidden
-	case errors.Is(err, model.ErrNotFound):
-		return http.StatusNotFound
-	case errors.Is(err, model.ErrUnprocessable):
-		return http.StatusUnprocessableEntity
-	case errors.Is(err, model.ErrUnavailable):
-		return http.StatusServiceUnavailable
-	default:
-		return http.StatusInternalServerError
-	}
+	return model.ClassifyError(err).HTTPStatus
 }

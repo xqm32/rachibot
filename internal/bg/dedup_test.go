@@ -8,52 +8,64 @@ import (
 
 func TestDeduperClaimReleaseExpiryAndBoundedMemory(t *testing.T) {
 	var nilDeduper *Deduper
-	if !nilDeduper.Claim("k1") {
+	nilLease, ok := nilDeduper.Claim("k1")
+	if !ok {
 		t.Fatal("nil Deduper should pass through")
 	}
-	nilDeduper.Release("k1")
+	nilLease.Release()
 
 	now := time.Unix(1_700_000_000, 0)
 	d := NewDeduper(5*time.Minute, 2)
 	d.nowFn = func() time.Time { return now }
 
-	if !d.Claim("") {
+	if _, ok := d.Claim(""); !ok {
 		t.Fatal("empty key should always be allowed")
 	}
-	if !d.Claim("a") {
+	leaseA, ok := d.Claim("a")
+	if !ok {
 		t.Fatal("first Claim(a) should succeed")
 	}
-	if d.Claim("a") {
+	if _, ok := d.Claim("a"); ok {
 		t.Fatal("duplicate Claim(a) within TTL should return false")
 	}
 
 	// Releasing allows immediate retry.
-	d.Release("a")
-	if !d.Claim("a") {
+	leaseA.Release()
+	leaseA2, ok := d.Claim("a")
+	if !ok {
 		t.Fatal("Claim(a) after Release should succeed")
 	}
+	// Stale leaseA from prior generation MUST NOT revoke live leaseA2!
+	leaseA.Release()
+	if _, ok := d.Claim("a"); ok {
+		t.Fatal("stale ClaimLease.Release revoked newer live generation")
+	}
+	_ = leaseA2
 
 	// Advancing past TTL allows re-claiming.
 	now = now.Add(6 * time.Minute)
-	if !d.Claim("a") {
+	if _, ok := d.Claim("a"); !ok {
 		t.Fatal("Claim(a) after TTL expiry should succeed")
 	}
 
 	// Inserting beyond maxEntries=2 preserves bounded-memory invariant.
 	now = now.Add(1 * time.Second)
-	if !d.Claim("b") {
+	if _, ok := d.Claim("b"); !ok {
 		t.Fatal("Claim(b) should succeed")
 	}
 	now = now.Add(1 * time.Second)
-	if !d.Claim("c") {
+	if _, ok := d.Claim("c"); !ok {
 		t.Fatal("Claim(c) should evict oldest entry and succeed")
 	}
 	if len(d.entries) > 2 {
 		t.Fatalf("entries len = %d, exceeded maxEntries=2", len(d.entries))
 	}
 	// Oldest ("a") was evicted, newest ("b", "c") retained.
-	if d.Claim("b") || d.Claim("c") {
-		t.Fatal("recent keys b and c should still be deduplicated")
+	if _, ok := d.Claim("b"); ok {
+		t.Fatal("recent key b should still be deduplicated")
+	}
+	if _, ok := d.Claim("c"); ok {
+		t.Fatal("recent key c should still be deduplicated")
 	}
 }
 
@@ -64,28 +76,33 @@ func TestDeduperABASafetyTombstoneStormClockRegressionAndHighThroughput(t *testi
 		d.nowFn = func() time.Time { return now }
 
 		// Claim "k" at t=0 (gen=1), Release it, then re-Claim at t=6s (gen=2, expires at t=16s).
-		if !d.Claim("k") {
+		lease1, ok := d.Claim("k")
+		if !ok {
 			t.Fatal("initial Claim(k) failed")
 		}
-		d.Release("k")
+		lease1.Release()
 		now = now.Add(6 * time.Second)
-		if !d.Claim("k") {
+		lease2, ok := d.Claim("k")
+		if !ok {
 			t.Fatal("second Claim(k) after Release failed")
 		}
+		// Late stale Release on lease1 must not disturb gen=2.
+		lease1.Release()
 
 		// Fill capacity at t=7s and advance to t=11s (past stale node gen=1 expiry t=10s, before live gen=2 expiry t=16s).
 		now = now.Add(1 * time.Second)
-		if !d.Claim("other") {
+		if _, ok := d.Claim("other"); !ok {
 			t.Fatal("Claim(other) failed")
 		}
 		now = now.Add(4 * time.Second) // t = 11s
-		if !d.Claim("third") {
+		if _, ok := d.Claim("third"); !ok {
 			t.Fatal("Claim(third) failed")
 		}
 		// Stale node for "k" (gen=1) expired, but live slot for "k" (gen=2) MUST NOT be evicted or suppressed!
-		if d.Claim("k") {
+		if _, ok := d.Claim("k"); ok {
 			t.Fatal("ABA bug: live Claim(k) at gen=2 was prematurely evicted by stale gen=1 node")
 		}
+		_ = lease2
 	})
 
 	t.Run("tombstone storm bounds queue size even with pinned head", func(t *testing.T) {
@@ -94,20 +111,21 @@ func TestDeduperABASafetyTombstoneStormClockRegressionAndHighThroughput(t *testi
 		d.nowFn = func() time.Time { return now }
 
 		// Pin live head at index 0.
-		if !d.Claim("anchor") {
+		if _, ok := d.Claim("anchor"); !ok {
 			t.Fatal("Claim(anchor) failed")
 		}
 		for i := range 2000 {
 			k := fmt.Sprintf("storm-%d", i)
-			if !d.Claim(k) {
+			lease, ok := d.Claim(k)
+			if !ok {
 				t.Fatalf("Claim(%s) failed", k)
 			}
-			d.Release(k)
+			lease.Release()
 			if len(d.queue) >= 2*d.maxEntries {
 				t.Fatalf("queue unbounded under tombstone storm: len=%d max=%d", len(d.queue), 2*d.maxEntries)
 			}
 		}
-		if d.Claim("anchor") {
+		if _, ok := d.Claim("anchor"); ok {
 			t.Fatal("live pinned anchor should still be deduplicated")
 		}
 	})
@@ -117,17 +135,17 @@ func TestDeduperABASafetyTombstoneStormClockRegressionAndHighThroughput(t *testi
 		d := NewDeduper(10*time.Second, 8)
 		d.nowFn = func() time.Time { return now }
 
-		if !d.Claim("m1") {
+		if _, ok := d.Claim("m1"); !ok {
 			t.Fatal("Claim(m1) failed")
 		}
 		// Wall clock jumps backwards by 60 seconds.
 		now = now.Add(-60 * time.Second)
-		if d.Claim("m1") {
+		if _, ok := d.Claim("m1"); ok {
 			t.Fatal("clock regression must not revive active key")
 		}
 		// Advancing real monotonic time past original deadline expires m1 properly.
 		now = now.Add(75 * time.Second)
-		if !d.Claim("m1") {
+		if _, ok := d.Claim("m1"); !ok {
 			t.Fatal("m1 should expire once clock catches up past TTL")
 		}
 	})
@@ -139,7 +157,7 @@ func TestDeduperABASafetyTombstoneStormClockRegressionAndHighThroughput(t *testi
 
 		for i := range 5000 {
 			k := fmt.Sprintf("k-%d", i)
-			if !d.Claim(k) {
+			if _, ok := d.Claim(k); !ok {
 				t.Fatalf("fresh key %s unexpectedly rejected", k)
 			}
 			if len(d.entries) > d.maxEntries || len(d.queue) >= 2*d.maxEntries {

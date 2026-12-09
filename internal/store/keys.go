@@ -62,8 +62,11 @@ func LogsKey(group string) ScalarKey { return ScalarKey("logs:" + group) }
 // WatchKey returns the Redis scalar key storing a user's market watchlist.
 func WatchKey(qq string) ScalarKey { return ScalarKey("watch:" + qq) }
 
-// VoteKey returns the Redis scalar key storing an active group poll.
+// VoteKey returns the Redis scalar key storing an active group poll metadata.
 func VoteKey(group string) ScalarKey { return ScalarKey("vote:" + group) }
+
+// VoteVotesKey returns the Redis hash key storing per-voter choices for an active group poll.
+func VoteVotesKey(group string) HashKey { return HashKey("vote:" + group + ":votes") }
 
 // QuotesKey returns the Redis list key storing saved group quotes.
 func QuotesKey(group string) ListKey { return ListKey("quotes:" + group) }

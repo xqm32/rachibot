@@ -56,6 +56,30 @@ func (f *fakeKV) SetEX(_ context.Context, key store.ScalarKey, value string, _ t
 	return f.Set(context.Background(), key, value)
 }
 
+func (f *fakeKV) Expire(_ context.Context, _ store.RedisKey, _ time.Duration) error {
+	return nil
+}
+
+func (f *fakeKV) UpdateScalar(
+	_ context.Context,
+	key store.ScalarKey,
+	_ time.Duration,
+	fn func(cur string, exists bool) (next string, write bool, err error),
+) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw := string(key)
+	cur, ok := f.kv[raw]
+	next, write, err := fn(cur, ok)
+	if err != nil {
+		return err
+	}
+	if write {
+		f.kv[raw] = next
+	}
+	return nil
+}
+
 func (f *fakeKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1179,5 +1203,30 @@ func TestRaceHandoffEndpointSemantics(t *testing.T) {
 	}
 	if s2.Deliver(raceOutcome{resp: model.TextResponse{Text: "late"}}) {
 		t.Fatal("Deliver after Detach must return false")
+	}
+}
+
+func TestEvalAIPlanFastErrorCancelsHungMemo(t *testing.T) {
+	kv := newFakeKV()
+	gate := make(chan struct{})
+
+	p := New(Options{
+		Deps:        &command.Deps{KV: kv},
+		KV:          kv,
+		Memos:       blockingMemoClient{gate: gate},
+		RaceTimeout: 2 * time.Second,
+	})
+
+	start := time.Now()
+	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Msg: "/openai/gpt-5 fast fail"})
+	p.Wait()
+	elapsed := time.Since(start)
+	close(gate)
+
+	if err == nil {
+		t.Fatal("expected unconfigured openrouter error")
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("fast provider error stalled waiting on hung memo: elapsed=%v", elapsed)
 	}
 }

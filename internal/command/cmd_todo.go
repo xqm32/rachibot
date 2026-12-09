@@ -46,15 +46,8 @@ func todoScope(inv dsl.Invocation) (scope string, groupMode bool) {
 	return watchOwner(inv), false
 }
 
-func loadTodoBoard(ctx context.Context, kv store.KVStore, scope string) (TodoBoard, error) {
-	if kv == nil {
-		return TodoBoard{}, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
-	}
-	raw, ok, err := kv.Get(ctx, store.TodoKey(scope))
-	if err != nil {
-		return TodoBoard{}, err
-	}
-	if !ok || strings.TrimSpace(raw) == "" {
+func decodeTodoBoard(raw string, exists bool) (TodoBoard, error) {
+	if !exists || strings.TrimSpace(raw) == "" {
 		return TodoBoard{nextID: 1}, nil
 	}
 	var board TodoBoard
@@ -65,16 +58,51 @@ func loadTodoBoard(ctx context.Context, kv store.KVStore, scope string) (TodoBoa
 	return board, nil
 }
 
-func saveTodoBoard(ctx context.Context, kv store.KVStore, scope string, board TodoBoard) error {
+func loadTodoBoard(ctx context.Context, kv store.KVReader, scope string) (TodoBoard, error) {
 	if kv == nil {
-		return model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return TodoBoard{}, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	board.normalize()
-	raw, err := json.Marshal(board)
+	raw, ok, err := kv.Get(ctx, store.TodoKey(scope))
 	if err != nil {
-		return err
+		return TodoBoard{}, err
 	}
-	return kv.Set(ctx, store.TodoKey(scope), string(raw))
+	return decodeTodoBoard(raw, ok)
+}
+
+func updateTodoBoard(
+	ctx context.Context,
+	kv store.KVStore,
+	scope string,
+	mutate func(b *TodoBoard) (changed bool, err error),
+) (TodoBoard, error) {
+	if kv == nil {
+		return TodoBoard{}, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+	}
+	var finalBoard TodoBoard
+	err := kv.UpdateScalar(ctx, store.TodoKey(scope), 0, func(cur string, exists bool) (string, bool, error) {
+		board, err := decodeTodoBoard(cur, exists)
+		if err != nil {
+			return "", false, err
+		}
+		changed, err := mutate(&board)
+		if err != nil {
+			return "", false, err
+		}
+		board.normalize()
+		finalBoard = board
+		if !changed {
+			return "", false, nil
+		}
+		encoded, err := json.Marshal(board)
+		if err != nil {
+			return "", false, err
+		}
+		return string(encoded), true, nil
+	})
+	if err != nil {
+		return TodoBoard{}, err
+	}
+	return finalBoard, nil
 }
 
 func resolveAliasChainKV(ctx context.Context, kv store.KVStore, start string) (string, []string, error) {
@@ -201,14 +229,14 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 	}
 
 	scope, groupMode := todoScope(inv)
-	board, err := loadTodoBoard(ctx, d.KV, scope)
-	if err != nil {
-		return nil, err
-	}
 	now := d.now()
 
 	switch subLower {
 	case "", "list", "ls":
+		board, err := loadTodoBoard(ctx, d.KV, scope)
+		if err != nil {
+			return nil, err
+		}
 		filter := "pending"
 		if inv.Tags.Has("all") {
 			filter = "all"
@@ -218,6 +246,10 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		return textResp(formatTodoBoard(board, filter, groupMode, now)), nil
 
 	case "all":
+		board, err := loadTodoBoard(ctx, d.KV, scope)
+		if err != nil {
+			return nil, err
+		}
 		return textResp(formatTodoBoard(board, "all", groupMode, now)), nil
 
 	case "add", "a", "新增", "添加":
@@ -226,20 +258,24 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 			return nil, usageError("/xtodo add <待办内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）", "/xtodo add 交水电费 · /x#p1#due:2026-12-20 todo add 交房租")
 		}
 		prio, _, due, _ := extractTodoTagMeta(inv.Tags)
-		it, err := board.Add(title, prio, due, nil, watchOwner(inv), now)
-		if err != nil {
+		var added TodoItem
+		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+			it, err := b.Add(title, prio, due, nil, watchOwner(inv), now)
+			if err != nil {
+				return false, err
+			}
+			added = it
+			return true, nil
+		}); err != nil {
 			return nil, err
 		}
-		if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
-			return nil, err
-		}
-		return textResp("➕ 已添加：" + formatTodoItemLine(it, now)), nil
+		return textResp("➕ 已添加：" + formatTodoItemLine(added, now)), nil
 
 	case "done", "ok", "finish", "完成":
-		return handleTodoDoneToggle(ctx, d.KV, scope, &board, tail, true, now)
+		return handleTodoDoneToggle(ctx, d.KV, scope, tail, true, now)
 
 	case "undone", "undo", "reopen", "未完成":
-		return handleTodoDoneToggle(ctx, d.KV, scope, &board, tail, false, now)
+		return handleTodoDoneToggle(ctx, d.KV, scope, tail, false, now)
 
 	case "rm", "del", "remove", "删除":
 		ids, err := parseTodoIDs(tail)
@@ -247,18 +283,22 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 			return nil, usageError("/xtodo rm <编号...>", "/xtodo rm 1 · /xtodo rm 1 2")
 		}
 		var removedLines, missing []string
-		for _, id := range ids {
-			it, ok := board.Remove(id)
-			if !ok {
-				missing = append(missing, "#"+strconv.Itoa(id))
-				continue
+		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+			removedLines = removedLines[:0]
+			missing = missing[:0]
+			for _, id := range ids {
+				it, ok := b.Remove(id)
+				if !ok {
+					missing = append(missing, "#"+strconv.Itoa(id))
+					continue
+				}
+				removedLines = append(removedLines, fmt.Sprintf("🗑️ #%d %s", it.ID, it.Title))
 			}
-			removedLines = append(removedLines, fmt.Sprintf("🗑️ #%d %s", it.ID, it.Title))
-		}
-		if len(removedLines) == 0 {
-			return nil, model.ErrMissing("未找到对应待办：" + strings.Join(missing, " "))
-		}
-		if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
+			if len(removedLines) == 0 {
+				return false, model.ErrMissing("未找到对应待办：" + strings.Join(missing, " "))
+			}
+			return true, nil
+		}); err != nil {
 			return nil, err
 		}
 		if len(missing) > 0 {
@@ -288,14 +328,18 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		if hasDue {
 			duePtr = &due
 		}
-		it, ok := board.Edit(id, titlePtr, prioPtr, duePtr, nil, false)
-		if !ok {
-			return nil, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
-		}
-		if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
+		var edited TodoItem
+		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+			it, ok := b.Edit(id, titlePtr, prioPtr, duePtr, nil, false)
+			if !ok {
+				return false, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
+			}
+			edited = it
+			return true, nil
+		}); err != nil {
 			return nil, err
 		}
-		return textResp("✏️ 已更新：" + formatTodoItemLine(it, now)), nil
+		return textResp("✏️ 已更新：" + formatTodoItemLine(edited, now)), nil
 
 	case "prio", "p", "优先级":
 		idStr, rawPrio := splitArg(tail)
@@ -307,14 +351,18 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		if !ok {
 			return nil, model.ErrBadInput("不支持的优先级：" + rawPrio + "（可选 high/p1、med/p2、low/p3、none）")
 		}
-		it, found := board.Edit(id, nil, &prio, nil, nil, false)
-		if !found {
-			return nil, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
-		}
-		if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
+		var edited TodoItem
+		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+			it, found := b.Edit(id, nil, &prio, nil, nil, false)
+			if !found {
+				return false, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
+			}
+			edited = it
+			return true, nil
+		}); err != nil {
 			return nil, err
 		}
-		return textResp("✏️ 已更新优先级：" + formatTodoItemLine(it, now)), nil
+		return textResp("✏️ 已更新优先级：" + formatTodoItemLine(edited, now)), nil
 
 	case "due", "截止":
 		idStr, rawDue := splitArg(tail)
@@ -326,29 +374,39 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		if strings.EqualFold(dueVal, "clear") || strings.EqualFold(dueVal, "none") || dueVal == "无" {
 			dueVal = ""
 		}
-		it, found := board.Edit(id, nil, nil, &dueVal, nil, false)
-		if !found {
-			return nil, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
-		}
-		if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
+		var edited TodoItem
+		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+			it, found := b.Edit(id, nil, nil, &dueVal, nil, false)
+			if !found {
+				return false, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
+			}
+			edited = it
+			return true, nil
+		}); err != nil {
 			return nil, err
 		}
-		return textResp("📅 已更新截止时间：" + formatTodoItemLine(it, now)), nil
+		return textResp("📅 已更新截止时间：" + formatTodoItemLine(edited, now)), nil
 
 	case "clear", "清空":
 		if strings.EqualFold(strings.TrimSpace(tail), "all") || inv.Tags.Has("all") {
-			removed := board.ClearAll()
-			if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
+			var removed int
+			if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+				removed = b.ClearAll()
+				return removed > 0, nil
+			}); err != nil {
 				return nil, err
 			}
 			return textResp(fmt.Sprintf("🧹 已清空全部 %d 条待办", removed)), nil
 		}
-		removed := board.ClearDone()
+		var removed int
+		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
+			removed = b.ClearDone()
+			return removed > 0, nil
+		}); err != nil {
+			return nil, err
+		}
 		if removed == 0 {
 			return textResp("当前没有已完成的待办需要清理（如需清空全部请发 /xtodo clear all）"), nil
-		}
-		if err := saveTodoBoard(ctx, d.KV, scope, board); err != nil {
-			return nil, err
 		}
 		return textResp(fmt.Sprintf("🧹 已清理 %d 条已完成待办", removed)), nil
 
@@ -373,7 +431,6 @@ func handleTodoDoneToggle(
 	ctx context.Context,
 	kv store.KVStore,
 	scope string,
-	board *TodoBoard,
 	tail string,
 	done bool,
 	now time.Time,
@@ -390,18 +447,22 @@ func handleTodoDoneToggle(
 		icon = "↩️"
 	}
 	var updated, missing []string
-	for _, id := range ids {
-		it, ok := board.SetDone(id, done, now)
-		if !ok {
-			missing = append(missing, "#"+strconv.Itoa(id))
-			continue
+	if _, err := updateTodoBoard(ctx, kv, scope, func(b *TodoBoard) (bool, error) {
+		updated = updated[:0]
+		missing = missing[:0]
+		for _, id := range ids {
+			it, ok := b.SetDone(id, done, now)
+			if !ok {
+				missing = append(missing, "#"+strconv.Itoa(id))
+				continue
+			}
+			updated = append(updated, fmt.Sprintf("%s #%d %s", icon, it.ID, it.Title))
 		}
-		updated = append(updated, fmt.Sprintf("%s #%d %s", icon, it.ID, it.Title))
-	}
-	if len(updated) == 0 {
-		return nil, model.ErrMissing("未找到对应待办：" + strings.Join(missing, " "))
-	}
-	if err := saveTodoBoard(ctx, kv, scope, *board); err != nil {
+		if len(updated) == 0 {
+			return false, model.ErrMissing("未找到对应待办：" + strings.Join(missing, " "))
+		}
+		return true, nil
+	}); err != nil {
 		return nil, err
 	}
 	if len(missing) > 0 {
@@ -755,14 +816,25 @@ func ApplyTodoAIResponse(
 	if kv == nil {
 		return "", model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	board, err := loadTodoBoard(ctx, kv, scope)
-	if err != nil {
-		return "", err
-	}
-
-	logs, actionWarnings, changed := applyTodoActions(&board, parsed.Actions, actor, now)
-	if changed && mode == TodoModeApply {
-		if err := saveTodoBoard(ctx, kv, scope, board); err != nil {
+	var (
+		board          TodoBoard
+		logs           []string
+		actionWarnings []string
+		err            error
+	)
+	if mode == TodoModePreview {
+		board, err = loadTodoBoard(ctx, kv, scope)
+		if err != nil {
+			return "", err
+		}
+		logs, actionWarnings, _ = applyTodoActions(&board, parsed.Actions, actor, now)
+	} else {
+		board, err = updateTodoBoard(ctx, kv, scope, func(b *TodoBoard) (bool, error) {
+			var changed bool
+			logs, actionWarnings, changed = applyTodoActions(b, parsed.Actions, actor, now)
+			return changed, nil
+		})
+		if err != nil {
 			return "", err
 		}
 	}

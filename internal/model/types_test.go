@@ -2,9 +2,11 @@ package model
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"regexp"
 	"testing"
@@ -246,15 +248,29 @@ func TestDomainErrorLatticeInvariants(t *testing.T) {
 			t.Fatalf("DomainKindForStatus(%d) = %v, want %v", tc.code, got, tc.want)
 		}
 	}
+	if got := DomainKindForStatus(http.StatusTooManyRequests); !errors.Is(got, ErrRateLimited) {
+		t.Fatalf("DomainKindForStatus(429) = %v, want ErrRateLimited", got)
+	}
 	for _, err := range []error{
 		ErrBadInput("bad"),
 		ErrMissing("missing"),
 		ErrDenied("denied"),
 		ErrUnprocessableEntity("unprocessable"),
 		ErrServiceUnavailable("down"),
+		ErrTooManyRequests("slow down"),
 	} {
 		if msg := UserErrorMessage(err); msg == "" {
 			t.Fatalf("UserErrorMessage(%v) returned empty string", err)
 		}
+	}
+
+	if sp := ClassifyError(context.Canceled); sp.Retryable || sp.HTTPStatus != http.StatusGatewayTimeout {
+		t.Fatalf("ClassifyError(Canceled) = %+v", sp)
+	}
+	if sp := ClassifyError(context.DeadlineExceeded); sp.Retryable || sp.HTTPStatus != http.StatusGatewayTimeout {
+		t.Fatalf("ClassifyError(DeadlineExceeded) = %+v", sp)
+	}
+	if sp := ClassifyError(ErrTooManyRequests("429")); !sp.IsClient || !sp.Retryable || sp.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("ClassifyError(ErrTooManyRequests) = %+v", sp)
 	}
 }

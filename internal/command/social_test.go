@@ -1,9 +1,11 @@
 package command
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,5 +114,42 @@ func TestQuoteBoard(t *testing.T) {
 	randRes, err := handleQuote(t.Context(), d, dsl.Invocation{Group: "g1"}, "")
 	if err != nil || !strings.Contains(model.ResponseText(randRes), "💬") {
 		t.Fatalf("quote random = (%q, %v)", model.ResponseText(randRes), err)
+	}
+}
+
+func TestVoteConcurrentNoLostUpdates(t *testing.T) {
+	fixed := time.Date(2026, 6, 1, 20, 0, 0, 0, shanghaiLoc)
+	d := &Deps{
+		KV:    newMemKV(),
+		Clock: func() time.Time { return fixed },
+	}
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u0", Group: "g1"}, "聚餐 | 火锅 | 烤肉"); err != nil {
+		t.Fatal(err)
+	}
+
+	const voters = 20
+	var wg sync.WaitGroup
+	wg.Add(voters)
+	for i := range voters {
+		go func(idx int) {
+			defer wg.Done()
+			choice := "1"
+			if idx%2 == 1 {
+				choice = "2"
+			}
+			if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: fmt.Sprintf("user-%d", idx), Group: "g1"}, choice); err != nil {
+				t.Errorf("concurrent vote %d failed: %v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	statusRes, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u0", Group: "g1"}, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := model.ResponseText(statusRes)
+	if !strings.Contains(txt, "共 20 票") || !strings.Contains(txt, "10票 (50%)") {
+		t.Fatalf("expected 20 votes with 10/10 split, got:\n%s", txt)
 	}
 }

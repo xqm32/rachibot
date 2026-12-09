@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	maxContextLength = 42
+	maxContextLength = dsl.MaxContextLength
 	defaultContext   = 7
 )
 
@@ -261,15 +261,7 @@ func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.Im
 	return &opts, consumed
 }
 
-// clampContextLength enforces the [0, 42] turn-count invariant for integer lengths.
-func clampContextLength(n, fallback int) int {
-	if n < 0 || n > maxContextLength {
-		return fallback
-	}
-	return n
-}
-
-// parseContextLength parses raw within [0, 42], returning (length, hasInput).
+// parseContextLength parses persisted KV raw length within [0, 42], returning (length, hasInput).
 func parseContextLength(raw string, fallback int) (int, bool) {
 	if raw == "" {
 		return fallback, false

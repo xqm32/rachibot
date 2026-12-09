@@ -30,8 +30,47 @@ const (
 var helpMarkdown string
 
 // PostProcessor transforms a generated AI response and may perform command-specific side effects.
+// Under ComposePostProcessors, PostProcessor forms an associative Endomorphism Monoid with identity = nil.
 type PostProcessor interface {
 	Apply(ctx context.Context, rawText, modelLabel string) (string, error)
+}
+
+type composedPostProcessor struct {
+	steps []PostProcessor
+}
+
+func (c composedPostProcessor) Apply(ctx context.Context, rawText, modelLabel string) (string, error) {
+	cur := rawText
+	for _, step := range c.steps {
+		var err error
+		cur, err = step.Apply(ctx, cur, modelLabel)
+		if err != nil {
+			return "", err
+		}
+	}
+	return cur, nil
+}
+
+// ComposePostProcessors forms the associative monoid product first >=> second (identity = nil).
+func ComposePostProcessors(first, second PostProcessor) PostProcessor {
+	if first == nil {
+		return second
+	}
+	if second == nil {
+		return first
+	}
+	var steps []PostProcessor
+	if c, ok := first.(composedPostProcessor); ok {
+		steps = append(steps, c.steps...)
+	} else {
+		steps = append(steps, first)
+	}
+	if c, ok := second.(composedPostProcessor); ok {
+		steps = append(steps, c.steps...)
+	} else {
+		steps = append(steps, second)
+	}
+	return composedPostProcessor{steps: slices.Clip(steps)}
 }
 
 // PromptDelta captures immutable prompt enrichments and deltas produced by Stage 2
@@ -47,8 +86,8 @@ type PromptDelta struct {
 }
 
 // Merge combines two PromptDelta values associatively (identity = zero PromptDelta{}):
-// Parts/ExtraTags/InlineInstructions/ConsumedTags concatenate, RouteOverride/PostProcess
-// are left-biased First, and MsgOverride is right-biased Last.
+// Parts/ExtraTags/InlineInstructions/ConsumedTags concatenate, RouteOverride is left-biased First,
+// MsgOverride is right-biased Last, and PostProcess composes losslessly via ComposePostProcessors.
 func (d PromptDelta) Merge(other PromptDelta) PromptDelta {
 	out := PromptDelta{
 		Parts:              concatCloned(d.Parts, other.Parts),
@@ -56,13 +95,10 @@ func (d PromptDelta) Merge(other PromptDelta) PromptDelta {
 		InlineInstructions: concatCloned(d.InlineInstructions, other.InlineInstructions),
 		ConsumedTags:       concatCloned(d.ConsumedTags, other.ConsumedTags),
 		RouteOverride:      d.RouteOverride,
-		PostProcess:        d.PostProcess,
+		PostProcess:        ComposePostProcessors(d.PostProcess, other.PostProcess),
 	}
 	if out.RouteOverride == "" {
 		out.RouteOverride = other.RouteOverride
-	}
-	if out.PostProcess == nil {
-		out.PostProcess = other.PostProcess
 	}
 	if other.MsgOverride != nil {
 		v := *other.MsgOverride
@@ -111,7 +147,49 @@ func (d PromptDelta) effectiveMsg(orig string) string {
 	return orig
 }
 
-// RunEnrichers executes Stage 2 prompt enrichers (help, lol, hacker news, github trending, xkcd, ask, #links, todo).
+type enrichStep func(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation, cur PromptDelta) (EnrichOutcome, error)
+
+var defaultEnrichSteps = []enrichStep{
+	func(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation, _ PromptDelta) (EnrichOutcome, error) {
+		if inv.Escaped {
+			return ContinueOutcome{}, nil
+		}
+		return runPrimaryEnricher(ctx, span, d, inv)
+	},
+	func(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation, cur PromptDelta) (EnrichOutcome, error) {
+		if !inv.Tags.Has("links") {
+			return ContinueOutcome{}, nil
+		}
+		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
+		return enrichLinks(ctx, d, inv, cur.effectiveMsg(inv.Msg))
+	},
+	func(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation, cur PromptDelta) (EnrichOutcome, error) {
+		if inv.Escaped {
+			return ContinueOutcome{}, nil
+		}
+		tickers := extractMarketTokens(cur.effectiveMsg(inv.Msg), maxEnrichTickers)
+		if len(tickers) == 0 {
+			return ContinueOutcome{}, nil
+		}
+		span.SetAttributes(attribute.Int("rachibot.market_tokens", len(tickers)))
+		quotes, _ := fetchMarketQuotes(ctx, d, tickers, false)
+		if len(quotes) == 0 {
+			return ContinueOutcome{}, nil
+		}
+		blocks := make([]string, len(quotes))
+		for i, q := range quotes {
+			blocks[i] = formatMarketQuote(q)
+		}
+		return ContinueOutcome{Delta: PromptDelta{
+			Parts: []model.Part{model.TextPart{
+				Text: "<market-quotes>\n" + strings.Join(blocks, "\n\n") + "\n</market-quotes>",
+			}},
+		}}, nil
+	},
+}
+
+// RunEnrichers executes Stage 2 prompt enrichers via a Kleisli fold over defaultEnrichSteps,
+// stopping immediately on ShortCircuitOutcome or error while monoidally merging ContinueOutcomes.
 func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (outcome EnrichOutcome, err error) {
 	ctx, span := commandTracer.Start(ctx, "command.enrichers")
 	var enrichedParts int
@@ -125,49 +203,17 @@ func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (outcome Enr
 	}()
 
 	var delta PromptDelta
-	if !inv.Escaped {
-		primary, err := runPrimaryEnricher(ctx, span, d, inv)
-		if err != nil {
-			return nil, err
+	for _, step := range defaultEnrichSteps {
+		stepOut, stepErr := step(ctx, span, d, inv, delta)
+		if stepErr != nil {
+			return nil, stepErr
 		}
-		switch o := primary.(type) {
+		switch o := stepOut.(type) {
 		case ShortCircuitOutcome:
 			shortCircuited = true
 			return o, nil
 		case ContinueOutcome:
 			delta = delta.Merge(o.Delta)
-		}
-	}
-
-	if inv.Tags.Has("links") {
-		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
-		linkOutcome, err := enrichLinks(ctx, d, inv, delta.effectiveMsg(inv.Msg))
-		if err != nil {
-			return nil, err
-		}
-		switch o := linkOutcome.(type) {
-		case ShortCircuitOutcome:
-			shortCircuited = true
-			return o, nil
-		case ContinueOutcome:
-			delta = delta.Merge(o.Delta)
-		}
-	}
-
-	if !inv.Escaped {
-		if tickers := extractMarketTokens(delta.effectiveMsg(inv.Msg), maxEnrichTickers); len(tickers) > 0 {
-			span.SetAttributes(attribute.Int("rachibot.market_tokens", len(tickers)))
-			if quotes, _ := fetchMarketQuotes(ctx, d, tickers, false); len(quotes) > 0 {
-				blocks := make([]string, len(quotes))
-				for i, q := range quotes {
-					blocks[i] = formatMarketQuote(q)
-				}
-				delta = delta.Merge(PromptDelta{
-					Parts: []model.Part{model.TextPart{
-						Text: "<market-quotes>\n" + strings.Join(blocks, "\n\n") + "\n</market-quotes>",
-					}},
-				})
-			}
 		}
 	}
 

@@ -4,7 +4,6 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -166,16 +165,7 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 }
 
 func isClientError(err error) bool {
-	if errors.Is(err, model.ErrInvalidInput) ||
-		errors.Is(err, model.ErrNotFound) ||
-		errors.Is(err, model.ErrForbidden) ||
-		errors.Is(err, model.ErrUnprocessable) {
-		return true
-	}
-	if he, ok := errors.AsType[*model.HTTPError](err); ok && he.Code >= 400 && he.Code < 500 {
-		return true
-	}
-	return false
+	return model.ClassifyError(err).IsClient
 }
 
 func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Response, string, string, error) {
@@ -519,7 +509,7 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 	var length int
 	var hasExplicitLen bool
 	if n, ok := inv.Context.Length(); ok {
-		length = clampContextLength(n, defaultContext)
+		length = n
 		hasExplicitLen = true
 	} else if v, ok := inv.Tags.First("context"); ok {
 		length, hasExplicitLen = parseContextLength(v, defaultContext)

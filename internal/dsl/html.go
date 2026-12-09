@@ -3,6 +3,7 @@ package dsl
 import (
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -53,12 +54,15 @@ func ExtractCompactText(r io.Reader) (string, error) {
 	}
 }
 
+const maxHTMLStackDepth = 256
+
 // ExtractElementTextByID streams HTML from r and concatenates text inside the first
-// element with matching id, stopping as soon as that element closes.
+// element with matching id using a bounded tag-name pushdown stack so stray closing tags
+// or unclosed block/list children (<p>, <li>) do not prematurely truncate extraction.
 func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 	z := html.NewTokenizer(r)
 	var sb strings.Builder
-	depth := 0
+	stack := make([]string, 0, 16)
 	for {
 		switch z.Next() {
 		case html.ErrorToken:
@@ -68,28 +72,58 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 			return sb.String(), nil
 		case html.StartTagToken:
 			tagName, hasAttr := z.TagName()
-			if depth == 0 {
+			name := string(tagName)
+			if len(stack) == 0 {
 				if hasAttr && hasAttrValue(z, "id", id) {
 					if isVoidHTMLTag(tagName) {
 						return "", nil
 					}
-					depth = 1
+					stack = append(stack, name)
 				}
-			} else if !isVoidHTMLTag(tagName) {
-				depth++
+				continue
+			}
+			if isVoidHTMLTag(tagName) {
+				continue
+			}
+			// Auto-close implicit HTML siblings inside the captured subtree without touching root stack[0].
+			if len(stack) > 1 {
+				top := stack[len(stack)-1]
+				if (top == "p" && isBlockClosableForP(name)) || (top == "li" && name == "li") {
+					stack = stack[:len(stack)-1]
+				}
+			}
+			if len(stack) < maxHTMLStackDepth {
+				stack = append(stack, name)
 			}
 		case html.EndTagToken:
-			if depth > 0 {
-				depth--
-				if depth == 0 {
-					return sb.String(), nil
+			if len(stack) == 0 {
+				continue
+			}
+			tagName, _ := z.TagName()
+			name := string(tagName)
+			for idx, openTag := range slices.Backward(stack) {
+				if openTag == name {
+					stack = stack[:idx]
+					if len(stack) == 0 {
+						return sb.String(), nil
+					}
+					break
 				}
 			}
 		case html.TextToken:
-			if depth > 0 {
+			if len(stack) > 0 {
 				sb.Write(z.Text())
 			}
 		}
+	}
+}
+
+func isBlockClosableForP(tag string) bool {
+	switch tag {
+	case "p", "div", "section", "article", "ul", "ol", "table", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6":
+		return true
+	default:
+		return false
 	}
 }
 

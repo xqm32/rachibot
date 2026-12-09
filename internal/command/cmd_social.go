@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -92,29 +93,42 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		if len(tokens) == 0 {
 			return nil, usageError("/xwatch add <标的代码...>", "/xwatch add NVDA 600519 btc")
 		}
-		list, err := loadStringSlice(ctx, d.KV, key)
-		if err != nil {
+		var updatedList []string
+		if err := d.KV.UpdateScalar(ctx, key, 0, func(cur string, exists bool) (string, bool, error) {
+			list, decErr := decodeStringSlice(cur, exists)
+			if decErr != nil {
+				return "", false, decErr
+			}
+			seen := make(map[string]struct{}, len(list))
+			for _, item := range list {
+				seen[strings.ToUpper(item)] = struct{}{}
+			}
+			changed := false
+			for _, tok := range tokens {
+				upper := strings.ToUpper(tok)
+				if _, ok := seen[upper]; ok {
+					continue
+				}
+				if len(list) >= maxWatchTickers {
+					return "", false, model.ErrBadInput(fmt.Sprintf("自选列表已达上限（最多 %d 个）", maxWatchTickers))
+				}
+				seen[upper] = struct{}{}
+				list = append(list, tok)
+				changed = true
+			}
+			updatedList = list
+			if !changed {
+				return "", false, nil
+			}
+			raw, encErr := json.Marshal(list)
+			if encErr != nil {
+				return "", false, encErr
+			}
+			return string(raw), true, nil
+		}); err != nil {
 			return nil, err
 		}
-		seen := make(map[string]struct{}, len(list))
-		for _, item := range list {
-			seen[strings.ToUpper(item)] = struct{}{}
-		}
-		for _, tok := range tokens {
-			upper := strings.ToUpper(tok)
-			if _, ok := seen[upper]; ok {
-				continue
-			}
-			if len(list) >= maxWatchTickers {
-				return nil, model.ErrBadInput(fmt.Sprintf("自选列表已达上限（最多 %d 个）", maxWatchTickers))
-			}
-			seen[upper] = struct{}{}
-			list = append(list, tok)
-		}
-		if err := saveStringSlice(ctx, d.KV, key, list); err != nil {
-			return nil, err
-		}
-		return textResp("✅ 已更新自选: " + strings.Join(list, " ")), nil
+		return textResp("✅ 已更新自选: " + strings.Join(updatedList, " ")), nil
 
 	case "rm", "del", "remove":
 		tokens := normalizeWatchInputs(tail)
@@ -125,26 +139,40 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		for _, tok := range tokens {
 			drop[strings.ToUpper(tok)] = struct{}{}
 		}
-		list, err := loadStringSlice(ctx, d.KV, key)
-		if err != nil {
+		var keptList []string
+		if err := d.KV.UpdateScalar(ctx, key, 0, func(cur string, exists bool) (string, bool, error) {
+			list, decErr := decodeStringSlice(cur, exists)
+			if decErr != nil {
+				return "", false, decErr
+			}
+			kept := make([]string, 0, len(list))
+			changed := false
+			for _, item := range list {
+				if _, rm := drop[strings.ToUpper(item)]; !rm {
+					kept = append(kept, item)
+				} else {
+					changed = true
+				}
+			}
+			keptList = kept
+			if !changed || len(kept) == 0 {
+				return "", false, nil
+			}
+			raw, encErr := json.Marshal(kept)
+			if encErr != nil {
+				return "", false, encErr
+			}
+			return string(raw), true, nil
+		}); err != nil {
 			return nil, err
 		}
-		kept := make([]string, 0, len(list))
-		for _, item := range list {
-			if _, rm := drop[strings.ToUpper(item)]; !rm {
-				kept = append(kept, item)
-			}
-		}
-		if len(kept) == 0 {
+		if len(keptList) == 0 {
 			if _, err := d.KV.Del(ctx, key); err != nil {
 				return nil, err
 			}
 			return textResp("已清空自选列表"), nil
 		}
-		if err := saveStringSlice(ctx, d.KV, key, kept); err != nil {
-			return nil, err
-		}
-		return textResp("✅ 当前自选: " + strings.Join(kept, " ")), nil
+		return textResp("✅ 当前自选: " + strings.Join(keptList, " ")), nil
 
 	default:
 		return nil, usageError("/xwatch [add|rm|list|clear] [代码...]", "/xwatch add NVDA · /xwatch list")
@@ -168,10 +196,9 @@ func normalizeWatchInputs(raw string) []string {
 	return out
 }
 
-func loadStringSlice(ctx context.Context, kv store.KVStore, key store.ScalarKey) ([]string, error) {
-	raw, ok, err := kv.Get(ctx, key)
-	if err != nil || !ok || raw == "" {
-		return nil, err
+func decodeStringSlice(raw string, exists bool) ([]string, error) {
+	if !exists || raw == "" {
+		return nil, nil
 	}
 	var out []string
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
@@ -180,12 +207,12 @@ func loadStringSlice(ctx context.Context, kv store.KVStore, key store.ScalarKey)
 	return out, nil
 }
 
-func saveStringSlice(ctx context.Context, kv store.KVStore, key store.ScalarKey, items []string) error {
-	raw, err := json.Marshal(items)
-	if err != nil {
-		return err
+func loadStringSlice(ctx context.Context, kv store.KVReader, key store.ScalarKey) ([]string, error) {
+	raw, ok, err := kv.Get(ctx, key)
+	if err != nil || !ok || raw == "" {
+		return nil, err
 	}
-	return kv.Set(ctx, key, string(raw))
+	return decodeStringSlice(raw, true)
 }
 
 // ---------- Group Polls (vote) ----------
@@ -193,7 +220,7 @@ func saveStringSlice(ctx context.Context, kv store.KVStore, key store.ScalarKey,
 type groupPoll struct {
 	Topic     string         `json:"topic"`
 	Options   []string       `json:"options"`
-	Votes     map[string]int `json:"votes"`
+	Votes     map[string]int `json:"votes,omitempty"` // legacy embedded map, merged with VoteVotesKey hash
 	CreatedBy string         `json:"createdBy"`
 	CreatedAt time.Time      `json:"createdAt"`
 }
@@ -202,13 +229,15 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	if d == nil || d.KV == nil {
 		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	key := store.VoteKey(groupScope(inv))
+	scope := groupScope(inv)
+	key := store.VoteKey(scope)
+	votesKey := store.VoteVotesKey(scope)
 	trimmed := strings.TrimSpace(rest)
 	lower := strings.ToLower(trimmed)
 
 	switch {
 	case trimmed == "" || lower == "status":
-		poll, ok, err := loadPoll(ctx, d.KV, key)
+		poll, ok, err := loadPollWithVotes(ctx, d.KV, key, votesKey)
 		if err != nil {
 			return nil, err
 		}
@@ -218,7 +247,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		return textResp(formatPollResult(poll, false)), nil
 
 	case lower == "close" || lower == "clear" || lower == "end":
-		poll, ok, err := loadPoll(ctx, d.KV, key)
+		poll, ok, err := loadPollWithVotes(ctx, d.KV, key, votesKey)
 		if err != nil {
 			return nil, err
 		}
@@ -228,6 +257,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
+		_, _ = d.KV.Del(ctx, votesKey)
 		return textResp(formatPollResult(poll, true)), nil
 
 	case strings.ContainsAny(trimmed, "|｜"):
@@ -246,11 +276,13 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		poll := groupPoll{
 			Topic:     topic,
 			Options:   options,
-			Votes:     make(map[string]int),
 			CreatedBy: watchOwner(inv),
 			CreatedAt: d.now().UTC(),
 		}
-		if err := savePoll(ctx, d.KV, key, poll); err != nil {
+		if _, err := d.KV.Del(ctx, votesKey); err != nil {
+			return nil, err
+		}
+		if err := savePollMeta(ctx, d.KV, key, poll); err != nil {
 			return nil, err
 		}
 		return textResp(formatPollResult(poll, false)), nil
@@ -270,18 +302,22 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if choice < 1 || choice > len(poll.Options) {
 			return nil, model.ErrBadInput(fmt.Sprintf("选项编号需在 1~%d 之间", len(poll.Options)))
 		}
-		if poll.Votes == nil {
-			poll.Votes = make(map[string]int)
-		}
-		poll.Votes[watchOwner(inv)] = choice - 1
-		if err := savePoll(ctx, d.KV, key, poll); err != nil {
+		if _, err := d.KV.HSet(ctx, votesKey, watchOwner(inv), strconv.Itoa(choice-1)); err != nil {
 			return nil, err
+		}
+		_ = d.KV.Expire(ctx, votesKey, voteTTL)
+		pollWithVotes, ok, err := loadPollWithVotes(ctx, d.KV, key, votesKey)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			poll = pollWithVotes
 		}
 		return textResp(formatPollResult(poll, false)), nil
 	}
 }
 
-func loadPoll(ctx context.Context, kv store.KVStore, key store.ScalarKey) (groupPoll, bool, error) {
+func loadPoll(ctx context.Context, kv store.KVReader, key store.ScalarKey) (groupPoll, bool, error) {
 	raw, ok, err := kv.Get(ctx, key)
 	if err != nil || !ok {
 		return groupPoll{}, false, err
@@ -293,7 +329,27 @@ func loadPoll(ctx context.Context, kv store.KVStore, key store.ScalarKey) (group
 	return poll, true, nil
 }
 
-func savePoll(ctx context.Context, kv store.KVStore, key store.ScalarKey, poll groupPoll) error {
+func loadPollWithVotes(ctx context.Context, kv store.KVReader, key store.ScalarKey, votesKey store.HashKey) (groupPoll, bool, error) {
+	poll, ok, err := loadPoll(ctx, kv, key)
+	if err != nil || !ok {
+		return groupPoll{}, false, err
+	}
+	rawVotes, err := kv.HGetAll(ctx, votesKey)
+	if err != nil {
+		return groupPoll{}, false, err
+	}
+	merged := make(map[string]int, len(poll.Votes)+len(rawVotes))
+	maps.Copy(merged, poll.Votes)
+	for voter, idxStr := range rawVotes {
+		if idx, convErr := strconv.Atoi(idxStr); convErr == nil {
+			merged[voter] = idx
+		}
+	}
+	poll.Votes = merged
+	return poll, true, nil
+}
+
+func savePollMeta(ctx context.Context, kv store.KVStore, key store.ScalarKey, poll groupPoll) error {
 	raw, err := json.Marshal(poll)
 	if err != nil {
 		return err

@@ -250,6 +250,11 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 			}
 			for _, st := range sums {
 				if fd.Name.Name == st.marker {
+					if _, isPtr := fd.Recv.List[0].Type.(*ast.StarExpr); isPtr {
+						pos := fset.Position(fd.Pos())
+						t.Errorf("%s:%d sealed variant %s uses pointer receiver for %s(); use value receiver for type-switch soundness",
+							pos.Filename, pos.Line, recvName, st.marker)
+					}
 					st.variants[recvName] = struct{}{}
 				}
 			}

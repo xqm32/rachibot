@@ -39,6 +39,16 @@ func TestExtractElementTextByID(t *testing.T) {
 	if got != want {
 		t.Fatalf("ExtractElementTextByID = %q, want %q", got, want)
 	}
+
+	// Stray closing tag and unclosed <p> siblings must not truncate #js_content early.
+	malformed := `<div id="js_content"><p>First<p>Second</span><div>Nested</div></div><footer>Footer</footer>`
+	gotMalformed, err := ExtractElementTextByID(strings.NewReader(malformed), "js_content")
+	if err != nil {
+		t.Fatalf("unexpected malformed html error: %v", err)
+	}
+	if gotMalformed != "FirstSecondNested" {
+		t.Fatalf("malformed ExtractElementTextByID = %q, want %q", gotMalformed, "FirstSecondNested")
+	}
 }
 
 func TestExtractOGImage(t *testing.T) {
@@ -64,6 +74,7 @@ func FuzzExtractText(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, raw string) {
 		_, _ = ExtractText(strings.NewReader(raw))
 		_, _ = ExtractCompactText(strings.NewReader(raw))
+		_, _ = ExtractElementTextByID(strings.NewReader(raw), "js_content")
 		_, _ = ExtractOGImage(strings.NewReader(raw))
 	})
 }

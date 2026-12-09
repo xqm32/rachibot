@@ -49,4 +49,23 @@ func TestRateLimiterBurstRefillAndEviction(t *testing.T) {
 	if _, exists := l.buckets["u1"]; exists {
 		t.Fatal("expected stale u1 bucket to be evicted")
 	}
+
+	// Clock regression must not regress lastSeen or grant phantom tokens.
+	now = now.Add(10 * time.Minute)
+	for range 15 {
+		if !l.Allow("u3") {
+			t.Fatal("expected u3 burst allow")
+		}
+	}
+	if l.Allow("u3") {
+		t.Fatal("expected u3 to be rate limited when burst exhausted")
+	}
+	savedLastSeen := l.buckets["u3"].lastSeen
+	now = now.Add(-5 * time.Minute)
+	if l.Allow("u3") {
+		t.Fatal("backward clock jump must not grant phantom tokens")
+	}
+	if l.buckets["u3"].lastSeen.Before(savedLastSeen) {
+		t.Fatal("lastSeen regressed on backward clock jump")
+	}
 }

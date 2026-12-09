@@ -176,23 +176,43 @@ func (b *Bot) Wait() {
 	b.pool.Wait()
 }
 
-// HandleUpdate routes a single Telegram Update to /7s, /card, or /x handlers.
+// HandleUpdate routes a single Telegram Update to /7s, /card, or /x handlers,
+// blocking if the worker pool is saturated (suitable for long polling).
 func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
+	b.dispatchUpdate(ctx, upd, false)
+}
+
+// TryHandleUpdate routes a single Telegram Update non-blockingly for HTTP webhooks,
+// returning false when the worker pool is saturated so the caller can return HTTP 503.
+func (b *Bot) TryHandleUpdate(ctx context.Context, upd Update) bool {
+	return b.dispatchUpdate(ctx, upd, true)
+}
+
+func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) bool {
 	parsed, ok := parseBotCommand(upd)
 	if !ok {
-		return
+		return true
 	}
-	var dedupKey string
+	var lease bg.ClaimLease
 	if upd.UpdateID > 0 {
-		dedupKey = strconv.FormatInt(upd.UpdateID, 10)
-		if !b.dedup.Claim(dedupKey) {
-			return
+		dedupKey := strconv.FormatInt(upd.UpdateID, 10)
+		var claimed bool
+		lease, claimed = b.dedup.Claim(dedupKey)
+		if !claimed {
+			return true
 		}
+	}
+
+	launch := func(name string, chatID int64, fn func(context.Context)) bool {
+		if nonBlocking {
+			return b.trySpawn(ctx, name, chatID, fn)
+		}
+		return b.spawn(ctx, name, chatID, fn) == nil
 	}
 
 	switch cmd := parsed.(type) {
 	case cardCommand:
-		if err := b.spawn(ctx, "telegram.card", cmd.ChatID, func(bgCtx context.Context) {
+		if !launch("telegram.card", cmd.ChatID, func(bgCtx context.Context) {
 			b.sendTypingAsync(bgCtx, cmd.ChatID)
 			if err := b.handleCard(bgCtx, cmd.ChatID, cmd.IsCHS, cmd.Query); err != nil {
 				slog.ErrorContext(bgCtx, "telegram card command failed", "chat_id", cmd.ChatID, "is_chs", cmd.IsCHS, "query", cmd.Query, "err", err)
@@ -200,11 +220,12 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", cmd.ChatID, "err", sendErr)
 				}
 			}
-		}); err != nil {
-			b.dedup.Release(dedupKey)
+		}) {
+			lease.Release()
+			return false
 		}
 	case xCommand:
-		if err := b.spawn(ctx, "telegram.x", cmd.ChatID, func(bgCtx context.Context) {
+		if !launch("telegram.x", cmd.ChatID, func(bgCtx context.Context) {
 			b.sendTypingAsync(bgCtx, cmd.ChatID)
 			resp, err := b.handler.Handle(bgCtx, cmd.Req)
 			if err != nil {
@@ -227,14 +248,22 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", cmd.ChatID, "err", sendErr)
 				}
 			}
-		}); err != nil {
-			b.dedup.Release(dedupKey)
+		}) {
+			lease.Release()
+			return false
 		}
 	}
+	return true
 }
 
 func (b *Bot) spawn(ctx context.Context, name string, chatID int64, fn func(context.Context)) error {
 	return b.pool.Spawn(ctx, telegramTracer, name, []attribute.KeyValue{
+		attribute.Int64("telegram.chat_id", chatID),
+	}, fn)
+}
+
+func (b *Bot) trySpawn(ctx context.Context, name string, chatID int64, fn func(context.Context)) bool {
+	return b.pool.TrySpawn(ctx, telegramTracer, name, []attribute.KeyValue{
 		attribute.Int64("telegram.chat_id", chatID),
 	}, fn)
 }

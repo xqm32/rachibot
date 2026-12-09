@@ -393,6 +393,12 @@ func TestParseAttachmentAndContextDirective(t *testing.T) {
 	if n, ok := ContextWithLength(-3).Length(); !ok || n != 0 {
 		t.Fatalf("ContextWithLength(-3) = (%d, %v), want (0, true)", n, ok)
 	}
+	if n, ok := ContextWithLength(99).Length(); !ok || n != MaxContextLength {
+		t.Fatalf("ContextWithLength(99) = (%d, %v), want (%d, true)", n, ok, MaxContextLength)
+	}
+	if _, err := Parse(model.Request{Msg: "/g<43> hi"}); err == nil {
+		t.Fatal("expected ContextLength > 42 to fail Parse")
+	}
 }
 
 func TestFormatHeaderParseRoundTrip(t *testing.T) {
@@ -426,56 +432,29 @@ func TestFormatHeaderParseRoundTrip(t *testing.T) {
 	}
 }
 
-func FuzzHeaderRoundTrip(f *testing.F) {
-	f.Add("g", "concise", "ratio", "16:9", 7, "hello world")
-	f.Add("", "search", "size", "2K", 0, "ping")
-	f.Fuzz(func(t *testing.T, name, bare, lk, lv string, ctxLen int, body string) {
-		cleanToken := func(s string) string {
-			var b strings.Builder
-			for _, r := range s {
-				if r > ' ' && r < 0x7f && r != '#' && r != ':' && r != '<' && r != '>' {
-					b.WriteRune(r)
-				}
-			}
-			return b.String()
-		}
-		name = cleanToken(strings.TrimLeft(name, "/"))
-		bare = cleanToken(bare)
-		lk = cleanToken(lk)
-		lv = cleanToken(lv)
-		if ctxLen < 0 {
-			ctxLen = -ctxLen
-		}
-		ctxLen %= 43
-
-		tb := NewTagSetBuilder()
-		if bare != "" {
-			tb.AddBare(bare)
-		}
-		if lk != "" {
-			tb.AddLabel(lk, lv)
-		}
-		trimmedBody := strings.TrimLeftFunc(body, unicode.IsSpace)
-		if trimmedBody == "" {
-			trimmedBody = "msg"
-		}
-
-		orig := Invocation{
-			Name:    name,
-			Tags:    tb.Build(),
-			Context: ContextWithLength(ctxLen),
-			Msg:     trimmedBody,
-		}
-		hdr := FormatHeader(orig)
-		rt, err := Parse(model.Request{Msg: hdr + " " + orig.Msg})
+func FuzzParseFormatRetract(f *testing.F) {
+	f.Add("/g hello world")
+	f.Add("/gemini/gemini-2.5-pro#concise#ratio:16:9<12> draw")
+	f.Add(">")
+	f.Add("#")
+	f.Add("/ /g tricky")
+	f.Add("plain text")
+	f.Fuzz(func(t *testing.T, raw string) {
+		inv1, err := Parse(model.Request{Msg: raw})
 		if err != nil {
-			t.Fatalf("round-trip parse failed (%q): %v", hdr+" "+orig.Msg, err)
+			return
 		}
-		if rt.Name != orig.Name || rt.Context != orig.Context || rt.Msg != orig.Msg {
-			t.Fatalf("round-trip header mismatch: orig=%#v rt=%#v", orig, rt)
+		formatted := FormatInvocation(inv1)
+		inv2, err := Parse(model.Request{Msg: formatted})
+		if err != nil {
+			t.Fatalf("retract parse failed on %q (formatted %q): %v", raw, formatted, err)
 		}
-		if !reflect.DeepEqual(rt.Tags.Entries(), orig.Tags.Entries()) {
-			t.Fatalf("round-trip tags mismatch: orig=%#v rt=%#v", orig.Tags.Entries(), rt.Tags.Entries())
+		if inv2.Name != inv1.Name ||
+			inv2.Context != inv1.Context ||
+			inv2.Msg != inv1.Msg ||
+			inv2.Escaped != inv1.Escaped ||
+			!reflect.DeepEqual(inv2.Tags.Entries(), inv1.Tags.Entries()) {
+			t.Fatalf("retract violation for %q -> %q:\n inv1=%#v\n inv2=%#v", raw, formatted, inv1, inv2)
 		}
 	})
 }

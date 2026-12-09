@@ -56,11 +56,32 @@ func NewDeduper(ttl time.Duration, maxEntries int) *Deduper {
 	}
 }
 
+// ClaimLease is a generational capability token returned by Deduper.Claim.
+// Calling Release removes the key only if the entry still carries the same generation,
+// eliminating ABA accidental deletion by delayed error paths.
+type ClaimLease struct {
+	d   *Deduper
+	key string
+	gen uint64
+}
+
+// Release revokes this lease if it still owns the active slot in the Deduper.
+func (l ClaimLease) Release() {
+	if l.d == nil || l.key == "" || l.gen == 0 {
+		return
+	}
+	l.d.mu.Lock()
+	if slot, ok := l.d.entries[l.key]; ok && slot.gen == l.gen {
+		delete(l.d.entries, l.key)
+	}
+	l.d.mu.Unlock()
+}
+
 // Claim atomically records key if it has not been claimed within the active TTL window.
-// Empty keys and nil Deduper instances always return true (pass-through).
-func (d *Deduper) Claim(key string) bool {
+// Empty keys and nil Deduper instances always return (ClaimLease{}, true) (pass-through).
+func (d *Deduper) Claim(key string) (ClaimLease, bool) {
 	if d == nil || key == "" {
-		return true
+		return ClaimLease{}, true
 	}
 
 	d.mu.Lock()
@@ -70,7 +91,7 @@ func (d *Deduper) Claim(key string) bool {
 	d.purgeExpiredLocked(now)
 
 	if slot, exists := d.entries[key]; exists && now.Before(slot.expires) {
-		return false
+		return ClaimLease{}, false
 	}
 
 	for len(d.entries) >= d.maxEntries && d.head < len(d.queue) {
@@ -83,24 +104,15 @@ func (d *Deduper) Claim(key string) bool {
 	}
 
 	d.nextGen++
+	gen := d.nextGen
 	exp := now.Add(d.ttl)
-	d.entries[key] = dedupSlot{expires: exp, gen: d.nextGen}
-	d.queue = append(d.queue, dedupNode{key: key, expires: exp, gen: d.nextGen})
+	d.entries[key] = dedupSlot{expires: exp, gen: gen}
+	d.queue = append(d.queue, dedupNode{key: key, expires: exp, gen: gen})
 
 	if len(d.queue) >= 2*d.maxEntries {
 		d.compactQueueLocked()
 	}
-	return true
-}
-
-// Release removes key from the active set so a failed transient dispatch can be retried.
-func (d *Deduper) Release(key string) {
-	if d == nil || key == "" {
-		return
-	}
-	d.mu.Lock()
-	delete(d.entries, key)
-	d.mu.Unlock()
+	return ClaimLease{d: d, key: key, gen: gen}, true
 }
 
 func (d *Deduper) nowLocked() time.Time {
