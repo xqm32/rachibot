@@ -21,7 +21,7 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 	env, _ := splitArg(rest)
 	if env == "" {
-		return nil, usageError("logs <环境名>（可选 #all / #when:<日期>）", "logs prod")
+		return nil, usageError("/xlogs <环境名>（可选 #all / #when:<日期>）", "/xlogs prod")
 	}
 
 	now := d.now().UTC()
@@ -119,14 +119,14 @@ func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	rawIdx, _ := splitArg(rest)
 	idx, err := strconv.Atoi(rawIdx)
 	if err != nil {
-		return nil, usageError("log <序号>（需先用 logs <环境名> 获取列表）", "log 1")
+		return nil, usageError("/xlog <序号>（需先用 /xlogs <环境名> 获取列表）", "/xlog 1")
 	}
 	raw, ok, err := d.KV.Get(ctx, store.LogsKey(inv.Group))
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing("当前没有缓存的日志列表，请先发 logs <环境名>")
+		return nil, model.ErrMissing("当前没有缓存的日志列表，请先发 /xlogs <环境名>")
 	}
 	var keys []string
 	if err := json.Unmarshal([]byte(raw), &keys); err != nil {

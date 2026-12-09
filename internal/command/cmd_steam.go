@@ -26,7 +26,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	}
 	appID, term, ok := parseSteamQuery(rest)
 	if !ok {
-		return nil, usageError("steam <游戏名|AppID|商店链接>", "steam 艾尔登法环")
+		return nil, usageError("/xsteam <游戏名|AppID|商店链接>", "/xsteam 艾尔登法环")
 	}
 
 	headers := map[string]string{

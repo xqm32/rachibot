@@ -29,7 +29,7 @@ func handleTLS(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	raw := firstNonEmptyArg(rest, inv.Ref)
 	host, addr, ok := parseTLSTarget(raw)
 	if !ok {
-		return nil, usageError("tls <域名[:端口]|URL>", "tls example.com")
+		return nil, usageError("/xtls <域名[:端口]|URL>", "/xtls example.com")
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -106,7 +106,7 @@ func blockPrivateNetworkAddr(_, address string, _ syscall.RawConn) error {
 func handlePkg(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (model.Response, error) {
 	eco, name, ok := parsePkgQuery(rest)
 	if !ok {
-		return nil, usageError("pkg <npm|pypi|crate|go> <包名>", "pkg npm react")
+		return nil, usageError("/xpkg <npm|pypi|crate|go> <包名>", "/xpkg npm react")
 	}
 	headers := map[string]string{"User-Agent": "rachibot", "Accept": "application/json"}
 

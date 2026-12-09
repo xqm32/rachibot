@@ -380,7 +380,7 @@ func (p *Pipeline) resolveEvalMode(ctx context.Context, primary provider.Target,
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
 	cleaned := strings.TrimPrefix(strings.TrimSpace(spec), "/")
 	if cleaned == "" {
-		return nil, model.ErrBadInput("模型配置为空，请检查别名设置")
+		return nil, model.ErrBadInput("模型配置为空，请检查 /xset 别名设置")
 	}
 	if strings.Contains(cleaned, "/") {
 		return provider.ParseTarget(cleaned), nil
@@ -454,13 +454,13 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 	}()
 
 	if len(chain) == 0 {
-		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/g 你好")
+		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好")
 	}
 	name = chain[len(chain)-1]
 	seen := map[string]struct{}{name: {}}
 	for !strings.Contains(name, "/") {
 		if len(chain) > maxContextLength {
-			return "", nil, model.ErrBadInput("模型别名跳转层级过深（最多 42 层），请检查 set 配置")
+			return "", nil, model.ErrBadInput("模型别名跳转层级过深（最多 42 层），请检查 /xset 配置")
 		}
 		val, ok, err := p.kv.Get(ctx, store.AliasKey(name))
 		if err != nil {
@@ -468,12 +468,12 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 		}
 		if !ok {
 			last := chain[len(chain)-1]
-			return "", nil, model.ErrMissing(fmt.Sprintf("未找到模型别名 %s（调用链：%s），可用 set /%s <provider/model> 设置，或发 list models 查看可用模型", last, formatChain(chain), last))
+			return "", nil, model.ErrMissing(fmt.Sprintf("未找到模型别名 %s（调用链：%s），可用 /xset /%s <provider/model> 设置，或发 /xlist models 查看可用模型", last, formatChain(chain), last))
 		}
 		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
 		chain = append(chain, next)
 		if _, dup := seen[next]; dup {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("检测到模型别名循环引用：%s，请用 set 修改", formatChain(chain)))
+			return "", nil, model.ErrBadInput(fmt.Sprintf("检测到模型别名循环引用：%s，请用 /xset 修改", formatChain(chain)))
 		}
 		seen[next] = struct{}{}
 		name = next
@@ -566,7 +566,7 @@ func (p *Pipeline) loadInstructions(
 	instructions = make([]string, 0, len(keys))
 	for i, tag := range activeTags {
 		if !found[i] {
-			return nil, model.ErrMissing(fmt.Sprintf("未找到提示词标签 #%s，可用 set #%s <提示词内容> 设置", tag, tag))
+			return nil, model.ErrMissing(fmt.Sprintf("未找到提示词标签 #%s，可用 /xset #%s <提示词内容> 设置", tag, tag))
 		}
 		instructions = append(instructions, vals[i])
 	}

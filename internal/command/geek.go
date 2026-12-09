@@ -401,7 +401,7 @@ func evalCalcFunc(name string, arg float64) (float64, error) {
 func evalCalcExpr(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", usageError("calc <数学表达式>", "calc (2^10 + 15) * 3")
+		return "", usageError("/xcalc <数学表达式>", "/xcalc (2^10 + 15) * 3")
 	}
 	tokens, err := tokenizeCalc(trimmed)
 	if err != nil {
@@ -445,11 +445,11 @@ func evalCalcExpr(raw string) (string, error) {
 func formatCIDRInfo(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", usageError("cidr <IP/前缀长度>", "cidr 192.168.1.0/24")
+		return "", usageError("/xcidr <IP/前缀长度>", "/xcidr 192.168.1.0/24")
 	}
 	pfx, err := netip.ParsePrefix(trimmed)
 	if err != nil {
-		return "", model.WrapDomainError(model.ErrInvalidInput, "CIDR 网段格式无效，请检查 IP 与掩码长度\n示例：cidr 192.168.1.0/24", err)
+		return "", model.WrapDomainError(model.ErrInvalidInput, "CIDR 网段格式无效，请检查 IP 与掩码长度\n示例：/xcidr 192.168.1.0/24", err)
 	}
 	netPfx := pfx.Masked()
 	bits := netPfx.Bits()
@@ -654,7 +654,7 @@ func parseCronSpec(expr string) (cronSpec, error) {
 	}
 	fields := strings.Fields(trimmed)
 	if len(fields) != 5 {
-		return cronSpec{}, usageError("cron <分 时 日 月 周>", "cron */5 * * * *")
+		return cronSpec{}, usageError("/xcron <分 时 日 月 周>", "/xcron */5 * * * *")
 	}
 	minute, err := parseCronField(fields[0], 0, 59, nil, false)
 	if err != nil {
@@ -753,7 +753,7 @@ func encodeBase64(text string) string {
 func decodeBase64Flexible(raw string) (string, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
-		return "", usageError("b64d <Base64字符串>", "b64d aGVsbG8=")
+		return "", usageError("/xb64d <Base64字符串>", "/xb64d aGVsbG8=")
 	}
 	for _, enc := range []*base64.Encoding{
 		base64.StdEncoding,
@@ -798,7 +798,7 @@ func generateUUIDs(arg string) (string, error) {
 		default:
 			n, err := strconv.Atoi(field)
 			if err != nil || n < 1 || n > 10 {
-				return "", usageError("uuid [v4|v7] [数量 1~10]", "uuid v7 3")
+				return "", usageError("/xuuid [v4|v7] [数量 1~10]", "/xuuid v7 3")
 			}
 			count = n
 		}

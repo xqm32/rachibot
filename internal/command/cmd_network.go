@@ -18,7 +18,7 @@ import (
 
 func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation, source string) (model.Response, error) {
 	if source == "" {
-		return nil, usageError("compile [#compiler:<id>] [#args:<参数>] <源代码>", "compile #compiler:g142 int main(){return 0;}")
+		return nil, usageError("/xcompile [#compiler:<id>] [#args:<参数>] <源代码>", "/x#compiler:g142 compile int main(){return 0;}")
 	}
 
 	compiler, ok := inv.Tags.First("compiler")
@@ -32,7 +32,7 @@ func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation, source stri
 		}
 	}
 	if compiler == "" {
-		return nil, model.ErrMissing("未指定编译器（请加 #compiler:<id> 或用 set $compiler <id>）")
+		return nil, model.ErrMissing("未指定编译器（请加 #compiler:<id> 或用 /xset $compiler <id>）")
 	}
 
 	options := map[string]any{
@@ -125,7 +125,7 @@ func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response,
 func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	host, _ := splitArg(rest)
 	if net.ParseIP(host) == nil {
-		return nil, usageError(".ip <IPv4/IPv6 地址>（加 #z 使用国内库）", ".ip 1.1.1.1")
+		return nil, usageError("/x.ip <IPv4/IPv6 地址>（加 #z 使用国内库）", "/x.ip 1.1.1.1")
 	}
 
 	if inv.Tags.Has("z") {
@@ -180,7 +180,7 @@ func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (mo
 func handleResolve(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	name, _ := splitArg(rest)
 	if name == "" {
-		return nil, usageError(".resolve <域名或URL>", ".resolve example.com")
+		return nil, usageError("/x.resolve <域名或URL>", "/x.resolve example.com")
 	}
 	if parsed, err := url.Parse(name); err == nil && parsed.Hostname() != "" {
 		name = parsed.Hostname()

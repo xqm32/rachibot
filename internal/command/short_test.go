@@ -400,10 +400,10 @@ func TestFetchLinksParameterizedPDFContentType(t *testing.T) {
 }
 
 func TestUsageErrorFormat(t *testing.T) {
-	err := usageError("set <键名> <内容>", "set /g gemini/gemini-2.5-pro", "支持回复消息")
-	if !strings.Contains(err.Error(), "💡 用法：set <键名> <内容>") ||
+	err := usageError("/xset <键名> <内容>", "/xset /g gemini/gemini-2.5-pro", "支持回复消息")
+	if !strings.Contains(err.Error(), "💡 用法：/xset <键名> <内容>") ||
 		!strings.Contains(err.Error(), "支持回复消息") ||
-		!strings.Contains(err.Error(), "示例：set /g gemini/gemini-2.5-pro") {
+		!strings.Contains(err.Error(), "示例：/xset /g gemini/gemini-2.5-pro") {
 		t.Fatalf("unexpected usageError output:\n%s", err.Error())
 	}
 }

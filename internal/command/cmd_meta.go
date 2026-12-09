@@ -27,7 +27,7 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 		content = inv.Ref
 	}
 	if content == "" {
-		return nil, usageError("memo <内容>（或回复消息发 memo）", "memo 明天记得更新依赖")
+		return nil, usageError("/xmemo <内容>（或回复消息发 /xmemo）", "/xmemo 明天记得更新依赖")
 	}
 	name, err := d.Memos.Create(ctx, content)
 	if err != nil {
@@ -167,14 +167,14 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.
 
 func handleMemoPoll(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	if d.Memos == nil || !d.Memos.Configured() {
-		return nil, usageError("回复一条 Memos 链接发送 m（需配置 Memos 服务，加 #now 立即拉取）", "m")
+		return nil, usageError("回复一条 Memos 链接发送 /xm（需配置 Memos 服务，加 #now 立即拉取）", "/xm")
 	}
 	link, err := url.Parse(inv.Ref)
 	memosBase, baseErr := url.Parse(d.Memos.BaseURL())
 	if err != nil || baseErr != nil ||
 		link.Hostname() != memosBase.Hostname() ||
 		!strings.HasPrefix(link.Path, "/memos/") {
-		return nil, usageError("回复一条 Memos 链接发送 m（加 #now 立即拉取）", "m")
+		return nil, usageError("回复一条 Memos 链接发送 /xm（加 #now 立即拉取）", "/xm")
 	}
 	name := strings.TrimLeft(link.Path, "/")
 	deadline := d.now().Add(90 * time.Second)

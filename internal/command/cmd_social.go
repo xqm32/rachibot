@@ -55,11 +55,11 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		if len(list) == 0 {
-			return textResp("自选股/币列表为空，添加示例: watch add NVDA 600519 00700 btc"), nil
+			return textResp("自选股/币列表为空，添加示例: /xwatch add NVDA 600519 00700 btc"), nil
 		}
 		queries, ok := parseMarketQuery(strings.Join(list, " "))
 		if !ok {
-			return nil, model.ErrBadInput("已保存的自选列表包含无效代码，请用 watch clear 重置")
+			return nil, model.ErrBadInput("已保存的自选列表包含无效代码，请用 /xwatch clear 重置")
 		}
 		quotes, err := fetchMarketQuotes(ctx, d, queries, true)
 		if err != nil {
@@ -90,7 +90,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	case "add":
 		tokens := normalizeWatchInputs(tail)
 		if len(tokens) == 0 {
-			return nil, usageError("watch add <标的代码...>", "watch add NVDA 600519 btc")
+			return nil, usageError("/xwatch add <标的代码...>", "/xwatch add NVDA 600519 btc")
 		}
 		list, err := loadStringSlice(ctx, d.KV, key)
 		if err != nil {
@@ -119,7 +119,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	case "rm", "del", "remove":
 		tokens := normalizeWatchInputs(tail)
 		if len(tokens) == 0 {
-			return nil, usageError("watch rm <标的代码...>", "watch rm btc")
+			return nil, usageError("/xwatch rm <标的代码...>", "/xwatch rm btc")
 		}
 		drop := make(map[string]struct{}, len(tokens))
 		for _, tok := range tokens {
@@ -147,7 +147,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return textResp("✅ 当前自选: " + strings.Join(kept, " ")), nil
 
 	default:
-		return nil, usageError("watch [add|rm|list|clear] [代码...]", "watch add NVDA · watch list")
+		return nil, usageError("/xwatch [add|rm|list|clear] [代码...]", "/xwatch add NVDA · /xwatch list")
 	}
 }
 
@@ -213,7 +213,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			return textResp("当前没有进行中的投票\n发起示例: vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳"), nil
+			return textResp("当前没有进行中的投票\n发起示例: /xvote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳"), nil
 		}
 		return textResp(formatPollResult(poll, false)), nil
 
@@ -223,7 +223,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：vote 今晚吃啥 | 火锅 | 烧烤")
+			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：/xvote 今晚吃啥 | 火锅 | 烧烤")
 		}
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
@@ -241,7 +241,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			}
 		}
 		if topic == "" || len(options) < 2 || len(options) > 8 {
-			return nil, usageError("vote <主题> | <选项1> | <选项2>（支持 2~8 个选项）", "vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳")
+			return nil, usageError("/xvote <主题> | <选项1> | <选项2>（支持 2~8 个选项）", "/xvote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳")
 		}
 		poll := groupPoll{
 			Topic:     topic,
@@ -258,14 +258,14 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	default:
 		choice, err := strconv.Atoi(trimmed)
 		if err != nil {
-			return nil, usageError("vote <编号> 或 vote <主题> | <选项1> | <选项2>", "vote 1 · vote 今晚吃啥 | 火锅 | 烧烤")
+			return nil, usageError("/xvote <编号> 或 /xvote <主题> | <选项1> | <选项2>", "/xvote 1 · /xvote 今晚吃啥 | 火锅 | 烧烤")
 		}
 		poll, ok, err := loadPoll(ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
-			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：vote 今晚吃啥 | 火锅 | 烧烤")
+			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：/xvote 今晚吃啥 | 火锅 | 烧烤")
 		}
 		if choice < 1 || choice > len(poll.Options) {
 			return nil, model.ErrBadInput(fmt.Sprintf("选项编号需在 1~%d 之间", len(poll.Options)))
@@ -327,7 +327,7 @@ func formatPollResult(poll groupPoll, closed bool) string {
 		lines = append(lines, fmt.Sprintf("%d. %s\n   [%s] %d票 (%.0f%%)", i+1, opt, bar, c, pct))
 	}
 	if !closed {
-		lines = append(lines, "发送 `vote <序号>` 投票/改票，`vote close` 结束")
+		lines = append(lines, "发送 `/xvote <序号>` 投票/改票，`/xvote close` 结束")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -351,7 +351,7 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	if subLower == "add" {
 		text := firstNonEmptyArg(tail, inv.Ref)
 		if text == "" {
-			return nil, usageError("quote add <语录文本>（或回复一条消息发 quote add）", "quote add 先跑通测试再重构")
+			return nil, usageError("/xquote add <语录文本>（或回复一条消息发 /xquote add）", "/xquote add 先跑通测试再重构")
 		}
 		raw, err := json.Marshal(groupQuote{
 			Text:    text,
@@ -379,7 +379,7 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		}
 	}
 	if len(quotes) == 0 {
-		return nil, model.ErrMissing("暂无语录，回复消息发送 `quote add` 即可收录")
+		return nil, model.ErrMissing("暂无语录，回复消息发送 `/xquote add` 即可收录")
 	}
 
 	if subLower == "list" || subLower == "ls" {

@@ -46,7 +46,7 @@ func fetchBilibiliVideo(ctx context.Context, d *Deps, bvid string) (bilibiliVide
 func handleBilibili(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	bvid, _, ok := resolveBVIDFromArgs(rest, inv.Ref)
 	if !ok {
-		return nil, usageError("bv <BV号或视频链接>", "bv BV1xx411c7mD")
+		return nil, usageError("/xbv <BV号或视频链接>", "/xbv BV1xx411c7mD")
 	}
 	v, err := fetchBilibiliVideo(ctx, d, bvid)
 	if err != nil {
@@ -71,7 +71,7 @@ func handleEpicFree(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Respo
 }
 
 func handleBangumi(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	keyword, err := mustNonEmptyArg(rest, inv.Ref, "bgm <作品关键词>", "bgm 葬送的芙莉莲")
+	keyword, err := mustNonEmptyArg(rest, inv.Ref, "/xbgm <作品关键词>", "/xbgm 葬送的芙莉莲")
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +116,7 @@ func fetchWikiSummary(ctx context.Context, d *Deps, query string, tags *dsl.TagS
 }
 
 func handleWiki(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <词条>（可选 #zh / #en）", "wiki Go (programming language)")
+	query, err := mustNonEmptyArg(rest, inv.Ref, "/xwiki <词条>（可选 #zh / #en）", "/xwiki Go (programming language)")
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 # rachibot Command & Syntax Reference
 
 ## Syntax
+> Front-end Telegram / chat bot triggers strip a leading `/x` prefix (e.g. `/xhoyo`, `/xset ...`, `/x/g 你好`).
 - `/<name|provider/model>[#<tag>[:<val>]...][> | <N>] [msg]` — single whitespace-free header before the first space; everything after is the message verbatim:
   - `gemini/<model>[$variant]` — Google AI Studio (search, URL context, code execution enabled)
   - `opencode/<provider>/<model>[$variant]` — OpenCode v2 server session (legacy `/<variant>` also supported)

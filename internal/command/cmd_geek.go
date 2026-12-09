@@ -9,7 +9,7 @@ import (
 )
 
 func handleCalc(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	expr, err := mustNonEmptyArg(rest, inv.Ref, "calc <数学表达式>", "calc (2^10 + 15) * 3")
+	expr, err := mustNonEmptyArg(rest, inv.Ref, "/xcalc <数学表达式>", "/xcalc (2^10 + 15) * 3")
 	if err != nil {
 		return nil, err
 	}
@@ -21,7 +21,7 @@ func handleCalc(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 }
 
 func handleCIDR(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	arg, err := mustNonEmptyArg(rest, inv.Ref, "cidr <IP/前缀长度>", "cidr 192.168.1.0/24")
+	arg, err := mustNonEmptyArg(rest, inv.Ref, "/xcidr <IP/前缀长度>", "/xcidr 192.168.1.0/24")
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func handleCIDR(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 }
 
 func handleCron(_ context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	expr, err := mustNonEmptyArg(rest, inv.Ref, "cron <分 时 日 月 周>（或 @daily 等宏）", "cron */5 * * * *")
+	expr, err := mustNonEmptyArg(rest, inv.Ref, "/xcron <分 时 日 月 周>（或 @daily 等宏）", "/xcron */5 * * * *")
 	if err != nil {
 		return nil, err
 	}
@@ -50,13 +50,13 @@ func handleB64Encode(_ context.Context, _ *Deps, inv dsl.Invocation, rest string
 		input = inv.Ref
 	}
 	if input == "" {
-		return nil, usageError("b64e <文本>（或回复消息）", "b64e hello rachibot")
+		return nil, usageError("/xb64e <文本>（或回复消息）", "/xb64e hello rachibot")
 	}
 	return textResp(encodeBase64(input)), nil
 }
 
 func handleB64Decode(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	raw, err := mustNonEmptyArg(rest, inv.Ref, "b64d <Base64字符串>（或回复消息）", "b64d aGVsbG8=")
+	raw, err := mustNonEmptyArg(rest, inv.Ref, "/xb64d <Base64字符串>（或回复消息）", "/xb64d aGVsbG8=")
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func handleHash(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 		rest = inv.Ref
 	}
 	if rest == "" {
-		return nil, usageError("hash [sha256|sha384|sha512|crc32] <文本>", "hash sha256 hello")
+		return nil, usageError("/xhash [sha256|sha384|sha512|crc32] <文本>", "/xhash sha256 hello")
 	}
 	out, err := computeHash(algo, rest)
 	if err != nil {

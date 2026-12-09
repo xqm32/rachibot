@@ -120,7 +120,7 @@ func formatTimestampQuery(arg string, now time.Time) (string, error) {
 		}
 	}
 
-	return "", usageError("ts [秒或毫秒时间戳 | 日期时间 | now]", "ts 1700000000 · ts 2026-12-10 08:00:00")
+	return "", usageError("/xts [秒或毫秒时间戳 | 日期时间 | now]", "/xts 1700000000 · /xts 2026-12-10 08:00:00")
 }
 
 func formatRelativeTime(d time.Duration) string {
@@ -298,7 +298,7 @@ func splitPickCandidates(raw string) []string {
 
 func pickItems(items []string, randIntn func(int) int) (string, error) {
 	if len(items) == 0 {
-		return "", usageError("pick <选项1> <选项2>...（或 pick <键名>）", "pick 火锅 烧烤 寿司")
+		return "", usageError("/xpick <选项1> <选项2>...（或 /xpick <键名>）", "/xpick 火锅 烧烤 寿司")
 	}
 	if randIntn == nil {
 		randIntn = cryptoRandIntn

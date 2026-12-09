@@ -250,7 +250,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
 		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return EnrichResult{}, usageError("arxiv <论文ID或链接> [提问]", "arxiv 2401.00001")
+			return EnrichResult{}, usageError("/xarxiv <论文ID或链接> [提问]", "/xarxiv 2401.00001")
 		}
 		paper, err := fetchArxivPaper(ctx, d, id)
 		if err != nil {
@@ -273,7 +273,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "bv"))
 		bvid, tail, ok := resolveBVIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return EnrichResult{}, usageError("bv <BV号或视频链接> [提问]", "bv BV1xx411c7mD")
+			return EnrichResult{}, usageError("/xbv <BV号或视频链接> [提问]", "/xbv BV1xx411c7mD")
 		}
 		v, err := fetchBilibiliVideo(ctx, d, bvid)
 		if err != nil {
@@ -286,7 +286,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 	}
 	if rest, ok := matchWord(msg, "wiki"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))
-		query, err := mustNonEmptyArg(rest, inv.Ref, "wiki <词条>（可选 #zh / #en）", "wiki Go (programming language)")
+		query, err := mustNonEmptyArg(rest, inv.Ref, "/xwiki <词条>（可选 #zh / #en）", "/xwiki Go (programming language)")
 		if err != nil {
 			return EnrichResult{}, err
 		}

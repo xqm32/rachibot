@@ -440,7 +440,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置决策模型服务（缺少 OpenRouter Key）")
 		}
 		if len(plan.Instructions) == 0 {
-			return provider.GenerateResult{}, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/jev/openai/gpt-5#judge 待评估内容")
+			return provider.GenerateResult{}, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容")
 		}
 		state := plan.RawMsg
 		if plan.RawRef != "" {

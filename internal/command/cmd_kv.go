@@ -50,7 +50,7 @@ func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		value = inv.Ref
 	}
 	if key == "" || value == "" {
-		return nil, usageError("set <键名> <内容>（或回复消息发 set <键名>）", "set /g gemini/gemini-2.5-pro")
+		return nil, usageError("/xset <键名> <内容>（或回复消息发 /xset <键名>）", "/xset /g gemini/gemini-2.5-pro")
 	}
 
 	if err := d.KV.Set(ctx, store.Key(key), value); err != nil {
@@ -76,7 +76,7 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 		key = inv.Ref
 	}
 	if key == "" {
-		return nil, usageError("get history <键名>（或回复键名）", "get history /g")
+		return nil, usageError("/xget history <键名>（或回复键名）", "/xget history /g")
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
 	if err != nil {
@@ -109,7 +109,7 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		key = inv.Ref
 	}
 	if key == "" {
-		return nil, usageError("get <键名>（或回复键名）", "get /g")
+		return nil, usageError("/xget <键名>（或回复键名）", "/xget /g")
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
 	if err != nil {
@@ -139,9 +139,9 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest 
 	feature, _ := splitArg(rest)
 	if feature == "" {
 		if enable {
-			return nil, usageError("enable <功能名>", "enable context")
+			return nil, usageError("/xenable <功能名>", "/xenable context")
 		}
-		return nil, usageError("disable <功能名>", "disable context")
+		return nil, usageError("/xdisable <功能名>", "/xdisable context")
 	}
 	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), feature, val)
 	if err != nil {

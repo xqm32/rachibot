@@ -178,10 +178,10 @@ var hoyoNoiseKeywords = []string{
 
 func hoyoUsageError() error {
 	return usageError(
-		"hoyo [游戏] [分类] [天数]",
-		"hoyo bp · hoyo 原神 卡池 · hoyo sr zzz 7d",
+		"/xhoyo [游戏] [分类] [天数]",
+		"/xhoyo bp · /xhoyo 原神 卡池 · /xhoyo sr zzz 7d",
 		"游戏：ys/原神、sr/星铁、zzz/绝区零、hyg/星布谷地、bh3/崩坏3（默认全选）",
-		"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（加 #all 可看常驻公告）",
+		"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（发 /x#all hoyo 可看常驻公告）",
 	)
 }
 
@@ -548,7 +548,7 @@ func formatHoyoCalendar(byGame map[hoyoGameID][]hoyoEvent, q hoyoQuery, now time
 			fmt.Fprintf(&b, "\n%s %s\n   %s", hoyoCatIcon(ev.Category), title, formatHoyoCountdown(ev, now))
 		}
 		if len(events) > len(shown) {
-			fmt.Fprintf(&b, "\n   ... 另有 %d 项（加 #all 或指定游戏查看）", len(events)-len(shown))
+			fmt.Fprintf(&b, "\n   ... 另有 %d 项（可发 /x#all hoyo 或 /xhoyo <游戏> 查看）", len(events)-len(shown))
 		}
 	}
 
