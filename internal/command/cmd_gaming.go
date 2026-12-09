@@ -18,7 +18,7 @@ import (
 
 var esportsGID = map[string]string{"lol": "2", "cs": "7", "val": "48"}
 
-func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
 	if err != nil {
 		return nil, err
@@ -119,7 +119,7 @@ func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respo
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func handleEsportsMatches(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	var game, rest string
 	for _, g := range []string{"lol", "cs", "val"} {
 		if r, ok := matchWord(inv.Msg, g+"m"); ok {

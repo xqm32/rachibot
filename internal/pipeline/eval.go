@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -35,11 +36,34 @@ func (m *memoFuture) wait(ctx context.Context) string {
 	}
 }
 
-func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
-	var memoFut *memoFuture
-	if p.memos != nil && p.memos.Configured() {
-		memoFut = &memoFuture{done: make(chan struct{})}
+func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
+	if memos == nil || !memos.Configured() {
+		return nil
 	}
+	fut := &memoFuture{done: make(chan struct{})}
+	go func() {
+		defer close(fut.done)
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(ctx, "create placeholder memo panic", "panic", r)
+			}
+		}()
+		if created, createErr := memos.Create(ctx, "少女祈祷中..."); createErr == nil {
+			fut.name = created
+			span := trace.SpanFromContext(ctx)
+			span.SetAttributes(attribute.String("rachibot.memo", created))
+			span.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", created)))
+		} else {
+			slog.WarnContext(ctx, "create placeholder memo failed", "err", createErr)
+		}
+	}()
+	return fut
+}
+
+func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
+	hasMemos := p.memos != nil && p.memos.Configured()
+	var memoFut *memoFuture
+	memoReady := make(chan *memoFuture, 1)
 
 	type outcome struct {
 		resp model.Response
@@ -58,29 +82,24 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		"pipeline.respond",
 		attrs,
 		func(bgCtx context.Context) {
-			if memoFut != nil {
-				go func() {
-					defer close(memoFut.done)
-					if created, createErr := p.memos.Create(bgCtx, "少女祈祷中..."); createErr == nil {
-						memoFut.name = created
-						bgSpan := trace.SpanFromContext(bgCtx)
-						bgSpan.SetAttributes(attribute.String("rachibot.memo", created))
-						bgSpan.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", created)))
-					} else {
-						slog.WarnContext(bgCtx, "create placeholder memo failed", "err", createErr)
-					}
-				}()
-				defer func() { <-memoFut.done }()
+			mf := startMemoFuture(bgCtx, p.memos)
+			memoReady <- mf
+			if mf != nil {
+				defer func() { <-mf.done }()
 			}
 
-			resp, genErr := p.respond(bgCtx, plan, memoFut)
+			resp, genErr := p.respond(bgCtx, plan, mf)
 			if genErr != nil && detached.Load() {
-				slog.ErrorContext(bgCtx, "detached respond failed", "memo", memoFut.wait(bgCtx), "err", genErr)
+				slog.ErrorContext(bgCtx, "detached respond failed", "memo", mf.wait(bgCtx), "err", genErr)
 			}
 			telemetry.EndSpan(trace.SpanFromContext(bgCtx), genErr)
 			ch <- outcome{resp: resp, err: genErr}
 		},
 		func(bgCtx context.Context, r any) {
+			select {
+			case memoReady <- nil:
+			default:
+			}
 			panicErr := fmt.Errorf("pipeline panic: %v", r)
 			telemetry.EndSpan(trace.SpanFromContext(bgCtx), panicErr)
 			if detached.Load() {
@@ -105,7 +124,11 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		detached.Store(true)
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		handleSpan.AddEvent("race.timeout_detached")
-		if p.memos != nil {
+		if hasMemos {
+			select {
+			case memoFut = <-memoReady:
+			case <-ctx.Done():
+			}
 			memoName := memoFut.wait(ctx)
 			return textResp(p.memos.MemoURL(memoName)), "ai_detached", nil
 		}
@@ -260,7 +283,7 @@ func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content st
 	if p.memos == nil || !p.memos.Configured() || memoName == "" {
 		return false
 	}
-	if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
+	if err := retryWithBackoff(ctx, 200*time.Millisecond, func() error {
 		return p.memos.PatchContent(ctx, memoName, content)
 	}); err != nil {
 		slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
@@ -292,14 +315,36 @@ func imageExt(mediaType string) string {
 	}
 }
 
-func retryWithBackoff(ctx context.Context, attempts int, baseDelay time.Duration, fn func() error) error {
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, model.ErrInvalidInput) ||
+		errors.Is(err, model.ErrNotFound) ||
+		errors.Is(err, model.ErrForbidden) ||
+		errors.Is(err, model.ErrUnprocessable) {
+		return false
+	}
+	if he, ok := errors.AsType[*model.HTTPError](err); ok {
+		if he.Code >= 400 && he.Code < 500 && he.Code != 408 && he.Code != 429 {
+			return false
+		}
+	}
+	return true
+}
+
+func retryWithBackoff(ctx context.Context, baseDelay time.Duration, fn func() error) error {
+	const attempts = 3
 	var err error
 	delay := baseDelay
 	for i := range attempts {
 		if err = fn(); err == nil {
 			return nil
 		}
-		if i == attempts-1 || ctx.Err() != nil {
+		if i == attempts-1 || !isRetryableError(err) || ctx.Err() != nil {
 			return err
 		}
 		t := time.NewTimer(delay)

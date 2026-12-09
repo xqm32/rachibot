@@ -2,11 +2,18 @@ package pipeline
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
+	"github.com/xqm32/rachibot/internal/store"
+)
+
+const (
+	maxContextLength = 42
+	defaultContext   = 7
 )
 
 var roleEmoji = map[string]string{
@@ -62,11 +69,9 @@ func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.Im
 	}
 	var opts provider.ImageOptions
 	var consumed []string
-	hasAny := false
 	if tags.HasBare("search") {
 		opts.Search = true
 		consumed = append(consumed, "search")
-		hasAny = true
 	}
 	targets := []struct {
 		keys []string
@@ -90,13 +95,45 @@ func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.Im
 			if *t.dst == "" {
 				*t.dst = v
 			}
-			hasAny = true
 		}
 	}
-	if !hasAny {
+	if opts.IsZero() {
 		return nil, consumed
 	}
 	return &opts, consumed
+}
+
+// parseContextLength parses raw within [0, 42], returning (length, hasInput).
+func parseContextLength(raw string, fallback int) (int, bool) {
+	if raw == "" {
+		return fallback, false
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 0 || parsed > maxContextLength {
+		return fallback, true
+	}
+	return parsed, true
+}
+
+// planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
+// by combining request tags and enricher extra tags and subtracting consumed tags.
+func planInstructionTags(tags *dsl.TagSet, extraTags, consumedTags []string) (activeTags, keys []string) {
+	extraSet := dsl.NewTagSet()
+	for _, tag := range extraTags {
+		if tag != "" {
+			extraSet.AddBare(tag)
+		}
+	}
+	omit := make([]string, 0, 3+len(consumedTags))
+	omit = append(omit, "", "memo", "context")
+	omit = append(omit, consumedTags...)
+
+	merged := tags.Merge(extraSet).Without(omit...)
+	for _, tag := range merged.BareKeys() {
+		activeTags = append(activeTags, tag)
+		keys = append(keys, store.TagKey(tag))
+	}
+	return activeTags, keys
 }
 
 func buildUserParts(inv dsl.Invocation, enrichedParts []model.Part, msg, ref string) []model.Part {

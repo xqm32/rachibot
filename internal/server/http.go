@@ -33,6 +33,8 @@ const (
 	maxRequestBodyBytes = 12 << 20 // 12 MiB
 	proxyBufSize        = 32 * 1024
 	maxServerBGJobs     = 64
+	webhookDedupTTL     = 10 * time.Minute
+	webhookDedupMaxKeys = 4096
 )
 
 var proxyBufPool = sync.Pool{
@@ -98,6 +100,7 @@ type Server struct {
 	httpClient            *http.Client
 	proxyURL              string
 	pool                  *bg.Pool
+	dedup                 *bg.Deduper
 }
 
 // New constructs an HTTP Server.
@@ -126,12 +129,8 @@ func New(opts Options) *Server {
 		httpClient:            httpClient,
 		proxyURL:              "https://openrouter.ai/api/v1/chat/completions",
 		pool:                  bg.New(opts.BaseContext, maxServerBGJobs, 10*time.Minute),
+		dedup:                 bg.NewDeduper(webhookDedupTTL, webhookDedupMaxKeys),
 	}
-}
-
-// SetBaseContext sets the parent lifecycle context for detached webhook goroutines.
-func (s *Server) SetBaseContext(ctx context.Context) {
-	s.pool.SetBaseContext(ctx)
 }
 
 // Wait blocks until all detached webhook tasks complete.
@@ -272,7 +271,8 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.proxyURL, io.LimitReader(r.Body, maxRequestBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.proxyURL, r.Body)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "openrouter proxy build request failed", "err", err)
 		http.Error(w, model.UserErrorMessage(err), http.StatusInternalServerError)
@@ -283,6 +283,10 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 
 	upResp, err := s.httpClient.Do(upReq)
 	if err != nil {
+		if _, maxErr := errors.AsType[*http.MaxBytesError](err); maxErr {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		slog.ErrorContext(r.Context(), "openrouter proxy upstream request failed", "err", err)
 		http.Error(w, model.UserErrorMessage(err), http.StatusBadGateway)
 		return
@@ -367,6 +371,16 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		attribute.Bool("rachibot.memo.dispatched", dispatched),
 	)
 	if dispatched {
+		var dedupKey string
+		if payload.Memo.Name != "" {
+			dedupKey = payload.ActivityType + ":" + payload.Memo.Name
+			if !s.dedup.Claim(dedupKey) {
+				trace.SpanFromContext(r.Context()).SetAttributes(attribute.Bool("rachibot.memo.duplicate", true))
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				_, _ = w.Write([]byte(`{"code":0}`))
+				return
+			}
+		}
 		started := s.pool.TrySpawn(
 			r.Context(),
 			serverTracer,
@@ -389,6 +403,7 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 			},
 		)
 		if !started {
+			s.dedup.Release(dedupKey)
 			http.Error(w, "too many concurrent webhook tasks", http.StatusServiceUnavailable)
 			return
 		}

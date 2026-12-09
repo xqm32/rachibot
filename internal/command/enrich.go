@@ -3,11 +3,11 @@ package command
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +29,7 @@ const (
 var helpMarkdown string
 
 // EnrichResult captures immutable prompt enrichments and deltas produced by Stage 2
-// without mutating the parsed dsl.Invocation in place.
+// without mutating the parsed dsl.Invocation in place. It forms an associative Monoid under Merge.
 type EnrichResult struct {
 	Parts         []model.Part
 	ExtraTags     []string
@@ -37,6 +37,50 @@ type EnrichResult struct {
 	RouteOverride string
 	MsgOverride   *string
 	ShortResp     model.Response
+}
+
+// Merge combines two EnrichResult values associatively (identity = zero EnrichResult{}):
+// Parts/ExtraTags/ConsumedTags concatenate, RouteOverride/ShortResp are left-biased First,
+// and MsgOverride is right-biased Last.
+func (r EnrichResult) Merge(other EnrichResult) EnrichResult {
+	out := EnrichResult{
+		Parts:         concatCloned(r.Parts, other.Parts),
+		ExtraTags:     concatCloned(r.ExtraTags, other.ExtraTags),
+		ConsumedTags:  concatCloned(r.ConsumedTags, other.ConsumedTags),
+		RouteOverride: r.RouteOverride,
+		ShortResp:     r.ShortResp,
+	}
+	if out.RouteOverride == "" {
+		out.RouteOverride = other.RouteOverride
+	}
+	if out.ShortResp == nil {
+		out.ShortResp = other.ShortResp
+	}
+	if other.MsgOverride != nil {
+		v := *other.MsgOverride
+		out.MsgOverride = &v
+	} else if r.MsgOverride != nil {
+		v := *r.MsgOverride
+		out.MsgOverride = &v
+	}
+	return out
+}
+
+func concatCloned[T any](a, b []T) []T {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]T, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return slices.Clip(out)
+}
+
+func (r EnrichResult) effectiveMsg(orig string) string {
+	if r.MsgOverride != nil {
+		return *r.MsgOverride
+	}
+	return orig
 }
 
 // RunEnrichers executes Stage 2 prompt enrichers (help, lol, hacker news, github trending, xkcd, ask, #links).
@@ -50,115 +94,151 @@ func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (res EnrichR
 		)
 		telemetry.EndSpan(span, err)
 	}()
+
 	if !inv.Escaped {
-		msg := inv.Msg
-		switch {
-		case hasPrefixWord(msg, "help"):
-			span.SetAttributes(attribute.String("rachibot.enricher", "help"))
-			rest, _ := matchWord(msg, "help")
-			res.MsgOverride = &rest
-			res.ExtraTags = append(res.ExtraTags, "help")
-			if inv.Name == "" {
-				res.RouteOverride = "help"
-			}
-			res.Parts = append(res.Parts, model.TextPart{Text: helpMarkdown})
-
-		case hasPrefixWord(msg, "lol"):
-			span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
-			p, sr, err := enrichLOL(ctx, d, inv)
-			if err != nil {
-				return EnrichResult{}, err
-			}
-			if sr != nil {
-				res.ShortResp = sr
-				return res, nil
-			}
-			empty := ""
-			res.MsgOverride = &empty
-			res.ExtraTags = append(res.ExtraTags, "lol")
-			res.Parts = append(res.Parts, p...)
-
-		case hasPrefixWord(msg, "hacker news"):
-			span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
-			rest, _ := matchWord(msg, "hacker news")
-			res.MsgOverride = &rest
-			res.ExtraTags = append(res.ExtraTags, "hacker-news")
-			text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
-			if err != nil {
-				return EnrichResult{}, err
-			}
-			res.Parts = append(res.Parts, model.TextPart{Text: text})
-
-		case msg == "github trending":
-			span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
-			empty := ""
-			res.MsgOverride = &empty
-			res.ExtraTags = append(res.ExtraTags, "github-trending")
-			text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
-			if err != nil {
-				return EnrichResult{}, err
-			}
-			res.Parts = append(res.Parts, model.TextPart{Text: text})
-
-		case hasPrefixWord(msg, "xkcd"):
-			span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
-			p, tail, sr, err := enrichXKCD(ctx, d, inv)
-			if err != nil {
-				return EnrichResult{}, err
-			}
-			if sr != nil {
-				res.ShortResp = sr
-				return res, nil
-			}
-			res.MsgOverride = &tail
-			res.ExtraTags = append(res.ExtraTags, "xkcd")
-			res.ConsumedTags = append(res.ConsumedTags, "random")
-			res.Parts = append(res.Parts, p...)
-
-		case msg == "ask" && inv.Ref != "":
-			span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
-			empty := ""
-			res.MsgOverride = &empty
-			res.ExtraTags = append(res.ExtraTags, "ask")
-			text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
-			if err != nil {
-				return EnrichResult{}, err
-			}
-			if !ok {
-				text, err = fetchText(ctx, d.http(), "http://www.catb.org/~esr/faqs/smart-questions.html", nil)
-				if err != nil {
-					return EnrichResult{}, err
-				}
-				if err := d.KV.SetEX(ctx, store.Key("$smart-questions"), text, 24*time.Hour); err != nil {
-					return EnrichResult{}, err
-				}
-			}
-			res.Parts = append(res.Parts, model.TextPart{Text: text})
+		primary, err := runPrimaryEnricher(ctx, span, d, inv)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		res = res.Merge(primary)
+		if res.ShortResp != nil {
+			return res, nil
 		}
 	}
 
 	if inv.Tags.Has("links") {
 		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
-		res.ConsumedTags = append(res.ConsumedTags, "cheerio")
-		msgForLinks := inv.Msg
-		if res.MsgOverride != nil {
-			msgForLinks = *res.MsgOverride
+		linkRes, err := enrichLinks(ctx, d, inv, res.effectiveMsg(inv.Msg))
+		if err != nil {
+			return EnrichResult{}, err
 		}
-		links := dsl.ExtractURLs(inv.Ref, msgForLinks)
-		if len(links) > 0 {
-			if inv.Tags.Has("raw") {
-				res.ShortResp = textResp(strings.Join(links, "\n"))
-				return res, nil
-			}
-			linkParts, err := fetchLinks(ctx, d, inv, links)
-			if err != nil {
-				return EnrichResult{}, err
-			}
-			res.Parts = append(res.Parts, linkParts...)
-		}
+		res = res.Merge(linkRes)
 	}
 
 	return res, nil
+}
+
+func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation) (EnrichResult, error) {
+	msg := inv.Msg
+	switch {
+	case hasPrefixWord(msg, "help"):
+		span.SetAttributes(attribute.String("rachibot.enricher", "help"))
+		rest, _ := matchWord(msg, "help")
+		var route string
+		if inv.Name == "" {
+			route = "help"
+		}
+		return EnrichResult{
+			MsgOverride:   &rest,
+			ExtraTags:     []string{"help"},
+			RouteOverride: route,
+			Parts:         []model.Part{model.TextPart{Text: helpMarkdown}},
+		}, nil
+
+	case hasPrefixWord(msg, "lol"):
+		span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
+		p, sr, err := enrichLOL(ctx, d, inv)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		if sr != nil {
+			return EnrichResult{ShortResp: sr}, nil
+		}
+		empty := ""
+		return EnrichResult{
+			MsgOverride: &empty,
+			ExtraTags:   []string{"lol"},
+			Parts:       p,
+		}, nil
+
+	case hasPrefixWord(msg, "hacker news"):
+		span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
+		rest, _ := matchWord(msg, "hacker news")
+		text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		return EnrichResult{
+			MsgOverride: &rest,
+			ExtraTags:   []string{"hacker-news"},
+			Parts:       []model.Part{model.TextPart{Text: text}},
+		}, nil
+
+	case msg == "github trending":
+		span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
+		text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		empty := ""
+		return EnrichResult{
+			MsgOverride: &empty,
+			ExtraTags:   []string{"github-trending"},
+			Parts:       []model.Part{model.TextPart{Text: text}},
+		}, nil
+
+	case hasPrefixWord(msg, "xkcd"):
+		span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
+		p, tail, sr, err := enrichXKCD(ctx, d, inv)
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		if sr != nil {
+			return EnrichResult{ShortResp: sr}, nil
+		}
+		return EnrichResult{
+			MsgOverride:  &tail,
+			ExtraTags:    []string{"xkcd"},
+			ConsumedTags: []string{"random"},
+			Parts:        p,
+		}, nil
+
+	case msg == "ask" && inv.Ref != "":
+		span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
+		text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
+		if err != nil {
+			return EnrichResult{}, err
+		}
+		if !ok {
+			text, err = fetchText(ctx, d.http(), "http://www.catb.org/~esr/faqs/smart-questions.html", nil)
+			if err != nil {
+				return EnrichResult{}, err
+			}
+			if err := d.KV.SetEX(ctx, store.Key("$smart-questions"), text, 24*time.Hour); err != nil {
+				return EnrichResult{}, err
+			}
+		}
+		empty := ""
+		return EnrichResult{
+			MsgOverride: &empty,
+			ExtraTags:   []string{"ask"},
+			Parts:       []model.Part{model.TextPart{Text: text}},
+		}, nil
+
+	default:
+		return EnrichResult{}, nil
+	}
+}
+
+func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (EnrichResult, error) {
+	links := dsl.ExtractURLs(inv.Ref, msg)
+	if len(links) == 0 {
+		return EnrichResult{ConsumedTags: []string{"cheerio"}}, nil
+	}
+	if inv.Tags.Has("raw") {
+		return EnrichResult{
+			ConsumedTags: []string{"cheerio"},
+			ShortResp:    textResp(strings.Join(links, "\n")),
+		}, nil
+	}
+	linkParts, err := fetchLinks(ctx, d, inv, links)
+	if err != nil {
+		return EnrichResult{}, err
+	}
+	return EnrichResult{
+		ConsumedTags: []string{"cheerio"},
+		Parts:        linkParts,
+	}, nil
 }
 
 func hasPrefixWord(msg, prefix string) bool {
@@ -171,83 +251,20 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, 
 	if !ok {
 		return nil, nil, model.ErrBadInput("invalid lol command")
 	}
-	fields := strings.Fields(rest)
-	var filter, start, end string
-	if len(fields) > 0 {
-		filter = strings.ToLower(fields[0])
-	}
-	if len(fields) > 1 {
-		start = fields[1]
-	}
-	if len(fields) > 2 {
-		end = fields[2]
-	}
-
-	now := d.now().In(shanghaiLoc)
-	stime := now
-	if start != "" {
-		t, err := time.ParseInLocation("2006-01-02", start, shanghaiLoc)
-		if err != nil {
-			return nil, nil, model.ErrBadInput("invalid start date")
-		}
-		stime = t
-	}
-	etime := stime
-	if end != "" {
-		t, err := time.ParseInLocation("2006-01-02", end, shanghaiLoc)
-		if err != nil {
-			return nil, nil, model.ErrBadInput("invalid end date")
-		}
-		etime = t
+	q, err := parseLOLQuery(rest, d.now())
+	if err != nil {
+		return nil, nil, err
 	}
 
 	rawBrief, err := fetchText(ctx, d.http(), "https://lpl.qq.com/web201612/data/LOL_MATCH2_GAME_LIST_BRIEF.js", nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(rawBrief, "var GameList="), ";")
-	var brief struct {
-		Msg struct {
-			SGameList map[string][]struct {
-				GameID   string `json:"GameId"`
-				GameName string `json:"GameName"`
-				SDate    string `json:"sDate"`
-				EDate    string `json:"eDate"`
-			} `json:"sGameList"`
-		} `json:"msg"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &brief); err != nil {
+	allGames, err := decodeLOLBriefGames(rawBrief)
+	if err != nil {
 		return nil, nil, err
 	}
-
-	type lolGame struct {
-		GameID   string
-		GameName string
-		SDate    string
-		EDate    string
-	}
-	var gaming []lolGame
-	sEnd := startOfDay(stime).Add(24*time.Hour - time.Nanosecond)
-	eStart := startOfDay(etime)
-	for _, list := range brief.Msg.SGameList {
-		for _, g := range list {
-			sd, err1 := time.ParseInLocation("2006-01-02", g.SDate, shanghaiLoc)
-			ed, err2 := time.ParseInLocation("2006-01-02", g.EDate, shanghaiLoc)
-			if err1 != nil || err2 != nil {
-				continue
-			}
-			sDate := startOfDay(sd)
-			eDate := startOfDay(ed).Add(24*time.Hour - time.Nanosecond)
-			if sDate.Before(sEnd) && eDate.After(eStart) {
-				gaming = append(gaming, lolGame{
-					GameID:   g.GameID,
-					GameName: g.GameName,
-					SDate:    g.SDate,
-					EDate:    g.EDate,
-				})
-			}
-		}
-	}
+	gaming := filterActiveLOLGames(allGames, q)
 
 	if inv.Tags.Has("gaming") {
 		lines := make([]string, len(gaming))
@@ -255,18 +272,6 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, 
 			lines[i] = fmt.Sprintf("%s %s ~ %s", g.GameName, g.SDate, g.EDate)
 		}
 		return nil, textResp(strings.Join(lines, "\n")), nil
-	}
-
-	type lolMatch struct {
-		BMatchID     string `json:"bMatchId"`
-		BMatchName   string `json:"bMatchName"`
-		GameName     string `json:"GameName"`
-		GameModeName string `json:"GameModeName"`
-		GameTypeName string `json:"GameTypeName"`
-		GameProcName string `json:"GameProcName"`
-		ScoreA       string `json:"ScoreA"`
-		ScoreB       string `json:"ScoreB"`
-		MatchDate    string `json:"MatchDate"`
 	}
 
 	perGame := make([][]lolMatch, len(gaming))
@@ -291,55 +296,21 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, 
 		matches = append(matches, list...)
 	}
 
-	formatMatch := func(m lolMatch) string {
-		a, b, _ := strings.Cut(m.BMatchName, " vs ")
-		return strings.Join([]string{
-			fmt.Sprintf("%s %s %s (%s)", m.GameName, m.GameTypeName, m.GameProcName, m.GameModeName),
-			m.MatchDate,
-			fmt.Sprintf("%s %s - %s %s", a, m.ScoreA, m.ScoreB, b),
-		}, "\n")
-	}
-
-	sDayStart := startOfDay(stime)
-	eDayEnd := startOfDay(etime).Add(24*time.Hour - time.Nanosecond)
-	if filter == "all" {
-		var lines []string
-		for _, mt := range matches {
-			mDate, err := parseShanghaiDateTime(mt.MatchDate)
-			if err != nil {
-				continue
-			}
-			if mDate.After(sDayStart) && mDate.Before(eDayEnd) {
-				lines = append(lines, formatMatch(mt))
-			}
+	selected := selectLOLMatches(matches, q)
+	if q.Filter == "all" {
+		lines := make([]string, len(selected))
+		for i, mt := range selected {
+			lines[i] = formatLOLMatch(mt)
 		}
 		return nil, textResp(strings.Join(lines, "\n")), nil
 	}
-
-	var last *lolMatch
-	for i := range matches {
-		mt := &matches[i]
-		if !strings.Contains(strings.ToLower(mt.BMatchName), filter) {
-			continue
-		}
-		mDate, err := parseShanghaiDateTime(mt.MatchDate)
-		if err != nil {
-			continue
-		}
-		if start == "" {
-			if mDate.Before(etime) {
-				last = mt
-			}
-		} else if mDate.After(sDayStart) && mDate.Before(eDayEnd) {
-			last = mt
-		}
+	if len(selected) == 0 {
+		return nil, nil, model.ErrMissing(fmt.Sprintf("match %s not found", q.Filter))
 	}
-	if last == nil {
-		return nil, nil, model.ErrMissing(fmt.Sprintf("match %s not found", filter))
-	}
+	last := selected[0]
 
 	if inv.Tags.Has("last") {
-		return nil, textResp(formatMatch(*last)), nil
+		return nil, textResp(formatLOLMatch(last)), nil
 	}
 
 	if inv.Tags.Has("news") {
@@ -347,25 +318,9 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, 
 		if err != nil {
 			return nil, nil, err
 		}
-		trimmedNews := strings.TrimSuffix(strings.TrimPrefix(rawNews, "var dataObj="), ";")
-		var detailObj struct {
-			SExt4 *string `json:"sExt4"`
-		}
-		if err := json.Unmarshal([]byte(trimmedNews), &detailObj); err != nil {
+		titles, err := decodeLOLNewsTitles(rawNews)
+		if err != nil {
 			return nil, nil, err
-		}
-		if detailObj.SExt4 == nil || *detailObj.SExt4 == "" {
-			return nil, nil, model.ErrMissing("news not found")
-		}
-		var news []struct {
-			Title string `json:"title"`
-		}
-		if err := json.Unmarshal([]byte(*detailObj.SExt4), &news); err != nil {
-			return nil, nil, err
-		}
-		titles := make([]string, len(news))
-		for i, n := range news {
-			titles[i] = n.Title
 		}
 		return nil, textResp(strings.Join(titles, "\n")), nil
 	}
@@ -561,18 +516,4 @@ func fetchText(ctx context.Context, client *http.Client, targetURL string, heade
 		return "", err
 	}
 	return string(data), nil
-}
-
-func startOfDay(t time.Time) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
-}
-
-func parseShanghaiDateTime(s string) (time.Time, error) {
-	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02", time.RFC3339} {
-		if t, err := time.ParseInLocation(layout, s, shanghaiLoc); err == nil {
-			return t, nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("invalid match date: %s", s)
 }

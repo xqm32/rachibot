@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -429,11 +430,27 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatalf("agent = (%+v, %v, req=%+v)", r, err, or.lastReq)
 	}
 
-	// cycle guard (>42)
+	// cycle guard (fast O(cycle) exit + >42 depth guard)
 	_ = kv.Set(ctx, "key:/loop", "loop")
 	_, err = p.Handle(ctx, model.Request{Msg: "/loop hi"})
-	if !errors.Is(err, model.ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput cycle error, got %v", err)
+	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected ErrInvalidInput cyclic error, got %v", err)
+	}
+
+	_ = kv.Set(ctx, "key:/cyca", "cycb")
+	_ = kv.Set(ctx, "key:/cycb", "cyca")
+	_, err = p.Handle(ctx, model.Request{Msg: "/cyca hi"})
+	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected 2-node cyclic error, got %v", err)
+	}
+
+	for i := range 43 {
+		_ = kv.Set(ctx, fmt.Sprintf("key:/d%d", i), fmt.Sprintf("d%d", i+1))
+	}
+	_ = kv.Set(ctx, "key:/d43", "openai/gpt-5")
+	_, err = p.Handle(ctx, model.Request{Msg: "/d0 hi"})
+	if !errors.Is(err, model.ErrInvalidInput) || !strings.Contains(err.Error(), "too deep") {
+		t.Fatalf("expected too deep key chain error, got %v", err)
 	}
 }
 
@@ -596,7 +613,7 @@ func TestSanitizeHistoryAndRetryWithBackoff(t *testing.T) {
 	}
 
 	attempts := 0
-	err := retryWithBackoff(t.Context(), 3, time.Millisecond, func() error {
+	err := retryWithBackoff(t.Context(), time.Millisecond, func() error {
 		attempts++
 		if attempts < 3 {
 			return errors.New("transient")
@@ -755,5 +772,28 @@ func TestPipelineGenerationErrorPatchesMemo(t *testing.T) {
 	defer mu.Unlock()
 	if patchedContent != "❌ upstream rate limit" {
 		t.Fatalf("patchedContent = %q, want %q", patchedContent, "❌ upstream rate limit")
+	}
+}
+
+func TestRetryWithBackoffAndIsRetryableError(t *testing.T) {
+	calls := 0
+	err := retryWithBackoff(t.Context(), time.Millisecond, func() error {
+		calls++
+		return model.NewHTTPError(http.StatusNotFound, "not found")
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("permanent 404 should not retry: calls=%d err=%v", calls, err)
+	}
+
+	calls = 0
+	err = retryWithBackoff(t.Context(), time.Millisecond, func() error {
+		calls++
+		if calls < 2 {
+			return model.NewHTTPError(http.StatusServiceUnavailable, "busy")
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("transient 503 should retry and recover: calls=%d err=%v", calls, err)
 	}
 }

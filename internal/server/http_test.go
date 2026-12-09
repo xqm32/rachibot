@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -374,5 +375,35 @@ func TestHTTPStatusForError(t *testing.T) {
 				t.Fatalf("httpStatusForError(%v) = %d, want %d", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMemosWebhookIdempotentDeduplication(t *testing.T) {
+	var calls atomic.Int32
+	pipe := &stubPipeline{
+		fn: func(context.Context, model.Request) (model.Response, error) {
+			calls.Add(1)
+			return model.TextResponse{Text: "ok"}, nil
+		},
+	}
+	srv := New(Options{Pipeline: pipe})
+	h := srv.Handler()
+
+	send := func(name string) {
+		body := `{"creator":"users/1","activityType":"memos.memo.created","memo":{"name":"` + name + `","content":"//g hello"}}`
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("memos webhook status = %d, want 200", rec.Code)
+		}
+	}
+
+	send("memos/101")
+	send("memos/101")
+	send("memos/102")
+	srv.Wait()
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("pipeline Handle calls = %d, want 2 (duplicate memos/101 suppressed)", got)
 	}
 }

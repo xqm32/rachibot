@@ -53,18 +53,49 @@ func (t *TagSet) AddLabel(key, value string) {
 	e.Values = append(e.Values, value)
 }
 
-// Delete removes key from the set.
-func (t *TagSet) Delete(key string) {
-	if _, ok := t.entries[key]; !ok {
-		return
-	}
-	delete(t.entries, key)
-	for i, k := range t.order {
-		if k == key {
-			t.order = append(t.order[:i], t.order[i+1:]...)
-			break
+// Merge returns a new TagSet forming the associative monoid product of t and other.
+// Neither receiver nor argument is mutated; a nil or empty TagSet acts as the identity element.
+func (t *TagSet) Merge(other *TagSet) *TagSet {
+	out := NewTagSet()
+	appendAll := func(src *TagSet) {
+		if src == nil {
+			return
+		}
+		for _, k := range src.order {
+			srcEntry := src.entries[k]
+			dstEntry := out.ensureEntry(k)
+			dstEntry.HasBare = dstEntry.HasBare || srcEntry.HasBare
+			dstEntry.Values = append(dstEntry.Values, srcEntry.Values...)
 		}
 	}
+	appendAll(t)
+	appendAll(other)
+	return out
+}
+
+// Without returns a new TagSet containing all entries from t except those named in keys.
+func (t *TagSet) Without(keys ...string) *TagSet {
+	out := NewTagSet()
+	if t == nil {
+		return out
+	}
+	omit := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		omit[k] = struct{}{}
+	}
+	for _, k := range t.order {
+		if _, skip := omit[k]; skip {
+			continue
+		}
+		srcEntry := t.entries[k]
+		out.order = append(out.order, k)
+		out.entries[k] = &TagEntry{
+			Key:     srcEntry.Key,
+			Values:  slices.Clone(srcEntry.Values),
+			HasBare: srcEntry.HasBare,
+		}
+	}
+	return out
 }
 
 // Has reports whether key is present either as a bare tag or as a labeled parameter.

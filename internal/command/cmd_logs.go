@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	if d.LogsS3 == nil {
 		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
 	}
@@ -116,7 +116,7 @@ func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 	return textResp(strings.Join(results, "\n\n")), nil
 }
 
-func handleLog(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	if d.LogsS3 == nil {
 		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
 	}

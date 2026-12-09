@@ -93,12 +93,12 @@ func (d *Deps) now() time.Time {
 type ShortCommand struct {
 	Name      string
 	AllowLong bool
-	Match     func(inv *dsl.Invocation) bool
-	Run       func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error)
+	Match     func(inv dsl.Invocation) bool
+	Run       func(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error)
 }
 
 var defaultShortCommands = []ShortCommand{
-	{Name: "tags", AllowLong: true, Match: exactMsg("tags"), Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "tags", AllowLong: true, Match: exactMsg("tags"), Run: func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 		return textResp(strings.Join(inv.Tags.Keys(), ", ")), nil
 	}},
 	{Name: "labels", AllowLong: true, Match: exactMsg("labels"), Run: handleLabels},
@@ -108,33 +108,33 @@ var defaultShortCommands = []ShortCommand{
 	{Name: "logs", AllowLong: true, Match: hasWord("logs"), Run: handleLogs},
 	{Name: "log", AllowLong: true, Match: hasWord("log"), Run: handleLog},
 	{Name: "memo", AllowLong: true, Match: hasWord("memo"), Run: handleMemo},
-	{Name: "echo", AllowLong: true, Match: hasWord("echo"), Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "echo", AllowLong: true, Match: hasWord("echo"), Run: func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 		return handleEcho(inv)
 	}},
 	{Name: "compile", AllowLong: true, Match: hasWord("compile"), Run: handleCompile},
 
-	{Name: "ping", Match: exactMsg("ping"), Run: func(_ context.Context, _ *Deps, _ *dsl.Invocation) (model.Response, error) {
+	{Name: "ping", Match: exactMsg("ping"), Run: func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
 		return textResp("pong"), nil
 	}},
 	{Name: "snapshot", Match: exactMsg("snapshot"), Run: handleSnapshot},
-	{Name: "enable", Match: hasWord("enable"), Run: func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "enable", Match: hasWord("enable"), Run: func(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 		return handleToggleFeature(ctx, d, inv, true)
 	}},
-	{Name: "disable", Match: hasWord("disable"), Run: func(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "disable", Match: hasWord("disable"), Run: func(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 		return handleToggleFeature(ctx, d, inv, false)
 	}},
 	{Name: "features", Match: exactMsg("features"), Run: handleFeatures},
-	{Name: "rooms", Match: func(inv *dsl.Invocation) bool { return inv.Msg == "rooms" || inv.Msg == "r" }, Run: handleRooms},
-	{Name: "guyu", Match: func(inv *dsl.Invocation) bool { return inv.Msg == "guyu" || inv.Msg == "gy" }, Run: func(ctx context.Context, d *Deps, _ *dsl.Invocation) (model.Response, error) {
+	{Name: "rooms", Match: func(inv dsl.Invocation) bool { return inv.Msg == "rooms" || inv.Msg == "r" }, Run: handleRooms},
+	{Name: "guyu", Match: func(inv dsl.Invocation) bool { return inv.Msg == "guyu" || inv.Msg == "gy" }, Run: func(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 		return handleGuyu(ctx, d)
 	}},
-	{Name: "http_cat", Match: func(inv *dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, Run: func(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+	{Name: "http_cat", Match: func(inv dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, Run: func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 		return textResp("https://http.cat/" + inv.Msg + ".jpg"), nil
 	}},
 	{Name: "ip", Match: hasWord(".ip"), Run: handleIP},
 	{Name: "resolve", Match: hasWord(".resolve"), Run: handleResolve},
 	{Name: "list_models", Match: hasWord("list models"), Run: handleListModels},
-	{Name: "esports", Match: func(inv *dsl.Invocation) bool {
+	{Name: "esports", Match: func(inv dsl.Invocation) bool {
 		for _, p := range []string{"lolm", "csm", "valm"} {
 			if _, ok := matchWord(inv.Msg, p); ok {
 				return true
@@ -142,27 +142,27 @@ var defaultShortCommands = []ShortCommand{
 		}
 		return false
 	}, Run: handleEsportsMatches},
-	{Name: "decks", Match: func(inv *dsl.Invocation) bool {
+	{Name: "decks", Match: func(inv dsl.Invocation) bool {
 		return inv.Msg == "来点儿牌组" || inv.Msg == "来点牌组" || inv.Msg == "牌组" || inv.Msg == "decks" || inv.Msg == "d"
-	}, Run: func(ctx context.Context, d *Deps, _ *dsl.Invocation) (model.Response, error) {
+	}, Run: func(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 		return handleDecks(ctx, d)
 	}},
 	{Name: "usage", Match: exactMsg("usage"), Run: handleUsage},
-	{Name: "credits", Match: exactMsg("credits"), Run: func(ctx context.Context, d *Deps, _ *dsl.Invocation) (model.Response, error) {
+	{Name: "credits", Match: exactMsg("credits"), Run: func(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 		return handleCredits(ctx, d)
 	}},
-	{Name: "aliyun_balance", Match: func(inv *dsl.Invocation) bool {
+	{Name: "aliyun_balance", Match: func(inv dsl.Invocation) bool {
 		return inv.Msg == "💰💰" || inv.Msg == "ly" || inv.Msg == "yy"
 	}, Run: handleAliyunBalance},
-	{Name: "memo_poll", Match: func(inv *dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, Run: handleMemoPoll},
+	{Name: "memo_poll", Match: func(inv dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, Run: handleMemoPoll},
 }
 
-func exactMsg(want string) func(*dsl.Invocation) bool {
-	return func(inv *dsl.Invocation) bool { return inv.Msg == want }
+func exactMsg(want string) func(dsl.Invocation) bool {
+	return func(inv dsl.Invocation) bool { return inv.Msg == want }
 }
 
-func hasWord(prefix string) func(*dsl.Invocation) bool {
-	return func(inv *dsl.Invocation) bool {
+func hasWord(prefix string) func(dsl.Invocation) bool {
+	return func(inv dsl.Invocation) bool {
 		_, ok := matchWord(inv.Msg, prefix)
 		return ok
 	}
@@ -200,7 +200,7 @@ func isThreeDigits(s string) bool {
 
 // RunShortCircuit executes Stage 1 commands that return immediately without invoking an AI model.
 // If handled is false, the pipeline proceeds to Stage 2 enrichers and AI generation.
-func RunShortCircuit(ctx context.Context, d *Deps, inv *dsl.Invocation) (resp model.Response, handled bool, err error) {
+func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp model.Response, handled bool, err error) {
 	if inv.Escaped || inv.Name != "" {
 		return nil, false, nil
 	}

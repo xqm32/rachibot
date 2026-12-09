@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func handleMemo(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	content, ok := matchWord(inv.Msg, "memo")
 	if !ok {
 		return nil, model.ErrBadInput("invalid memo command")
@@ -37,7 +37,7 @@ func handleMemo(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 	return textResp(d.Memos.MemoURL(name)), nil
 }
 
-func handleListModels(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	filter, ok := matchWord(inv.Msg, "list models")
 	if !ok {
 		return nil, model.ErrBadInput("invalid list models command")
@@ -118,7 +118,7 @@ func handleListModels(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func handleUsage(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	raw, ok, err := d.KV.Get(ctx, store.UsageKey(inv.QQ, inv.Group))
 	if err != nil {
 		return nil, err
@@ -153,7 +153,7 @@ func handleCredits(ctx context.Context, d *Deps) (model.Response, error) {
 	}, "\n")), nil
 }
 
-func handleAliyunBalance(ctx context.Context, d *Deps, _ *dsl.Invocation) (model.Response, error) {
+func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	fn := d.BalanceFn
 	if fn == nil {
 		fn = QueryAliyunBalance
@@ -167,7 +167,7 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ *dsl.Invocation) (model
 	return textResp(bal), nil
 }
 
-func handleMemoPoll(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleMemoPoll(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	link, err := url.Parse(inv.Ref)
 	memosBase, baseErr := url.Parse(d.Memos.BaseURL())
 	if err != nil || baseErr != nil || !d.Memos.Configured() ||

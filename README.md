@@ -6,12 +6,11 @@ Multi-provider AI & utility bot written in Go (`1.27.4`), exposing a unified HTT
 
 `rachibot` is structured around clean software engineering principles with zero unofficial third-party dependencies:
 
-1. **Parse, Don't Validate & Sealed Sum Types** — Incoming requests parse upfront into typed `dsl.Invocation` (`internal/dsl/parse.go`), `provider.Target` (`GeminiTarget` | `OpenRouterTarget` | `OpenCodeTarget` | `JevTarget`), `model.Part` (`TextPart` | `FilePart` | `InlineFilePart`), and `model.Response` (`TextResponse` | `JSONResponse` | `ImagesResponse`) values so illegal cross-provider or mutually-exclusive states are unrepresentable at compile time.
-2. **Multi-Pass Immutable IR Pipeline** — Every `POST /` request lowers cleanly through immutable stages (`internal/pipeline/pipeline.go`, `plan.go`, `eval.go`):
-   `Parse → TagRoute → ShortCircuit (when no /model) → Builtins → Pure Enrichers → ResolveChain → Context/Instructions → Eval (concurrent Memos archival + PostProcess)`.
+1. **Parse, Don't Validate & Sealed Sum Types** — Incoming requests parse upfront into typed `dsl.Invocation` (`internal/dsl/parse.go`), `provider.Target` (`GeminiTarget` | `OpenRouterTarget` | `OpenCodeTarget` | `JevTarget`), `model.Part` (`TextPart` | `FilePart` | `InlineFilePart`), `model.Response` (`TextResponse` | `JSONResponse` | `ImagesResponse`), and `telegram` `botCommand` values so illegal cross-provider or mutually-exclusive states are unrepresentable at compile time.
+2. **Algebraic Monoids & Immutable Multi-Pass IR** — `TagSet.Merge`/`Without`, `provider.ImageOptions.Merge`, and `command.EnrichResult.Merge` satisfy monoid identity and associativity laws without in-place `Invocation` mutation; `internal/pipeline` (`pipeline.go`, `plan.go`, `eval.go`) enforces Hoare invariants (`0 <= contextLength <= 42`, `O(cycle)` alias cycle detection + 42-hop bound, safe non-4xx retries, panic-safe Memos futures).
 3. **Hexagonal Architecture & Fitness Tests** — Consumers depend strictly on narrow typed ports (`store.KVStore`, `server.KVGetter`, `telegram.CardRenderer`, `provider.GeminiProvider`, `provider.OpenRouterProvider`, `provider.OpenCodeProvider`, `provider.Decider`, `command.OpenRouterMeta`) instead of concrete adapters or global config, enforced continuously by `arch_test.go`. Domain errors (`model.DomainError`) map cleanly to HTTP status codes (`httpStatusForError`) at the transport boundary.
-4. **Functional Core, Imperative Shell & Property-Based Fuzzing** — `internal/dsl` zero-regex LL(1) header parsing (`doc.go`, `TagSet`, `FormatHeader`), URL extraction, streaming HTML extraction, target parsing, and formatting are pure, zero-I/O functions covered by table-driven unit tests and property-based Go fuzz tests (`FuzzParse` verifying round-trip duality & body isolation, `FuzzExtractURLs`, `FuzzExtractText`, `FuzzDecodeDataURL`).
-5. **Structured Concurrency, Resilience, Auth & Memory Budget** — Every AI request creates a Memos archive entry concurrently with provider generation (patching plain-text errors on failure) and returns the Memos URL immediately if generation exceeds 90 seconds. Detached pipeline, webhook, and Telegram workers share `internal/bg.Pool` (64-slot bulkhead semaphore, `10*time.Minute` timeout, `panic` recovery, OTel span links, and `app.Drain` shutdown draining) plus an optional bounded-memory per-user `bg.RateLimiter`. Request/response bounds (`12 MiB` HTTP/multipart uploads passed directly as `InlineFilePart` without base64 bloat, `4 MiB` enrichers, `2 MiB` raw `#links` × 4 workers) align with `GOGC=50 GOMEMLIMIT=96MiB`. Optional constant-time Bearer/webhook secrets (`API_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `MEMOS_WEBHOOK_SECRET`) protect exposed endpoints.
+4. **Functional Core, Imperative Shell & Property-Based Fuzzing** — `internal/dsl` zero-regex LL(1) header parsing (`doc.go`, `TagSet`, `FormatHeader`), `internal/command/lol.go` query/date/match filtering, `internal/pipeline/plan.go`, `parseBotCommand`, and streaming HTML extraction are pure, zero-I/O cores covered by algebraic law tests, unit tests, and property-based Go fuzz tests (`FuzzParse`, `FuzzExtractURLs`, `FuzzExtractText`, `FuzzDecodeDataURL`).
+5. **CALM Idempotence, Bulkheads & Memory Budget** — Webhook/polling retries are suppressed monotonically by bounded-memory `bg.Deduper` (`Telegram` `update_id` & `Memos` `activityType:memoName`), alongside `bg.Pool` (64-slot bulkhead, `10*time.Minute` timeout, `panic` recovery, `app.Drain`), per-user `bg.RateLimiter`, and concurrent Memos archival/90s fallback. Aligned request bounds (`12 MiB` HTTP uploads, `4 MiB` enrichers, `2 MiB` raw `#links` × 4 workers) match `GOGC=50 GOMEMLIMIT=96MiB`. Optional constant-time Bearer/webhook secrets (`API_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `MEMOS_WEBHOOK_SECRET`) protect exposed endpoints.
 
 ### Performance & Memory Engineering
 
@@ -28,17 +27,17 @@ cmd/
   bot/                Telegram long-polling entrypoint
 internal/
   config/             Environment variable loading + isolated & SSRF-safe HTTP client factories
-  bg/                 Shared bounded background worker pool, span linking & per-user token-bucket rate limiter
+  bg/                 Bounded background worker pool, span linking, TTL idempotency Deduper & per-user RateLimiter
   cards/              Genius Invokation TCG card fuzzy-match & image rendering adapter
   model/              Core ADTs (Response/Part Sum Types), semantic DomainError, HTTPError, UUIDv7, TruncateRunes
   dsl/                Pure zero-I/O LL(1) DSL parser (doc.go, TagSet, FormatHeader) & streaming HTML tokenizer
   store/              KVStore / ObjectStore ports, Redis key builders, pipelined Redis & S3 adapters
   memos/              Memos /api REST client
   provider/           Typed Target Sum Types, narrow provider ports & Gemini / OpenRouter / OpenCode adapters
-  command/            Declarative word-boundary Stage 1 registry, immutable Stage 2 enrichers, Clock injection
-  pipeline/           Multi-pass immutable IR pipeline (pipeline.go, plan.go, eval.go) & Memos race
-  telegram/           Telegram Bot API client (/7s, /card, /x)
-  server/             net/http ServeMux router, optional auth, /readyz probe, webhooks, HTTP error mapping
+  command/            Value-immutable Stage 1 registry, EnrichResult monoid, pure LOL core (lol.go), Clock injection
+  pipeline/           Multi-pass immutable IR pipeline (pipeline.go, plan.go, eval.go), cycle/range invariants & Memos race
+  telegram/           Zero-regex Telegram Bot API client (/7s, /card, /x) with UpdateID deduplication
+  server/             net/http ServeMux router, optional auth, /readyz probe, idempotent webhooks, HTTP error mapping
   telemetry/          Structured JSON log/slog setup & OTLP/HTTP OpenTelemetry tracing
   app/                Shared composition root & bounded shutdown drain
 arch_test.go          Architectural fitness tests enforcing internal package dependency boundaries

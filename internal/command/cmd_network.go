@@ -15,7 +15,7 @@ import (
 	"github.com/xqm32/rachibot/internal/store"
 )
 
-func handleCompile(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleCompile(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	source, ok := matchWord(inv.Msg, "compile")
 	if !ok || source == "" {
 		return nil, model.ErrBadInput("invalid compile command")
@@ -117,7 +117,7 @@ func handleGuyu(ctx context.Context, d *Deps) (model.Response, error) {
 	return textResp(pulls[0].Title + "\n" + pulls[0].HTMLURL), nil
 }
 
-func handleIP(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, ".ip")
 	if !ok {
 		return nil, model.ErrBadInput("invalid .ip command")
@@ -176,7 +176,7 @@ func handleIP(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response
 	}, "\n")), nil
 }
 
-func handleResolve(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleResolve(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, ".resolve")
 	if !ok {
 		return nil, model.ErrBadInput("invalid .resolve command")

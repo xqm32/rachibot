@@ -21,7 +21,7 @@ type historyEntry struct {
 	UpdatedBy string    `json:"updatedBy"`
 }
 
-func handleLabels(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleLabels(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 	entries := inv.Tags.Entries()
 	lines := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -34,7 +34,7 @@ func handleLabels(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Respon
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func handleSnapshot(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleSnapshot(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 	return jsonResp(map[string]any{
 		"qq":    inv.QQ,
 		"group": inv.Group,
@@ -44,7 +44,7 @@ func handleSnapshot(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Resp
 	}), nil
 }
 
-func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "set")
 	if !ok {
 		return nil, model.ErrBadInput("invalid set command")
@@ -74,7 +74,7 @@ func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respons
 	return textResp(key + ": " + value), nil
 }
 
-func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "get history")
 	if !ok {
 		return nil, model.ErrBadInput("invalid get history command")
@@ -111,7 +111,7 @@ func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.
 	return textResp(strings.Join(blocks, "\n=====\n")), nil
 }
 
-func handleGet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "get")
 	if !ok {
 		return nil, model.ErrBadInput("invalid get command")
@@ -133,7 +133,7 @@ func handleGet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respons
 	return textResp(val), nil
 }
 
-func handleEcho(inv *dsl.Invocation) (model.Response, error) {
+func handleEcho(inv dsl.Invocation) (model.Response, error) {
 	if inv.Tags.Has("image") && inv.Image != "" {
 		return textResp(inv.Image), nil
 	}
@@ -147,7 +147,7 @@ func handleEcho(inv *dsl.Invocation) (model.Response, error) {
 	return textResp(rest), nil
 }
 
-func handleToggleFeature(ctx context.Context, d *Deps, inv *dsl.Invocation, enable bool) (model.Response, error) {
+func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, enable bool) (model.Response, error) {
 	verb, val := "disable", "false"
 	if enable {
 		verb, val = "enable", "true"
@@ -167,7 +167,7 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv *dsl.Invocation, enab
 	return textResp(strconv.FormatInt(n, 10)), nil
 }
 
-func handleFeatures(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
+func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	key := store.FeatureKey(inv.QQ)
 	if inv.Tags.Has("reset") {
 		n, err := d.KV.Del(ctx, key)

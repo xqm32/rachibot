@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -114,7 +115,7 @@ func TestShortCircuitCommands(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse error: %v", err)
 		}
-		return RunShortCircuit(ctx, d, &inv)
+		return RunShortCircuit(ctx, d, inv)
 	}
 
 	// tags & labels
@@ -219,7 +220,7 @@ func TestWordBoundariesAndModelSkip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", msg, err)
 		}
-		if _, handled, err := RunShortCircuit(ctx, d, &inv); err != nil || handled {
+		if _, handled, err := RunShortCircuit(ctx, d, inv); err != nil || handled {
 			t.Fatalf("RunShortCircuit(%q) = (handled=%v, err=%v), want (false, nil)", msg, handled, err)
 		}
 	}
@@ -230,7 +231,7 @@ func TestWordBoundariesAndModelSkip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", msg, err)
 		}
-		if _, handled, err := RunShortCircuit(ctx, d, &inv); err != nil || handled {
+		if _, handled, err := RunShortCircuit(ctx, d, inv); err != nil || handled {
 			t.Fatalf("RunShortCircuit(%q) = (handled=%v, err=%v), want (false, nil)", msg, handled, err)
 		}
 	}
@@ -266,12 +267,12 @@ func TestMemoArgPriorityOverRef(t *testing.T) {
 	}
 
 	inv, _ := dsl.Parse(model.Request{Msg: "memo explicit text", Ref: "quoted text"})
-	if _, ok, err := RunShortCircuit(t.Context(), d, &inv); err != nil || !ok || created != "explicit text" {
+	if _, ok, err := RunShortCircuit(t.Context(), d, inv); err != nil || !ok || created != "explicit text" {
 		t.Fatalf("memo explicit = (created=%q, ok=%v, err=%v)", created, ok, err)
 	}
 
 	inv, _ = dsl.Parse(model.Request{Msg: "memo", Ref: "quoted text"})
-	if _, ok, err := RunShortCircuit(t.Context(), d, &inv); err != nil || !ok || created != "quoted text" {
+	if _, ok, err := RunShortCircuit(t.Context(), d, inv); err != nil || !ok || created != "quoted text" {
 		t.Fatalf("memo ref fallback = (created=%q, ok=%v, err=%v)", created, ok, err)
 	}
 }
@@ -304,7 +305,7 @@ func TestClockInjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, handled, err := RunShortCircuit(t.Context(), d, &inv); err != nil || !handled {
+	if _, handled, err := RunShortCircuit(t.Context(), d, inv); err != nil || !handled {
 		t.Fatalf("set = (handled=%v, err=%v)", handled, err)
 	}
 
@@ -312,12 +313,49 @@ func TestClockInjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, handled, err := RunShortCircuit(t.Context(), d, &histInv)
+	r, handled, err := RunShortCircuit(t.Context(), d, histInv)
 	if err != nil || !handled {
 		t.Fatalf("get history = (handled=%v, err=%v)", handled, err)
 	}
 	const wantTS = "⏱️ 2026-03-15 12:05:06"
 	if !strings.Contains(model.ResponseText(r), wantTS) {
 		t.Fatalf("get history body = %q, want timestamp %q", model.ResponseText(r), wantTS)
+	}
+}
+
+func TestEnrichResultMonoidLaws(t *testing.T) {
+	msgA, msgB, msgC := "m1", "m2", "m3"
+	a := EnrichResult{
+		Parts:         []model.Part{model.TextPart{Text: "p1"}},
+		ExtraTags:     []string{"t1"},
+		ConsumedTags:  []string{"c1"},
+		RouteOverride: "r1",
+		MsgOverride:   &msgA,
+	}
+	b := EnrichResult{
+		Parts:         []model.Part{model.TextPart{Text: "p2"}},
+		ExtraTags:     []string{"t2"},
+		RouteOverride: "r2",
+		MsgOverride:   &msgB,
+		ShortResp:     model.TextResponse{Text: "shortB"},
+	}
+	c := EnrichResult{
+		Parts:        []model.Part{model.TextPart{Text: "p3"}},
+		ConsumedTags: []string{"c2"},
+		MsgOverride:  &msgC,
+		ShortResp:    model.TextResponse{Text: "shortC"},
+	}
+	var id EnrichResult
+
+	if !reflect.DeepEqual(id.Merge(a), a) || !reflect.DeepEqual(a.Merge(id), a) {
+		t.Fatalf("EnrichResult identity law failed")
+	}
+	lhs := a.Merge(b).Merge(c)
+	rhs := a.Merge(b.Merge(c))
+	if !reflect.DeepEqual(lhs, rhs) {
+		t.Fatalf("EnrichResult associativity failed:\n lhs=%#v\n rhs=%#v", lhs, rhs)
+	}
+	if lhs.RouteOverride != "r1" || lhs.effectiveMsg("orig") != "m3" || model.ResponseText(lhs.ShortResp) != "shortB" {
+		t.Fatalf("unexpected monoid fold semantics: %#v", lhs)
 	}
 }

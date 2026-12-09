@@ -193,20 +193,19 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		attribute.Bool("rachibot.escaped", inv.Escaped),
 	)
 
-	route := inv.Name
-	if route == "" {
+	chainStart := slices.Clone(inv.Chain)
+	if inv.Name == "" {
 		tagRoute, err := p.findTagRoute(ctx, inv.Tags)
 		if err != nil {
 			return nil, "error", "", err
 		}
 		if tagRoute != "" {
-			route = tagRoute
-			inv.Chain = []string{route}
-			span.SetAttributes(attribute.String("rachibot.tag_route", route))
+			chainStart = []string{tagRoute}
+			span.SetAttributes(attribute.String("rachibot.tag_route", tagRoute))
 		}
 	}
 
-	if resp, handled, err := command.RunShortCircuit(ctx, p.deps, &inv); err != nil || handled {
+	if resp, handled, err := command.RunShortCircuit(ctx, p.deps, inv); err != nil || handled {
 		return resp, "short_circuit", "", err
 	}
 
@@ -238,7 +237,6 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return er.ShortResp, "enricher_short", "", nil
 	}
 
-	chainStart := slices.Clone(inv.Chain)
 	if er.RouteOverride != "" {
 		chainStart = append(chainStart, er.RouteOverride)
 	}
@@ -266,17 +264,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return nil, "error", target.Backend(), err
 	}
 
-	consumed := make(map[string]bool, 4+len(er.ConsumedTags)+len(imgConsumed))
-	consumed[""] = true
-	consumed["memo"] = true
-	consumed["context"] = true
-	for _, k := range er.ConsumedTags {
-		consumed[k] = true
-	}
-	for _, k := range imgConsumed {
-		consumed[k] = true
-	}
-
+	consumed := append(slices.Clone(er.ConsumedTags), imgConsumed...)
 	instructions, err := p.loadInstructions(ctx, inv.Tags, er.ExtraTags, consumed)
 	if err != nil {
 		return nil, "error", target.Backend(), err
@@ -351,8 +339,9 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 		return "", nil, model.ErrBadInput("no model specified")
 	}
 	name = chain[len(chain)-1]
+	seen := map[string]struct{}{name: {}}
 	for !strings.Contains(name, "/") {
-		if len(chain) > 42 {
+		if len(chain) > maxContextLength {
 			return "", nil, model.ErrBadInput("too deep key chain")
 		}
 		val, ok, err := p.kv.Get(ctx, store.AliasKey(name))
@@ -362,8 +351,13 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 		if !ok {
 			return "", nil, model.ErrMissing(fmt.Sprintf("key chain %s not found", formatChain(chain)))
 		}
-		name = strings.TrimPrefix(strings.TrimSpace(val), "/")
-		chain = append(chain, name)
+		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
+		chain = append(chain, next)
+		if _, dup := seen[next]; dup {
+			return "", nil, model.ErrBadInput(fmt.Sprintf("cyclic key chain %s", formatChain(chain)))
+		}
+		seen[next] = struct{}{}
+		name = next
 	}
 	return name, chain, nil
 }
@@ -395,11 +389,8 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 		explicitLen = v
 	}
 
-	length := 7
-	if explicitLen != "" {
-		if parsed, err := strconv.Atoi(explicitLen); err == nil && parsed >= 0 && parsed <= 42 {
-			length = parsed
-		}
+	length, hasExplicitLen := parseContextLength(explicitLen, defaultContext)
+	if hasExplicitLen {
 		if _, err := p.kv.HSet(ctx, featKey, "length", strconv.Itoa(length)); err != nil {
 			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "err", err)
 		}
@@ -408,11 +399,7 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 		if err != nil {
 			return nil, err
 		}
-		if featLen != "" {
-			if parsed, err := strconv.Atoi(featLen); err == nil && parsed >= 0 && parsed <= 42 {
-				length = parsed
-			}
-		}
+		length, _ = parseContextLength(featLen, defaultContext)
 	}
 
 	if length <= 0 {
@@ -437,7 +424,7 @@ func (p *Pipeline) loadInstructions(
 	ctx context.Context,
 	tags *dsl.TagSet,
 	extraTags []string,
-	consumed map[string]bool,
+	consumedTags []string,
 ) (instructions []string, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.load_instructions")
 	defer func() {
@@ -445,22 +432,7 @@ func (p *Pipeline) loadInstructions(
 		telemetry.EndSpan(span, err)
 	}()
 
-	seen := make(map[string]bool)
-	var activeTags, keys []string
-	appendTag := func(tag string) {
-		if consumed[tag] || seen[tag] {
-			return
-		}
-		seen[tag] = true
-		activeTags = append(activeTags, tag)
-		keys = append(keys, store.TagKey(tag))
-	}
-	for _, tag := range tags.BareKeys() {
-		appendTag(tag)
-	}
-	for _, tag := range extraTags {
-		appendTag(tag)
-	}
+	activeTags, keys := planInstructionTags(tags, extraTags, consumedTags)
 	if len(keys) == 0 {
 		return nil, nil
 	}

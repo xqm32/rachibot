@@ -320,3 +320,48 @@ func FuzzExtractURLs(f *testing.F) {
 		_ = ExtractURLs(ref, msg)
 	})
 }
+
+func TestTagSetAlgebraicLaws(t *testing.T) {
+	makeSet := func(fn func(*TagSet)) *TagSet {
+		s := NewTagSet()
+		fn(s)
+		return s
+	}
+	a := makeSet(func(s *TagSet) {
+		s.AddBare("concise")
+		s.AddLabel("ratio", "16:9")
+	})
+	b := makeSet(func(s *TagSet) {
+		s.AddLabel("ratio", "1:1")
+		s.AddBare("search")
+	})
+	c := makeSet(func(s *TagSet) {
+		s.AddBare("concise")
+		s.AddLabel("size", "2K")
+	})
+	empty := NewTagSet()
+
+	// Identity: nil/empty ⊕ a == a == a ⊕ empty
+	if !reflect.DeepEqual(empty.Merge(a).Entries(), a.Entries()) {
+		t.Fatalf("left identity failed: got=%#v want=%#v", empty.Merge(a).Entries(), a.Entries())
+	}
+	if !reflect.DeepEqual(a.Merge(nil).Entries(), a.Entries()) {
+		t.Fatalf("right identity failed: got=%#v want=%#v", a.Merge(nil).Entries(), a.Entries())
+	}
+
+	// Associativity: (a ⊕ b) ⊕ c == a ⊕ (b ⊕ c)
+	lhs := a.Merge(b).Merge(c)
+	rhs := a.Merge(b.Merge(c))
+	if !reflect.DeepEqual(lhs.Entries(), rhs.Entries()) {
+		t.Fatalf("associativity failed:\n lhs=%#v\n rhs=%#v", lhs.Entries(), rhs.Entries())
+	}
+
+	// Without is pure (never mutates receiver) and drops excluded keys.
+	filtered := lhs.Without("ratio", "search")
+	if filtered.Has("ratio") || filtered.Has("search") {
+		t.Fatalf("Without retained omitted keys: %#v", filtered.Entries())
+	}
+	if !lhs.Has("ratio") || !a.HasBare("concise") {
+		t.Fatal("Without/Merge mutated source TagSet")
+	}
+}

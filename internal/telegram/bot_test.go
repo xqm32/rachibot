@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/model"
 )
@@ -22,17 +22,39 @@ func (s stubHandler) Handle(ctx context.Context, req model.Request) (model.Respo
 	return s.fn(ctx, req)
 }
 
-func TestTruncateRunes(t *testing.T) {
-	if got := TruncateRunes("你好世界", 2); got != "你好" {
-		t.Fatalf("TruncateRunes = %q, want %q", got, "你好")
+func TestParseBotCommand(t *testing.T) {
+	if _, ok := parseBotCommand(Update{}); ok {
+		t.Fatal("empty Update should not parse")
 	}
-	longCJK := strings.Repeat("龙", 5000)
-	got := TruncateRunes(longCJK, maxMessageRunes)
-	if utf8.RuneCountInString(got) != maxMessageRunes || !utf8.ValidString(got) {
-		t.Fatalf("unexpected rune count %d or invalid utf8", utf8.RuneCountInString(got))
+	if _, ok := parseBotCommand(Update{Message: &Message{Text: "/unknown hello"}}); ok {
+		t.Fatal("unknown command should not parse")
 	}
-	if got := TruncateRunes("abc", 0); got != "" {
-		t.Fatalf("got %q, want empty", got)
+	if _, ok := parseBotCommand(Update{Message: &Message{Text: "/x@ hi"}}); ok {
+		t.Fatal("empty @mention should not parse")
+	}
+
+	cmd, ok := parseBotCommand(Update{
+		Message: &Message{
+			From:           &User{ID: 7},
+			Chat:           Chat{ID: 88},
+			Text:           "/x@mybot\nline1\nline2",
+			ReplyToMessage: &Message{Text: "quoted"},
+		},
+	})
+	xc, isX := cmd.(xCommand)
+	if !ok || !isX || xc.ChatID != 88 || xc.Req.QQ != "7" || xc.Req.Ref != "quoted" || xc.Req.Msg != "line1\nline2" {
+		t.Fatalf("unexpected xCommand: ok=%v cmd=%#v", ok, cmd)
+	}
+
+	cmd, ok = parseBotCommand(Update{
+		Message: &Message{
+			Chat: Chat{ID: 99},
+			Text: "/7s@mybot  刻晴  ",
+		},
+	})
+	cc, isCard := cmd.(cardCommand)
+	if !ok || !isCard || !cc.IsCHS || cc.Query != "刻晴" {
+		t.Fatalf("unexpected cardCommand: ok=%v cmd=%#v", ok, cmd)
 	}
 }
 
@@ -135,5 +157,35 @@ func TestBotRedactsTokenInErrors(t *testing.T) {
 	err = bot.sendPhotoBytes(t.Context(), 123, "a.png", []byte("x"))
 	if err == nil || strings.Contains(err.Error(), secretToken) || !strings.Contains(err.Error(), "[REDACTED]") {
 		t.Fatalf("sendPhotoBytes err = %v; expected token redacted", err)
+	}
+}
+
+func TestBotHandleUpdateDeduplicatesRetries(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var calls atomic.Int32
+	h := stubHandler{
+		fn: func(_ context.Context, _ model.Request) (model.Response, error) {
+			calls.Add(1)
+			return model.TextResponse{Text: "ok"}, nil
+		},
+	}
+
+	bot := NewBot(Config{BotToken: "tok"}, h, srv.Client())
+	bot.apiBase = srv.URL
+
+	upd := Update{
+		UpdateID: 777,
+		Message:  &Message{From: &User{ID: 1}, Chat: Chat{ID: 2}, Text: "/x ping"},
+	}
+	bot.HandleUpdate(t.Context(), upd)
+	bot.HandleUpdate(t.Context(), upd)
+	bot.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("Handle called %d times for duplicate UpdateID, want 1", got)
 	}
 }

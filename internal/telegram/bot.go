@@ -12,10 +12,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/model"
@@ -31,12 +31,76 @@ const (
 	maxMessageRunes      = 4096
 	maxTelegramRespBytes = 12 << 20 // 12 MiB
 	maxBotBGJobs         = 64
+	botDedupTTL          = 10 * time.Minute
+	botDedupMaxEntries   = 4096
 )
 
-var (
-	xCmdRe    = regexp.MustCompile(`(?s)^/x(?:@\S+)?\s*(.*)$`)
-	cardCmdRe = regexp.MustCompile(`(?s)^/(7s|card)(?:@\S+)?\s*(.*)$`)
-)
+type botCommand interface {
+	isBotCommand()
+}
+
+type cardCommand struct {
+	ChatID int64
+	IsCHS  bool
+	Query  string
+}
+
+func (cardCommand) isBotCommand() {}
+
+type xCommand struct {
+	ChatID int64
+	Req    model.Request
+}
+
+func (xCommand) isBotCommand() {}
+
+func parseBotCommand(upd Update) (botCommand, bool) {
+	if upd.Message == nil || len(upd.Message.Text) < 2 || upd.Message.Text[0] != '/' {
+		return nil, false
+	}
+	msg := upd.Message
+	rest := msg.Text[1:]
+	var rawCmd, tail string
+	if idx := strings.IndexFunc(rest, unicode.IsSpace); idx >= 0 {
+		rawCmd = rest[:idx]
+		tail = strings.TrimLeftFunc(rest[idx:], unicode.IsSpace)
+	} else {
+		rawCmd = rest
+	}
+
+	cmd, botMention, hasAt := strings.Cut(rawCmd, "@")
+	if hasAt && botMention == "" {
+		return nil, false
+	}
+
+	switch cmd {
+	case "7s", "card":
+		return cardCommand{
+			ChatID: msg.Chat.ID,
+			IsCHS:  cmd == "7s",
+			Query:  strings.TrimSpace(tail),
+		}, true
+	case "x":
+		var qq, ref string
+		if msg.From != nil {
+			qq = strconv.FormatInt(msg.From.ID, 10)
+		}
+		if msg.ReplyToMessage != nil {
+			ref = msg.ReplyToMessage.Text
+		}
+		return xCommand{
+			ChatID: msg.Chat.ID,
+			Req: model.Request{
+				QQ:    qq,
+				Group: strconv.FormatInt(msg.Chat.ID, 10),
+				Msg:   tail,
+				Ref:   ref,
+			},
+		}, true
+	default:
+		return nil, false
+	}
+}
 
 // Handler evaluates a rachibot Request.
 type Handler interface {
@@ -88,6 +152,7 @@ type Bot struct {
 	handler    Handler
 	httpClient *http.Client
 	pool       *bg.Pool
+	dedup      *bg.Deduper
 }
 
 // NewBot constructs a Telegram Bot client.
@@ -102,12 +167,8 @@ func NewBot(cfg Config, handler Handler, httpClient *http.Client) *Bot {
 		handler:    handler,
 		httpClient: httpClient,
 		pool:       bg.New(cfg.BaseContext, maxBotBGJobs, 10*time.Minute),
+		dedup:      bg.NewDeduper(botDedupTTL, botDedupMaxEntries),
 	}
-}
-
-// SetBaseContext sets the parent lifecycle context for spawned async handlers.
-func (b *Bot) SetBaseContext(ctx context.Context) {
-	b.pool.SetBaseContext(ctx)
 }
 
 // Wait blocks until all in-flight asynchronous update handlers finish.
@@ -117,51 +178,42 @@ func (b *Bot) Wait() {
 
 // HandleUpdate routes a single Telegram Update to /7s, /card, or /x handlers.
 func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
-	if upd.Message == nil || upd.Message.Text == "" {
+	parsed, ok := parseBotCommand(upd)
+	if !ok {
 		return
 	}
-	msg := upd.Message
-	text := msg.Text
-
-	if m := cardCmdRe.FindStringSubmatch(text); m != nil {
-		cmdName, args := m[1], strings.TrimSpace(m[2])
-		if err := b.sendChatAction(ctx, msg.Chat.ID, "typing"); err != nil {
-			slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", msg.Chat.ID, "err", err)
+	var dedupKey string
+	if upd.UpdateID > 0 {
+		dedupKey = strconv.FormatInt(upd.UpdateID, 10)
+		if !b.dedup.Claim(dedupKey) {
+			return
 		}
-		b.spawn(ctx, "telegram.card", msg.Chat.ID, func(bgCtx context.Context) {
-			if err := b.handleCard(bgCtx, msg.Chat.ID, cmdName == "7s", args); err != nil {
-				slog.ErrorContext(bgCtx, "telegram card command failed", "chat_id", msg.Chat.ID, "cmd", cmdName, "args", args, "err", err)
-				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, model.UserErrorMessage(err)); sendErr != nil {
-					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", msg.Chat.ID, "err", sendErr)
+	}
+
+	switch cmd := parsed.(type) {
+	case cardCommand:
+		if err := b.sendChatAction(ctx, cmd.ChatID, "typing"); err != nil {
+			slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", cmd.ChatID, "err", err)
+		}
+		if err := b.spawn(ctx, "telegram.card", cmd.ChatID, func(bgCtx context.Context) {
+			if err := b.handleCard(bgCtx, cmd.ChatID, cmd.IsCHS, cmd.Query); err != nil {
+				slog.ErrorContext(bgCtx, "telegram card command failed", "chat_id", cmd.ChatID, "is_chs", cmd.IsCHS, "query", cmd.Query, "err", err)
+				if sendErr := b.sendMessage(bgCtx, cmd.ChatID, model.UserErrorMessage(err)); sendErr != nil {
+					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", cmd.ChatID, "err", sendErr)
 				}
 			}
-		})
-		return
-	}
-
-	if m := xCmdRe.FindStringSubmatch(text); m != nil {
-		body := m[1]
-		if err := b.sendChatAction(ctx, msg.Chat.ID, "typing"); err != nil {
-			slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", msg.Chat.ID, "err", err)
+		}); err != nil {
+			b.dedup.Release(dedupKey)
 		}
-		b.spawn(ctx, "telegram.x", msg.Chat.ID, func(bgCtx context.Context) {
-			var qq string
-			if msg.From != nil {
-				qq = strconv.FormatInt(msg.From.ID, 10)
-			}
-			var ref string
-			if msg.ReplyToMessage != nil {
-				ref = msg.ReplyToMessage.Text
-			}
-			resp, err := b.handler.Handle(bgCtx, model.Request{
-				QQ:    qq,
-				Group: strconv.FormatInt(msg.Chat.ID, 10),
-				Msg:   body,
-				Ref:   ref,
-			})
+	case xCommand:
+		if err := b.sendChatAction(ctx, cmd.ChatID, "typing"); err != nil {
+			slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", cmd.ChatID, "err", err)
+		}
+		if err := b.spawn(ctx, "telegram.x", cmd.ChatID, func(bgCtx context.Context) {
+			resp, err := b.handler.Handle(bgCtx, cmd.Req)
 			if err != nil {
-				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, model.UserErrorMessage(err)); sendErr != nil {
-					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", msg.Chat.ID, "err", sendErr)
+				if sendErr := b.sendMessage(bgCtx, cmd.ChatID, model.UserErrorMessage(err)); sendErr != nil {
+					slog.ErrorContext(bgCtx, "telegram send error reply failed", "chat_id", cmd.ChatID, "err", sendErr)
 				}
 				return
 			}
@@ -169,22 +221,24 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 			case model.ImagesResponse:
 				for _, imgURL := range r.URLs {
 					if imgURL != "" {
-						if sendErr := b.sendPhotoURL(bgCtx, msg.Chat.ID, imgURL); sendErr != nil {
-							slog.ErrorContext(bgCtx, "telegram sendPhotoURL failed", "chat_id", msg.Chat.ID, "err", sendErr)
+						if sendErr := b.sendPhotoURL(bgCtx, cmd.ChatID, imgURL); sendErr != nil {
+							slog.ErrorContext(bgCtx, "telegram sendPhotoURL failed", "chat_id", cmd.ChatID, "err", sendErr)
 						}
 					}
 				}
 			default:
-				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, model.ResponseText(r)); sendErr != nil {
-					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", msg.Chat.ID, "err", sendErr)
+				if sendErr := b.sendMessage(bgCtx, cmd.ChatID, model.ResponseText(r)); sendErr != nil {
+					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", cmd.ChatID, "err", sendErr)
 				}
 			}
-		})
+		}); err != nil {
+			b.dedup.Release(dedupKey)
+		}
 	}
 }
 
-func (b *Bot) spawn(ctx context.Context, name string, chatID int64, fn func(context.Context)) {
-	_ = b.pool.Spawn(ctx, telegramTracer, name, []attribute.KeyValue{
+func (b *Bot) spawn(ctx context.Context, name string, chatID int64, fn func(context.Context)) error {
+	return b.pool.Spawn(ctx, telegramTracer, name, []attribute.KeyValue{
 		attribute.Int64("telegram.chat_id", chatID),
 	}, fn)
 }
@@ -287,7 +341,7 @@ func (b *Bot) sendChatAction(ctx context.Context, chatID int64, action string) e
 func (b *Bot) sendMessage(ctx context.Context, chatID int64, text string) error {
 	return b.postJSON(ctx, "sendMessage", map[string]any{
 		"chat_id": chatID,
-		"text":    TruncateRunes(text, maxMessageRunes),
+		"text":    model.TruncateRunes(text, maxMessageRunes),
 	})
 }
 
@@ -387,9 +441,4 @@ func (b *Bot) redactError(err error) error {
 		return errors.New(strings.ReplaceAll(err.Error(), b.token, "[REDACTED]"))
 	}
 	return err
-}
-
-// TruncateRunes truncates s to at most maxRunes Unicode code points, never splitting UTF-8 sequences.
-func TruncateRunes(s string, maxRunes int) string {
-	return model.TruncateRunes(s, maxRunes)
 }

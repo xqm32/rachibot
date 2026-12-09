@@ -164,6 +164,29 @@ type ImageOptions struct {
 	Search      bool
 }
 
+// IsZero reports whether all ImageOptions fields equal the identity element.
+func (o ImageOptions) IsZero() bool {
+	return o.AspectRatio == "" && o.ImageSize == "" && o.Background == "" && o.Task == "" && !o.Search
+}
+
+// Merge combines two ImageOptions values using a left-biased First monoid for strings and logical OR for Search.
+func (o ImageOptions) Merge(other ImageOptions) ImageOptions {
+	if o.AspectRatio == "" {
+		o.AspectRatio = other.AspectRatio
+	}
+	if o.ImageSize == "" {
+		o.ImageSize = other.ImageSize
+	}
+	if o.Background == "" {
+		o.Background = other.Background
+	}
+	if o.Task == "" {
+		o.Task = other.Task
+	}
+	o.Search = o.Search || other.Search
+	return o
+}
+
 // IsGeminiImageModel reports whether model identifies a Gemini native image generation model
 // (e.g., nano-banana-pro-preview, gemini-nano-banana-2.1, gemini-nano-banana-3, or *-image*).
 func IsGeminiImageModel(model string) bool {
