@@ -1,4 +1,3 @@
-// Package dsl implements pure, zero-I/O parsing for rachibot's DSL commands and HTML extraction.
 package dsl
 
 import (
@@ -159,6 +158,8 @@ type Invocation struct {
 	Msg           string
 	Ref           string
 	Image         string
+	ImageData     []byte
+	ImageMIME     string
 	Name          string
 	Chain         []string
 	Tags          *TagSet
@@ -178,14 +179,16 @@ type Invocation struct {
 // is preserved verbatim as Msg.
 func Parse(req model.Request) (Invocation, error) {
 	inv := Invocation{
-		QQ:     req.QQ,
-		Group:  req.Group,
-		RawMsg: req.Msg,
-		Msg:    req.Msg,
-		Ref:    req.Ref,
-		Image:  req.Image,
-		Chain:  []string{""},
-		Tags:   NewTagSet(),
+		QQ:        req.QQ,
+		Group:     req.Group,
+		RawMsg:    req.Msg,
+		Msg:       req.Msg,
+		Ref:       req.Ref,
+		Image:     req.Image,
+		ImageData: req.ImageData,
+		ImageMIME: req.ImageMIME,
+		Chain:     []string{""},
+		Tags:      NewTagSet(),
 	}
 	if req.Msg == "" {
 		return inv, nil
@@ -243,6 +246,38 @@ func Parse(req model.Request) (Invocation, error) {
 	inv.Chain = []string{inv.Name}
 	inv.Msg = tail
 	return inv, nil
+}
+
+// FormatHeader renders the canonical whitespace-free DSL header for inv.
+// Returns "" when inv carries no route, tags, or context directive.
+func FormatHeader(inv Invocation) string {
+	var b strings.Builder
+	if inv.Name != "" {
+		b.WriteByte('/')
+		b.WriteString(inv.Name)
+	}
+	for _, entry := range inv.Tags.Entries() {
+		for _, val := range entry.Values {
+			b.WriteByte('#')
+			b.WriteString(entry.Key)
+			b.WriteByte(':')
+			b.WriteString(val)
+		}
+		if entry.HasBare || len(entry.Values) == 0 {
+			b.WriteByte('#')
+			b.WriteString(entry.Key)
+		}
+	}
+	if inv.Context {
+		if inv.ContextLength != nil {
+			b.WriteByte('<')
+			b.WriteString(strconv.Itoa(*inv.ContextLength))
+			b.WriteByte('>')
+		} else {
+			b.WriteByte('>')
+		}
+	}
+	return b.String()
 }
 
 func splitHeader(s string) (head, tail string) {

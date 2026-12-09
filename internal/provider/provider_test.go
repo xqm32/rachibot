@@ -1,86 +1,65 @@
 package provider
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
-func TestParseModelSpec(t *testing.T) {
+func TestParseTarget(t *testing.T) {
 	tests := []struct {
-		raw      string
-		prefix   string
-		model    string
-		provider string
-		variant  string
+		raw  string
+		want Target
 	}{
 		{
-			raw:     "gemini/gemini-4-neon$xhigh",
-			prefix:  "gemini",
-			model:   "gemini-4-neon",
-			variant: "xhigh",
+			raw:  "gemini/gemini-4-neon$xhigh",
+			want: GeminiTarget{Raw: "gemini/gemini-4-neon$xhigh", Model: "gemini-4-neon", Variant: "xhigh"},
 		},
 		{
-			raw:    "gemini/gemini-2.5-pro",
-			prefix: "gemini",
-			model:  "gemini-2.5-pro",
+			raw:  "gemini/gemini-2.5-pro",
+			want: GeminiTarget{Raw: "gemini/gemini-2.5-pro", Model: "gemini-2.5-pro"},
 		},
 		{
-			raw:      "opencode/anthropic/claude-sonnet-4$high",
-			prefix:   "opencode",
-			provider: "anthropic",
-			model:    "claude-sonnet-4",
-			variant:  "high",
+			raw:  "opencode/anthropic/claude-sonnet-4$high",
+			want: OpenCodeTarget{Raw: "opencode/anthropic/claude-sonnet-4$high", Provider: "anthropic", Model: "claude-sonnet-4", Variant: "high"},
 		},
 		{
-			raw:      "opencode/openrouter/openai/gpt-5$xhigh",
-			prefix:   "opencode",
-			provider: "openrouter",
-			model:    "openai/gpt-5",
-			variant:  "xhigh",
+			raw:  "opencode/openrouter/openai/gpt-5$xhigh",
+			want: OpenCodeTarget{Raw: "opencode/openrouter/openai/gpt-5$xhigh", Provider: "openrouter", Model: "openai/gpt-5", Variant: "xhigh"},
 		},
 		{
-			raw:      "opencode/anthropic/claude-sonnet-4/high",
-			prefix:   "opencode",
-			provider: "anthropic",
-			model:    "claude-sonnet-4",
-			variant:  "high",
+			raw:  "opencode/anthropic/claude-sonnet-4/high",
+			want: OpenCodeTarget{Raw: "opencode/anthropic/claude-sonnet-4/high", Provider: "anthropic", Model: "claude-sonnet-4", Variant: "high"},
 		},
 		{
-			raw:      "opencode/openai/gpt-5",
-			prefix:   "opencode",
-			provider: "openai",
-			model:    "gpt-5",
+			raw:  "opencode/openai/gpt-5",
+			want: OpenCodeTarget{Raw: "opencode/openai/gpt-5", Provider: "openai", Model: "gpt-5"},
 		},
 		{
-			raw:      "agent/anthropic/claude-opus-4@anthropic$high",
-			prefix:   "agent",
-			model:    "anthropic/claude-opus-4",
-			provider: "anthropic",
-			variant:  "high",
+			raw:  "agent/anthropic/claude-opus-4@anthropic$high",
+			want: OpenRouterTarget{Raw: "agent/anthropic/claude-opus-4@anthropic$high", Model: "anthropic/claude-opus-4", Provider: "anthropic", Variant: "high", AgentMode: true},
 		},
 		{
-			raw:    "jev/openai/gpt-5",
-			prefix: "jev",
-			model:  "openai/gpt-5",
+			raw:  "jev/openai/gpt-5",
+			want: JevTarget{Raw: "jev/openai/gpt-5", Model: "openai/gpt-5"},
 		},
 		{
-			raw:      "google/gemini-2.5-pro@google-ai-studio$medium",
-			prefix:   "openrouter",
-			model:    "google/gemini-2.5-pro",
-			provider: "google-ai-studio",
-			variant:  "medium",
+			raw:  "google/gemini-2.5-pro@google-ai-studio$medium",
+			want: OpenRouterTarget{Raw: "google/gemini-2.5-pro@google-ai-studio$medium", Model: "google/gemini-2.5-pro", Provider: "google-ai-studio", Variant: "medium"},
 		},
 		{
-			raw:     "deepseek/deepseek-r1$high",
-			prefix:  "openrouter",
-			model:   "deepseek/deepseek-r1",
-			variant: "high",
+			raw:  "deepseek/deepseek-r1$high",
+			want: OpenRouterTarget{Raw: "deepseek/deepseek-r1$high", Model: "deepseek/deepseek-r1", Variant: "high"},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.raw, func(t *testing.T) {
-			got := ParseModelSpec(tc.raw)
-			if got.Prefix != tc.prefix || got.Model != tc.model || got.Provider != tc.provider || got.Variant != tc.variant {
-				t.Fatalf("ParseModelSpec(%q) = %+v, want prefix=%q model=%q provider=%q variant=%q",
-					tc.raw, got, tc.prefix, tc.model, tc.provider, tc.variant)
+			got := ParseTarget(tc.raw)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ParseTarget(%q) = %#v, want %#v", tc.raw, got, tc.want)
+			}
+			if got.Backend() != tc.want.Backend() || got.ModelID() != tc.want.ModelID() || got.RawSpec() != tc.want.RawSpec() {
+				t.Fatalf("Target accessors mismatch: %#v", got)
 			}
 		})
 	}

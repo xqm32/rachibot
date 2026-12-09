@@ -1,0 +1,315 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"maps"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/provider"
+	"github.com/xqm32/rachibot/internal/store"
+	"github.com/xqm32/rachibot/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+)
+
+type memoFuture struct {
+	done chan struct{}
+	name string
+}
+
+func (m *memoFuture) wait(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	select {
+	case <-m.done:
+		return m.name
+	case <-ctx.Done():
+		return ""
+	}
+}
+
+func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
+	var memoFut *memoFuture
+	if p.memos != nil && p.memos.Configured() {
+		memoFut = &memoFuture{done: make(chan struct{})}
+	}
+
+	type outcome struct {
+		resp model.Response
+		err  error
+	}
+	ch := make(chan outcome, 1)
+	var detached atomic.Bool
+
+	attrs := []attribute.KeyValue{
+		attribute.String("rachibot.provider", plan.Target.Backend()),
+		attribute.String("rachibot.model", plan.Target.ModelID()),
+	}
+	err := p.pool.SpawnWithPanic(
+		ctx,
+		p.tracer,
+		"pipeline.respond",
+		attrs,
+		func(bgCtx context.Context) {
+			if memoFut != nil {
+				go func() {
+					defer close(memoFut.done)
+					if created, createErr := p.memos.Create(bgCtx, "少女祈祷中..."); createErr == nil {
+						memoFut.name = created
+						bgSpan := trace.SpanFromContext(bgCtx)
+						bgSpan.SetAttributes(attribute.String("rachibot.memo", created))
+						bgSpan.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", created)))
+					} else {
+						slog.WarnContext(bgCtx, "create placeholder memo failed", "err", createErr)
+					}
+				}()
+				defer func() { <-memoFut.done }()
+			}
+
+			resp, genErr := p.respond(bgCtx, plan, memoFut)
+			if genErr != nil && detached.Load() {
+				slog.ErrorContext(bgCtx, "detached respond failed", "memo", memoFut.wait(bgCtx), "err", genErr)
+			}
+			telemetry.EndSpan(trace.SpanFromContext(bgCtx), genErr)
+			ch <- outcome{resp: resp, err: genErr}
+		},
+		func(bgCtx context.Context, r any) {
+			panicErr := fmt.Errorf("pipeline panic: %v", r)
+			telemetry.EndSpan(trace.SpanFromContext(bgCtx), panicErr)
+			if detached.Load() {
+				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
+			}
+			ch <- outcome{err: panicErr}
+		},
+	)
+	if err != nil {
+		return nil, "error", err
+	}
+
+	timer := time.NewTimer(p.raceTimeout)
+	defer timer.Stop()
+
+	handleSpan := trace.SpanFromContext(ctx)
+	select {
+	case out := <-ch:
+		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
+		return out.resp, "ai", out.err
+	case <-timer.C:
+		detached.Store(true)
+		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
+		handleSpan.AddEvent("race.timeout_detached")
+		if p.memos != nil {
+			memoName := memoFut.wait(ctx)
+			return textResp(p.memos.MemoURL(memoName)), "ai_detached", nil
+		}
+		return textResp(""), "ai_detached", nil
+	case <-ctx.Done():
+		detached.Store(true)
+		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
+		return nil, "error", ctx.Err()
+	}
+}
+
+func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *memoFuture) (model.Response, error) {
+	res, err := p.generate(ctx, plan)
+	if err != nil {
+		if memoName := memoFut.wait(ctx); memoName != "" {
+			p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
+		}
+		return nil, err
+	}
+
+	memoName := memoFut.wait(ctx)
+	return p.postProcess(ctx, res, plan, memoName)
+}
+
+func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
+	switch t := plan.Target.(type) {
+	case provider.GeminiTarget:
+		if p.gemini == nil {
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("gemini provider is not configured")
+		}
+		return p.gemini.Generate(ctx, provider.GeminiRequest{
+			Target:       t,
+			User:         plan.QQ,
+			Instructions: plan.Instructions,
+			Messages:     plan.AllMessages,
+			Image:        plan.ImageOpts,
+		})
+
+	case provider.OpenCodeTarget:
+		if p.openCode == nil {
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("opencode provider is not configured")
+		}
+		return p.openCode.Generate(ctx, provider.OpenCodeRequest{
+			Target: t,
+			User:   plan.QQ,
+			RawMsg: plan.RawMsg,
+			RawRef: plan.RawRef,
+		})
+
+	case provider.JevTarget:
+		if p.decider == nil {
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("jev decider is not configured")
+		}
+		if len(plan.Instructions) == 0 {
+			return provider.GenerateResult{}, model.ErrBadInput("no instructions")
+		}
+		state := plan.RawMsg
+		if plan.RawRef != "" {
+			state = plan.RawRef
+		}
+		return p.decider.Decide(ctx, t, state, plan.Instructions[0], plan.QQ)
+
+	case provider.OpenRouterTarget:
+		if p.openRouter == nil {
+			return provider.GenerateResult{}, model.ErrServiceUnavailable("openrouter provider is not configured")
+		}
+		return p.openRouter.Generate(ctx, provider.OpenRouterRequest{
+			Target:       t,
+			User:         plan.QQ,
+			Instructions: plan.Instructions,
+			Messages:     plan.AllMessages,
+		})
+
+	default:
+		return provider.GenerateResult{}, model.ErrBadInput("unsupported provider target")
+	}
+}
+
+func (p *Pipeline) postProcess(
+	ctx context.Context,
+	res provider.GenerateResult,
+	plan ResolvedAIPlan,
+	memoName string,
+) (out model.Response, err error) {
+	ctx, span := p.tracer.Start(ctx, "pipeline.post_process")
+	var imagesUploaded int
+	var memoPatched bool
+	defer func() {
+		span.SetAttributes(
+			attribute.Int("rachibot.images_uploaded", imagesUploaded),
+			attribute.Bool("rachibot.memo_patched", memoPatched),
+		)
+		telemetry.EndSpan(span, err)
+	}()
+
+	usagePayload := map[string]any{"modelId": res.ModelID}
+	maps.Copy(usagePayload, res.Usage)
+	if usageJSON, err := json.Marshal(usagePayload); err == nil {
+		if err := p.kv.Set(ctx, store.UsageKey(plan.QQ, plan.Group), string(usageJSON)); err != nil {
+			slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+		}
+	}
+
+	turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), res.Messages...))
+	if ctxJSON, err := json.Marshal(turnToSave); err == nil {
+		ctxKey := store.ContextKey(plan.QQ, plan.Group)
+		if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
+			slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+		}
+	}
+
+	if len(res.Images) > 0 && p.mainS3 != nil {
+		urls := make([]string, 0, len(res.Images))
+		for _, img := range res.Images {
+			ext := imageExt(img.MediaType)
+			id, err := model.UUIDv7()
+			if err != nil {
+				return nil, err
+			}
+			key := id + "." + ext
+			if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
+				return nil, err
+			}
+			presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
+			if err != nil {
+				return nil, err
+			}
+			urls = append(urls, presigned)
+		}
+		imagesUploaded = len(urls)
+		memoBody := strings.Join(urls, "\n")
+		if res.Text != "" {
+			memoBody += "\n\n" + res.Text
+		}
+		memoPatched = p.patchMemoBestEffort(ctx, memoName, memoBody)
+		return model.ImagesResponse{URLs: urls}, nil
+	}
+
+	memoPatched = p.patchMemoBestEffort(ctx, memoName, res.Text)
+
+	if plan.WantMemo && p.memos != nil {
+		memoURL := p.memos.MemoURL(memoName)
+		if memoURL != "" {
+			return textResp("📝 " + memoURL + "\n\n" + res.Text), nil
+		}
+	}
+
+	return textResp(res.Text), nil
+}
+
+func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content string) bool {
+	if p.memos == nil || !p.memos.Configured() || memoName == "" {
+		return false
+	}
+	if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
+		return p.memos.PatchContent(ctx, memoName, content)
+	}); err != nil {
+		slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
+		return false
+	}
+	return true
+}
+
+func imageExt(mediaType string) string {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image/png":
+		return "png"
+	case "image/jpeg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	case "image/gif":
+		return "gif"
+	case "image/svg+xml":
+		return "svg"
+	default:
+		if parts := strings.Split(mediaType, "/"); len(parts) > 1 && parts[len(parts)-1] != "" {
+			ext, _, _ := strings.Cut(parts[len(parts)-1], "+")
+			if ext != "" {
+				return ext
+			}
+		}
+		return "png"
+	}
+}
+
+func retryWithBackoff(ctx context.Context, attempts int, baseDelay time.Duration, fn func() error) error {
+	var err error
+	delay := baseDelay
+	for i := range attempts {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if i == attempts-1 || ctx.Err() != nil {
+			return err
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+		delay *= 2
+	}
+	return err
+}

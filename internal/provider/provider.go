@@ -1,4 +1,4 @@
-// Package provider defines AI provider ports and model specification parsing.
+// Package provider defines typed AI backend targets, ports, and request/result DTOs.
 package provider
 
 import (
@@ -8,56 +8,135 @@ import (
 	"github.com/xqm32/rachibot/internal/model"
 )
 
-// ModelSpec represents a parsed model routing specification from a command chain.
-type ModelSpec struct {
+// Target is a sealed Sum Type representing a parsed AI backend routing target.
+// Concrete variants are GeminiTarget, OpenRouterTarget, OpenCodeTarget, and JevTarget.
+type Target interface {
+	isTarget()
+	Backend() string
+	ModelID() string
+	RawSpec() string
+}
+
+// GeminiTarget routes to Google AI Studio (Gemini Developer API).
+type GeminiTarget struct {
+	Raw     string
+	Model   string
+	Variant string
+}
+
+func (GeminiTarget) isTarget() {}
+
+// Backend returns "gemini".
+func (GeminiTarget) Backend() string { return "gemini" }
+
+// ModelID returns the Gemini model identifier.
+func (t GeminiTarget) ModelID() string { return t.Model }
+
+// RawSpec returns the unparsed model specification.
+func (t GeminiTarget) RawSpec() string { return t.Raw }
+
+// OpenRouterTarget routes to OpenRouter chat completions (or server-tool agent mode).
+type OpenRouterTarget struct {
+	Raw       string
+	Model     string
+	Provider  string
+	Variant   string
+	AgentMode bool
+}
+
+func (OpenRouterTarget) isTarget() {}
+
+// Backend returns "agent" when AgentMode is enabled, otherwise "openrouter".
+func (t OpenRouterTarget) Backend() string {
+	if t.AgentMode {
+		return "agent"
+	}
+	return "openrouter"
+}
+
+// ModelID returns the OpenRouter model identifier.
+func (t OpenRouterTarget) ModelID() string { return t.Model }
+
+// RawSpec returns the unparsed model specification.
+func (t OpenRouterTarget) RawSpec() string { return t.Raw }
+
+// OpenCodeTarget routes to an OpenCode v2 HTTP server session.
+type OpenCodeTarget struct {
 	Raw      string
-	Prefix   string // "gemini" | "opencode" | "agent" | "jev" | "openrouter"
-	Model    string
 	Provider string
+	Model    string
 	Variant  string
 }
 
-// ParseModelSpec parses a model specification such as:
+func (OpenCodeTarget) isTarget() {}
+
+// Backend returns "opencode".
+func (OpenCodeTarget) Backend() string { return "opencode" }
+
+// ModelID returns the OpenCode model identifier.
+func (t OpenCodeTarget) ModelID() string { return t.Model }
+
+// RawSpec returns the unparsed model specification.
+func (t OpenCodeTarget) RawSpec() string { return t.Raw }
+
+// JevTarget routes to OpenRouter Alpha Decisions.
+type JevTarget struct {
+	Raw   string
+	Model string
+}
+
+func (JevTarget) isTarget() {}
+
+// Backend returns "jev".
+func (JevTarget) Backend() string { return "jev" }
+
+// ModelID returns the underlying decision model identifier.
+func (t JevTarget) ModelID() string { return t.Model }
+
+// RawSpec returns the unparsed model specification.
+func (t JevTarget) RawSpec() string { return t.Raw }
+
+// ParseTarget parses a model specification into a typed Target variant:
 //   - gemini/<model>[$variant]
 //   - opencode/<provider>/<model>[$variant] (legacy /<variant> also supported)
 //   - agent/<model>[@provider][$variant]
 //   - jev/<model>
 //   - <model>[@provider][$variant]
-func ParseModelSpec(raw string) ModelSpec {
+func ParseTarget(raw string) Target {
 	switch {
 	case strings.HasPrefix(raw, "gemini/"):
 		m, v := splitVariant(strings.TrimPrefix(raw, "gemini/"))
-		return ModelSpec{Raw: raw, Prefix: "gemini", Model: m, Variant: v}
+		return GeminiTarget{Raw: raw, Model: m, Variant: v}
 	case strings.HasPrefix(raw, "opencode/"):
 		rest, variant := splitVariant(strings.TrimPrefix(raw, "opencode/"))
-		spec := ModelSpec{Raw: raw, Prefix: "opencode", Variant: variant}
+		t := OpenCodeTarget{Raw: raw, Variant: variant}
 		if variant != "" {
 			if prov, mod, ok := strings.Cut(rest, "/"); ok {
-				spec.Provider, spec.Model = prov, mod
+				t.Provider, t.Model = prov, mod
 			} else {
-				spec.Provider = rest
+				t.Provider = rest
 			}
-			return spec
+			return t
 		}
 		parts := strings.SplitN(rest, "/", 4)
 		if len(parts) >= 1 {
-			spec.Provider = parts[0]
+			t.Provider = parts[0]
 		}
 		if len(parts) >= 2 {
-			spec.Model = parts[1]
+			t.Model = parts[1]
 		}
 		if len(parts) >= 3 {
-			spec.Variant = parts[2]
+			t.Variant = parts[2]
 		}
-		return spec
+		return t
 	case strings.HasPrefix(raw, "agent/"):
 		m, p, v := splitModelProviderVariant(strings.TrimPrefix(raw, "agent/"))
-		return ModelSpec{Raw: raw, Prefix: "agent", Model: m, Provider: p, Variant: v}
+		return OpenRouterTarget{Raw: raw, Model: m, Provider: p, Variant: v, AgentMode: true}
 	case strings.HasPrefix(raw, "jev/"):
-		return ModelSpec{Raw: raw, Prefix: "jev", Model: strings.TrimPrefix(raw, "jev/")}
+		return JevTarget{Raw: raw, Model: strings.TrimPrefix(raw, "jev/")}
 	default:
 		m, p, v := splitModelProviderVariant(raw)
-		return ModelSpec{Raw: raw, Prefix: "openrouter", Model: m, Provider: p, Variant: v}
+		return OpenRouterTarget{Raw: raw, Model: m, Provider: p, Variant: v}
 	}
 }
 
@@ -92,17 +171,27 @@ func IsGeminiImageModel(model string) bool {
 	return strings.Contains(m, "nano-banana") || strings.Contains(m, "-image")
 }
 
-// GenerateRequest carries normalized inputs to an AI provider adapter.
-type GenerateRequest struct {
-	Model        string
-	Provider     string
-	Variant      string
-	AgentMode    bool
+// GeminiRequest carries typed inputs for the Gemini Developer API adapter.
+type GeminiRequest struct {
+	Target       GeminiTarget
 	User         string
 	Instructions []string
 	Messages     []model.Message
 	Image        *ImageOptions
-	// RawMsg and RawRef preserve the original text for agentic backends like OpenCode.
+}
+
+// OpenRouterRequest carries typed inputs for the OpenRouter chat/agent adapter.
+type OpenRouterRequest struct {
+	Target       OpenRouterTarget
+	User         string
+	Instructions []string
+	Messages     []model.Message
+}
+
+// OpenCodeRequest carries typed inputs for the OpenCode v2 session adapter.
+type OpenCodeRequest struct {
+	Target OpenCodeTarget
+	User   string
 	RawMsg string
 	RawRef string
 }
@@ -116,12 +205,22 @@ type GenerateResult struct {
 	Messages []model.Message
 }
 
-// Provider generates completions for a GenerateRequest.
-type Provider interface {
-	Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error)
+// GeminiProvider generates completions via Google AI Studio.
+type GeminiProvider interface {
+	Generate(ctx context.Context, req GeminiRequest) (GenerateResult, error)
+}
+
+// OpenRouterProvider generates chat or server-tool completions via OpenRouter.
+type OpenRouterProvider interface {
+	Generate(ctx context.Context, req OpenRouterRequest) (GenerateResult, error)
+}
+
+// OpenCodeProvider executes agentic sessions against an OpenCode v2 server.
+type OpenCodeProvider interface {
+	Generate(ctx context.Context, req OpenCodeRequest) (GenerateResult, error)
 }
 
 // Decider evaluates structured YAML questions against a state string (OpenRouter Alpha Decisions).
 type Decider interface {
-	Decide(ctx context.Context, modelID, state, questionsYAML, user string) (GenerateResult, error)
+	Decide(ctx context.Context, target JevTarget, state, questionsYAML, user string) (GenerateResult, error)
 }

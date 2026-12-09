@@ -29,7 +29,7 @@ var telegramTracer = otel.Tracer("rachibot/telegram")
 
 const (
 	maxMessageRunes      = 4096
-	maxTelegramRespBytes = 25 << 20 // 25 MiB
+	maxTelegramRespBytes = 12 << 20 // 12 MiB
 	maxBotBGJobs         = 64
 )
 
@@ -41,6 +41,11 @@ var (
 // Handler evaluates a rachibot Request.
 type Handler interface {
 	Handle(ctx context.Context, req model.Request) (model.Response, error)
+}
+
+// CardRenderer resolves and renders card preview images for /7s and /card.
+type CardRenderer interface {
+	RenderCard(ctx context.Context, query string, isCHS bool) (imgBytes []byte, suggestions []string, err error)
 }
 
 // Update represents an incoming Telegram Bot API update.
@@ -70,17 +75,16 @@ type Chat struct {
 
 // Config holds settings required by the Telegram Bot client.
 type Config struct {
-	BotToken      string
-	FuzzyMatchURL string
-	CER           string
-	BaseContext   context.Context
+	BotToken    string
+	Cards       CardRenderer
+	BaseContext context.Context
 }
 
 // Bot handles Telegram webhook updates and long polling via the official Bot HTTP API.
 type Bot struct {
 	token      string
 	apiBase    string
-	cfg        Config
+	cards      CardRenderer
 	handler    Handler
 	httpClient *http.Client
 	pool       *bg.Pool
@@ -94,7 +98,7 @@ func NewBot(cfg Config, handler Handler, httpClient *http.Client) *Bot {
 	return &Bot{
 		token:      cfg.BotToken,
 		apiBase:    "https://api.telegram.org/bot" + cfg.BotToken,
-		cfg:        cfg,
+		cards:      cfg.Cards,
 		handler:    handler,
 		httpClient: httpClient,
 		pool:       bg.New(cfg.BaseContext, maxBotBGJobs, 10*time.Minute),
@@ -161,24 +165,19 @@ func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 				}
 				return
 			}
-			if resp.Images > 0 {
-				for imgURL := range strings.SplitSeq(resp.Body, "\n") {
+			switch r := resp.(type) {
+			case model.ImagesResponse:
+				for _, imgURL := range r.URLs {
 					if imgURL != "" {
 						if sendErr := b.sendPhotoURL(bgCtx, msg.Chat.ID, imgURL); sendErr != nil {
 							slog.ErrorContext(bgCtx, "telegram sendPhotoURL failed", "chat_id", msg.Chat.ID, "err", sendErr)
 						}
 					}
 				}
-				return
-			}
-			out := resp.Body
-			if resp.JSON != nil {
-				if raw, mErr := json.Marshal(resp.JSON); mErr == nil {
-					out = string(raw)
+			default:
+				if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, model.ResponseText(r)); sendErr != nil {
+					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", msg.Chat.ID, "err", sendErr)
 				}
-			}
-			if sendErr := b.sendMessage(bgCtx, msg.Chat.ID, out); sendErr != nil {
-				slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", msg.Chat.ID, "err", sendErr)
 			}
 		})
 	}
@@ -224,52 +223,20 @@ func (b *Bot) StartPolling(ctx context.Context) error {
 	}
 }
 
-type cardRenderRequest struct {
-	ID             int     `json:"id"`
-	Version        string  `json:"version"`
-	AuthorImageURL string  `json:"authorImageUrl"`
-	AuthorName     string  `json:"authorName,omitempty"`
-	RenderFormat   string  `json:"renderFormat"`
-	RenderQuality  float64 `json:"renderQuality"`
-	Language       string  `json:"language"`
-	DisplayID      bool    `json:"displayId"`
-}
-
 func (b *Bot) handleCard(ctx context.Context, chatID int64, isCHS bool, args string) error {
-	if b.cfg.FuzzyMatchURL == "" {
-		return fmt.Errorf("FUZZY_MATCH_URL is not set")
+	if b.cards == nil {
+		return fmt.Errorf("card renderer is not configured")
 	}
-	fuzzy, err := b.fuzzyMatchCard(ctx, args)
+	imgBytes, suggestions, err := b.cards.RenderCard(ctx, args, isCHS)
 	if err != nil {
 		return err
 	}
-	if !fuzzy.Matched {
-		if len(fuzzy.Fallback) == 0 {
-			return fmt.Errorf("%s not found", args)
-		}
-		suggestions := make([]string, 0, len(fuzzy.Fallback))
-		for _, pair := range fuzzy.Fallback {
-			if isCHS && len(pair) > 0 {
-				suggestions = append(suggestions, pair[0])
-			} else if !isCHS && len(pair) > 1 {
-				suggestions = append(suggestions, pair[1])
-			}
-		}
+	if len(suggestions) > 0 {
 		return b.sendMessage(ctx, chatID, fmt.Sprintf("did you mean %s?", strings.Join(suggestions, ", ")))
-	}
-
-	id, err := strconv.Atoi(fuzzy.Query)
-	if err != nil {
-		return fmt.Errorf("invalid card id")
 	}
 
 	if err := b.sendChatAction(ctx, chatID, "upload_photo"); err != nil {
 		slog.WarnContext(ctx, "telegram sendChatAction failed", "chat_id", chatID, "err", err)
-	}
-
-	imgBytes, err := b.renderCardImage(ctx, id, isCHS)
-	if err != nil {
-		return err
 	}
 
 	uploadCtx, uploadSpan := telegramTracer.Start(ctx, "telegram.card.upload",
@@ -281,138 +248,6 @@ func (b *Bot) handleCard(ctx context.Context, chatID int64, isCHS bool, args str
 	err = b.sendPhotoBytes(uploadCtx, chatID, "card.webp", imgBytes)
 	telemetry.EndSpan(uploadSpan, err)
 	return err
-}
-
-type fuzzyMatchResponse struct {
-	Matched  bool       `json:"matched"`
-	Fallback [][]string `json:"fallback"`
-	Query    string     `json:"query"`
-}
-
-func (b *Bot) fuzzyMatchCard(ctx context.Context, query string) (fuzzy fuzzyMatchResponse, err error) {
-	ctx, span := telegramTracer.Start(ctx, "telegram.card.fuzzy_match", trace.WithSpanKind(trace.SpanKindClient))
-	defer func() { telemetry.EndSpan(span, err) }()
-
-	u, err := url.Parse(b.cfg.FuzzyMatchURL)
-	if err != nil {
-		return fuzzyMatchResponse{}, err
-	}
-	q := u.Query()
-	q.Set("query", query)
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return fuzzyMatchResponse{}, err
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return fuzzyMatchResponse{}, err
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		return fuzzyMatchResponse{}, fmt.Errorf("fuzzy match request failed")
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramRespBytes)).Decode(&fuzzy); err != nil {
-		return fuzzyMatchResponse{}, err
-	}
-	return fuzzy, nil
-}
-
-func (b *Bot) renderCardImage(ctx context.Context, id int, isCHS bool) (imgBytes []byte, err error) {
-	ctx, span := telegramTracer.Start(ctx, "telegram.card.render",
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.Int("card.id", id), attribute.Bool("card.chs", isCHS)),
-	)
-	defer func() { telemetry.EndSpan(span, err) }()
-
-	version := "beta"
-	authorName := "Latest Beta Version"
-	if b.cfg.CER != "" {
-		verReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://beta.play.piovium.org/api/version", nil)
-		if err != nil {
-			return nil, err
-		}
-		verResp, err := b.httpClient.Do(verReq)
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			model.DrainBody(verResp.Body)
-			_ = verResp.Body.Close()
-		}()
-		if verResp.StatusCode >= 400 {
-			return nil, fmt.Errorf("version request failed: status %d", verResp.StatusCode)
-		}
-		var v struct {
-			CurrentGameVersion string `json:"currentGameVersion"`
-		}
-		if err := json.NewDecoder(io.LimitReader(verResp.Body, maxTelegramRespBytes)).Decode(&v); err != nil {
-			return nil, err
-		}
-		version = v.CurrentGameVersion
-		authorName = ""
-	}
-
-	lang := "EN"
-	if isCHS {
-		lang = "CHS"
-	}
-	renderPayload, err := json.Marshal(cardRenderRequest{
-		ID:             id,
-		Version:        version,
-		AuthorImageURL: "https://7s-1304005994.cos.ap-singapore.myqcloud.com/clezn.jpg",
-		AuthorName:     authorName,
-		RenderFormat:   "webp",
-		RenderQuality:  0.75,
-		Language:       lang,
-		DisplayID:      false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	renderReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://card-img-renderer.7shengzhaohuan.online/render", bytes.NewReader(renderPayload))
-	if err != nil {
-		return nil, err
-	}
-	renderReq.Header.Set("Content-Type", "application/json")
-	renderResp, err := b.httpClient.Do(renderReq)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		model.DrainBody(renderResp.Body)
-		_ = renderResp.Body.Close()
-	}()
-	if renderResp.StatusCode >= 400 {
-		return nil, fmt.Errorf("render request failed: status %d", renderResp.StatusCode)
-	}
-	var rendered struct {
-		URL string `json:"url"`
-	}
-	if err := json.NewDecoder(io.LimitReader(renderResp.Body, maxTelegramRespBytes)).Decode(&rendered); err != nil {
-		return nil, err
-	}
-
-	imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rendered.URL, nil)
-	if err != nil {
-		return nil, err
-	}
-	imgResp, err := b.httpClient.Do(imgReq)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		model.DrainBody(imgResp.Body)
-		_ = imgResp.Body.Close()
-	}()
-	if imgResp.StatusCode >= 400 {
-		return nil, fmt.Errorf("fetch rendered image failed: status %d", imgResp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(imgResp.Body, maxTelegramRespBytes))
 }
 
 func (b *Bot) getUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {

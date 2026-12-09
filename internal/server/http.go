@@ -3,7 +3,7 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -30,7 +30,7 @@ import (
 var serverTracer = otel.Tracer("rachibot/server")
 
 const (
-	maxRequestBodyBytes = 25 << 20 // 25 MiB
+	maxRequestBodyBytes = 12 << 20 // 12 MiB
 	proxyBufSize        = 32 * 1024
 	maxServerBGJobs     = 64
 )
@@ -69,29 +69,35 @@ type TelegramWebhookHandler interface {
 
 // Options configures an HTTP Server.
 type Options struct {
-	BotToken         string
-	OpenRouterAPIKey string
-	KV               KVGetter
-	Pinger           HealthPinger
-	Memos            MemoCommenter
-	Pipeline         PipelineHandler
-	Bot              TelegramWebhookHandler
-	HTTPClient       *http.Client
-	BaseContext      context.Context
+	BotToken              string
+	OpenRouterAPIKey      string
+	APIToken              string
+	TelegramWebhookSecret string
+	MemosWebhookSecret    string
+	KV                    KVGetter
+	Pinger                HealthPinger
+	Memos                 MemoCommenter
+	Pipeline              PipelineHandler
+	Bot                   TelegramWebhookHandler
+	HTTPClient            *http.Client
+	BaseContext           context.Context
 }
 
 // Server exposes the HTTP endpoints for rachibot using stdlib net/http.
 type Server struct {
-	botToken         string
-	openRouterAPIKey string
-	kv               KVGetter
-	pinger           HealthPinger
-	memos            MemoCommenter
-	pipeline         PipelineHandler
-	bot              TelegramWebhookHandler
-	httpClient       *http.Client
-	proxyURL         string
-	pool             *bg.Pool
+	botToken              string
+	openRouterAPIKey      string
+	apiToken              string
+	telegramWebhookSecret string
+	memosWebhookSecret    string
+	kv                    KVGetter
+	pinger                HealthPinger
+	memos                 MemoCommenter
+	pipeline              PipelineHandler
+	bot                   TelegramWebhookHandler
+	httpClient            *http.Client
+	proxyURL              string
+	pool                  *bg.Pool
 }
 
 // New constructs an HTTP Server.
@@ -107,16 +113,19 @@ func New(opts Options) *Server {
 		}
 	}
 	return &Server{
-		botToken:         opts.BotToken,
-		openRouterAPIKey: opts.OpenRouterAPIKey,
-		kv:               opts.KV,
-		pinger:           pinger,
-		memos:            opts.Memos,
-		pipeline:         opts.Pipeline,
-		bot:              opts.Bot,
-		httpClient:       httpClient,
-		proxyURL:         "https://openrouter.ai/api/v1/chat/completions",
-		pool:             bg.New(opts.BaseContext, maxServerBGJobs, 10*time.Minute),
+		botToken:              opts.BotToken,
+		openRouterAPIKey:      opts.OpenRouterAPIKey,
+		apiToken:              opts.APIToken,
+		telegramWebhookSecret: opts.TelegramWebhookSecret,
+		memosWebhookSecret:    opts.MemosWebhookSecret,
+		kv:                    opts.KV,
+		pinger:                pinger,
+		memos:                 opts.Memos,
+		pipeline:              opts.Pipeline,
+		bot:                   opts.Bot,
+		httpClient:            httpClient,
+		proxyURL:              "https://openrouter.ai/api/v1/chat/completions",
+		pool:                  bg.New(opts.BaseContext, maxServerBGJobs, 10*time.Minute),
 	}
 }
 
@@ -180,6 +189,11 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
+	if !authorizeBearer(r, s.apiToken) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	req, bodyFormat, err := decodeCommandRequest(w, r)
 	if bodyFormat != "" {
 		trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("http.request.body_format", bodyFormat))
@@ -214,28 +228,39 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	span.SetAttributes(
-		attribute.Int("rachibot.http.status", http.StatusOK),
-		attribute.Int("rachibot.response.images", resp.Images),
-	)
-	if resp.Images > 0 {
-		w.Header().Set("X-Images", strconv.Itoa(resp.Images))
-	}
-	if resp.JSON != nil {
+	span.SetAttributes(attribute.Int("rachibot.http.status", http.StatusOK))
+	switch res := resp.(type) {
+	case model.JSONResponse:
 		span.SetAttributes(attribute.String("rachibot.response.type", "json"))
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if err := json.NewEncoder(w).Encode(resp.JSON); err != nil {
+		if err := json.NewEncoder(w).Encode(res.Value); err != nil {
 			slog.ErrorContext(r.Context(), "encode json response failed", "err", err)
 		}
-		return
+	case model.ImagesResponse:
+		span.SetAttributes(
+			attribute.String("rachibot.response.type", "images"),
+			attribute.Int("rachibot.response.images", len(res.URLs)),
+		)
+		if len(res.URLs) > 0 {
+			w.Header().Set("X-Images", strconv.Itoa(len(res.URLs)))
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write([]byte(strings.Join(res.URLs, "\n")))
+	default:
+		span.SetAttributes(attribute.String("rachibot.response.type", "text"))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write([]byte(model.ResponseText(res))) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
 	}
-	span.SetAttributes(attribute.String("rachibot.response.type", "text"))
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_, _ = w.Write([]byte(resp.Body))
 }
 
 func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
+	if !authorizeBearer(r, s.apiToken) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	enabled, ok, err := s.kv.Get(r.Context(), store.Key("$/api/v1/chat/completions"))
 	if err != nil {
 		slog.ErrorContext(r.Context(), "openrouter proxy kv check failed", "err", err)
@@ -295,6 +320,11 @@ func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.telegramWebhookSecret != "" && !secretEquals(r.Header.Get("X-Telegram-Bot-Api-Secret-Token"), s.telegramWebhookSecret) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	ctx, span := serverTracer.Start(r.Context(), "telegram.webhook")
 	defer span.End()
 
@@ -309,6 +339,13 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.memosWebhookSecret != "" &&
+		!authorizeBearer(r, s.memosWebhookSecret) &&
+		!secretEquals(r.Header.Get("X-Memos-Secret"), s.memosWebhookSecret) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	var payload struct {
 		Creator string `json:"creator"`
 		Memo    struct {
@@ -340,16 +377,9 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 					QQ:  payload.Creator,
 					Msg: strings.TrimPrefix(payload.Memo.Content, "/"),
 				})
-				var text string
-				switch {
-				case err != nil:
+				text := model.ResponseText(resp)
+				if err != nil {
 					text = model.UserErrorMessage(err)
-				case resp.JSON != nil:
-					if raw, mErr := json.Marshal(resp.JSON); mErr == nil {
-						text = string(raw)
-					}
-				default:
-					text = resp.Body
 				}
 				if s.memos != nil {
 					if cErr := s.memos.CreateComment(bgCtx, payload.Memo.Name, text); cErr != nil {
@@ -366,6 +396,25 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte(`{"code":0}`))
+}
+
+func authorizeBearer(r *http.Request, want string) bool {
+	if want == "" {
+		return true
+	}
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return false
+	}
+	return secretEquals(strings.TrimSpace(auth[len(prefix):]), want)
+}
+
+func secretEquals(got, want string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 func decodeCommandRequest(w http.ResponseWriter, r *http.Request) (model.Request, string, error) {
@@ -401,6 +450,8 @@ func decodeCommandRequest(w http.ResponseWriter, r *http.Request) (model.Request
 		}
 		mr := multipart.NewReader(r.Body, boundary)
 		values := make(url.Values)
+		var imageData []byte
+		var imageMIME string
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
@@ -417,18 +468,22 @@ func decodeCommandRequest(w http.ResponseWriter, r *http.Request) (model.Request
 				if readErr != nil {
 					return model.Request{}, "multipart", readErr
 				}
-				if _, exists := values[name]; !exists {
-					if name == "image" && part.FileName() != "" {
-						values.Set(name, encodeUploadedImageDataURL(part.Header.Get("Content-Type"), data))
-					} else {
-						values.Set(name, string(data))
+				if name == "image" && part.FileName() != "" {
+					if len(imageData) == 0 {
+						imageData = data
+						imageMIME = detectImageMIME(part.Header.Get("Content-Type"), data)
 					}
+				} else if _, exists := values[name]; !exists {
+					values.Set(name, string(data))
 				}
 			default:
 				_ = part.Close()
 			}
 		}
-		return formToRequest(values), "multipart", nil
+		req := formToRequest(values)
+		req.ImageData = imageData
+		req.ImageMIME = imageMIME
+		return req, "multipart", nil
 	case mediaType == "" || mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
 		var req model.Request
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -440,7 +495,7 @@ func decodeCommandRequest(w http.ResponseWriter, r *http.Request) (model.Request
 	}
 }
 
-func encodeUploadedImageDataURL(headerCT string, data []byte) string {
+func detectImageMIME(headerCT string, data []byte) string {
 	mediaType := ""
 	if headerCT != "" {
 		if parsed, _, err := mime.ParseMediaType(headerCT); err == nil {
@@ -449,14 +504,14 @@ func encodeUploadedImageDataURL(headerCT string, data []byte) string {
 	}
 	switch mediaType {
 	case "image/jpg", "image/pjpeg":
-		mediaType = "image/jpeg"
+		return "image/jpeg"
 	case "image/x-png":
-		mediaType = "image/png"
+		return "image/png"
 	}
 	if !strings.HasPrefix(mediaType, "image/") {
-		mediaType = http.DetectContentType(data)
+		return http.DetectContentType(data)
 	}
-	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data)
+	return mediaType
 }
 
 func formToRequest(values url.Values) model.Request {

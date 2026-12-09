@@ -90,11 +90,11 @@ type messagePart struct {
 }
 
 // Generate creates a session, submits a prompt, waits for idle, and returns the assistant text.
-func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (out provider.GenerateResult, err error) {
+func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (out provider.GenerateResult, err error) {
 	if p.baseURL == "" {
 		return provider.GenerateResult{}, errors.New("OPENCODE_URL is not set")
 	}
-	if req.Model == "" {
+	if req.Target.Model == "" {
 		return provider.GenerateResult{}, model.ErrBadInput("no model specified")
 	}
 
@@ -102,8 +102,8 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			attribute.String("gen_ai.system", "opencode"),
-			attribute.String("gen_ai.request.model", req.Provider+"/"+req.Model),
-			attribute.String("rachibot.variant", req.Variant),
+			attribute.String("gen_ai.request.model", req.Target.Provider+"/"+req.Target.Model),
+			attribute.String("rachibot.variant", req.Target.Variant),
 		),
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
@@ -113,9 +113,9 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	err = p.doJSON(sessCtx, http.MethodPost, "/api/session", createSessionRequest{
 		Agent: "piovium",
 		Model: sessionModel{
-			ProviderID: req.Provider,
-			ID:         req.Model,
-			Variant:    req.Variant,
+			ProviderID: req.Target.Provider,
+			ID:         req.Target.Model,
+			Variant:    req.Target.Variant,
 		},
 	}, &sessResp)
 	telemetry.EndSpan(sessSpan, err)
@@ -179,9 +179,9 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		}
 	}
 
-	modelID := "opencode/" + req.Provider + "/" + req.Model
-	if req.Variant != "" {
-		modelID += "/" + req.Variant
+	modelID := "opencode/" + req.Target.Provider + "/" + req.Target.Model
+	if req.Target.Variant != "" {
+		modelID += "$" + req.Target.Variant
 	}
 
 	return provider.GenerateResult{

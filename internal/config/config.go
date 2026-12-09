@@ -4,6 +4,7 @@ package config
 import (
 	"cmp"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -39,6 +40,10 @@ type Config struct {
 	GitHubToken            string
 	OpenCodeURL            string
 	OpenCodeServerPassword string
+	APIToken               string
+	TelegramWebhookSecret  string
+	MemosWebhookSecret     string
+	RateLimitPerMin        int
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -46,7 +51,7 @@ func Load() Config {
 	return Config{
 		Port:     cmp.Or(os.Getenv("PORT"), "3000"),
 		LogLevel: cmp.Or(os.Getenv("LOG_LEVEL"), "info"),
-		RedisURL: cmp.Or(os.Getenv("REDIS_URL"), os.Getenv("VALKEY_URL"), "redis://localhost:6379"),
+		RedisURL: cmp.Or(os.Getenv("REDIS_URL"), os.Getenv("REDIS_PRIVATE_URL"), os.Getenv("VALKEY_URL"), "redis://localhost:6379"),
 		S3: S3Config{
 			AccessKeyID:     os.Getenv("S3_ACCESS_KEY_ID"),
 			SecretAccessKey: os.Getenv("S3_SECRET_ACCESS_KEY"),
@@ -76,5 +81,17 @@ func Load() Config {
 		GitHubToken:            os.Getenv("GITHUB_TOKEN"),
 		OpenCodeURL:            strings.TrimRight(os.Getenv("OPENCODE_URL"), "/"),
 		OpenCodeServerPassword: os.Getenv("OPENCODE_SERVER_PASSWORD"),
+		APIToken:               cmp.Or(os.Getenv("API_TOKEN"), os.Getenv("RACHIBOT_API_TOKEN")),
+		TelegramWebhookSecret:  os.Getenv("TELEGRAM_WEBHOOK_SECRET"),
+		MemosWebhookSecret:     os.Getenv("MEMOS_WEBHOOK_SECRET"),
+		RateLimitPerMin:        parsePositiveInt(os.Getenv("RATE_LIMIT_PER_MIN")),
 	}
+}
+
+func parsePositiveInt(raw string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }

@@ -6,7 +6,7 @@ Engineering guide for AI coding agents working on `rachibot`.
 
 - **Language & Version**: Go `1.27.4` (pinned in `mise.toml` and `go.mod`).
 - **Lint & CI**: Strict `golangci-lint` v2 rules in `.golangci.yml`; GitHub Actions workflow in `.github/workflows/ci.yml` (`test` including fuzz smoke tests, `lint`, `security` via `govulncheck`).
-- **Container**: Google Distroless multi-stage build in `Dockerfile` (`golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`, default `GOGC=50 GOMEMLIMIT=64MiB`).
+- **Container**: Google Distroless multi-stage/multi-target build in `Dockerfile` (`server` final stage and `--target bot`, `golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`, default `GOGC=50 GOMEMLIMIT=96MiB`).
 - **Entrypoints**:
   - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /api/v1/chat/completions`, `POST /<BOT_TOKEN>`, `POST /memos`)
   - `cmd/bot` — Telegram Bot long-polling runner (`getUpdates`)
@@ -23,14 +23,15 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 ## Architecture & Package Map
 
 - `internal/config` — Environment variable loading and tuned HTTP client factories (`NewHTTPClient`, SSRF-safe `NewSafePublicHTTPClient`).
-- `internal/bg` — Shared bounded background worker `Pool` (64-slot bulkhead semaphore, lifecycle context, OTel span linking, panic recovery, graceful `Wait`).
-- `internal/model` — Core domain DTOs (`Request`, `Response`, `Message`, `Part`, `CatalogEntry`, `DomainError`, `HTTPError`, `UUIDv7`, `StripANSI`, `TruncateRunes`, `DrainBody`).
-- `internal/dsl` — Pure zero-I/O, zero-regex DSL parser (`parse.go`, `TagSet`) and streaming HTML text extractor (`html.go`) with fuzz tests.
+- `internal/bg` — Shared bounded background worker `Pool` (64-slot bulkhead semaphore, lifecycle context, OTel span linking, panic recovery, graceful `Wait`) and bounded-memory per-user `RateLimiter`.
+- `internal/cards` — Genius Invokation TCG card fuzzy-matching & image rendering adapter decoupled from Telegram.
+- `internal/model` — Core domain ADTs (`Response` and `Part` sealed Sum Types with Redis-compatible `Message` JSON marshaling, `Request`, `CatalogEntry`, `DomainError` with `slog.LogValuer`, `HTTPError`, `UUIDv7`, `StripANSI`, `TruncateRunes`, `DrainBody`).
+- `internal/dsl` — Pure zero-I/O, zero-regex LL(1) DSL parser (`doc.go`, `parse.go`, `TagSet`, `FormatHeader`) and streaming HTML tokenizer (`html.go`) with property-based fuzz tests.
 - `internal/store` — `KVStore` / `ObjectStore` ports, centralized Redis key builders (`keys.go`), and `go-redis/v9` (pipelined `MGet` / `AppendCappedList`) + AWS SDK v2 S3 adapters.
 - `internal/memos` — Memos `/api` REST client.
-- `internal/provider` — `Provider` / `Decider` ports and `ModelSpec` parser (`gemini/`, `opencode/`, `agent/`, `jev/`, OpenRouter).
-- `internal/command` — Declarative word-boundary Stage 1 short-circuit command registry (`registry.go`, `cmd_kv.go`, `cmd_logs.go`, `cmd_network.go`, `cmd_gaming.go`, `cmd_meta.go`), Stage 2 enrichers (`enrich.go`), shared HTTP helpers (`http.go`), embedded `help.md`, and deterministic `Clock` injection.
-- `internal/pipeline` — Pipes-and-Filters orchestrator (`Pipeline.Handle`) using narrow consumer interfaces and concurrent Memos archival / 90s fallback.
+- `internal/provider` — Sealed `Target` Sum Types (`GeminiTarget`, `OpenRouterTarget`, `OpenCodeTarget`, `JevTarget`) & narrow provider ports (`GeminiProvider`, `OpenRouterProvider`, `OpenCodeProvider`, `Decider`).
+- `internal/command` — Declarative word-boundary Stage 1 short-circuit command registry (`registry.go`, `cmd_kv.go`, `cmd_logs.go`, `cmd_network.go`, `cmd_gaming.go`, `cmd_meta.go`), immutable Stage 2 enrichers (`enrich.go` returning `EnrichResult`), shared HTTP helpers (`http.go`), embedded `help.md`, and deterministic `Clock` injection.
+- `internal/pipeline` — Multi-pass immutable IR orchestrator (`pipeline.go`, `plan.go`, `eval.go`) with `ResolvedAIPlan`, exhaustive `Target` dispatch, and concurrent Memos archival / 90s fallback.
 - `internal/telegram` — Telegram Bot API client (`/7s`, `/card`, `/x`, webhook & polling) decoupled via `telegram.Config`.
 - `internal/server` — `net/http` router, readiness probe (`/readyz`), and webhooks decoupled via consumer interfaces and `DomainError` HTTP status mapping.
 - `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing & runtime/request metrics.
@@ -39,9 +40,9 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 ### Design & Performance Principles
 
-1. **Parse, Don't Validate** — Parse incoming `model.Request` into `dsl.Invocation` and model strings into `provider.ModelSpec` upfront.
-2. **Pipes and Filters** — `Parse -> #tag->/#tag -> ShortCircuit (no /model) -> Context/Clear -> Enrichers -> ResolveChain -> Instructions -> Provider (concurrent Memos archival) -> PostProcess`.
-3. **Hexagonal Architecture (Ports & Adapters)** — Consumers define minimal ports (`store.KVStore`, `server.KVGetter`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.Provider`, `provider.Decider`), verified by `arch_test.go`.
+1. **Make Illegal States Unrepresentable (ADT / Sum Types)** — Incoming `model.Request` parses upfront into typed `dsl.Invocation`, `provider.Target`, `model.Part`, and `model.Response` sealed Sum Types so cross-provider or mutually-exclusive fields cannot exist.
+2. **Multi-Pass Immutable IR** — `Parse -> TagRoute -> ShortCircuit (no /model) -> Builtins -> Pure Enrichers -> ResolveChain -> Lower (ResolvedAIPlan) -> Eval (concurrent Memos archival) -> PostProcess` without mutating `Invocation` in place.
+3. **Hexagonal Architecture (Ports & Adapters)** — Consumers define minimal typed ports (`store.KVStore`, `server.KVGetter`, `telegram.CardRenderer`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.GeminiProvider`, `provider.OpenRouterProvider`, `provider.OpenCodeProvider`, `provider.Decider`), verified by `arch_test.go`.
 4. **Functional Core, Imperative Shell** — Keep `internal/dsl` parsing/HTML extraction, formatting, and model-spec splitting pure (`net/http`-free) with table-driven and fuzz tests.
 5. **Structured Concurrency & Bulkheads** — Detached background work passes immutable snapshots (`respondInput`) to `internal/bg.Pool` (`64` slots, `panic` recovery, `sync.WaitGroup` tracking, and lifecycle `BaseContext` drained with a grace timeout on shutdown).
 6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly through `html.NewTokenizer` / `json.NewDecoder`, share one compact `config.NewBaseTransport` across trusted HTTP/S3 clients, cap fan-out concurrency with `errgroup.SetLimit(8)`, pool SSE proxy buffers with `sync.Pool`, and reuse cached SDK/HTTP clients.

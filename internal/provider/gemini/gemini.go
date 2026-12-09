@@ -91,14 +91,14 @@ func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
 }
 
 // Generate sends a generation request to the Gemini Developer API.
-func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (out provider.GenerateResult, err error) {
+func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (out provider.GenerateResult, err error) {
 	ctx, span := geminiTracer.Start(ctx, "gen_ai.generate gemini",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			attribute.String("gen_ai.system", "gcp.gemini"),
-			attribute.String("gen_ai.request.model", req.Model),
-			attribute.String("rachibot.variant", req.Variant),
-			attribute.Bool("rachibot.gemini.image_model", provider.IsGeminiImageModel(req.Model)),
+			attribute.String("gen_ai.request.model", req.Target.Model),
+			attribute.String("rachibot.variant", req.Target.Variant),
+			attribute.Bool("rachibot.gemini.image_model", provider.IsGeminiImageModel(req.Target.Model)),
 			attribute.String("rachibot.gemini.api_version", p.apiVersion),
 			attribute.Int("rachibot.message_count", len(req.Messages)),
 		),
@@ -117,7 +117,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		return provider.GenerateResult{}, err
 	}
 
-	resp, err := client.Models.GenerateContent(ctx, req.Model, contents, cfg)
+	resp, err := client.Models.GenerateContent(ctx, req.Target.Model, contents, cfg)
 	if err != nil {
 		return provider.GenerateResult{}, normalizeGeminiError(err)
 	}
@@ -171,7 +171,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 		)
 	}
 
-	modelID := req.Model
+	modelID := req.Target.Model
 	if resp.ModelVersion != "" {
 		modelID = resp.ModelVersion
 	}
@@ -184,7 +184,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	if text != "" {
 		outMsgs = append(outMsgs, model.Message{
 			Role:  "assistant",
-			Parts: []model.Part{{Type: "text", Text: text}},
+			Parts: []model.Part{model.TextPart{Text: text}},
 		})
 	}
 
@@ -206,20 +206,26 @@ func (p *Provider) buildContents(ctx context.Context, msgs []model.Message) ([]*
 		}
 		parts := make([]*genai.Part, 0, len(m.Parts))
 		for _, part := range m.Parts {
-			switch part.Type {
-			case "text":
-				if part.Text != "" {
-					parts = append(parts, genai.NewPartFromText(part.Text))
+			switch pt := part.(type) {
+			case model.TextPart:
+				if pt.Text != "" {
+					parts = append(parts, genai.NewPartFromText(pt.Text))
 				}
-			case "file":
-				if part.URL == "" {
+			case model.FilePart:
+				if pt.URL == "" {
 					continue
 				}
-				data, mimeType, err := p.loadFile(ctx, part.URL, part.MediaType)
+				data, mimeType, err := p.loadFile(ctx, pt.URL, pt.MediaType)
 				if err != nil {
 					return nil, err
 				}
 				parts = append(parts, genai.NewPartFromBytes(data, mimeType))
+			case model.InlineFilePart:
+				if len(pt.Data) == 0 {
+					continue
+				}
+				mimeType := resolveMIMEType("", pt.MediaType, pt.Data)
+				parts = append(parts, genai.NewPartFromBytes(pt.Data, mimeType))
 			}
 		}
 		if len(parts) > 0 {
@@ -409,14 +415,14 @@ func parseThinkingLevel(variant string) (genai.ThinkingLevel, bool) {
 	}
 }
 
-func buildGenerateConfig(req provider.GenerateRequest) *genai.GenerateContentConfig {
+func buildGenerateConfig(req provider.GeminiRequest) *genai.GenerateContentConfig {
 	cfg := &genai.GenerateContentConfig{}
-	if provider.IsGeminiImageModel(req.Model) {
+	if provider.IsGeminiImageModel(req.Target.Model) {
 		cfg.ResponseModalities = []string{string(genai.ModalityText), string(genai.ModalityImage)}
 		cfg.ImageConfig = buildImageConfig(req.Image)
 		// Image generation models reject CodeExecution/URLContext (400 INVALID_ARGUMENT)
 		// and specialized tasks reject grounding; enable GoogleSearch only when opted in via #search.
-		if req.Image != nil && req.Image.Search && supportsImageSearchGrounding(req.Model) && (cfg.ImageConfig == nil || cfg.ImageConfig.Task == "") {
+		if req.Image != nil && req.Image.Search && supportsImageSearchGrounding(req.Target.Model) && (cfg.ImageConfig == nil || cfg.ImageConfig.Task == "") {
 			cfg.Tools = []*genai.Tool{
 				{GoogleSearch: &genai.GoogleSearch{}},
 			}
@@ -440,7 +446,7 @@ func buildGenerateConfig(req provider.GenerateRequest) *genai.GenerateContentCon
 			cfg.SystemInstruction = &genai.Content{Parts: instParts}
 		}
 	}
-	if level, ok := parseThinkingLevel(req.Variant); ok {
+	if level, ok := parseThinkingLevel(req.Target.Variant); ok {
 		cfg.ThinkingConfig = &genai.ThinkingConfig{
 			ThinkingLevel: level,
 		}

@@ -17,17 +17,18 @@ func TestToSDKMessage(t *testing.T) {
 	userMsg := toSDKMessage(model.Message{
 		Role: "user",
 		Parts: []model.Part{
-			{Type: "text", Text: "read this"},
-			{Type: "file", MediaType: "application/pdf", URL: "https://arxiv.org/pdf/2401.00001"},
-			{Type: "file", MediaType: "image", URL: "https://example.com/a.png"},
+			model.TextPart{Text: "read this"},
+			model.FilePart{MediaType: "application/pdf", URL: "https://arxiv.org/pdf/2401.00001"},
+			model.FilePart{MediaType: "image", URL: "https://example.com/a.png"},
+			model.InlineFilePart{MediaType: "image/png", Data: []byte("png")},
 		},
 	})
 	if userMsg.ChatUserMessage == nil {
 		t.Fatalf("expected ChatUserMessage, got %+v", userMsg)
 	}
 	items := userMsg.ChatUserMessage.Content.ArrayOfChatContentItems
-	if len(items) != 3 {
-		t.Fatalf("len(items) = %d, want 3", len(items))
+	if len(items) != 4 {
+		t.Fatalf("len(items) = %d, want 4", len(items))
 	}
 	if items[0].ChatContentText == nil || items[0].ChatContentText.Text != "read this" {
 		t.Fatalf("unexpected text item: %+v", items[0])
@@ -38,10 +39,13 @@ func TestToSDKMessage(t *testing.T) {
 	if items[2].ChatContentImage == nil || items[2].ChatContentImage.ImageURL.URL != "https://example.com/a.png" {
 		t.Fatalf("unexpected image item: %+v", items[2])
 	}
+	if items[3].ChatContentImage == nil || items[3].ChatContentImage.ImageURL.URL != "data:image/png;base64,cG5n" {
+		t.Fatalf("unexpected inline image item: %+v", items[3])
+	}
 
 	astMsg := toSDKMessage(model.Message{
 		Role:  "assistant",
-		Parts: []model.Part{{Type: "text", Text: "ok"}},
+		Parts: []model.Part{model.TextPart{Text: "ok"}},
 	})
 	if astMsg.ChatAssistantMessage == nil {
 		t.Fatalf("expected ChatAssistantMessage, got %+v", astMsg)

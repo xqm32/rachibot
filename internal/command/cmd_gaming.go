@@ -21,15 +21,15 @@ var esportsGID = map[string]string{"lol": "2", "cs": "7", "val": "48"}
 func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if !ok {
-		return model.Response{}, model.ErrMissing("urls not found")
+		return nil, model.ErrMissing("urls not found")
 	}
 
 	var root yaml.Node
 	if err := yaml.Unmarshal([]byte(rawURLs), &root); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	type namedURL struct {
 		name string
@@ -64,7 +64,7 @@ func handleRooms(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respo
 	g.SetLimit(8)
 	for i, entry := range entries {
 		g.Go(func() error {
-			bodyBytes, err := fetchBytes(gCtx, d.http(), http.MethodGet, entry.url, nil, nil, maxShortRespBytes)
+			bodyBytes, err := fetchBytes(gCtx, d.http(), http.MethodGet, entry.url, nil, nil)
 			if err != nil {
 				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
 				return nil
@@ -128,7 +128,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv *dsl.Invocation) (mo
 		}
 	}
 	if game == "" {
-		return model.Response{}, model.ErrBadInput("invalid m command")
+		return nil, model.ErrBadInput("invalid m command")
 	}
 	fields := strings.Fields(rest)
 	var start, end string
@@ -147,7 +147,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv *dsl.Invocation) (mo
 	gid := esportsGID[game]
 	u, err := url.Parse("https://api.bilibili.com/x/esports/matchs/list")
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	q := u.Query()
 	q.Set("mid", "0")
@@ -189,7 +189,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv *dsl.Invocation) (mo
 		} `json:"data"`
 	}](ctx, d.http(), http.MethodGet, u.String(), nil, nil, maxShortRespBytes)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 
 	out := make([]string, 0, len(payload.Data.List))
@@ -226,7 +226,7 @@ func handleDecks(ctx context.Context, d *Deps) (model.Response, error) {
 		} `json:"data"`
 	}](ctx, d.http(), http.MethodPost, "https://api-takumi.mihoyo.com/event/cardsquare/index", nil, nil, maxShortRespBytes)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	blocks := make([]string, len(out.Data.List))
 	for i, deck := range out.Data.List {

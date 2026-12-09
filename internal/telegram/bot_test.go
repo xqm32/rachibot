@@ -71,9 +71,9 @@ func TestBotHandleXAndImages(t *testing.T) {
 	h := stubHandler{
 		fn: func(_ context.Context, req model.Request) (model.Response, error) {
 			if req.Msg == "img" {
-				return model.Response{Body: "https://example.com/a.png", Images: 1}, nil
+				return model.ImagesResponse{URLs: []string{"https://example.com/a.png"}}, nil
 			}
-			return model.Response{Body: "echo:" + req.Msg + "|ref:" + req.Ref}, nil
+			return model.TextResponse{Text: "echo:" + req.Msg + "|ref:" + req.Ref}, nil
 		},
 	}
 

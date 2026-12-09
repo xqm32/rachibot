@@ -13,12 +13,18 @@ func TestLoadDefaultsAndFallbacks(t *testing.T) {
 	t.Setenv("PORT", "")
 	t.Setenv("LOG_LEVEL", "")
 	t.Setenv("REDIS_URL", "")
+	t.Setenv("REDIS_PRIVATE_URL", "")
 	t.Setenv("VALKEY_URL", "redis://valkey:6379")
 	t.Setenv("GOOGLE_GENERATIVE_AI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "gem-key")
 	t.Setenv("GOOGLE_GENAI_API_VERSION", " v1alpha ")
 	t.Setenv("MEMOS_URL", "https://memos.example.com/")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
+	t.Setenv("API_TOKEN", "")
+	t.Setenv("RACHIBOT_API_TOKEN", "api-secret")
+	t.Setenv("TELEGRAM_WEBHOOK_SECRET", "tg-sec")
+	t.Setenv("MEMOS_WEBHOOK_SECRET", "memo-sec")
+	t.Setenv("RATE_LIMIT_PER_MIN", "30")
 
 	cfg := Load()
 	if cfg.Port != "3000" {
@@ -41,6 +47,20 @@ func TestLoadDefaultsAndFallbacks(t *testing.T) {
 	}
 	if cfg.OpenCodeURL != "http://127.0.0.1:4096" {
 		t.Fatalf("OpenCodeURL = %q, expected trailing slash trimmed", cfg.OpenCodeURL)
+	}
+	if cfg.APIToken != "api-secret" || cfg.TelegramWebhookSecret != "tg-sec" || cfg.MemosWebhookSecret != "memo-sec" || cfg.RateLimitPerMin != 30 {
+		t.Fatalf("unexpected optional auth/rate-limit config: %+v", cfg)
+	}
+}
+
+func TestLoadRedisPrivateURLFallback(t *testing.T) {
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("REDIS_PRIVATE_URL", "redis://default:pw@redis.internal:6379")
+	t.Setenv("VALKEY_URL", "redis://valkey:6379")
+
+	cfg := Load()
+	if cfg.RedisURL != "redis://default:pw@redis.internal:6379" {
+		t.Fatalf("RedisURL = %q, want REDIS_PRIVATE_URL fallback ahead of VALKEY_URL", cfg.RedisURL)
 	}
 }
 

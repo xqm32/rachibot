@@ -6,19 +6,19 @@ Multi-provider AI & utility bot written in Go (`1.27.4`), exposing a unified HTT
 
 `rachibot` is structured around clean software engineering principles with zero unofficial third-party dependencies:
 
-1. **Parse, Don't Validate** — Incoming requests are parsed upfront into typed `dsl.Invocation` (`internal/dsl/parse.go`) and `provider.ModelSpec` (`internal/provider/provider.go`) values rather than mutating raw strings across handlers.
-2. **Pipes and Filters** — Every `POST /` request flows through a linear pipeline (`internal/pipeline/pipeline.go`):
-   `Parse → #tag→/#tag override → ShortCircuitCommands (when no /model) → Context/Clear → PromptEnrichers → AliasResolution → Instructions → Provider.Generate (with concurrent Memos archival) → PostProcess (Usage / Context / S3 Images / Memos)`.
-3. **Hexagonal Architecture & Fitness Tests** — Consumers depend strictly on narrow interfaces (`store.KVStore`, `server.KVGetter`, `provider.Provider`, `provider.Decider`, `command.OpenRouterMeta`) instead of concrete adapters or global config, enforced continuously by `arch_test.go`. Domain errors (`model.DomainError`) map cleanly to HTTP status codes (`httpStatusForError`) at the transport boundary.
-4. **Functional Core, Imperative Shell** — `internal/dsl` zero-regex parsing (`TagSet`, `Invocation`), URL extraction, HTML text extraction, model spec parsing, and formatting are pure, zero-I/O functions covered by table-driven unit tests and native Go fuzz tests (`FuzzParse`, `FuzzExtractURLs`, `FuzzExtractText`, `FuzzDecodeDataURL`).
-5. **Structured Concurrency, Resilience & Bulkheads** — Every AI request creates a Memos archive entry concurrently with provider generation (patching errors on failure) and returns the Memos URL immediately if generation exceeds 90 seconds. Detached pipeline, webhook, and Telegram workers share `internal/bg.Pool` (64-slot bulkhead semaphore, `10*time.Minute` timeout, `panic` recovery, OTel span links, and `app.Drain` shutdown draining). Public URL fetching (`#links`, `#image`, user image URLs) uses an SSRF-hardened `NewSafePublicHTTPClient` that blocks private/loopback/link-local IPs at dial time and limits redirects; `GET /readyz` verifies live Redis connectivity.
+1. **Parse, Don't Validate & Sealed Sum Types** — Incoming requests parse upfront into typed `dsl.Invocation` (`internal/dsl/parse.go`), `provider.Target` (`GeminiTarget` | `OpenRouterTarget` | `OpenCodeTarget` | `JevTarget`), `model.Part` (`TextPart` | `FilePart` | `InlineFilePart`), and `model.Response` (`TextResponse` | `JSONResponse` | `ImagesResponse`) values so illegal cross-provider or mutually-exclusive states are unrepresentable at compile time.
+2. **Multi-Pass Immutable IR Pipeline** — Every `POST /` request lowers cleanly through immutable stages (`internal/pipeline/pipeline.go`, `plan.go`, `eval.go`):
+   `Parse → TagRoute → ShortCircuit (when no /model) → Builtins → Pure Enrichers → ResolveChain → Context/Instructions → Eval (concurrent Memos archival + PostProcess)`.
+3. **Hexagonal Architecture & Fitness Tests** — Consumers depend strictly on narrow typed ports (`store.KVStore`, `server.KVGetter`, `telegram.CardRenderer`, `provider.GeminiProvider`, `provider.OpenRouterProvider`, `provider.OpenCodeProvider`, `provider.Decider`, `command.OpenRouterMeta`) instead of concrete adapters or global config, enforced continuously by `arch_test.go`. Domain errors (`model.DomainError`) map cleanly to HTTP status codes (`httpStatusForError`) at the transport boundary.
+4. **Functional Core, Imperative Shell & Property-Based Fuzzing** — `internal/dsl` zero-regex LL(1) header parsing (`doc.go`, `TagSet`, `FormatHeader`), URL extraction, streaming HTML extraction, target parsing, and formatting are pure, zero-I/O functions covered by table-driven unit tests and property-based Go fuzz tests (`FuzzParse` verifying round-trip duality & body isolation, `FuzzExtractURLs`, `FuzzExtractText`, `FuzzDecodeDataURL`).
+5. **Structured Concurrency, Resilience, Auth & Memory Budget** — Every AI request creates a Memos archive entry concurrently with provider generation (patching plain-text errors on failure) and returns the Memos URL immediately if generation exceeds 90 seconds. Detached pipeline, webhook, and Telegram workers share `internal/bg.Pool` (64-slot bulkhead semaphore, `10*time.Minute` timeout, `panic` recovery, OTel span links, and `app.Drain` shutdown draining) plus an optional bounded-memory per-user `bg.RateLimiter`. Request/response bounds (`12 MiB` HTTP/multipart uploads passed directly as `InlineFilePart` without base64 bloat, `4 MiB` enrichers, `2 MiB` raw `#links` × 4 workers) align with `GOGC=50 GOMEMLIMIT=96MiB`. Optional constant-time Bearer/webhook secrets (`API_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `MEMOS_WEBHOOK_SECRET`) protect exposed endpoints.
 
 ### Performance & Memory Engineering
 
 - **Zero-allocation UTF-8 truncation**: `model.TruncateRunes` walks UTF-8 rune boundaries in-place without allocating `[]rune` slices.
 - **Streaming HTML extraction**: `ExtractText`, `ExtractCompactText`, `ExtractElementTextByID`, and `ExtractOGImage` stream bounded `io.LimitReader` HTTP responses through `html.NewTokenizer` in O(1) memory without allocating DOM trees or buffering full-page strings, and `fetchJSON` streams responses directly through `json.NewDecoder`.
 - **Bounded concurrency, leak prevention & pooled I/O**: Concurrent fan-outs (`rooms`, `logs`, `lol`, `#links`) use `errgroup.SetLimit(8)`; background pipeline/webhook/Telegram goroutines share `internal/bg.Pool` (64-slot bulkhead with `panic` recovery); `model.DrainBody` drains HTTP bodies for persistent HTTP/1.1 connection reuse; SSE proxy copying reuses 32 KiB buffers via `sync.Pool`; trusted outbound HTTP/S3 clients share one compact `config.NewBaseTransport` pool while `config.NewSafePublicHTTPClient` isolates untrusted fetches; Redis defaults to a compact 16-conn pool (`MinIdleConns=1`, `ConnMaxIdleTime=2m`); `genai.Client` is cached and reused across requests.
-- **Container memory tuning**: `Dockerfile` defaults to `GOGC=50 GOMEMLIMIT=64MiB` alongside Go 1.27's Green Tea GC (`greenteagc`) to keep container RSS low and stable (override via env vars when needed).
+- **Container memory tuning**: `Dockerfile` (multi-target `server` and `bot`) defaults to `GOGC=50 GOMEMLIMIT=96MiB` alongside Go 1.27's Green Tea GC (`greenteagc`) aligned with the 12 MiB upload / 4 MiB enricher memory budget (override via env vars when needed).
 
 ### Package Layout
 
@@ -28,16 +28,17 @@ cmd/
   bot/                Telegram long-polling entrypoint
 internal/
   config/             Environment variable loading + isolated & SSRF-safe HTTP client factories
-  bg/                 Shared bounded background worker pool with span linking & panic recovery
-  model/              Shared DTOs, semantic DomainError, HTTPError, UUIDv7, ANSI stripping, TruncateRunes, DrainBody
-  dsl/                Pure zero-I/O zero-regex DSL parser (TagSet) & streaming HTML extractor (unit + fuzz tested)
+  bg/                 Shared bounded background worker pool, span linking & per-user token-bucket rate limiter
+  cards/              Genius Invokation TCG card fuzzy-match & image rendering adapter
+  model/              Core ADTs (Response/Part Sum Types), semantic DomainError, HTTPError, UUIDv7, TruncateRunes
+  dsl/                Pure zero-I/O LL(1) DSL parser (doc.go, TagSet, FormatHeader) & streaming HTML tokenizer
   store/              KVStore / ObjectStore ports, Redis key builders, pipelined Redis & S3 adapters
   memos/              Memos /api REST client
-  provider/           ModelSpec parser + Gemini / OpenRouter / OpenCode adapters
-  command/            Declarative word-boundary Stage 1 registry, Stage 2 enrichers, Clock injection, help.md
-  pipeline/           Core orchestration & concurrent Memos archival / 90s fallback race
+  provider/           Typed Target Sum Types, narrow provider ports & Gemini / OpenRouter / OpenCode adapters
+  command/            Declarative word-boundary Stage 1 registry, immutable Stage 2 enrichers, Clock injection
+  pipeline/           Multi-pass immutable IR pipeline (pipeline.go, plan.go, eval.go) & Memos race
   telegram/           Telegram Bot API client (/7s, /card, /x)
-  server/             net/http ServeMux router, /readyz readiness probe, webhooks, HTTP error mapping
+  server/             net/http ServeMux router, optional auth, /readyz probe, webhooks, HTTP error mapping
   telemetry/          Structured JSON log/slog setup & OTLP/HTTP OpenTelemetry tracing
   app/                Shared composition root & bounded shutdown drain
 arch_test.go          Architectural fitness tests enforcing internal package dependency boundaries
@@ -83,11 +84,15 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 |---|---|
 | `PORT` | HTTP server port (default `3000`) |
 | `LOG_LEVEL` | Structured JSON log level: `debug`, `info`, `warn`, `error` (default `info`) |
-| `REDIS_URL` / `VALKEY_URL` | Redis connection URL (default `redis://localhost:6379`) |
+| `REDIS_URL` / `REDIS_PRIVATE_URL` / `VALKEY_URL` | Redis connection URL (default `redis://localhost:6379`; supports IPv6 and `?family=0\|4\|6`) |
 | `OPENROUTER_API_KEY` | OpenRouter API key |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Google AI Studio API key (also falls back to `GEMINI_API_KEY` / `GOOGLE_API_KEY`) |
 | `OPENCODE_URL` | Base URL of OpenCode v2 server |
 | `OPENCODE_SERVER_PASSWORD` | Password for OpenCode Basic Auth (`opencode:<password>`) |
+| `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` and `POST /api/v1/chat/completions` |
+| `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check for Telegram webhook |
+| `MEMOS_WEBHOOK_SECRET` | Optional `Authorization: Bearer` / `X-Memos-Secret` check for `POST /memos` |
+| `RATE_LIMIT_PER_MIN` | Optional per-user requests-per-minute token bucket limit (`0` = disabled) |
 | `BOT_TOKEN` | Telegram Bot token (webhook `POST /<BOT_TOKEN>` and `cmd/bot` polling) |
 | `FUZZY_MATCH_URL` | Card fuzzy-match endpoint for `/7s` and `/card` |
 | `CER` | When non-empty, fetches live beta game version for card rendering |
@@ -101,11 +106,11 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 
 ## Container Deployment (Google Distroless)
 
-The included [Dockerfile](Dockerfile) builds a static `CGO_ENABLED=0` binary into `gcr.io/distroless/static-debian12:nonroot`:
+The multi-target [Dockerfile](Dockerfile) builds a static `CGO_ENABLED=0` binary into `gcr.io/distroless/static-debian12:nonroot`:
 
-- Runs as unprivileged `nonroot:nonroot` user with zero shell or package manager attack surface.
-- Uses `time/tzdata` embedded in the Go binary so `Asia/Shanghai` formatting works inside `distroless/static`.
-- Configure the listening port via `PORT` (default `3000`).
+- **Targets**: Final default stage is `server` (`cmd/server`), with an optional `--target bot` (`cmd/bot`).
+- **Networking & probes**: Listens dual-stack on `:$PORT` (default `3000`), exposes `/readyz` for readiness checks, and supports private-network Redis URLs (`REDIS_PRIVATE_URL`, IPv6, `?family=0|4|6`).
+- **Runtime footprint**: Runs as unprivileged `nonroot:nonroot` user with embedded `time/tzdata`, defaults to `GOGC=50 GOMEMLIMIT=96MiB`, and emits single-line JSON logs.
 
 ## CI & Verification
 

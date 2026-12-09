@@ -47,18 +47,18 @@ func handleSnapshot(_ context.Context, _ *Deps, inv *dsl.Invocation) (model.Resp
 func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "set")
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid set command")
+		return nil, model.ErrBadInput("invalid set command")
 	}
 	key, value := splitArg(rest)
 	if value == "" {
 		value = inv.Ref
 	}
 	if key == "" || value == "" {
-		return model.Response{}, model.ErrBadInput("invalid set command")
+		return nil, model.ErrBadInput("invalid set command")
 	}
 
 	if err := d.KV.Set(ctx, store.Key(key), value); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	entryJSON, err := json.Marshal(historyEntry{
 		Value:     value,
@@ -66,10 +66,10 @@ func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respons
 		UpdatedBy: inv.QQ,
 	})
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if err := d.KV.AppendCappedList(ctx, store.KeyHistory(key), 42, 0, string(entryJSON)); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	return textResp(key + ": " + value), nil
 }
@@ -77,21 +77,21 @@ func handleSet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respons
 func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "get history")
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid get history command")
+		return nil, model.ErrBadInput("invalid get history command")
 	}
 	key, _ := splitArg(rest)
 	if key == "" {
 		key = inv.Ref
 	}
 	if key == "" {
-		return model.Response{}, model.ErrBadInput("invalid get history command")
+		return nil, model.ErrBadInput("invalid get history command")
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if len(histories) == 0 {
-		return model.Response{}, model.ErrMissing(fmt.Sprintf("key %s history not found", key))
+		return nil, model.ErrMissing(fmt.Sprintf("key %s history not found", key))
 	}
 	if inv.Tags.Has("raw") {
 		return jsonResp(histories), nil
@@ -100,7 +100,7 @@ func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.
 	for _, raw := range slices.Backward(histories) {
 		var entry historyEntry
 		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-			return model.Response{}, err
+			return nil, err
 		}
 		blocks = append(blocks, strings.Join([]string{
 			entry.Value,
@@ -114,21 +114,21 @@ func handleGetHistory(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.
 func handleGet(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "get")
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid get command")
+		return nil, model.ErrBadInput("invalid get command")
 	}
 	key, _ := splitArg(rest)
 	if key == "" {
 		key = inv.Ref
 	}
 	if key == "" {
-		return model.Response{}, model.ErrBadInput("invalid get command")
+		return nil, model.ErrBadInput("invalid get command")
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if !ok {
-		return model.Response{}, model.ErrMissing(fmt.Sprintf("key %s not found", key))
+		return nil, model.ErrMissing(fmt.Sprintf("key %s not found", key))
 	}
 	return textResp(val), nil
 }
@@ -142,7 +142,7 @@ func handleEcho(inv *dsl.Invocation) (model.Response, error) {
 	}
 	rest, ok := matchWord(inv.Msg, "echo")
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid echo command")
+		return nil, model.ErrBadInput("invalid echo command")
 	}
 	return textResp(rest), nil
 }
@@ -154,15 +154,15 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv *dsl.Invocation, enab
 	}
 	rest, ok := matchWord(inv.Msg, verb)
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid " + verb + " command")
+		return nil, model.ErrBadInput("invalid " + verb + " command")
 	}
 	feature, _ := splitArg(rest)
 	if feature == "" {
-		return model.Response{}, model.ErrBadInput("invalid " + verb + " command")
+		return nil, model.ErrBadInput("invalid " + verb + " command")
 	}
 	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), feature, val)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	return textResp(strconv.FormatInt(n, 10)), nil
 }
@@ -172,13 +172,13 @@ func handleFeatures(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Re
 	if inv.Tags.Has("reset") {
 		n, err := d.KV.Del(ctx, key)
 		if err != nil {
-			return model.Response{}, err
+			return nil, err
 		}
 		return textResp(strconv.FormatInt(n, 10)), nil
 	}
 	features, err := d.KV.HGetAll(ctx, key)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if inv.Tags.Has("raw") {
 		return jsonResp(features), nil

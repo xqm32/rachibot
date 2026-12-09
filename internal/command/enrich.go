@@ -20,19 +20,33 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const maxEnrichRespBytes = 15 << 20 // 15 MiB
+const (
+	maxEnrichRespBytes = 4 << 20 // 4 MiB
+	maxRawLinkBytes    = 2 << 20 // 2 MiB
+)
 
 //go:embed help.md
 var helpMarkdown string
 
+// EnrichResult captures immutable prompt enrichments and deltas produced by Stage 2
+// without mutating the parsed dsl.Invocation in place.
+type EnrichResult struct {
+	Parts         []model.Part
+	ExtraTags     []string
+	ConsumedTags  []string
+	RouteOverride string
+	MsgOverride   *string
+	ShortResp     model.Response
+}
+
 // RunEnrichers executes Stage 2 prompt enrichers (help, lol, hacker news, github trending, xkcd, ask, #links).
-// If shortResp is non-nil, a tag like #gaming, #last, #image, or #raw short-circuited the request.
-func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []model.Part, shortResp *model.Response, err error) {
+// If res.ShortResp is non-nil, a tag like #gaming, #last, #image, or #raw short-circuited the request.
+func RunEnrichers(ctx context.Context, d *Deps, inv dsl.Invocation) (res EnrichResult, err error) {
 	ctx, span := commandTracer.Start(ctx, "command.enrichers")
 	defer func() {
 		span.SetAttributes(
-			attribute.Int("rachibot.enriched_parts", len(parts)),
-			attribute.Bool("rachibot.short_circuited", shortResp != nil),
+			attribute.Int("rachibot.enriched_parts", len(res.Parts)),
+			attribute.Bool("rachibot.short_circuited", res.ShortResp != nil),
 		)
 		telemetry.EndSpan(span, err)
 	}()
@@ -42,96 +56,109 @@ func RunEnrichers(ctx context.Context, d *Deps, inv *dsl.Invocation) (parts []mo
 		case hasPrefixWord(msg, "help"):
 			span.SetAttributes(attribute.String("rachibot.enricher", "help"))
 			rest, _ := matchWord(msg, "help")
-			inv.Msg = rest
-			inv.Tags.AddBare("help")
+			res.MsgOverride = &rest
+			res.ExtraTags = append(res.ExtraTags, "help")
 			if inv.Name == "" {
-				inv.Chain = append(inv.Chain, "help")
+				res.RouteOverride = "help"
 			}
-			parts = append(parts, model.Part{Type: "text", Text: helpMarkdown})
+			res.Parts = append(res.Parts, model.TextPart{Text: helpMarkdown})
 
 		case hasPrefixWord(msg, "lol"):
 			span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
 			p, sr, err := enrichLOL(ctx, d, inv)
 			if err != nil {
-				return nil, nil, err
+				return EnrichResult{}, err
 			}
 			if sr != nil {
-				return nil, sr, nil
+				res.ShortResp = sr
+				return res, nil
 			}
-			parts = append(parts, p...)
+			empty := ""
+			res.MsgOverride = &empty
+			res.ExtraTags = append(res.ExtraTags, "lol")
+			res.Parts = append(res.Parts, p...)
 
 		case hasPrefixWord(msg, "hacker news"):
 			span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
 			rest, _ := matchWord(msg, "hacker news")
-			inv.Msg = rest
-			inv.Tags.AddBare("hacker-news")
+			res.MsgOverride = &rest
+			res.ExtraTags = append(res.ExtraTags, "hacker-news")
 			text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
 			if err != nil {
-				return nil, nil, err
+				return EnrichResult{}, err
 			}
-			parts = append(parts, model.Part{Type: "text", Text: text})
+			res.Parts = append(res.Parts, model.TextPart{Text: text})
 
 		case msg == "github trending":
 			span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
-			inv.Msg = ""
-			inv.Tags.AddBare("github-trending")
+			empty := ""
+			res.MsgOverride = &empty
+			res.ExtraTags = append(res.ExtraTags, "github-trending")
 			text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
 			if err != nil {
-				return nil, nil, err
+				return EnrichResult{}, err
 			}
-			parts = append(parts, model.Part{Type: "text", Text: text})
+			res.Parts = append(res.Parts, model.TextPart{Text: text})
 
 		case hasPrefixWord(msg, "xkcd"):
 			span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
-			p, sr, err := enrichXKCD(ctx, d, inv)
+			p, tail, sr, err := enrichXKCD(ctx, d, inv)
 			if err != nil {
-				return nil, nil, err
+				return EnrichResult{}, err
 			}
 			if sr != nil {
-				return nil, sr, nil
+				res.ShortResp = sr
+				return res, nil
 			}
-			parts = append(parts, p...)
+			res.MsgOverride = &tail
+			res.ExtraTags = append(res.ExtraTags, "xkcd")
+			res.ConsumedTags = append(res.ConsumedTags, "random")
+			res.Parts = append(res.Parts, p...)
 
 		case msg == "ask" && inv.Ref != "":
 			span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
-			inv.Msg = ""
-			inv.Tags.AddBare("ask")
+			empty := ""
+			res.MsgOverride = &empty
+			res.ExtraTags = append(res.ExtraTags, "ask")
 			text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
 			if err != nil {
-				return nil, nil, err
+				return EnrichResult{}, err
 			}
 			if !ok {
 				text, err = fetchText(ctx, d.http(), "http://www.catb.org/~esr/faqs/smart-questions.html", nil)
 				if err != nil {
-					return nil, nil, err
+					return EnrichResult{}, err
 				}
 				if err := d.KV.SetEX(ctx, store.Key("$smart-questions"), text, 24*time.Hour); err != nil {
-					return nil, nil, err
+					return EnrichResult{}, err
 				}
 			}
-			parts = append(parts, model.Part{Type: "text", Text: text})
+			res.Parts = append(res.Parts, model.TextPart{Text: text})
 		}
 	}
 
 	if inv.Tags.Has("links") {
 		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
-		links := dsl.ExtractURLs(inv.Ref, inv.Msg)
+		res.ConsumedTags = append(res.ConsumedTags, "cheerio")
+		msgForLinks := inv.Msg
+		if res.MsgOverride != nil {
+			msgForLinks = *res.MsgOverride
+		}
+		links := dsl.ExtractURLs(inv.Ref, msgForLinks)
 		if len(links) > 0 {
 			if inv.Tags.Has("raw") {
-				inv.Tags.Delete("cheerio")
-				r := textResp(strings.Join(links, "\n"))
-				return nil, &r, nil
+				res.ShortResp = textResp(strings.Join(links, "\n"))
+				return res, nil
 			}
 			linkParts, err := fetchLinks(ctx, d, inv, links)
 			if err != nil {
-				return nil, nil, err
+				return EnrichResult{}, err
 			}
-			parts = append(parts, linkParts...)
+			res.Parts = append(res.Parts, linkParts...)
 		}
-		inv.Tags.Delete("cheerio")
 	}
 
-	return parts, nil, nil
+	return res, nil
 }
 
 func hasPrefixWord(msg, prefix string) bool {
@@ -139,7 +166,7 @@ func hasPrefixWord(msg, prefix string) bool {
 	return ok
 }
 
-func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part, *model.Response, error) {
+func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "lol")
 	if !ok {
 		return nil, nil, model.ErrBadInput("invalid lol command")
@@ -227,8 +254,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 		for i, g := range gaming {
 			lines[i] = fmt.Sprintf("%s %s ~ %s", g.GameName, g.SDate, g.EDate)
 		}
-		r := textResp(strings.Join(lines, "\n"))
-		return nil, &r, nil
+		return nil, textResp(strings.Join(lines, "\n")), nil
 	}
 
 	type lolMatch struct {
@@ -245,7 +271,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 
 	perGame := make([][]lolMatch, len(gaming))
 	grp, grpCtx := errgroup.WithContext(ctx)
-	grp.SetLimit(8)
+	grp.SetLimit(4)
 	for i, g := range gaming {
 		grp.Go(func() error {
 			u := fmt.Sprintf("https://lpl.qq.com/web201612/data/LOL_MATCH2_MATCH_HOMEPAGE_BMATCH_LIST_%s.js", g.GameID)
@@ -287,12 +313,8 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 				lines = append(lines, formatMatch(mt))
 			}
 		}
-		r := textResp(strings.Join(lines, "\n"))
-		return nil, &r, nil
+		return nil, textResp(strings.Join(lines, "\n")), nil
 	}
-
-	inv.Msg = ""
-	inv.Tags.AddBare("lol")
 
 	var last *lolMatch
 	for i := range matches {
@@ -317,8 +339,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 	}
 
 	if inv.Tags.Has("last") {
-		r := textResp(formatMatch(*last))
-		return nil, &r, nil
+		return nil, textResp(formatMatch(*last)), nil
 	}
 
 	if inv.Tags.Has("news") {
@@ -346,8 +367,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 		for i, n := range news {
 			titles[i] = n.Title
 		}
-		r := textResp(strings.Join(titles, "\n"))
-		return nil, &r, nil
+		return nil, textResp(strings.Join(titles, "\n")), nil
 	}
 
 	auth, ok, err := d.KV.Get(ctx, store.Key("$lol"))
@@ -363,56 +383,51 @@ func enrichLOL(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part,
 		return nil, nil, err
 	}
 	if inv.Tags.Has("detail") {
-		r := textResp(detail)
-		return nil, &r, nil
+		return nil, textResp(detail), nil
 	}
-	return []model.Part{{Type: "text", Text: detail}}, nil, nil
+	return []model.Part{model.TextPart{Text: detail}}, nil, nil
 }
 
-func enrichXKCD(ctx context.Context, d *Deps, inv *dsl.Invocation) ([]model.Part, *model.Response, error) {
+func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation) ([]model.Part, string, model.Response, error) {
 	rest, ok := matchWord(inv.Msg, "xkcd")
 	if !ok {
-		return nil, nil, model.ErrBadInput("invalid xkcd command")
+		return nil, "", nil, model.ErrBadInput("invalid xkcd command")
 	}
 	comic, tail := splitArg(rest)
-	inv.Msg = tail
-	inv.Tags.AddBare("xkcd")
 
 	target := "https://xkcd.com"
 	if inv.Tags.Has("random") {
 		target = "https://c.xkcd.com/random/comic"
-		inv.Tags.Delete("random")
 	} else if comic != "" {
 		target = "https://xkcd.com/" + url.PathEscape(comic)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	resp, err := d.http().Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 	defer func() {
 		model.DrainBody(resp.Body)
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode >= 400 {
-		return nil, nil, fmt.Errorf("fetch %s: status %d", target, resp.StatusCode)
+		return nil, "", nil, fmt.Errorf("fetch %s: status %d", target, resp.StatusCode)
 	}
 	imgURL, ok := dsl.ExtractOGImage(io.LimitReader(resp.Body, maxEnrichRespBytes))
 	if !ok {
-		return nil, nil, model.ErrServiceUnavailable("xkcd image not found")
+		return nil, "", nil, model.ErrServiceUnavailable("xkcd image not found")
 	}
 	if inv.Tags.Has("image") {
-		r := textResp(imgURL)
-		return nil, &r, nil
+		return nil, tail, textResp(imgURL), nil
 	}
-	return []model.Part{{Type: "file", MediaType: "image", URL: imgURL}}, nil, nil
+	return []model.Part{model.FilePart{MediaType: "image", URL: imgURL}}, tail, nil, nil
 }
 
-func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []string) (outParts []model.Part, err error) {
+func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string) (outParts []model.Part, err error) {
 	ctx, span := commandTracer.Start(ctx, "command.fetch_links",
 		trace.WithAttributes(attribute.Int("rachibot.links_count", len(links))),
 	)
@@ -431,7 +446,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 
 	parts := make([]model.Part, len(links))
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(8)
+	g.SetLimit(4)
 	for i, rawLink := range links {
 		g.Go(func() (linkErr error) {
 			parsed, err := url.Parse(rawLink)
@@ -445,7 +460,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 
 			if parsed.Hostname() == "arxiv.org" && strings.HasPrefix(parsed.Path, "/pdf/") {
 				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "arxiv_pdf"))
-				parts[i] = model.Part{Type: "file", URL: rawLink, MediaType: "application/pdf"}
+				parts[i] = model.FilePart{URL: rawLink, MediaType: "application/pdf"}
 				return nil
 			}
 			if memosHost != "" && parsed.Hostname() == memosHost && strings.HasPrefix(parsed.Path, "/memos/") {
@@ -455,7 +470,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 					return err
 				}
 				linkSpan.SetAttributes(attribute.Int("http.response.body.size", len(content)))
-				parts[i] = model.Part{Type: "text", Text: content}
+				parts[i] = model.TextPart{Text: content}
 				return nil
 			}
 
@@ -480,7 +495,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 
 			if resp.Header.Get("Content-Type") == "application/pdf" {
 				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "pdf"))
-				parts[i] = model.Part{Type: "file", URL: rawLink, MediaType: "application/pdf"}
+				parts[i] = model.FilePart{URL: rawLink, MediaType: "application/pdf"}
 				return nil
 			}
 
@@ -510,7 +525,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 				}
 				text = extracted
 			default:
-				bodyBytes, err := io.ReadAll(limited)
+				bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRawLinkBytes))
 				if err != nil {
 					return err
 				}
@@ -521,8 +536,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 				attribute.Int("http.response.body.size", len(text)),
 			)
 
-			parts[i] = model.Part{
-				Type: "text",
+			parts[i] = model.TextPart{
 				Text: fmt.Sprintf("<resource uri=\"%s\">\n%s\n</resource>", rawLink, text),
 			}
 			return nil
@@ -534,7 +548,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 
 	out := make([]model.Part, 0, len(parts))
 	for _, p := range parts {
-		if p.Type != "" {
+		if p != nil {
 			out = append(out, p)
 		}
 	}
@@ -542,7 +556,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv *dsl.Invocation, links []strin
 }
 
 func fetchText(ctx context.Context, client *http.Client, targetURL string, headers map[string]string) (string, error) {
-	data, err := fetchBytes(ctx, client, http.MethodGet, targetURL, nil, headers, maxEnrichRespBytes)
+	data, err := fetchBytes(ctx, client, http.MethodGet, targetURL, nil, headers)
 	if err != nil {
 		return "", err
 	}

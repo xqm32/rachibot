@@ -3,7 +3,9 @@ package dsl
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/xqm32/rachibot/internal/model"
 )
@@ -272,8 +274,42 @@ func FuzzParse(f *testing.F) {
 	for _, s := range seeds {
 		f.Add(s, "ref text")
 	}
-	f.Fuzz(func(_ *testing.T, msg, ref string) {
-		_, _ = Parse(model.Request{Msg: msg, Ref: ref})
+	f.Fuzz(func(t *testing.T, msg, ref string) {
+		inv, err := Parse(model.Request{Msg: msg, Ref: ref})
+		if err != nil {
+			return
+		}
+		// Property 1: round-trip duality for canonical non-empty headers.
+		if hdr := FormatHeader(inv); hdr != "" {
+			rebuilt := hdr
+			if inv.Msg != "" {
+				rebuilt += " " + inv.Msg
+			}
+			inv2, err2 := Parse(model.Request{Msg: rebuilt, Ref: ref})
+			if err2 != nil {
+				t.Fatalf("round-trip Parse(%q) failed: %v (orig=%q)", rebuilt, err2, msg)
+			}
+			if inv2.Name != inv.Name ||
+				inv2.Escaped != inv.Escaped ||
+				inv2.Context != inv.Context ||
+				!reflect.DeepEqual(inv2.ContextLength, inv.ContextLength) ||
+				!slices.Equal(inv2.Tags.Keys(), inv.Tags.Keys()) ||
+				!slices.Equal(inv2.Tags.BareKeys(), inv.Tags.BareKeys()) {
+				t.Fatalf("round-trip mismatch:\n orig=%#v\n  got=%#v", inv, inv2)
+			}
+		}
+
+		// Property 2: body isolation theorem — arbitrary body after "/route " is never parsed as header.
+		if inv.Name != "" && !strings.ContainsAny(inv.Name, "<>#") && !strings.ContainsFunc(inv.Name, unicode.IsSpace) {
+			trimmed := strings.TrimLeftFunc(msg, unicode.IsSpace)
+			iso, isoErr := Parse(model.Request{Msg: "/" + inv.Name + " " + msg})
+			if isoErr != nil {
+				t.Fatalf("body isolation failed for route=%q msg=%q: %v", inv.Name, msg, isoErr)
+			}
+			if iso.Name != inv.Name || iso.Msg != trimmed || iso.Context || iso.Escaped || len(iso.Tags.Keys()) != 0 {
+				t.Fatalf("body leaked into header: route=%q msg=%q got=%#v", inv.Name, msg, iso)
+			}
+		}
 	})
 }
 

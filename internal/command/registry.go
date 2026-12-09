@@ -17,7 +17,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
-const maxShortRespBytes = 10 << 20 // 10 MiB
+const maxShortRespBytes = 4 << 20 // 4 MiB
 
 var (
 	commandTracer = otel.Tracer("rachibot/command")
@@ -202,7 +202,7 @@ func isThreeDigits(s string) bool {
 // If handled is false, the pipeline proceeds to Stage 2 enrichers and AI generation.
 func RunShortCircuit(ctx context.Context, d *Deps, inv *dsl.Invocation) (resp model.Response, handled bool, err error) {
 	if inv.Escaped || inv.Name != "" {
-		return model.Response{}, false, nil
+		return nil, false, nil
 	}
 	ctx, span := commandTracer.Start(ctx, "command.short_circuit")
 	defer func() {
@@ -221,13 +221,13 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv *dsl.Invocation) (resp mo
 			return r, true, runErr
 		}
 	}
-	return model.Response{}, false, nil
+	return nil, false, nil
 }
 
 func textResp(s string) model.Response {
-	return model.Response{Body: s}
+	return model.TextResponse{Text: s}
 }
 
 func jsonResp(v any) model.Response {
-	return model.Response{JSON: v}
+	return model.JSONResponse{Value: v}
 }

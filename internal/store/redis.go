@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -36,9 +38,9 @@ type RedisStore struct {
 
 var _ KVStore = (*RedisStore)(nil)
 
-// NewRedisStore parses url and initializes a RedisStore with bounded timeouts and pool defaults.
-func NewRedisStore(url string) (*RedisStore, error) {
-	opts, err := redis.ParseURL(url)
+// NewRedisStore parses rawURL and initializes a RedisStore with bounded timeouts and pool defaults.
+func NewRedisStore(rawURL string) (*RedisStore, error) {
+	opts, err := parseRedisOptions(rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +63,40 @@ func NewRedisStore(url string) (*RedisStore, error) {
 		opts.ConnMaxIdleTime = 2 * time.Minute
 	}
 	return &RedisStore{client: redis.NewClient(opts)}, nil
+}
+
+func parseRedisOptions(rawURL string) (*redis.Options, error) {
+	var family string
+	parsedURL := rawURL
+	if u, err := url.Parse(rawURL); err == nil && u.RawQuery != "" {
+		q := u.Query()
+		if q.Has("family") {
+			family = strings.TrimSpace(q.Get("family"))
+			q.Del("family")
+			u.RawQuery = q.Encode()
+			parsedURL = u.String()
+		}
+	}
+
+	opts, err := redis.ParseURL(parsedURL)
+	if err != nil {
+		return nil, err
+	}
+	switch family {
+	case "", "0":
+		// Default "tcp" uses Go dual-stack dialing (IPv4 + IPv6).
+	case "4":
+		if opts.Network == "" || opts.Network == "tcp" {
+			opts.Network = "tcp4"
+		}
+	case "6":
+		if opts.Network == "" || opts.Network == "tcp" {
+			opts.Network = "tcp6"
+		}
+	default:
+		return nil, fmt.Errorf("redis: invalid family %q", family)
+	}
+	return opts, nil
 }
 
 // Ping checks Redis connectivity for readiness probes.

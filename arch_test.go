@@ -34,6 +34,19 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			name:      "bg must not depend on internal packages",
 			forbidden: []string{moduleInternalPrefix},
 		},
+		"internal/cards": {
+			name: "cards adapter must not depend on config, store, memos, command, pipeline, server, telegram, or provider",
+			forbidden: []string{
+				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "store",
+				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "provider",
+			},
+		},
 		"internal/provider": {
 			name: "provider port must not depend on outer adapters or application layers",
 			forbidden: []string{

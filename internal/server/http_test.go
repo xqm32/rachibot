@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -67,13 +68,13 @@ func TestServerRoutes(t *testing.T) {
 		fn: func(_ context.Context, req model.Request) (model.Response, error) {
 			switch req.Msg {
 			case "err":
-				return model.Response{}, model.NewHTTPError(404, "not found")
+				return nil, model.NewHTTPError(404, "not found")
 			case "json-err":
-				return model.Response{}, model.WrapDomainError(model.ErrUnavailable, `{"error":{"message":"upstream busy"}}`, errors.New("raw cause"))
+				return nil, model.WrapDomainError(model.ErrUnavailable, `{"error":{"message":"upstream busy"}}`, errors.New("raw cause"))
 			case "img":
-				return model.Response{Body: "https://example.com/a.png", Images: 1}, nil
+				return model.ImagesResponse{URLs: []string{"https://example.com/a.png"}}, nil
 			default:
-				return model.Response{Body: "reply:" + req.Msg}, nil
+				return model.TextResponse{Text: "reply:" + req.Msg}, nil
 			}
 		},
 	}
@@ -161,7 +162,7 @@ func TestServerCommandBodyFormats(t *testing.T) {
 	pipe := &stubPipeline{
 		fn: func(_ context.Context, req model.Request) (model.Response, error) {
 			got = req
-			return model.Response{Body: "ok"}, nil
+			return model.TextResponse{Text: "ok"}, nil
 		},
 	}
 	srv := New(Options{
@@ -191,7 +192,7 @@ func TestServerCommandBodyFormats(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || got != want {
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || !reflect.DeepEqual(got, want) {
 		t.Fatalf("urlencoded = (%d, %q, req=%+v), want 200 ok %+v", rec.Code, rec.Body.String(), got, want)
 	}
 
@@ -217,7 +218,7 @@ func TestServerCommandBodyFormats(t *testing.T) {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || got != want {
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || !reflect.DeepEqual(got, want) {
 		t.Fatalf("multipart = (%d, %q, req=%+v), want 200 ok %+v", rec.Code, rec.Body.String(), got, want)
 	}
 
@@ -231,7 +232,7 @@ func TestServerCommandBodyFormats(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || got != want {
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" || !reflect.DeepEqual(got, want) {
 		t.Fatalf("json = (%d, %q, req=%+v), want 200 ok %+v", rec.Code, rec.Body.String(), got, want)
 	}
 
@@ -253,7 +254,7 @@ func TestServerCommandBodyFormats(t *testing.T) {
 		t.Fatalf("invalid json status = %d, want 400", rec.Code)
 	}
 
-	// multipart/form-data binary image file upload -> data:image/png;base64,...
+	// multipart/form-data binary image file upload -> raw ImageData + ImageMIME (no base64 round-trip)
 	got = model.Request{}
 	var fileBuf bytes.Buffer
 	fmw := multipart.NewWriter(&fileBuf)
@@ -275,8 +276,56 @@ func TestServerCommandBodyFormats(t *testing.T) {
 	req.Header.Set("Content-Type", fmw.FormDataContentType())
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.HasPrefix(got.Image, "data:image/png;base64,") {
-		t.Fatalf("multipart file upload = (%d, image=%q), want 200 data:image/png;base64,...", rec.Code, got.Image)
+	if rec.Code != http.StatusOK || !bytes.Equal(got.ImageData, pngBytes) || got.ImageMIME != "image/png" {
+		t.Fatalf("multipart file upload = (%d, len=%d, mime=%q), want 200 png", rec.Code, len(got.ImageData), got.ImageMIME)
+	}
+}
+
+func TestServerOptionalAuth(t *testing.T) {
+	pipe := &stubPipeline{
+		fn: func(_ context.Context, _ model.Request) (model.Response, error) {
+			return model.TextResponse{Text: "ok"}, nil
+		},
+	}
+	bot := telegram.NewBot(telegram.Config{BotToken: "123:tok"}, pipe, http.DefaultClient)
+	srv := New(Options{
+		BotToken:              "123:tok",
+		APIToken:              "secret-api",
+		TelegramWebhookSecret: "secret-tg",
+		MemosWebhookSecret:    "secret-memo",
+		KV:                    &stubKV{},
+		Pipeline:              pipe,
+		Bot:                   bot,
+	})
+	h := srv.Handler()
+
+	// POST / requires Bearer token when APIToken is configured.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"ping"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthed POST / = %d, want 401", rec.Code)
+	}
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"ping"}`))
+	req.Header.Set("Authorization", "Bearer secret-api")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authed POST / = %d, want 200", rec.Code)
+	}
+
+	// Telegram webhook validates X-Telegram-Bot-Api-Secret-Token.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/123:tok", strings.NewReader(`{"update_id":1}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthed telegram webhook = %d, want 401", rec.Code)
+	}
+
+	// Memos webhook validates X-Memos-Secret or Bearer.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(`{"activityType":"noop"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthed memos webhook = %d, want 401", rec.Code)
 	}
 }
 

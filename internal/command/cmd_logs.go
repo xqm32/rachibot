@@ -17,15 +17,15 @@ import (
 
 func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	if d.LogsS3 == nil {
-		return model.Response{}, model.ErrServiceUnavailable("logs s3 is not configured")
+		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
 	}
 	rest, ok := matchWord(inv.Msg, "logs")
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid logs command")
+		return nil, model.ErrBadInput("invalid logs command")
 	}
 	env, _ := splitArg(rest)
 	if env == "" {
-		return model.Response{}, model.ErrBadInput("invalid logs command")
+		return nil, model.ErrBadInput("invalid logs command")
 	}
 
 	now := d.now().UTC()
@@ -48,7 +48,7 @@ func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 		return err
 	})
 	if err := g.Wait(); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 
 	allLogs := make([]store.ObjectInfo, 0, len(todayObjs)+len(yestObjs))
@@ -58,7 +58,7 @@ func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 		}
 	}
 	if len(allLogs) == 0 {
-		return model.Response{}, model.ErrMissing(fmt.Sprintf("logs %s not found", env))
+		return nil, model.ErrMissing(fmt.Sprintf("logs %s not found", env))
 	}
 	slices.SortFunc(allLogs, func(a, b store.ObjectInfo) int {
 		return b.LastModified.Compare(a.LastModified)
@@ -73,10 +73,10 @@ func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 	}
 	keysJSON, err := json.Marshal(keys)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if err := d.KV.SetEX(ctx, store.LogsKey(inv.Group), string(keysJSON), time.Hour); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 
 	results := make([]string, len(allLogs))
@@ -111,41 +111,41 @@ func handleLogs(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Respon
 		})
 	}
 	if err := g2.Wait(); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	return textResp(strings.Join(results, "\n\n")), nil
 }
 
 func handleLog(ctx context.Context, d *Deps, inv *dsl.Invocation) (model.Response, error) {
 	if d.LogsS3 == nil {
-		return model.Response{}, model.ErrServiceUnavailable("logs s3 is not configured")
+		return nil, model.ErrServiceUnavailable("logs s3 is not configured")
 	}
 	rest, ok := matchWord(inv.Msg, "log")
 	if !ok {
-		return model.Response{}, model.ErrBadInput("invalid log command")
+		return nil, model.ErrBadInput("invalid log command")
 	}
 	rawIdx, _ := splitArg(rest)
 	idx, err := strconv.Atoi(rawIdx)
 	if err != nil {
-		return model.Response{}, model.ErrBadInput("invalid log command")
+		return nil, model.ErrBadInput("invalid log command")
 	}
 	raw, ok, err := d.KV.Get(ctx, store.LogsKey(inv.Group))
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if !ok {
-		return model.Response{}, model.ErrMissing("logs not found")
+		return nil, model.ErrMissing("logs not found")
 	}
 	var keys []string
 	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	if idx < 1 || idx > len(keys) {
-		return model.Response{}, model.ErrMissing(fmt.Sprintf("log %d not found", idx))
+		return nil, model.ErrMissing(fmt.Sprintf("log %d not found", idx))
 	}
 	presigned, err := d.LogsS3.PresignGet(ctx, keys[idx-1], time.Hour)
 	if err != nil {
-		return model.Response{}, err
+		return nil, err
 	}
 	return textResp(presigned), nil
 }

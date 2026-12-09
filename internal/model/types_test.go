@@ -1,8 +1,10 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"testing"
 )
@@ -137,5 +139,50 @@ func BenchmarkTruncateRunes(b *testing.B) {
 	long := "这是一个很长的中文字符串用于测试零分配截断" + string(make([]byte, 4096))
 	for b.Loop() {
 		_ = TruncateRunes(long, 42)
+	}
+}
+
+func TestMessagePartJSONWireCompatibility(t *testing.T) {
+	msg := Message{
+		Role: "user",
+		Parts: []Part{
+			TextPart{Text: "hello"},
+			FilePart{URL: "https://example.com/a.png", MediaType: "image"},
+			InlineFilePart{Data: []byte("png"), MediaType: "image/png"},
+		},
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("Marshal error: %v", err)
+	}
+	var decoded Message
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal error: %v", err)
+	}
+	want := Message{
+		Role: "user",
+		Parts: []Part{
+			TextPart{Text: "hello"},
+			FilePart{URL: "https://example.com/a.png", MediaType: "image"},
+			TextPart{Text: "[image omitted from history]"},
+		},
+	}
+	if !reflect.DeepEqual(decoded, want) {
+		t.Fatalf("round-trip = %#v, want %#v", decoded, want)
+	}
+}
+
+func TestResponseText(t *testing.T) {
+	if got := ResponseText(TextResponse{Text: "hi"}); got != "hi" {
+		t.Fatalf("TextResponse = %q", got)
+	}
+	if got := ResponseText(ImagesResponse{URLs: []string{"https://a", "https://b"}}); got != "https://a\nhttps://b" {
+		t.Fatalf("ImagesResponse = %q", got)
+	}
+	if got := ResponseText(JSONResponse{Value: map[string]int{"a": 1}}); got != `{"a":1}` {
+		t.Fatalf("JSONResponse = %q", got)
+	}
+	if got := ResponseText(nil); got != "" {
+		t.Fatalf("nil Response = %q", got)
 	}
 }

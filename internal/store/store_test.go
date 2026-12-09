@@ -1,0 +1,88 @@
+package store
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/xqm32/rachibot/internal/config"
+)
+
+func TestKeyBuilders(t *testing.T) {
+	if got := Key("foo"); got != "key:foo" {
+		t.Fatalf("Key = %q", got)
+	}
+	if got := KeyHistory("foo"); got != "key:foo:history" {
+		t.Fatalf("KeyHistory = %q", got)
+	}
+	if got := AliasKey("g"); got != "key:/g" {
+		t.Fatalf("AliasKey = %q", got)
+	}
+	if got := TagKey("concise"); got != "key:#concise" {
+		t.Fatalf("TagKey = %q", got)
+	}
+	if got := FeatureKey("u1"); got != "feature:u1" {
+		t.Fatalf("FeatureKey = %q", got)
+	}
+	if got := ContextKey("u1", "g1"); got != "context:u1:g1" {
+		t.Fatalf("ContextKey = %q", got)
+	}
+	if got := UsageKey("u1", "g1"); got != "usage:u1:g1:last" {
+		t.Fatalf("UsageKey = %q", got)
+	}
+	if got := LogsKey("g1"); got != "logs:g1" {
+		t.Fatalf("LogsKey = %q", got)
+	}
+}
+
+func TestUnconfiguredS3Store(t *testing.T) {
+	s3 := NewS3Store(config.S3Config{})
+	if _, err := s3.List(t.Context(), "p/"); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("List err = %v, want ErrS3NotConfigured", err)
+	}
+	var dst any
+	if err := s3.GetJSON(t.Context(), "k", &dst); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("GetJSON err = %v, want ErrS3NotConfigured", err)
+	}
+	if err := s3.Put(t.Context(), "k", []byte("x"), "text/plain"); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("Put err = %v, want ErrS3NotConfigured", err)
+	}
+	if _, err := s3.PresignGet(t.Context(), "k", 0); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("PresignGet err = %v, want ErrS3NotConfigured", err)
+	}
+}
+
+func TestNewRedisStoreInvalidURL(t *testing.T) {
+	if _, err := NewRedisStore("not-a-redis-url://bad"); err == nil {
+		t.Fatal("expected error for invalid Redis URL")
+	}
+}
+
+func TestParseRedisOptionsFamily(t *testing.T) {
+	opts, err := parseRedisOptions("redis://default:secret@redis.internal:6379?family=0")
+	if err != nil {
+		t.Fatalf("parseRedisOptions family=0 failed: %v", err)
+	}
+	if opts.Addr != "redis.internal:6379" || opts.Network != "tcp" || opts.Password != "secret" {
+		t.Fatalf("unexpected opts for family=0: addr=%q net=%q pass=%q", opts.Addr, opts.Network, opts.Password)
+	}
+
+	opts4, err := parseRedisOptions("redis://localhost:6379?family=4")
+	if err != nil {
+		t.Fatalf("parseRedisOptions family=4 failed: %v", err)
+	}
+	if opts4.Network != "tcp4" {
+		t.Fatalf("Network = %q, want tcp4", opts4.Network)
+	}
+
+	opts6, err := parseRedisOptions("redis://localhost:6379?family=6")
+	if err != nil {
+		t.Fatalf("parseRedisOptions family=6 failed: %v", err)
+	}
+	if opts6.Network != "tcp6" {
+		t.Fatalf("Network = %q, want tcp6", opts6.Network)
+	}
+
+	if _, err := parseRedisOptions("redis://localhost:6379?family=9"); err == nil {
+		t.Fatal("expected error for invalid family=9")
+	}
+}

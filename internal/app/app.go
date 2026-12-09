@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/cards"
 	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/config"
 	"github.com/xqm32/rachibot/internal/memos"
@@ -88,33 +89,37 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 
 	bgCtx, cancelBG := context.WithCancel(context.Background())
 	pipe := pipeline.New(pipeline.Options{
-		BaseContext: bgCtx,
-		Deps:        deps,
-		KV:          kv,
-		MainS3:      mainS3,
-		Memos:       memosClient,
-		Gemini:      gemProvider,
-		OpenRouter:  orProvider,
-		Decider:     orProvider,
-		OpenCode:    ocProvider,
+		BaseContext:     bgCtx,
+		Deps:            deps,
+		KV:              kv,
+		MainS3:          mainS3,
+		Memos:           memosClient,
+		Gemini:          gemProvider,
+		OpenRouter:      orProvider,
+		Decider:         orProvider,
+		OpenCode:        ocProvider,
+		RateLimitPerMin: cfg.RateLimitPerMin,
 	})
 
+	cardRenderer := cards.NewRenderer(cfg.FuzzyMatchURL, cfg.CER, apiHTTPClient)
 	bot := telegram.NewBot(telegram.Config{
-		BotToken:      cfg.BotToken,
-		FuzzyMatchURL: cfg.FuzzyMatchURL,
-		CER:           cfg.CER,
-		BaseContext:   bgCtx,
+		BotToken:    cfg.BotToken,
+		Cards:       cardRenderer,
+		BaseContext: bgCtx,
 	}, pipe, tgHTTPClient)
 	srv := server.New(server.Options{
-		BotToken:         cfg.BotToken,
-		OpenRouterAPIKey: cfg.OpenRouterAPIKey,
-		KV:               kv,
-		Pinger:           kv,
-		Memos:            memosClient,
-		Pipeline:         pipe,
-		Bot:              bot,
-		HTTPClient:       aiHTTPClient,
-		BaseContext:      bgCtx,
+		BotToken:              cfg.BotToken,
+		OpenRouterAPIKey:      cfg.OpenRouterAPIKey,
+		APIToken:              cfg.APIToken,
+		TelegramWebhookSecret: cfg.TelegramWebhookSecret,
+		MemosWebhookSecret:    cfg.MemosWebhookSecret,
+		KV:                    kv,
+		Pinger:                kv,
+		Memos:                 memosClient,
+		Pipeline:              pipe,
+		Bot:                   bot,
+		HTTPClient:            aiHTTPClient,
+		BaseContext:           bgCtx,
 	})
 
 	return &App{

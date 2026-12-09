@@ -1,4 +1,4 @@
-// Package pipeline orchestrates the request lifecycle from parsing to response delivery.
+// Package pipeline orchestrates the request lifecycle from parsing through immutable IR lowering to evaluation.
 package pipeline
 
 import (
@@ -7,11 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
-	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/bg"
@@ -34,13 +32,6 @@ const (
 	defaultMaxBGJobs   = 64
 )
 
-var roleEmoji = map[string]string{
-	"system":    "⚙️",
-	"user":      "🤔",
-	"assistant": "🤖",
-	"tool":      "🔧",
-}
-
 // ObjectStore defines the object storage operations required for generated images.
 type ObjectStore interface {
 	Put(ctx context.Context, key string, data []byte, contentType string) error
@@ -57,34 +48,37 @@ type MemoStore interface {
 
 // Options configures a Pipeline.
 type Options struct {
-	BaseContext context.Context
-	Deps        *command.Deps
-	KV          store.KVStore
-	MainS3      ObjectStore
-	Memos       MemoStore
-	Gemini      provider.Provider
-	OpenRouter  provider.Provider
-	Decider     provider.Decider
-	OpenCode    provider.Provider
-	Tracer      trace.Tracer
-	RaceTimeout time.Duration
-	BGTimeout   time.Duration
-	MaxBGJobs   int
+	BaseContext     context.Context
+	Deps            *command.Deps
+	KV              store.KVStore
+	MainS3          ObjectStore
+	Memos           MemoStore
+	Gemini          provider.GeminiProvider
+	OpenRouter      provider.OpenRouterProvider
+	Decider         provider.Decider
+	OpenCode        provider.OpenCodeProvider
+	Tracer          trace.Tracer
+	RaceTimeout     time.Duration
+	BGTimeout       time.Duration
+	MaxBGJobs       int
+	RateLimitPerMin int
 }
 
-// Pipeline orchestrates the Pipes-and-Filters lifecycle of an incoming command/prompt request.
+// Pipeline orchestrates the multi-pass request lifecycle:
+// Parse -> TagRoute -> ShortCircuit -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval.
 type Pipeline struct {
 	deps        *command.Deps
 	kv          store.KVStore
 	mainS3      ObjectStore
 	memos       MemoStore
-	gemini      provider.Provider
-	openRouter  provider.Provider
+	gemini      provider.GeminiProvider
+	openRouter  provider.OpenRouterProvider
 	decider     provider.Decider
-	openCode    provider.Provider
+	openCode    provider.OpenCodeProvider
 	tracer      trace.Tracer
 	raceTimeout time.Duration
 	pool        *bg.Pool
+	limiter     *bg.RateLimiter
 }
 
 // New constructs a Pipeline from opts.
@@ -117,6 +111,7 @@ func New(opts Options) *Pipeline {
 		tracer:      tracer,
 		raceTimeout: race,
 		pool:        bg.New(opts.BaseContext, maxBG, bgTimeout),
+		limiter:     bg.NewRateLimiter(opts.RateLimitPerMin),
 	}
 }
 
@@ -125,35 +120,7 @@ func (p *Pipeline) Wait() {
 	p.pool.Wait()
 }
 
-// respondInput is an immutable snapshot passed across the goroutine boundary.
-type respondInput struct {
-	QQ       string
-	Group    string
-	RawMsg   string
-	RawRef   string
-	WantMemo bool
-	Image    *provider.ImageOptions
-}
-
-type memoFuture struct {
-	done chan struct{}
-	name string
-}
-
-func (m *memoFuture) wait(ctx context.Context) string {
-	if m == nil {
-		return ""
-	}
-	select {
-	case <-m.done:
-		return m.name
-	case <-ctx.Done():
-		return ""
-	}
-}
-
-// Handle processes req through:
-// Parse -> #tag->/#tag -> ShortCircuit -> Context/Clear -> Enrichers -> ResolveChain -> Context/Instructions -> Provider -> PostProcess.
+// Handle processes req through the multi-pass pipeline, emitting traces, metrics, and structured error logs.
 func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Response, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.handle",
 		trace.WithAttributes(
@@ -170,6 +137,14 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 		"ref", req.Ref,
 		"image", model.TruncateRunes(req.Image, 42),
 	)
+
+	if p.limiter != nil && !p.limiter.Allow(req.QQ) {
+		err = model.ErrDenied("rate limit exceeded")
+		slog.WarnContext(ctx, "request rate limited", "qq", req.QQ, "group", req.Group, "err", err)
+		span.SetAttributes(attribute.String("rachibot.outcome", "rate_limited"))
+		telemetry.RecordPipelineRequest(ctx, "rate_limited", "", 0)
+		return nil, err
+	}
 
 	startedAt := time.Now()
 	var outcomeLabel, providerName string
@@ -207,19 +182,28 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	span := trace.SpanFromContext(ctx)
 	inv, err := dsl.Parse(req)
 	if err != nil {
-		return model.Response{}, "error", "", err
+		return nil, "error", "", err
 	}
 	span.SetAttributes(
 		attribute.String("rachibot.route", inv.Name),
 		attribute.Int("rachibot.tags_count", len(inv.Tags.Keys())),
-		attribute.Bool("rachibot.has_image", strings.TrimSpace(inv.Image) != ""),
+		attribute.Bool("rachibot.has_image", strings.TrimSpace(inv.Image) != "" || len(inv.ImageData) > 0),
 		attribute.Bool("rachibot.has_ref", inv.Ref != ""),
 		attribute.Bool("rachibot.context_enabled", inv.Context),
 		attribute.Bool("rachibot.escaped", inv.Escaped),
 	)
 
-	if err := p.applyTagRoute(ctx, &inv); err != nil {
-		return model.Response{}, "error", "", err
+	route := inv.Name
+	if route == "" {
+		tagRoute, err := p.findTagRoute(ctx, inv.Tags)
+		if err != nil {
+			return nil, "error", "", err
+		}
+		if tagRoute != "" {
+			route = tagRoute
+			inv.Chain = []string{route}
+			span.SetAttributes(attribute.String("rachibot.tag_route", route))
+		}
 	}
 
 	if resp, handled, err := command.RunShortCircuit(ctx, p.deps, &inv); err != nil || handled {
@@ -231,189 +215,106 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		case "clear":
 			n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
 			if err != nil {
-				return model.Response{}, "error", "", err
+				return nil, "error", "", err
 			}
 			return textResp(strconv.FormatInt(n, 10)), "builtin", "", nil
 		case "context":
-			inv.Context = true
-			convContext, err := p.loadContext(ctx, &inv)
+			convContext, err := p.loadContext(ctx, inv, true)
 			if err != nil {
-				return model.Response{}, "error", "", err
+				return nil, "error", "", err
 			}
 			if inv.Tags.Has("raw") {
-				return model.Response{JSON: convContext}, "builtin", "", nil
+				return model.JSONResponse{Value: convContext}, "builtin", "", nil
 			}
 			return textResp(formatContextSummary(convContext)), "builtin", "", nil
 		}
 	}
 
-	enrichedParts, shortResp, err := command.RunEnrichers(ctx, p.deps, &inv)
+	er, err := command.RunEnrichers(ctx, p.deps, inv)
 	if err != nil {
-		return model.Response{}, "error", "", err
+		return nil, "error", "", err
 	}
-	if shortResp != nil {
-		return *shortResp, "enricher_short", "", nil
+	if er.ShortResp != nil {
+		return er.ShortResp, "enricher_short", "", nil
 	}
 
-	name, err := p.resolveChain(ctx, &inv)
+	chainStart := slices.Clone(inv.Chain)
+	if er.RouteOverride != "" {
+		chainStart = append(chainStart, er.RouteOverride)
+	}
+	msg := inv.Msg
+	if er.MsgOverride != nil {
+		msg = *er.MsgOverride
+	}
+
+	name, chain, err := p.resolveChain(ctx, chainStart)
 	if err != nil {
-		return model.Response{}, "error", "", err
+		return nil, "error", "", err
 	}
-	spec := provider.ParseModelSpec(name)
-	imageOpts := extractImageOptions(spec, &inv)
+	target := provider.ParseTarget(name)
+	imageOpts, imgConsumed := extractImageOptions(target, inv.Tags)
 
-	if !inv.Escaped && (inv.Tags.HasBare("name") || inv.Msg == "name") {
-		return textResp(name), "builtin", spec.Prefix, nil
+	if !inv.Escaped && (inv.Tags.HasBare("name") || msg == "name") {
+		return textResp(name), "builtin", target.Backend(), nil
 	}
-	if !inv.Escaped && (inv.Tags.HasBare("chain") || inv.Msg == "chain") {
-		return textResp(formatChain(inv.Chain)), "builtin", spec.Prefix, nil
+	if !inv.Escaped && (inv.Tags.HasBare("chain") || msg == "chain") {
+		return textResp(formatChain(chain)), "builtin", target.Backend(), nil
 	}
 
-	convContext, err := p.loadContext(ctx, &inv)
+	convContext, err := p.loadContext(ctx, inv, false)
 	if err != nil {
-		return model.Response{}, "error", spec.Prefix, err
+		return nil, "error", target.Backend(), err
 	}
 
-	instructions, err := p.loadInstructions(ctx, &inv)
+	consumed := make(map[string]bool, 4+len(er.ConsumedTags)+len(imgConsumed))
+	consumed[""] = true
+	consumed["memo"] = true
+	consumed["context"] = true
+	for _, k := range er.ConsumedTags {
+		consumed[k] = true
+	}
+	for _, k := range imgConsumed {
+		consumed[k] = true
+	}
+
+	instructions, err := p.loadInstructions(ctx, inv.Tags, er.ExtraTags, consumed)
 	if err != nil {
-		return model.Response{}, "error", spec.Prefix, err
+		return nil, "error", target.Backend(), err
 	}
 
-	// Build user message parts: enriched + image + ref + msg
-	userParts := make([]model.Part, 0, len(enrichedParts)+3)
-	userParts = append(userParts, enrichedParts...)
-	if img := strings.TrimSpace(inv.Image); isSupportedImageURL(img) {
-		userParts = append(userParts, model.Part{
-			Type:      "file",
-			MediaType: "image",
-			URL:       img,
-		})
-	}
 	ref := inv.Ref
 	if ref != "" {
 		if prefix, ok, err := p.kv.Get(ctx, store.Key("$prefix")); err == nil && ok && prefix != "" && strings.HasPrefix(ref, prefix) {
 			ref = strings.TrimSpace(strings.TrimPrefix(ref, prefix))
 		}
-		userParts = append(userParts, model.Part{
-			Type: "text",
-			Text: fmt.Sprintf("<quote>\n%s\n</quote>", ref),
-		})
-	}
-	if inv.Msg != "" {
-		userParts = append(userParts, model.Part{
-			Type: "text",
-			Text: inv.Msg,
-		})
 	}
 
-	var messages []model.Message
-	if len(userParts) > 0 {
-		messages = append(messages, model.Message{
-			Role:  "user",
-			Parts: userParts,
-		})
+	userParts := buildUserParts(inv, er.Parts, msg, ref)
+	if len(userParts) == 0 {
+		return textResp(formatChain(chain)), "builtin", target.Backend(), nil
 	}
-	if len(messages) == 0 {
-		return textResp(formatChain(inv.Chain)), "builtin", spec.Prefix, nil
-	}
+	turnMessages := []model.Message{{Role: "user", Parts: userParts}}
+	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 
-	allMessages := append(append([]model.Message(nil), convContext...), messages...)
-	input := respondInput{
-		QQ:       inv.QQ,
-		Group:    inv.Group,
-		RawMsg:   inv.Msg,
-		RawRef:   ref,
-		WantMemo: inv.Tags.Has("memo"),
-		Image:    imageOpts,
+	plan := ResolvedAIPlan{
+		QQ:           inv.QQ,
+		Group:        inv.Group,
+		Target:       target,
+		Instructions: instructions,
+		AllMessages:  allMessages,
+		TurnMessages: turnMessages,
+		RawMsg:       msg,
+		RawRef:       ref,
+		WantMemo:     inv.Tags.Has("memo"),
+		ImageOpts:    imageOpts,
 	}
-
-	var memoFut *memoFuture
-	if p.memos != nil && p.memos.Configured() {
-		memoFut = &memoFuture{done: make(chan struct{})}
-	}
-
-	type outcome struct {
-		resp model.Response
-		err  error
-	}
-	ch := make(chan outcome, 1)
-	var detached atomic.Bool
-
-	attrs := []attribute.KeyValue{
-		attribute.String("rachibot.provider", spec.Prefix),
-		attribute.String("rachibot.model", spec.Model),
-	}
-	err = p.pool.SpawnWithPanic(
-		ctx,
-		p.tracer,
-		"pipeline.respond",
-		attrs,
-		func(bgCtx context.Context) {
-			if memoFut != nil {
-				go func() {
-					defer close(memoFut.done)
-					if created, createErr := p.memos.Create(bgCtx, "少女祈祷中..."); createErr == nil {
-						memoFut.name = created
-						bgSpan := trace.SpanFromContext(bgCtx)
-						bgSpan.SetAttributes(attribute.String("rachibot.memo", created))
-						bgSpan.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", created)))
-					} else {
-						slog.WarnContext(bgCtx, "create placeholder memo failed", "err", createErr)
-					}
-				}()
-				defer func() { <-memoFut.done }()
-			}
-
-			resp, genErr := p.respond(bgCtx, spec, instructions, allMessages, messages, input, memoFut)
-			if genErr != nil && detached.Load() {
-				slog.ErrorContext(bgCtx, "detached respond failed", "memo", memoFut.wait(bgCtx), "err", genErr)
-			}
-			telemetry.EndSpan(trace.SpanFromContext(bgCtx), genErr)
-			ch <- outcome{resp: resp, err: genErr}
-		},
-		func(bgCtx context.Context, r any) {
-			panicErr := fmt.Errorf("pipeline panic: %v", r)
-			telemetry.EndSpan(trace.SpanFromContext(bgCtx), panicErr)
-			if detached.Load() {
-				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
-			}
-			ch <- outcome{err: panicErr}
-		},
-	)
-	if err != nil {
-		return model.Response{}, "error", spec.Prefix, err
-	}
-
-	timer := time.NewTimer(p.raceTimeout)
-	defer timer.Stop()
-
-	handleSpan := trace.SpanFromContext(ctx)
-	select {
-	case out := <-ch:
-		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
-		return out.resp, "ai", spec.Prefix, out.err
-	case <-timer.C:
-		detached.Store(true)
-		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
-		handleSpan.AddEvent("race.timeout_detached")
-		if p.memos != nil {
-			memoName := memoFut.wait(ctx)
-			return textResp(p.memos.MemoURL(memoName)), "ai_detached", spec.Prefix, nil
-		}
-		return textResp(""), "ai_detached", spec.Prefix, nil
-	case <-ctx.Done():
-		detached.Store(true)
-		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
-		return model.Response{}, "error", spec.Prefix, ctx.Err()
-	}
+	resp, outcome, err := p.evalAIPlan(ctx, plan)
+	return resp, outcome, target.Backend(), err
 }
 
-func (p *Pipeline) applyTagRoute(ctx context.Context, inv *dsl.Invocation) error {
-	if inv.Chain[0] != "" {
-		return nil
-	}
+func (p *Pipeline) findTagRoute(ctx context.Context, tags *dsl.TagSet) (string, error) {
 	var candidateTags, keys []string
-	for _, tag := range inv.Tags.BareKeys() {
+	for _, tag := range tags.BareKeys() {
 		if tag == "" {
 			continue
 		}
@@ -421,219 +322,53 @@ func (p *Pipeline) applyTagRoute(ctx context.Context, inv *dsl.Invocation) error
 		keys = append(keys, store.AliasKey("#"+tag))
 	}
 	if len(keys) == 0 {
-		return nil
+		return "", nil
 	}
 	_, found, err := p.kv.MGet(ctx, keys...)
 	if err != nil {
-		return err
+		return "", err
 	}
 	for i, ok := range found {
 		if ok {
-			inv.Chain[0] = "#" + candidateTags[i]
-			trace.SpanFromContext(ctx).SetAttributes(attribute.String("rachibot.tag_route", inv.Chain[0]))
-			break
+			return "#" + candidateTags[i], nil
 		}
 	}
-	return nil
+	return "", nil
 }
 
-func (p *Pipeline) resolveChain(ctx context.Context, inv *dsl.Invocation) (name string, err error) {
+func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name string, chain []string, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.resolve_chain")
+	chain = slices.Clone(start)
 	defer func() {
 		span.SetAttributes(
-			attribute.Int("rachibot.chain_depth", len(inv.Chain)),
+			attribute.Int("rachibot.chain_depth", len(chain)),
 			attribute.String("rachibot.resolved_model", name),
 		)
 		telemetry.EndSpan(span, err)
 	}()
 
-	if len(inv.Chain) == 0 {
-		return "", model.ErrBadInput("no model specified")
+	if len(chain) == 0 {
+		return "", nil, model.ErrBadInput("no model specified")
 	}
-	name = inv.Chain[len(inv.Chain)-1]
+	name = chain[len(chain)-1]
 	for !strings.Contains(name, "/") {
-		if len(inv.Chain) > 42 {
-			return "", model.ErrBadInput("too deep key chain")
+		if len(chain) > 42 {
+			return "", nil, model.ErrBadInput("too deep key chain")
 		}
 		val, ok, err := p.kv.Get(ctx, store.AliasKey(name))
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if !ok {
-			return "", model.ErrMissing(fmt.Sprintf("key chain %s not found", formatChain(inv.Chain)))
+			return "", nil, model.ErrMissing(fmt.Sprintf("key chain %s not found", formatChain(chain)))
 		}
 		name = strings.TrimPrefix(strings.TrimSpace(val), "/")
-		inv.Chain = append(inv.Chain, name)
+		chain = append(chain, name)
 	}
-	return name, nil
+	return name, chain, nil
 }
 
-func (p *Pipeline) respond(
-	ctx context.Context,
-	spec provider.ModelSpec,
-	instructions []string,
-	allMessages []model.Message,
-	turnMessages []model.Message,
-	input respondInput,
-	memoFut *memoFuture,
-) (model.Response, error) {
-	res, err := p.generate(ctx, spec, instructions, allMessages, input)
-	if err != nil {
-		if memoName := memoFut.wait(ctx); memoName != "" {
-			p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
-		}
-		return model.Response{}, err
-	}
-
-	memoName := memoFut.wait(ctx)
-	return p.postProcess(ctx, res, turnMessages, input, memoName)
-}
-
-func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content string) bool {
-	if p.memos == nil || !p.memos.Configured() || memoName == "" {
-		return false
-	}
-	if err := retryWithBackoff(ctx, 3, 200*time.Millisecond, func() error {
-		return p.memos.PatchContent(ctx, memoName, content)
-	}); err != nil {
-		slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
-		return false
-	}
-	return true
-}
-
-func (p *Pipeline) postProcess(
-	ctx context.Context,
-	res provider.GenerateResult,
-	turnMessages []model.Message,
-	input respondInput,
-	memoName string,
-) (out model.Response, err error) {
-	ctx, span := p.tracer.Start(ctx, "pipeline.post_process")
-	var imagesUploaded int
-	var memoPatched bool
-	defer func() {
-		span.SetAttributes(
-			attribute.Int("rachibot.images_uploaded", imagesUploaded),
-			attribute.Bool("rachibot.memo_patched", memoPatched),
-		)
-		telemetry.EndSpan(span, err)
-	}()
-
-	usagePayload := map[string]any{"modelId": res.ModelID}
-	maps.Copy(usagePayload, res.Usage)
-	if usageJSON, err := json.Marshal(usagePayload); err == nil {
-		if err := p.kv.Set(ctx, store.UsageKey(input.QQ, input.Group), string(usageJSON)); err != nil {
-			slog.WarnContext(ctx, "save usage failed", "qq", input.QQ, "group", input.Group, "err", err)
-		}
-	}
-
-	turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), turnMessages...), res.Messages...))
-	if ctxJSON, err := json.Marshal(turnToSave); err == nil {
-		ctxKey := store.ContextKey(input.QQ, input.Group)
-		if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
-			slog.WarnContext(ctx, "save context pipeline failed", "qq", input.QQ, "group", input.Group, "err", err)
-		}
-	}
-
-	if len(res.Images) > 0 && p.mainS3 != nil {
-		urls := make([]string, 0, len(res.Images))
-		for _, img := range res.Images {
-			ext := imageExt(img.MediaType)
-			id, err := model.UUIDv7()
-			if err != nil {
-				return model.Response{}, err
-			}
-			key := id + "." + ext
-			if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
-				return model.Response{}, err
-			}
-			presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
-			if err != nil {
-				return model.Response{}, err
-			}
-			urls = append(urls, presigned)
-		}
-		joined := strings.Join(urls, "\n")
-		imagesUploaded = len(urls)
-		memoBody := joined
-		if res.Text != "" {
-			memoBody = joined + "\n\n" + res.Text
-		}
-		memoPatched = p.patchMemoBestEffort(ctx, memoName, memoBody)
-		return model.Response{
-			Body:   joined,
-			Images: len(urls),
-		}, nil
-	}
-
-	memoPatched = p.patchMemoBestEffort(ctx, memoName, res.Text)
-
-	if input.WantMemo && p.memos != nil {
-		memoURL := p.memos.MemoURL(memoName)
-		if memoURL != "" {
-			return textResp("📝 " + memoURL + "\n\n" + res.Text), nil
-		}
-	}
-
-	return textResp(res.Text), nil
-}
-
-func (p *Pipeline) generate(
-	ctx context.Context,
-	spec provider.ModelSpec,
-	instructions []string,
-	allMessages []model.Message,
-	input respondInput,
-) (provider.GenerateResult, error) {
-	req := provider.GenerateRequest{
-		Model:        spec.Model,
-		Provider:     spec.Provider,
-		Variant:      spec.Variant,
-		AgentMode:    spec.Prefix == "agent",
-		User:         input.QQ,
-		Instructions: instructions,
-		Messages:     allMessages,
-		Image:        input.Image,
-		RawMsg:       input.RawMsg,
-		RawRef:       input.RawRef,
-	}
-
-	switch spec.Prefix {
-	case "gemini":
-		if p.gemini == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("gemini provider is not configured")
-		}
-		return p.gemini.Generate(ctx, req)
-
-	case "opencode":
-		if p.openCode == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("opencode provider is not configured")
-		}
-		return p.openCode.Generate(ctx, req)
-
-	case "jev":
-		if p.decider == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("jev decider is not configured")
-		}
-		if len(instructions) == 0 {
-			return provider.GenerateResult{}, model.ErrBadInput("no instructions")
-		}
-		state := input.RawMsg
-		if input.RawRef != "" {
-			state = input.RawRef
-		}
-		return p.decider.Decide(ctx, spec.Model, state, instructions[0], input.QQ)
-
-	default: // "agent" | "openrouter"
-		if p.openRouter == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("openrouter provider is not configured")
-		}
-		return p.openRouter.Generate(ctx, req)
-	}
-}
-
-func (p *Pipeline) loadContext(ctx context.Context, inv *dsl.Invocation) (out []model.Message, err error) {
+func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceInspect bool) (out []model.Message, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.load_context")
 	defer func() {
 		span.SetAttributes(attribute.Int("rachibot.context_messages", len(out)))
@@ -641,9 +376,9 @@ func (p *Pipeline) loadContext(ctx context.Context, inv *dsl.Invocation) (out []
 	}()
 
 	out = []model.Message{}
-	hasExplicitTag := inv.Context || inv.Tags.Has("context")
+	hasExplicit := forceInspect || inv.Context || inv.Tags.Has("context")
 	featKey := store.FeatureKey(inv.QQ)
-	if !hasExplicitTag {
+	if !hasExplicit {
 		featCtx, _, err := p.kv.HGet(ctx, featKey, "context")
 		if err != nil {
 			return nil, err
@@ -659,7 +394,6 @@ func (p *Pipeline) loadContext(ctx context.Context, inv *dsl.Invocation) (out []
 	} else if v, ok := inv.Tags.First("context"); ok {
 		explicitLen = v
 	}
-	inv.Tags.Delete("context")
 
 	length := 7
 	if explicitLen != "" {
@@ -699,20 +433,33 @@ func (p *Pipeline) loadContext(ctx context.Context, inv *dsl.Invocation) (out []
 	return out, nil
 }
 
-func (p *Pipeline) loadInstructions(ctx context.Context, inv *dsl.Invocation) (instructions []string, err error) {
+func (p *Pipeline) loadInstructions(
+	ctx context.Context,
+	tags *dsl.TagSet,
+	extraTags []string,
+	consumed map[string]bool,
+) (instructions []string, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.load_instructions")
 	defer func() {
 		span.SetAttributes(attribute.Int("rachibot.instructions_count", len(instructions)))
 		telemetry.EndSpan(span, err)
 	}()
 
+	seen := make(map[string]bool)
 	var activeTags, keys []string
-	for _, tag := range inv.Tags.BareKeys() {
-		if tag == "" || tag == "memo" {
-			continue
+	appendTag := func(tag string) {
+		if consumed[tag] || seen[tag] {
+			return
 		}
+		seen[tag] = true
 		activeTags = append(activeTags, tag)
 		keys = append(keys, store.TagKey(tag))
+	}
+	for _, tag := range tags.BareKeys() {
+		appendTag(tag)
+	}
+	for _, tag := range extraTags {
+		appendTag(tag)
 	}
 	if len(keys) == 0 {
 		return nil, nil
@@ -732,148 +479,6 @@ func (p *Pipeline) loadInstructions(ctx context.Context, inv *dsl.Invocation) (i
 	return instructions, nil
 }
 
-func formatChain(chain []string) string {
-	parts := make([]string, len(chain))
-	for i, c := range chain {
-		parts[i] = "/" + c
-	}
-	return strings.Join(parts, " -> ")
-}
-
-func formatContextSummary(msgs []model.Message) string {
-	var lines []string
-	for _, m := range msgs {
-		emoji := roleEmoji[m.Role]
-		for _, part := range m.Parts {
-			if part.Type != "text" {
-				continue
-			}
-			txt := model.TruncateRunes(strings.TrimSpace(part.Text), 137)
-			firstLine, _, _ := strings.Cut(txt, "\n")
-			lines = append(lines, emoji+" "+strings.TrimSpace(firstLine))
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
 func textResp(s string) model.Response {
-	return model.Response{Body: s}
-}
-
-func extractImageOptions(spec provider.ModelSpec, inv *dsl.Invocation) *provider.ImageOptions {
-	if spec.Prefix != "gemini" || !provider.IsGeminiImageModel(spec.Model) {
-		return nil
-	}
-	var opts provider.ImageOptions
-	targets := []struct {
-		keys []string
-		dst  *string
-	}{
-		{keys: []string{"ratio", "aspect"}, dst: &opts.AspectRatio},
-		{keys: []string{"size"}, dst: &opts.ImageSize},
-		{keys: []string{"bg", "background"}, dst: &opts.Background},
-		{keys: []string{"task"}, dst: &opts.Task},
-	}
-	hasAny := false
-	if inv.Tags.HasBare("search") {
-		opts.Search = true
-		inv.Tags.Delete("search")
-		hasAny = true
-	}
-	for _, t := range targets {
-		for _, k := range t.keys {
-			raw, ok := inv.Tags.First(k)
-			if !ok {
-				continue
-			}
-			v := strings.TrimSpace(raw)
-			if v == "" {
-				continue
-			}
-			if *t.dst == "" {
-				*t.dst = v
-			}
-			inv.Tags.Delete(k)
-			hasAny = true
-		}
-	}
-	if !hasAny {
-		return nil
-	}
-	return &opts
-}
-
-func imageExt(mediaType string) string {
-	switch strings.ToLower(strings.TrimSpace(mediaType)) {
-	case "image/png":
-		return "png"
-	case "image/jpeg":
-		return "jpg"
-	case "image/webp":
-		return "webp"
-	case "image/gif":
-		return "gif"
-	case "image/svg+xml":
-		return "svg"
-	default:
-		if parts := strings.Split(mediaType, "/"); len(parts) > 1 && parts[len(parts)-1] != "" {
-			ext, _, _ := strings.Cut(parts[len(parts)-1], "+")
-			if ext != "" {
-				return ext
-			}
-		}
-		return "png"
-	}
-}
-
-func isSupportedImageURL(raw string) bool {
-	if raw == "" {
-		return false
-	}
-	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
-		return strings.Contains(raw, ",")
-	}
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
-}
-
-const maxHistoryDataURLLen = 64 << 10 // 64 KiB
-
-func sanitizeHistoryMessages(msgs []model.Message) []model.Message {
-	sanitized := make([]model.Message, len(msgs))
-	for i, m := range msgs {
-		parts := make([]model.Part, len(m.Parts))
-		for j, pt := range m.Parts {
-			if pt.Type == "file" && len(pt.URL) > maxHistoryDataURLLen &&
-				len(pt.URL) >= 5 && strings.EqualFold(pt.URL[:5], "data:") {
-				parts[j] = model.Part{Type: "text", Text: "[image omitted from history]"}
-			} else {
-				parts[j] = pt
-			}
-		}
-		sanitized[i] = model.Message{Role: m.Role, Parts: parts}
-	}
-	return sanitized
-}
-
-func retryWithBackoff(ctx context.Context, attempts int, baseDelay time.Duration, fn func() error) error {
-	var err error
-	delay := baseDelay
-	for i := range attempts {
-		if err = fn(); err == nil {
-			return nil
-		}
-		if i == attempts-1 || ctx.Err() != nil {
-			return err
-		}
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return err
-		case <-t.C:
-		}
-		delay *= 2
-	}
-	return err
+	return model.TextResponse{Text: s}
 }

@@ -2,27 +2,69 @@
 package model
 
 import (
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"regexp"
+	"strings"
 
 	"github.com/google/uuid"
 )
 
 // Request represents an incoming bot/HTTP command payload.
 type Request struct {
-	QQ    string `json:"qq,omitempty"`
-	Group string `json:"group,omitempty"`
-	Msg   string `json:"msg"`
-	Ref   string `json:"ref,omitempty"`
-	Image string `json:"image,omitempty"`
+	QQ        string `json:"qq,omitempty"`
+	Group     string `json:"group,omitempty"`
+	Msg       string `json:"msg"`
+	Ref       string `json:"ref,omitempty"`
+	Image     string `json:"image,omitempty"`
+	ImageData []byte `json:"-"`
+	ImageMIME string `json:"-"`
 }
 
-// Response represents the unified result of handling a Request.
-type Response struct {
-	Body   string
-	Images int
-	JSON   any
+// Response is a sealed Sum Type representing the unified result of handling a Request.
+// Concrete variants are TextResponse, JSONResponse, and ImagesResponse.
+type Response interface {
+	isResponse()
+}
+
+// TextResponse represents a plain-text response body.
+type TextResponse struct {
+	Text string
+}
+
+func (TextResponse) isResponse() {}
+
+// JSONResponse represents a structured JSON response payload.
+type JSONResponse struct {
+	Value any
+}
+
+func (JSONResponse) isResponse() {}
+
+// ImagesResponse represents one or more generated image URLs.
+type ImagesResponse struct {
+	URLs []string
+}
+
+func (ImagesResponse) isResponse() {}
+
+// ResponseText extracts a plain-text representation from r for text-only channels (e.g., Memos).
+func ResponseText(r Response) string {
+	switch v := r.(type) {
+	case TextResponse:
+		return v.Text
+	case ImagesResponse:
+		return strings.Join(v.URLs, "\n")
+	case JSONResponse:
+		if raw, err := json.Marshal(v.Value); err == nil {
+			return string(raw)
+		}
+		return ""
+	default:
+		return ""
+	}
 }
 
 // HTTPError represents an error with an explicit HTTP status code.
@@ -64,9 +106,38 @@ func NewHTTPErrorWithCause(code int, msg string, cause error) error {
 	return &HTTPError{Code: code, Message: msg, Cause: cause}
 }
 
-// Part represents a single content part inside a conversation message.
-type Part struct {
-	Type      string `json:"type"` // "text" | "file"
+// Part is a sealed Sum Type representing a single content part inside a Message.
+// Concrete variants are TextPart, FilePart, and InlineFilePart.
+type Part interface {
+	isPart()
+}
+
+// TextPart represents a plain-text content part.
+type TextPart struct {
+	Text string
+}
+
+func (TextPart) isPart() {}
+
+// FilePart represents an external URL or data-URL file attachment.
+type FilePart struct {
+	URL       string
+	MediaType string
+}
+
+func (FilePart) isPart() {}
+
+// InlineFilePart represents an in-memory binary attachment (e.g., multipart upload)
+// passed directly to providers without an intermediate base64 string round-trip.
+type InlineFilePart struct {
+	Data      []byte
+	MediaType string
+}
+
+func (InlineFilePart) isPart() {}
+
+type wirePart struct {
+	Type      string `json:"type"`
 	Text      string `json:"text,omitempty"`
 	URL       string `json:"url,omitempty"`
 	MediaType string `json:"mediaType,omitempty"`
@@ -76,6 +147,53 @@ type Part struct {
 type Message struct {
 	Role  string `json:"role"` // "user" | "assistant" | "system" | "tool"
 	Parts []Part `json:"parts"`
+}
+
+// MarshalJSON encodes Message into the Redis-compatible {"role":..., "parts":[...]} schema.
+func (m Message) MarshalJSON() ([]byte, error) {
+	wire := struct {
+		Role  string     `json:"role"`
+		Parts []wirePart `json:"parts"`
+	}{
+		Role:  m.Role,
+		Parts: make([]wirePart, 0, len(m.Parts)),
+	}
+	for _, p := range m.Parts {
+		switch pt := p.(type) {
+		case TextPart:
+			wire.Parts = append(wire.Parts, wirePart{Type: "text", Text: pt.Text})
+		case FilePart:
+			wire.Parts = append(wire.Parts, wirePart{Type: "file", URL: pt.URL, MediaType: pt.MediaType})
+		case InlineFilePart:
+			// Binary uploads are never persisted inline into Redis history.
+			wire.Parts = append(wire.Parts, wirePart{Type: "text", Text: "[image omitted from history]"})
+		}
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes the Redis-compatible {"role":..., "parts":[...]} schema into typed Part variants.
+func (m *Message) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Role  string     `json:"role"`
+		Parts []wirePart `json:"parts"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	m.Role = wire.Role
+	m.Parts = make([]Part, 0, len(wire.Parts))
+	for _, wp := range wire.Parts {
+		switch wp.Type {
+		case "text":
+			m.Parts = append(m.Parts, TextPart{Text: wp.Text})
+		case "file":
+			m.Parts = append(m.Parts, FilePart{URL: wp.URL, MediaType: wp.MediaType})
+		default:
+			return fmt.Errorf("unknown message part type %q", wp.Type)
+		}
+	}
+	return nil
 }
 
 // ImageFile holds a generated image payload returned by an AI provider.

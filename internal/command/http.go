@@ -30,7 +30,7 @@ func doRequest(ctx context.Context, client *http.Client, method, targetURL strin
 	return client.Do(req)
 }
 
-func fetchBytes(ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string, maxBytes int64) ([]byte, error) {
+func fetchBytes(ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string) ([]byte, error) {
 	resp, err := doRequest(ctx, client, method, targetURL, reqBody, headers)
 	if err != nil {
 		return nil, err
@@ -40,7 +40,7 @@ func fetchBytes(ctx context.Context, client *http.Client, method, targetURL stri
 		_ = resp.Body.Close()
 	}()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxShortRespBytes))
 	if err != nil {
 		return nil, err
 	}

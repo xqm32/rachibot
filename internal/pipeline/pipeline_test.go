@@ -181,15 +181,14 @@ func (f *fakeKV) AppendCappedList(ctx context.Context, key string, maxLen int64,
 	return nil
 }
 
-type fakeProvider struct {
-	name    string
+type fakeGemini struct {
 	delay   time.Duration
-	lastReq provider.GenerateRequest
+	lastReq provider.GeminiRequest
 	reply   string
 	images  []model.ImageFile
 }
 
-func (p *fakeProvider) Generate(ctx context.Context, req provider.GenerateRequest) (provider.GenerateResult, error) {
+func (p *fakeGemini) Generate(ctx context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
 	p.lastReq = req
 	if p.delay > 0 {
 		select {
@@ -201,10 +200,52 @@ func (p *fakeProvider) Generate(ctx context.Context, req provider.GenerateReques
 	return provider.GenerateResult{
 		Text:    p.reply,
 		Images:  p.images,
-		ModelID: p.name + ":" + req.Model,
+		ModelID: "gemini:" + req.Target.Model,
 		Usage:   map[string]any{"total": 42},
 		Messages: []model.Message{
-			{Role: "assistant", Parts: []model.Part{{Type: "text", Text: p.reply}}},
+			{Role: "assistant", Parts: []model.Part{model.TextPart{Text: p.reply}}},
+		},
+	}, nil
+}
+
+type fakeOpenRouter struct {
+	delay   time.Duration
+	lastReq provider.OpenRouterRequest
+	reply   string
+}
+
+func (p *fakeOpenRouter) Generate(ctx context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	p.lastReq = req
+	if p.delay > 0 {
+		select {
+		case <-time.After(p.delay):
+		case <-ctx.Done():
+			return provider.GenerateResult{}, ctx.Err()
+		}
+	}
+	return provider.GenerateResult{
+		Text:    p.reply,
+		ModelID: "openrouter:" + req.Target.Model,
+		Usage:   map[string]any{"total": 42},
+		Messages: []model.Message{
+			{Role: "assistant", Parts: []model.Part{model.TextPart{Text: p.reply}}},
+		},
+	}, nil
+}
+
+type fakeOpenCode struct {
+	lastReq provider.OpenCodeRequest
+	reply   string
+}
+
+func (p *fakeOpenCode) Generate(_ context.Context, req provider.OpenCodeRequest) (provider.GenerateResult, error) {
+	p.lastReq = req
+	return provider.GenerateResult{
+		Text:    p.reply,
+		ModelID: "opencode:" + req.Target.Model,
+		Usage:   map[string]any{"total": 42},
+		Messages: []model.Message{
+			{Role: "assistant", Parts: []model.Part{model.TextPart{Text: p.reply}}},
 		},
 	}, nil
 }
@@ -234,22 +275,22 @@ type fakeDecider struct {
 	lastYAML  string
 }
 
-func (d *fakeDecider) Decide(_ context.Context, modelID, state, questionsYAML, _ string) (provider.GenerateResult, error) {
-	d.lastModel = modelID
+func (d *fakeDecider) Decide(_ context.Context, target provider.JevTarget, state, questionsYAML, _ string) (provider.GenerateResult, error) {
+	d.lastModel = target.Model
 	d.lastState = state
 	d.lastYAML = questionsYAML
 	return provider.GenerateResult{
 		Text:    "ok: true\n",
-		ModelID: modelID,
+		ModelID: target.Model,
 		Usage:   map[string]any{"decisions": 1},
 	}, nil
 }
 
 func TestPipelineCommandsAndRouting(t *testing.T) {
 	kv := newFakeKV()
-	gem := &fakeProvider{name: "gemini", reply: "gem-reply"}
-	or := &fakeProvider{name: "openrouter", reply: "or-reply"}
-	oc := &fakeProvider{name: "opencode", reply: "oc-reply"}
+	gem := &fakeGemini{reply: "gem-reply"}
+	or := &fakeOpenRouter{reply: "or-reply"}
+	oc := &fakeOpenCode{reply: "oc-reply"}
 	dec := &fakeDecider{}
 
 	p := New(Options{
@@ -262,13 +303,13 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// ping & echo & http.cat
+	// ping & http.cat
 	r, err := p.Handle(ctx, model.Request{Msg: "ping"})
-	if err != nil || r.Body != "pong" {
+	if err != nil || model.ResponseText(r) != "pong" {
 		t.Fatalf("ping = (%+v, %v)", r, err)
 	}
 	r, err = p.Handle(ctx, model.Request{Msg: "404"})
-	if err != nil || r.Body != "https://http.cat/404.jpg" {
+	if err != nil || model.ResponseText(r) != "https://http.cat/404.jpg" {
 		t.Fatalf("404 = (%+v, %v)", r, err)
 	}
 
@@ -280,8 +321,8 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Msg: "/g chain"})
-	if err != nil || r.Body != "/g -> /neon -> /gemini/gemini-4-neon$xhigh" {
-		t.Fatalf("chain = (%q, %v)", r.Body, err)
+	if err != nil || model.ResponseText(r) != "/g -> /neon -> /gemini/gemini-4-neon$xhigh" {
+		t.Fatalf("chain = (%q, %v)", model.ResponseText(r), err)
 	}
 
 	// #tag instruction & gemini routing
@@ -289,10 +330,10 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g#concise hello"})
-	if err != nil || r.Body != "gem-reply" {
+	if err != nil || model.ResponseText(r) != "gem-reply" {
 		t.Fatalf("gemini = (%+v, %v)", r, err)
 	}
-	if gem.lastReq.Model != "gemini-4-neon" || gem.lastReq.Variant != "xhigh" {
+	if gem.lastReq.Target.Model != "gemini-4-neon" || gem.lastReq.Target.Variant != "xhigh" {
 		t.Fatalf("gem req = %+v", gem.lastReq)
 	}
 	if len(gem.lastReq.Instructions) != 1 || gem.lastReq.Instructions[0] != "be brief" {
@@ -307,24 +348,24 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g#first#second#param:unused hello"})
-	if err != nil || r.Body != "gem-reply" {
+	if err != nil || model.ResponseText(r) != "gem-reply" {
 		t.Fatalf("multi-tag = (%+v, %v)", r, err)
 	}
 	if len(gem.lastReq.Instructions) != 2 || gem.lastReq.Instructions[0] != "inst-1" || gem.lastReq.Instructions[1] != "inst-2" {
 		t.Fatalf("instructions order = %v, want [inst-1 inst-2]", gem.lastReq.Instructions)
 	}
 
-	// image data URL passed through to Gemini
+	// image data URL and binary InlineFilePart passed through to Gemini
 	const dataImg = "data:image/png;base64,iVBORw0KGgo="
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g-img", Msg: "/g describe", Image: dataImg})
-	if err != nil || r.Body != "gem-reply" {
+	if err != nil || model.ResponseText(r) != "gem-reply" {
 		t.Fatalf("gemini data image = (%+v, %v)", r, err)
 	}
 	var gotImageURL string
 	for _, msg := range gem.lastReq.Messages {
 		for _, part := range msg.Parts {
-			if part.Type == "file" {
-				gotImageURL = part.URL
+			if fp, ok := part.(model.FilePart); ok {
+				gotImageURL = fp.URL
 			}
 		}
 	}
@@ -332,16 +373,24 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatalf("gemini image part URL = %q, want %q", gotImageURL, dataImg)
 	}
 
+	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g-bin", Msg: "/g describe", ImageData: []byte("png"), ImageMIME: "image/png"})
+	if err != nil || model.ResponseText(r) != "gem-reply" {
+		t.Fatalf("gemini binary image = (%+v, %v)", r, err)
+	}
+	if _, ok := gem.lastReq.Messages[0].Parts[0].(model.InlineFilePart); !ok {
+		t.Fatalf("expected InlineFilePart for binary upload, got %T", gem.lastReq.Messages[0].Parts[0])
+	}
+
 	// context & usage & clear (including bare clear/context without default / alias)
-	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g> follow up"})
+	_, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g> follow up"})
 	if err != nil || len(gem.lastReq.Messages) != 5 {
 		t.Fatalf("context messages len = %d, err = %v", len(gem.lastReq.Messages), err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "usage"})
-	if err != nil || !strings.Contains(r.Body, "modelId: gemini:gemini-4-neon") {
-		t.Fatalf("usage = (%q, %v)", r.Body, err)
+	if err != nil || !strings.Contains(model.ResponseText(r), "modelId: gemini:gemini-4-neon") {
+		t.Fatalf("usage = (%q, %v)", model.ResponseText(r), err)
 	}
-	if r, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "context"}); err != nil || !strings.Contains(r.Body, "🤔") {
+	if r, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "context"}); err != nil || !strings.Contains(model.ResponseText(r), "🤔") {
 		t.Fatalf("bare context = (%+v, %v)", r, err)
 	}
 	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "clear"}); err != nil {
@@ -351,7 +400,7 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	// explicit /model skips utility short-circuits & preserves markdown/html/quotes
 	for _, msg := range []string{"/g ping", "/g 404", "/g # Heading", "/g <div>hi</div>", "/g > quote", "/g# clear"} {
 		r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: msg})
-		if err != nil || r.Body != "gem-reply" {
+		if err != nil || model.ResponseText(r) != "gem-reply" {
 			t.Fatalf("Handle(%q) = (%+v, %v), want gem-reply", msg, r, err)
 		}
 	}
@@ -364,19 +413,19 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Msg: "#judge evaluate me"})
-	if err != nil || r.Body != "ok: true\n" || dec.lastModel != "openai/gpt-5" {
+	if err != nil || model.ResponseText(r) != "ok: true\n" || dec.lastModel != "openai/gpt-5" {
 		t.Fatalf("jev = (%+v, %v, dec=%+v)", r, err, dec)
 	}
 
 	// opencode routing
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Ref: "ctx", Msg: "/opencode/anthropic/claude/high do it"})
-	if err != nil || r.Body != "oc-reply" || oc.lastReq.RawRef != "ctx" || oc.lastReq.RawMsg != "do it" {
+	if err != nil || model.ResponseText(r) != "oc-reply" || oc.lastReq.RawRef != "ctx" || oc.lastReq.RawMsg != "do it" {
 		t.Fatalf("opencode = (%+v, %v, req=%+v)", r, err, oc.lastReq)
 	}
 
 	// agent routing
 	r, err = p.Handle(ctx, model.Request{QQ: "u1", Msg: "/agent/openai/gpt-5@openai$high search"})
-	if err != nil || !or.lastReq.AgentMode || or.lastReq.Provider != "openai" {
+	if err != nil || !or.lastReq.Target.AgentMode || or.lastReq.Target.Provider != "openai" {
 		t.Fatalf("agent = (%+v, %v, req=%+v)", r, err, or.lastReq)
 	}
 
@@ -415,8 +464,7 @@ func TestPipelineTimeoutFallbackDetachedMemo(t *testing.T) {
 	}))
 	defer memosSrv.Close()
 
-	slowOR := &fakeProvider{
-		name:  "openrouter",
+	slowOR := &fakeOpenRouter{
 		delay: 60 * time.Millisecond,
 		reply: "finished in background",
 	}
@@ -438,12 +486,11 @@ func TestPipelineTimeoutFallbackDetachedMemo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Cancel caller HTTP context right after 15ms timeout fallback returns to verify detachment.
 	cancel()
 
 	wantURL := memosSrv.URL + "/memos/slow1"
-	if resp.Body != wantURL {
-		t.Fatalf("fallback Body = %q, want %q", resp.Body, wantURL)
+	if model.ResponseText(resp) != wantURL {
+		t.Fatalf("fallback Body = %q, want %q", model.ResponseText(resp), wantURL)
 	}
 
 	select {
@@ -460,10 +507,9 @@ func TestPipelineTimeoutFallbackDetachedMemo(t *testing.T) {
 	}
 }
 
-type panicProvider struct{}
+type panicOpenRouter struct{}
 
-func (panicProvider) Name() string { return "panic" }
-func (panicProvider) Generate(context.Context, provider.GenerateRequest) (provider.GenerateResult, error) {
+func (panicOpenRouter) Generate(context.Context, provider.OpenRouterRequest) (provider.GenerateResult, error) {
 	panic("boom")
 }
 
@@ -472,7 +518,7 @@ func TestPipelinePanicRecovery(t *testing.T) {
 	p := New(Options{
 		Deps:       &command.Deps{KV: kv},
 		KV:         kv,
-		OpenRouter: panicProvider{},
+		OpenRouter: panicOpenRouter{},
 		MaxBGJobs:  1,
 	})
 	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 trigger panic"})
@@ -496,11 +542,11 @@ func TestPipelineEmitsSpans(t *testing.T) {
 	p := New(Options{
 		Deps:       &command.Deps{KV: kv},
 		KV:         kv,
-		OpenRouter: &fakeProvider{name: "or", reply: "traced ok"},
+		OpenRouter: &fakeOpenRouter{reply: "traced ok"},
 		Tracer:     tp.Tracer("rachibot/pipeline"),
 	})
 	resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 hi"})
-	if err != nil || resp.Body != "traced ok" {
+	if err != nil || model.ResponseText(resp) != "traced ok" {
 		t.Fatalf("Handle = (%+v, %v)", resp, err)
 	}
 	p.Wait()
@@ -513,7 +559,6 @@ func TestPipelineEmitsSpans(t *testing.T) {
 		"pipeline.handle",
 		"pipeline.resolve_chain",
 		"pipeline.load_context",
-		"pipeline.load_instructions",
 		"pipeline.respond",
 		"pipeline.post_process",
 	} {
@@ -529,18 +574,25 @@ func TestSanitizeHistoryAndRetryWithBackoff(t *testing.T) {
 		{
 			Role: "user",
 			Parts: []model.Part{
-				{Type: "file", MediaType: "image", URL: bigDataURL},
-				{Type: "file", MediaType: "image", URL: "https://example.com/a.png"},
-				{Type: "text", Text: "hi"},
+				model.FilePart{MediaType: "image", URL: bigDataURL},
+				model.FilePart{MediaType: "image", URL: "https://example.com/a.png"},
+				model.InlineFilePart{MediaType: "image/png", Data: []byte("raw")},
+				model.TextPart{Text: "hi"},
 			},
 		},
 	}
 	got := sanitizeHistoryMessages(msgs)
-	if got[0].Parts[0].Type != "text" || got[0].Parts[0].Text != "[image omitted from history]" {
+	if tp, ok := got[0].Parts[0].(model.TextPart); !ok || tp.Text != "[image omitted from history]" {
 		t.Fatalf("oversized data URL not sanitized: %+v", got[0].Parts[0])
 	}
-	if got[0].Parts[1].URL != "https://example.com/a.png" || got[0].Parts[2].Text != "hi" {
-		t.Fatalf("other parts modified unexpectedly: %+v", got[0].Parts)
+	if fp, ok := got[0].Parts[1].(model.FilePart); !ok || fp.URL != "https://example.com/a.png" {
+		t.Fatalf("normal URL modified unexpectedly: %+v", got[0].Parts[1])
+	}
+	if tp, ok := got[0].Parts[2].(model.TextPart); !ok || tp.Text != "[image omitted from history]" {
+		t.Fatalf("inline binary not sanitized: %+v", got[0].Parts[2])
+	}
+	if tp, ok := got[0].Parts[3].(model.TextPart); !ok || tp.Text != "hi" {
+		t.Fatalf("text part modified unexpectedly: %+v", got[0].Parts[3])
 	}
 
 	attempts := 0
@@ -556,11 +608,12 @@ func TestSanitizeHistoryAndRetryWithBackoff(t *testing.T) {
 	}
 }
 
-func TestPipelineDomainErrors(t *testing.T) {
+func TestPipelineDomainErrorsAndRateLimit(t *testing.T) {
 	kv := newFakeKV()
 	p := New(Options{
-		Deps: &command.Deps{KV: kv},
-		KV:   kv,
+		Deps:            &command.Deps{KV: kv},
+		KV:              kv,
+		RateLimitPerMin: 12, // burst = 3
 	})
 
 	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/g<abc> hello"})
@@ -576,6 +629,12 @@ func TestPipelineDomainErrors(t *testing.T) {
 	_, err = p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 hi"})
 	if !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("unconfigured provider error = %v, want errors.Is(_, ErrUnavailable)", err)
+	}
+
+	// 4th request for same user triggers per-user rate limit.
+	_, err = p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "ping"})
+	if !errors.Is(err, model.ErrForbidden) {
+		t.Fatalf("expected rate limit ErrForbidden, got %v", err)
 	}
 }
 
@@ -604,8 +663,7 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	}))
 	defer memosSrv.Close()
 
-	gem := &fakeProvider{
-		name:  "gemini",
+	gem := &fakeGemini{
 		reply: "generated two layers",
 		images: []model.ImageFile{
 			{MediaType: "image/png", Data: []byte("png-data")},
@@ -636,23 +694,23 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 		!gem.lastReq.Image.Search {
 		t.Fatalf("unexpected ImageOptions forwarded to Gemini: %+v", gem.lastReq.Image)
 	}
-	if resp.Images != 2 {
-		t.Fatalf("resp.Images = %d, want 2", resp.Images)
+	imgResp, ok := resp.(model.ImagesResponse)
+	if !ok || len(imgResp.URLs) != 2 {
+		t.Fatalf("unexpected response type/urls: %#v", resp)
 	}
-	urls := strings.Split(resp.Body, "\n")
-	if len(urls) != 2 || !strings.HasSuffix(urls[0], ".png") || !strings.HasSuffix(urls[1], ".svg") {
-		t.Fatalf("unexpected image URLs: %q", resp.Body)
+	if !strings.HasSuffix(imgResp.URLs[0], ".png") || !strings.HasSuffix(imgResp.URLs[1], ".svg") {
+		t.Fatalf("unexpected image URLs: %q", imgResp.URLs)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !strings.Contains(patchedMemo, urls[0]) || !strings.Contains(patchedMemo, "generated two layers") {
+	if !strings.Contains(patchedMemo, imgResp.URLs[0]) || !strings.Contains(patchedMemo, "generated two layers") {
 		t.Fatalf("unexpected memo patch: %q", patchedMemo)
 	}
 }
 
-type failingProvider struct{ err error }
+type failingOpenRouter struct{ err error }
 
-func (f failingProvider) Generate(context.Context, provider.GenerateRequest) (provider.GenerateResult, error) {
+func (f failingOpenRouter) Generate(context.Context, provider.OpenRouterRequest) (provider.GenerateResult, error) {
 	return provider.GenerateResult{}, f.err
 }
 
@@ -684,7 +742,7 @@ func TestPipelineGenerationErrorPatchesMemo(t *testing.T) {
 		Deps:       &command.Deps{KV: kv},
 		KV:         kv,
 		Memos:      memos.NewClient(memosSrv.URL, "tok", memosSrv.Client()),
-		OpenRouter: failingProvider{err: errors.New("upstream rate limit")},
+		OpenRouter: failingOpenRouter{err: errors.New("upstream rate limit")},
 	})
 
 	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 fail me"})

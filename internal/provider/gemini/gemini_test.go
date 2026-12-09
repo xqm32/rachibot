@@ -70,16 +70,17 @@ func TestBuildContentsDataURL(t *testing.T) {
 		{
 			Role: "user",
 			Parts: []model.Part{
-				{Type: "file", MediaType: "image", URL: "data:image/png;base64," + spacedB64},
-				{Type: "file", MediaType: "image", URL: "data:image/jpg;base64," + b64},
-				{Type: "text", Text: "compare"},
+				model.FilePart{MediaType: "image", URL: "data:image/png;base64," + spacedB64},
+				model.FilePart{MediaType: "image", URL: "data:image/jpg;base64," + b64},
+				model.TextPart{Text: "compare"},
+				model.InlineFilePart{MediaType: "image/png", Data: pngBytes},
 			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("buildContents data url error: %v", err)
 	}
-	if len(contents) != 1 || len(contents[0].Parts) != 3 {
+	if len(contents) != 1 || len(contents[0].Parts) != 4 {
 		t.Fatalf("unexpected contents: %+v", contents)
 	}
 	if contents[0].Parts[0].InlineData == nil || contents[0].Parts[0].InlineData.MIMEType != "image/png" {
@@ -106,13 +107,13 @@ func TestBuildContentsDownloadsFiles(t *testing.T) {
 		{
 			Role: "user",
 			Parts: []model.Part{
-				{Type: "file", MediaType: "image", URL: srv.URL + "/img.png"},
-				{Type: "text", Text: "describe"},
+				model.FilePart{MediaType: "image", URL: srv.URL + "/img.png"},
+				model.TextPart{Text: "describe"},
 			},
 		},
 		{
 			Role:  "assistant",
-			Parts: []model.Part{{Type: "text", Text: "a png"}},
+			Parts: []model.Part{model.TextPart{Text: "a png"}},
 		},
 	})
 	if err != nil {
@@ -134,7 +135,7 @@ func TestBuildContentsDownloadsFiles(t *testing.T) {
 
 func TestGenerateRequiresAPIKey(t *testing.T) {
 	p := NewProvider("", nil)
-	_, err := p.Generate(context.Background(), provider.GenerateRequest{Model: "gemini-4-neon"})
+	_, err := p.Generate(context.Background(), provider.GeminiRequest{Target: provider.GeminiTarget{Model: "gemini-4-neon"}})
 	if err == nil {
 		t.Fatal("expected error when API key is missing")
 	}
@@ -158,8 +159,8 @@ func FuzzDecodeDataURL(f *testing.F) {
 
 func TestBuildGenerateConfig(t *testing.T) {
 	t.Run("nano banana 3 with image options", func(t *testing.T) {
-		cfg := buildGenerateConfig(provider.GenerateRequest{
-			Model: "gemini-nano-banana-3",
+		cfg := buildGenerateConfig(provider.GeminiRequest{
+			Target: provider.GeminiTarget{Model: "gemini-nano-banana-3"},
 			Image: &provider.ImageOptions{
 				AspectRatio: "16:9",
 				ImageSize:   "2k",
@@ -181,9 +182,9 @@ func TestBuildGenerateConfig(t *testing.T) {
 	})
 
 	t.Run("nano banana 3 with search opt-in", func(t *testing.T) {
-		cfg := buildGenerateConfig(provider.GenerateRequest{
-			Model: "gemini-nano-banana-3",
-			Image: &provider.ImageOptions{Search: true},
+		cfg := buildGenerateConfig(provider.GeminiRequest{
+			Target: provider.GeminiTarget{Model: "gemini-nano-banana-3"},
+			Image:  &provider.ImageOptions{Search: true},
 		})
 		if len(cfg.Tools) != 1 || cfg.Tools[0].GoogleSearch == nil {
 			t.Fatalf("expected GoogleSearch tool when opted in, got %+v", cfg.Tools)
@@ -191,9 +192,9 @@ func TestBuildGenerateConfig(t *testing.T) {
 	})
 
 	t.Run("nano banana 3 svg task drops search even if opted in", func(t *testing.T) {
-		cfg := buildGenerateConfig(provider.GenerateRequest{
-			Model: "gemini-nano-banana-3",
-			Image: &provider.ImageOptions{Task: "svg", Search: true},
+		cfg := buildGenerateConfig(provider.GeminiRequest{
+			Target: provider.GeminiTarget{Model: "gemini-nano-banana-3"},
+			Image:  &provider.ImageOptions{Task: "svg", Search: true},
 		})
 		if cfg.ImageConfig == nil || cfg.ImageConfig.Task != genai.ImageTaskSvgLayering {
 			t.Fatalf("Task = %+v, want SVG_LAYERING", cfg.ImageConfig)
@@ -204,9 +205,9 @@ func TestBuildGenerateConfig(t *testing.T) {
 	})
 
 	t.Run("gemini 2.5 flash image omits search even if opted in", func(t *testing.T) {
-		cfg := buildGenerateConfig(provider.GenerateRequest{
-			Model: "gemini-2.5-flash-image",
-			Image: &provider.ImageOptions{Search: true},
+		cfg := buildGenerateConfig(provider.GeminiRequest{
+			Target: provider.GeminiTarget{Model: "gemini-2.5-flash-image"},
+			Image:  &provider.ImageOptions{Search: true},
 		})
 		if !reflect.DeepEqual(cfg.ResponseModalities, []string{"TEXT", "IMAGE"}) {
 			t.Fatalf("ResponseModalities = %v", cfg.ResponseModalities)
@@ -217,7 +218,7 @@ func TestBuildGenerateConfig(t *testing.T) {
 	})
 
 	t.Run("standard text model preserves all 3 tools", func(t *testing.T) {
-		cfg := buildGenerateConfig(provider.GenerateRequest{Model: "gemini-2.5-pro"})
+		cfg := buildGenerateConfig(provider.GeminiRequest{Target: provider.GeminiTarget{Model: "gemini-2.5-pro"}})
 		if len(cfg.ResponseModalities) != 0 {
 			t.Fatalf("unexpected ResponseModalities on text model: %v", cfg.ResponseModalities)
 		}
@@ -273,15 +274,15 @@ func TestGenerateNanoBananaImageRoundTrip(t *testing.T) {
 	})
 
 	p := NewProvider("test-key", httpClient)
-	res, err := p.Generate(t.Context(), provider.GenerateRequest{
-		Model: "gemini-nano-banana-3",
+	res, err := p.Generate(t.Context(), provider.GeminiRequest{
+		Target: provider.GeminiTarget{Model: "gemini-nano-banana-3"},
 		Image: &provider.ImageOptions{
 			AspectRatio: "16:9",
 			ImageSize:   "2K",
 			Background:  "transparent",
 		},
 		Messages: []model.Message{
-			{Role: "user", Parts: []model.Part{{Type: "text", Text: "draw a banana"}}},
+			{Role: "user", Parts: []model.Part{model.TextPart{Text: "draw a banana"}}},
 		},
 	})
 	if err != nil {

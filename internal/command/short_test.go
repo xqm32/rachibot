@@ -119,11 +119,11 @@ func TestShortCircuitCommands(t *testing.T) {
 
 	// tags & labels
 	r, ok, err := run(model.Request{Msg: "#a#k:1#k:2 labels"})
-	if err != nil || !ok || r.Body != "a\nk: 1, 2" {
+	if err != nil || !ok || model.ResponseText(r) != "a\nk: 1, 2" {
 		t.Fatalf("labels = (%+v, %v, %v)", r, ok, err)
 	}
 	r, ok, err = run(model.Request{Msg: "#a#k:1 tags"})
-	if err != nil || !ok || r.Body != "a, k" {
+	if err != nil || !ok || model.ResponseText(r) != "a, k" {
 		t.Fatalf("tags = (%+v, %v, %v)", r, ok, err)
 	}
 
@@ -132,11 +132,11 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok, err = run(model.Request{Msg: "get foo"})
-	if err != nil || !ok || r.Body != "bar" {
+	if err != nil || !ok || model.ResponseText(r) != "bar" {
 		t.Fatalf("get = (%+v, %v, %v)", r, ok, err)
 	}
 	r, ok, err = run(model.Request{Msg: "get history foo"})
-	if err != nil || !ok || !strings.Contains(r.Body, "✍️ u1") {
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "✍️ u1") {
 		t.Fatalf("get history = (%+v, %v, %v)", r, ok, err)
 	}
 
@@ -145,35 +145,35 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok, err = run(model.Request{Msg: "get foo", Ref: "missing-ref-key"})
-	if err != nil || !ok || r.Body != "explicit" {
+	if err != nil || !ok || model.ResponseText(r) != "explicit" {
 		t.Fatalf("get explicit priority = (%+v, %v, %v)", r, ok, err)
 	}
 	r, ok, err = run(model.Request{Msg: "get", Ref: "foo"})
-	if err != nil || !ok || r.Body != "explicit" {
+	if err != nil || !ok || model.ResponseText(r) != "explicit" {
 		t.Fatalf("get ref fallback = (%+v, %v, %v)", r, ok, err)
 	}
 	r, ok, err = run(model.Request{Msg: "get history foo", Ref: "missing-ref-key"})
-	if err != nil || !ok || !strings.Contains(r.Body, "explicit") {
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "explicit") {
 		t.Fatalf("get history explicit priority = (%+v, %v, %v)", r, ok, err)
 	}
 
 	// list models & credits & aliyun balance
 	r, ok, err = run(model.Request{Msg: "#price list models gemini"})
-	if err != nil || !ok || !strings.Contains(r.Body, "google/gemini-2.5-pro") || !strings.Contains(r.Body, "$1.25/M") {
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "google/gemini-2.5-pro") || !strings.Contains(model.ResponseText(r), "$1.25/M") {
 		t.Fatalf("list models = (%+v, %v, %v)", r, ok, err)
 	}
 	r, ok, err = run(model.Request{Msg: "credits"})
-	if err != nil || !ok || !strings.Contains(r.Body, "$20.25") {
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "$20.25") {
 		t.Fatalf("credits = (%+v, %v, %v)", r, ok, err)
 	}
 	r, ok, err = run(model.Request{Msg: "ly"})
-	if err != nil || !ok || r.Body != "123.45" {
+	if err != nil || !ok || model.ResponseText(r) != "123.45" {
 		t.Fatalf("ly = (%+v, %v, %v)", r, ok, err)
 	}
 
 	// echo variants
 	r, ok, err = run(model.Request{Msg: "#ref echo ignored", Ref: "quoted"})
-	if err != nil || !ok || r.Body != "quoted" {
+	if err != nil || !ok || model.ResponseText(r) != "quoted" {
 		t.Fatalf("echo #ref = (%+v, %v, %v)", r, ok, err)
 	}
 
@@ -182,7 +182,7 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, _, err = run(model.Request{QQ: "u1", Msg: "features"})
-	if err != nil || r.Body != "context: true" {
+	if err != nil || model.ResponseText(r) != "context: true" {
 		t.Fatalf("features = (%+v, %v)", r, err)
 	}
 
@@ -195,7 +195,7 @@ func TestShortCircuitCommands(t *testing.T) {
 	kv.kv["key:$urls"] = "S1: " + roomSrv.URL
 	kv.kv["key:#announcement"] = "🈚️"
 	r, ok, err = run(model.Request{Msg: "r"})
-	if err != nil || !ok || !strings.Contains(r.Body, "0007 👉 Alice 🆚 Bob") {
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "0007 👉 Alice 🆚 Bob") {
 		t.Fatalf("rooms = (%+v, %v, %v)", r, ok, err)
 	}
 }
@@ -241,9 +241,9 @@ func TestWordBoundariesAndModelSkip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", msg, err)
 		}
-		parts, sr, err := RunEnrichers(ctx, d, &inv)
-		if err != nil || sr != nil || len(parts) != 0 {
-			t.Fatalf("RunEnrichers(%q) = (parts=%v, sr=%v, err=%v), want empty", msg, parts, sr, err)
+		er, err := RunEnrichers(ctx, d, inv)
+		if err != nil || er.ShortResp != nil || len(er.Parts) != 0 {
+			t.Fatalf("RunEnrichers(%q) = (parts=%v, sr=%v, err=%v), want empty", msg, er.Parts, er.ShortResp, err)
 		}
 	}
 }
@@ -317,7 +317,7 @@ func TestClockInjection(t *testing.T) {
 		t.Fatalf("get history = (handled=%v, err=%v)", handled, err)
 	}
 	const wantTS = "⏱️ 2026-03-15 12:05:06"
-	if !strings.Contains(r.Body, wantTS) {
-		t.Fatalf("get history body = %q, want timestamp %q", r.Body, wantTS)
+	if !strings.Contains(model.ResponseText(r), wantTS) {
+		t.Fatalf("get history body = %q, want timestamp %q", model.ResponseText(r), wantTS)
 	}
 }

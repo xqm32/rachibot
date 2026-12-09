@@ -66,15 +66,15 @@ func (p *Provider) ensureClient() (*openrouter.OpenRouter, error) {
 }
 
 // Generate sends a chat completion (or agent server-tools completion) via OpenRouter.
-func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (out provider.GenerateResult, err error) {
+func (p *Provider) Generate(ctx context.Context, req provider.OpenRouterRequest) (out provider.GenerateResult, err error) {
 	ctx, span := openrouterTracer.Start(ctx, "gen_ai.chat openrouter",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			attribute.String("gen_ai.system", "openrouter"),
-			attribute.String("gen_ai.request.model", req.Model),
-			attribute.Bool("rachibot.agent_mode", req.AgentMode),
-			attribute.String("rachibot.provider_only", req.Provider),
-			attribute.String("rachibot.variant", req.Variant),
+			attribute.String("gen_ai.request.model", req.Target.Model),
+			attribute.Bool("rachibot.agent_mode", req.Target.AgentMode),
+			attribute.String("rachibot.provider_only", req.Target.Provider),
+			attribute.String("rachibot.variant", req.Target.Variant),
 			attribute.Int("rachibot.message_count", len(req.Messages)),
 		),
 	)
@@ -100,28 +100,28 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	}
 
 	chatReq := components.ChatRequest{
-		Model:    &req.Model,
+		Model:    &req.Target.Model,
 		Messages: chatMsgs,
 	}
 	if req.User != "" {
 		u := req.User
 		chatReq.User = &u
 	}
-	if req.Provider != "" {
+	if req.Target.Provider != "" {
 		only := []components.ProviderPreferencesOnly{
-			components.CreateProviderPreferencesOnlyStr(req.Provider),
+			components.CreateProviderPreferencesOnlyStr(req.Target.Provider),
 		}
 		chatReq.Provider = optionalnullable.From(&components.ProviderPreferences{
 			Only: optionalnullable.From(&only),
 		})
 	}
-	if req.Variant != "" {
-		effort := components.ChatRequestEffort(req.Variant)
+	if req.Target.Variant != "" {
+		effort := components.ChatRequestEffort(req.Target.Variant)
 		chatReq.Reasoning = &components.ChatRequestReasoning{
 			Effort: optionalnullable.From(&effort),
 		}
 	}
-	if req.AgentMode {
+	if req.Target.AgentMode {
 		chatReq.Tools = []components.ChatFunctionTool{
 			components.CreateChatFunctionToolOpenRouterWebSearchServerTool(components.OpenRouterWebSearchServerTool{
 				Type: components.OpenRouterWebSearchServerToolTypeOpenrouterWebSearch,
@@ -190,7 +190,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 	if text != "" {
 		outMsgs = append(outMsgs, model.Message{
 			Role:  "assistant",
-			Parts: []model.Part{{Type: "text", Text: text}},
+			Parts: []model.Part{model.TextPart{Text: text}},
 		})
 	}
 
@@ -204,12 +204,12 @@ func (p *Provider) Generate(ctx context.Context, req provider.GenerateRequest) (
 }
 
 // Decide evaluates structured YAML questions using OpenRouter Alpha Decisions.
-func (p *Provider) Decide(ctx context.Context, modelID, state, questionsYAML, user string) (out provider.GenerateResult, err error) {
+func (p *Provider) Decide(ctx context.Context, target provider.JevTarget, state, questionsYAML, user string) (out provider.GenerateResult, err error) {
 	ctx, span := openrouterTracer.Start(ctx, "gen_ai.decide openrouter",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			attribute.String("gen_ai.system", "openrouter"),
-			attribute.String("gen_ai.request.model", modelID),
+			attribute.String("gen_ai.request.model", target.Model),
 		),
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
@@ -233,7 +233,7 @@ func (p *Provider) Decide(ctx context.Context, modelID, state, questionsYAML, us
 	}
 
 	req := components.DecisionsRequest{
-		Model:     modelID,
+		Model:     target.Model,
 		State:     components.CreateStateStr(state),
 		Questions: questions,
 	}
@@ -341,8 +341,8 @@ func toSDKMessage(m model.Message) components.ChatMessages {
 	if m.Role == "assistant" {
 		var sb strings.Builder
 		for _, part := range m.Parts {
-			if part.Type == "text" {
-				sb.WriteString(part.Text)
+			if tp, ok := part.(model.TextPart); ok {
+				sb.WriteString(tp.Text)
 			}
 		}
 		c := components.CreateChatAssistantMessageContentStr(sb.String())
@@ -354,22 +354,22 @@ func toSDKMessage(m model.Message) components.ChatMessages {
 
 	items := make([]components.ChatContentItems, 0, len(m.Parts))
 	for _, part := range m.Parts {
-		switch part.Type {
-		case "text":
-			if part.Text == "" {
+		switch pt := part.(type) {
+		case model.TextPart:
+			if pt.Text == "" {
 				continue
 			}
 			items = append(items, components.CreateChatContentItemsText(components.ChatContentText{
 				Type: components.ChatContentTextTypeText,
-				Text: part.Text,
+				Text: pt.Text,
 			}))
-		case "file":
-			if part.URL == "" {
+		case model.FilePart:
+			if pt.URL == "" {
 				continue
 			}
-			if part.MediaType == "application/pdf" {
-				dataURL := part.URL
-				name := filenameFromURL(part.URL, "document.pdf")
+			if pt.MediaType == "application/pdf" {
+				dataURL := pt.URL
+				name := filenameFromURL(pt.URL, "document.pdf")
 				items = append(items, components.CreateChatContentItemsFile(components.ChatContentFile{
 					Type: components.ChatContentFileTypeFile,
 					File: components.ChatContentFileFile{
@@ -381,10 +381,25 @@ func toSDKMessage(m model.Message) components.ChatMessages {
 				items = append(items, components.CreateChatContentItemsImageURL(components.ChatContentImage{
 					Type: components.ChatContentImageTypeImageURL,
 					ImageURL: components.ChatContentImageImageURL{
-						URL: part.URL,
+						URL: pt.URL,
 					},
 				}))
 			}
+		case model.InlineFilePart:
+			if len(pt.Data) == 0 {
+				continue
+			}
+			mediaType := pt.MediaType
+			if mediaType == "" {
+				mediaType = http.DetectContentType(pt.Data)
+			}
+			dataURL := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(pt.Data)
+			items = append(items, components.CreateChatContentItemsImageURL(components.ChatContentImage{
+				Type: components.ChatContentImageTypeImageURL,
+				ImageURL: components.ChatContentImageImageURL{
+					URL: dataURL,
+				},
+			}))
 		}
 	}
 	return components.CreateChatMessagesUser(components.ChatUserMessage{

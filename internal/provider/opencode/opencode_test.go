@@ -61,12 +61,14 @@ func TestGenerate(t *testing.T) {
 	defer srv.Close()
 
 	p := NewProvider(srv.URL, "secret123", srv.Client())
-	res, err := p.Generate(context.Background(), provider.GenerateRequest{
-		Provider: "anthropic",
-		Model:    "claude-sonnet-4",
-		Variant:  "high",
-		RawRef:   "quoted",
-		RawMsg:   "fix bug",
+	res, err := p.Generate(context.Background(), provider.OpenCodeRequest{
+		Target: provider.OpenCodeTarget{
+			Provider: "anthropic",
+			Model:    "claude-sonnet-4",
+			Variant:  "high",
+		},
+		RawRef: "quoted",
+		RawMsg: "fix bug",
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
