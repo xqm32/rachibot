@@ -337,3 +337,67 @@ func TestNormalizeGeminiError(t *testing.T) {
 		t.Fatalf("Error() = %q, want %q", err.Error(), "quota exceeded")
 	}
 }
+
+func TestExtractCandidateOutput(t *testing.T) {
+	cropPNG := []byte("crop-png")
+	genPNG := []byte("gen-png")
+
+	t.Run("text model ignores intermediate code execution crop when text present", func(t *testing.T) {
+		resp := &genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{
+					Parts: []*genai.Part{
+						{Text: "hidden thought", Thought: true},
+						{ExecutableCode: &genai.ExecutableCode{Code: "img.crop(...)"}},
+						{InlineData: &genai.Blob{MIMEType: "image/png", Data: cropPNG}},
+						{CodeExecutionResult: &genai.CodeExecutionResult{Outcome: genai.OutcomeOK}},
+						{Text: "图中左下角是一个二维码。"},
+					},
+				},
+			}},
+		}
+		text, imgs := extractCandidateOutput(resp, false)
+		if text != "图中左下角是一个二维码。" {
+			t.Fatalf("text = %q, want answer without thoughts", text)
+		}
+		if len(imgs) != 0 {
+			t.Fatalf("expected 0 images for text model answer, got %d", len(imgs))
+		}
+	})
+
+	t.Run("text model keeps inline image when no text was produced", func(t *testing.T) {
+		resp := &genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{
+					Parts: []*genai.Part{
+						{InlineData: &genai.Blob{MIMEType: "image/png", Data: cropPNG}},
+					},
+				},
+			}},
+		}
+		text, imgs := extractCandidateOutput(resp, false)
+		if text != "" || len(imgs) != 1 || string(imgs[0].Data) != string(cropPNG) {
+			t.Fatalf("got (text=%q, imgs=%+v)", text, imgs)
+		}
+	})
+
+	t.Run("native image model returns both text and generated images", func(t *testing.T) {
+		resp := &genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{
+					Parts: []*genai.Part{
+						{Text: "Here is your generated image."},
+						{InlineData: &genai.Blob{MIMEType: "image/x-png", Data: genPNG}},
+					},
+				},
+			}},
+		}
+		text, imgs := extractCandidateOutput(resp, true)
+		if text != "Here is your generated image." {
+			t.Fatalf("text = %q", text)
+		}
+		if len(imgs) != 1 || imgs[0].MediaType != "image/png" || string(imgs[0].Data) != string(genPNG) {
+			t.Fatalf("unexpected image output: %+v", imgs)
+		}
+	})
+}

@@ -123,32 +123,11 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 		return provider.GenerateResult{}, model.ErrBadInput(fmt.Sprintf("gemini prompt blocked: %s", resp.PromptFeedback.BlockReason))
 	}
 
-	var textBuilder strings.Builder
-	var images []model.ImageFile
-	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
-		for _, part := range resp.Candidates[0].Content.Parts {
-			if part == nil || part.Thought {
-				continue
-			}
-			if part.Text != "" {
-				textBuilder.WriteString(part.Text)
-			}
-			if part.InlineData != nil && len(part.InlineData.Data) > 0 {
-				ct := model.NormalizeMIME(part.InlineData.MIMEType)
-				if strings.HasPrefix(ct, "image/") {
-					images = append(images, model.ImageFile{
-						MediaType: ct,
-						Data:      part.InlineData.Data,
-					})
-				}
-			}
-		}
-	}
+	text, images := extractCandidateOutput(resp, provider.IsGeminiImageModel(req.Target.Model))
 
 	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" {
 		span.SetAttributes(attribute.String("gen_ai.response.finish_reason", string(resp.Candidates[0].FinishReason)))
 	}
-	text := textBuilder.String()
 	if text == "" && len(images) == 0 && len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
 		if fr := resp.Candidates[0].FinishReason; fr != "" && fr != genai.FinishReasonStop {
 			return provider.GenerateResult{}, fmt.Errorf("gemini generation stopped: %s", fr)
@@ -192,6 +171,36 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 		ModelID:  modelID,
 		Messages: outMsgs,
 	}, nil
+}
+
+func extractCandidateOutput(resp *genai.GenerateContentResponse, isImageModel bool) (string, []model.ImageFile) {
+	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil {
+		return "", nil
+	}
+	var textBuilder strings.Builder
+	var inlineImages []model.ImageFile
+	for _, part := range resp.Candidates[0].Content.Parts {
+		if part == nil || part.Thought {
+			continue
+		}
+		if part.Text != "" {
+			textBuilder.WriteString(part.Text)
+		}
+		if part.InlineData != nil && len(part.InlineData.Data) > 0 {
+			ct := model.NormalizeMIME(part.InlineData.MIMEType)
+			if strings.HasPrefix(ct, "image/") {
+				inlineImages = append(inlineImages, model.ImageFile{
+					MediaType: ct,
+					Data:      part.InlineData.Data,
+				})
+			}
+		}
+	}
+	text := textBuilder.String()
+	if !isImageModel && strings.TrimSpace(text) != "" {
+		return text, nil
+	}
+	return text, inlineImages
 }
 
 func (p *Provider) buildContents(ctx context.Context, msgs []model.Message) ([]*genai.Content, error) {
