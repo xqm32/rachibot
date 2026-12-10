@@ -30,7 +30,7 @@ type stubKV struct {
 func (s *stubKV) Ping(context.Context) error { return s.pingErr }
 
 func (s *stubKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
-	v, ok := s.vals[string(key)]
+	v, ok := s.vals[key.String()]
 	return v, ok, nil
 }
 

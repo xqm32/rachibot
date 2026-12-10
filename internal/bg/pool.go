@@ -4,6 +4,7 @@ package bg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -19,9 +20,22 @@ const (
 	defaultTimeout = 10 * time.Minute
 )
 
+// ErrPoolClosed indicates that a Pool has begun draining or closed and no longer accepts new tasks.
+var ErrPoolClosed = errors.New("bg pool closed")
+
+type poolState uint8
+
+const (
+	poolRunning poolState = iota
+	poolDraining
+	poolClosed
+)
+
 // Pool manages bounded asynchronous background tasks sharing a lifecycle base context.
 type Pool struct {
 	mu      sync.RWMutex
+	state   poolState
+	closing chan struct{}
 	baseCtx context.Context
 	timeout time.Duration
 	sem     chan struct{}
@@ -40,6 +54,8 @@ func New(baseCtx context.Context, maxJobs int, timeout time.Duration) *Pool {
 		timeout = defaultTimeout
 	}
 	return &Pool{
+		state:   poolRunning,
+		closing: make(chan struct{}),
 		baseCtx: baseCtx,
 		timeout: timeout,
 		sem:     make(chan struct{}, maxJobs),
@@ -56,19 +72,49 @@ func (p *Pool) SetBaseContext(ctx context.Context) {
 	p.mu.Unlock()
 }
 
-func (p *Pool) getBaseContext() context.Context {
-	p.mu.RLock()
-	ctx := p.baseCtx
-	p.mu.RUnlock()
-	if ctx == nil {
-		return context.Background()
+// Close transitions the Pool into draining mode so no new tasks are admitted.
+// It is idempotent and safe to call concurrently.
+func (p *Pool) Close() {
+	p.mu.Lock()
+	if p.state == poolRunning {
+		p.state = poolDraining
+		close(p.closing)
 	}
-	return ctx
+	p.mu.Unlock()
 }
 
 // Wait blocks until all active tasks in the pool have exited.
+// Callers waiting during shutdown should prefer Close()+Wait() or Drain(ctx) so no concurrent Spawn enters WaitGroup.Add.
 func (p *Pool) Wait() {
 	p.wg.Wait()
+}
+
+// Drain closes the pool to new admissions and waits for in-flight tasks until they exit or ctx expires.
+func (p *Pool) Drain(ctx context.Context) error {
+	p.Close()
+	if ctx == nil {
+		p.wg.Wait()
+		p.markClosed()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		p.markClosed()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *Pool) markClosed() {
+	p.mu.Lock()
+	p.state = poolClosed
+	p.mu.Unlock()
 }
 
 // Spawn blocks until a worker slot is available or parentCtx is canceled, then runs fn.
@@ -83,7 +129,7 @@ func (p *Pool) Spawn(
 }
 
 // TrySpawn attempts to acquire a worker slot without blocking.
-// It returns false immediately if the pool is at capacity.
+// It returns false immediately if the pool is at capacity or closing/closed.
 func (p *Pool) TrySpawn(
 	parentCtx context.Context,
 	tracer trace.Tracer,
@@ -91,16 +137,26 @@ func (p *Pool) TrySpawn(
 	attrs []attribute.KeyValue,
 	fn func(ctx context.Context),
 ) bool {
+	p.mu.RLock()
+	if p.state != poolRunning {
+		p.mu.RUnlock()
+		return false
+	}
+	p.mu.RUnlock()
+
 	select {
 	case p.sem <- struct{}{}:
-		p.launch(parentCtx, tracer, spanName, attrs, fn, nil)
+		if !p.admitAndLaunch(parentCtx, tracer, spanName, attrs, fn, nil) {
+			<-p.sem
+			return false
+		}
 		return true
 	default:
 		return false
 	}
 }
 
-// SpawnWithPanic blocks until a worker slot is available or parentCtx is canceled, then runs fn.
+// SpawnWithPanic blocks until a worker slot is available, parentCtx is canceled, or the pool closes, then runs fn.
 // If fn panics and onPanic is non-nil, onPanic is invoked with the task context and recovered value.
 func (p *Pool) SpawnWithPanic(
 	parentCtx context.Context,
@@ -113,29 +169,55 @@ func (p *Pool) SpawnWithPanic(
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	p.mu.RLock()
+	closed := p.state != poolRunning
+	p.mu.RUnlock()
+	if closed {
+		return ErrPoolClosed
+	}
+
 	select {
 	case p.sem <- struct{}{}:
-		p.launch(parentCtx, tracer, spanName, attrs, fn, onPanic)
+		if !p.admitAndLaunch(parentCtx, tracer, spanName, attrs, fn, onPanic) {
+			<-p.sem
+			return ErrPoolClosed
+		}
 		return nil
+	case <-p.closing:
+		return ErrPoolClosed
 	case <-parentCtx.Done():
 		return parentCtx.Err()
 	}
 }
 
-func (p *Pool) launch(
+func (p *Pool) admitAndLaunch(
 	parentCtx context.Context,
 	tracer trace.Tracer,
 	spanName string,
 	attrs []attribute.KeyValue,
 	fn func(ctx context.Context),
 	onPanic func(ctx context.Context, r any),
-) {
+) bool {
+	p.mu.RLock()
+	if p.state != poolRunning {
+		p.mu.RUnlock()
+		return false
+	}
+	baseCtx := p.baseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	// wg.Add runs under RLock while Close transitions state under Lock before Wait,
+	// preventing WaitGroup.Add/Wait races by construction.
+	p.wg.Add(1)
+	p.mu.RUnlock()
+
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	parentLink := trace.LinkFromContext(parentCtx)
-	bgCtx, cancel := context.WithTimeout(p.getBaseContext(), p.timeout)
-	p.wg.Add(1)
+	bgCtx, cancel := context.WithTimeout(baseCtx, p.timeout)
+
 	go func() {
 		defer func() { <-p.sem }()
 		defer p.wg.Done()
@@ -175,4 +257,5 @@ func (p *Pool) launch(
 
 		fn(taskCtx)
 	}()
+	return true
 }

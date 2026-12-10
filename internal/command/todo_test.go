@@ -326,7 +326,7 @@ func TestTodoBoardStateMachineModelCheck(t *testing.T) {
 			if len(items) > 0 {
 				id := items[rng.IntN(len(items))].ID
 				newTitle := fmt.Sprintf("Edited-%d", step)
-				b.Edit(id, &newTitle, &prios[rng.IntN(len(prios))], nil, nil, false)
+				b.Edit(id, Some(newTitle), Some(prios[rng.IntN(len(prios))]), None[string](), None[[]string]())
 			}
 		case 4:
 			if len(items) > 0 {

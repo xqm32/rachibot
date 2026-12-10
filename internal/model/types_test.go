@@ -36,6 +36,12 @@ func TestStripANSI(t *testing.T) {
 	if got := StripANSI(in); got != want {
 		t.Fatalf("StripANSI = %q, want %q", got, want)
 	}
+	if got := StripANSI("plain text"); got != "plain text" {
+		t.Fatalf("StripANSI plain = %q", got)
+	}
+	if got := StripANSI("partial \x1b[12"); got != "partial \x1b[12" {
+		t.Fatalf("StripANSI incomplete = %q", got)
+	}
 }
 
 func TestHTTPError(t *testing.T) {

@@ -1,10 +1,16 @@
 package rachibot_test
 
 import (
+	"encoding/json"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
 	"io/fs"
+	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -22,16 +28,16 @@ func TestArchitecturalBoundaries(t *testing.T) {
 
 	rules := map[string]rule{
 		"internal/model": {
-			name:      "domain core must not depend on internal packages",
-			forbidden: []string{moduleInternalPrefix},
+			name:      "domain core must remain dependency- and regex-free",
+			forbidden: []string{moduleInternalPrefix, "regexp"},
 		},
 		"internal/config": {
 			name:      "config must remain leaf dependency",
 			forbidden: []string{moduleInternalPrefix},
 		},
 		"internal/dsl": {
-			name:      "dsl must remain pure and zero-I/O",
-			forbidden: []string{"net/http"},
+			name:      "dsl must remain pure, zero-I/O, and zero-regex",
+			forbidden: []string{"net/http", "regexp"},
 		},
 		"internal/bg": {
 			name:      "bg must not depend on internal packages",
@@ -107,34 +113,34 @@ func TestArchitecturalBoundaries(t *testing.T) {
 	}
 
 	fset := token.NewFileSet()
-	err := filepath.WalkDir("internal", func(path string, d fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir("internal", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
 
-		dir := filepath.ToSlash(filepath.Dir(path))
+		dir := filepath.ToSlash(filepath.Dir(p))
 		r, ok := rules[dir]
 		if !ok {
 			return nil
 		}
 
-		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
 		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
+			t.Fatalf("parse %s: %v", p, err)
 		}
 
 		for _, imp := range f.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
 			if dir == "internal/dsl" && strings.HasPrefix(impPath, moduleInternalPrefix) && impPath != moduleInternalPrefix+"model" {
-				t.Errorf("%s imports %q: %s", path, impPath, r.name)
+				t.Errorf("%s imports %q: %s", p, impPath, r.name)
 				continue
 			}
 			for _, forbid := range r.forbidden {
 				if hasForbiddenImport(impPath, forbid) {
-					t.Errorf("%s imports forbidden %q: %s", path, impPath, r.name)
+					t.Errorf("%s imports forbidden %q: %s", p, impPath, r.name)
 				}
 			}
 		}
@@ -155,189 +161,232 @@ func hasForbiddenImport(impPath, forbid string) bool {
 	return impPath == forbid || strings.HasPrefix(impPath, forbid+"/")
 }
 
-type sealedSumType struct {
-	pkgPath  string
-	iface    string
-	marker   string
-	variants map[string]struct{}
+type typeKey struct {
+	pkg  string
+	name string
 }
 
-// TestSealedSumTypeExhaustiveness enforces ML/Rust-style exhaustiveness for every
-// sealed Sum Type interface in internal/* (interfaces declaring an unexported
-// zero-arg marker method `is<Interface>()`).
+type sealedSumType struct {
+	key      typeKey
+	iface    *types.Interface
+	marker   string
+	variants map[typeKey]struct{}
+}
+
+// TestSealedSumTypeExhaustiveness uses full go/types semantic analysis across internal/*
+// to enforce ML/Rust-style exhaustiveness for every sealed Sum Type interface (interfaces
+// declaring an unexported zero-arg marker method `is<Interface>()`):
+//   - Every concrete variant must implement the marker via value receiver.
+//   - Every TypeSwitchStmt over a sealed sum type must cover ALL concrete variants.
+//   - Catch-all `default:` branches on sealed sum-type switches are forbidden (explicit `case nil:` is allowed).
 func TestSealedSumTypeExhaustiveness(t *testing.T) {
-	type parsedFile struct {
-		path    string
-		pkgPath string
-		file    *ast.File
+	type listedPkg struct {
+		ImportPath string   `json:"ImportPath"`
+		Dir        string   `json:"Dir"`
+		Export     string   `json:"Export"`
+		GoFiles    []string `json:"GoFiles"`
+	}
+
+	out, err := exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json", "./internal/...").Output()
+	if err != nil {
+		t.Fatalf("go list -export -deps ./internal/...: %v", err)
+	}
+
+	exportFiles := make(map[string]string)
+	var internalPkgs []listedPkg
+	dec := json.NewDecoder(strings.NewReader(string(out)))
+	for dec.More() {
+		var lp listedPkg
+		if err := dec.Decode(&lp); err != nil {
+			t.Fatalf("decode go list output: %v", err)
+		}
+		if lp.Export != "" {
+			exportFiles[lp.ImportPath] = lp.Export
+		}
+		if strings.HasPrefix(lp.ImportPath, moduleInternalPrefix) && len(lp.GoFiles) > 0 {
+			internalPkgs = append(internalPkgs, lp)
+		}
+	}
+	if len(internalPkgs) == 0 {
+		t.Fatal("go list returned zero internal packages")
 	}
 
 	fset := token.NewFileSet()
-	var files []parsedFile
-	err := filepath.WalkDir("internal", func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	gcImporter := importer.ForCompiler(fset, "gc", func(importPath string) (io.ReadCloser, error) {
+		expPath, ok := exportFiles[importPath]
+		if !ok || expPath == "" {
+			return nil, fs.ErrNotExist
 		}
-		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
-			return nil
-		}
-		f, err := parser.ParseFile(fset, p, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", p, err)
-		}
-		pkgPath := moduleInternalPrefix + strings.TrimPrefix(filepath.ToSlash(filepath.Dir(p)), "internal/")
-		files = append(files, parsedFile{path: filepath.ToSlash(p), pkgPath: pkgPath, file: f})
-		return nil
+		return os.Open(expPath)
 	})
-	if err != nil {
-		t.Fatalf("walk internal: %v", err)
+
+	type checkedPkg struct {
+		pkgPath string
+		files   []*ast.File
+		info    *types.Info
 	}
 
-	// Pass 1: discover sealed interfaces per package.
-	sumsByPkg := make(map[string][]*sealedSumType)
-	for _, pf := range files {
-		for _, decl := range pf.file.Decls {
-			gd, ok := decl.(*ast.GenDecl)
-			if !ok || gd.Tok != token.TYPE {
+	sealedByKey := make(map[typeKey]*sealedSumType)
+	var checked []checkedPkg
+
+	for _, lp := range internalPkgs {
+		astFiles := make([]*ast.File, 0, len(lp.GoFiles))
+		for _, gf := range lp.GoFiles {
+			full := filepath.Join(lp.Dir, gf)
+			f, err := parser.ParseFile(fset, full, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", full, err)
+			}
+			astFiles = append(astFiles, f)
+		}
+
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+		}
+		conf := types.Config{Importer: gcImporter}
+		tPkg, err := conf.Check(lp.ImportPath, fset, astFiles, info)
+		if err != nil {
+			t.Fatalf("type-check %s: %v", lp.ImportPath, err)
+		}
+		checked = append(checked, checkedPkg{
+			pkgPath: lp.ImportPath,
+			files:   astFiles,
+			info:    info,
+		})
+
+		// Pass 1: discover sealed interfaces declared in tPkg.
+		scope := tPkg.Scope()
+		var pkgSums []*sealedSumType
+		for _, name := range scope.Names() {
+			tn, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || tn.IsAlias() {
 				continue
 			}
-			for _, spec := range gd.Specs {
-				ts, ok := spec.(*ast.TypeSpec)
-				if !ok {
+			iface, ok := tn.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			for m := range iface.ExplicitMethods() {
+				if m.Exported() {
 					continue
 				}
-				it, ok := ts.Type.(*ast.InterfaceType)
-				if !ok || it.Methods == nil {
+				mname := m.Name()
+				if !strings.HasPrefix(mname, "is") || !strings.EqualFold(mname[2:], tn.Name()) {
 					continue
 				}
-				for _, m := range it.Methods.List {
-					if len(m.Names) != 1 {
-						continue
-					}
-					mname := m.Names[0].Name
-					if !strings.HasPrefix(mname, "is") || !strings.EqualFold(mname[2:], ts.Name.Name) {
-						continue
-					}
-					ft, ok := m.Type.(*ast.FuncType)
-					if !ok || (ft.Params != nil && len(ft.Params.List) > 0) || (ft.Results != nil && len(ft.Results.List) > 0) {
-						continue
-					}
-					sumsByPkg[pf.pkgPath] = append(sumsByPkg[pf.pkgPath], &sealedSumType{
-						pkgPath:  pf.pkgPath,
-						iface:    ts.Name.Name,
-						marker:   mname,
-						variants: make(map[string]struct{}),
-					})
+				sig, ok := m.Type().(*types.Signature)
+				if !ok || sig.Params().Len() != 0 || sig.Results().Len() != 0 {
+					continue
 				}
+				st := &sealedSumType{
+					key:      typeKey{pkg: lp.ImportPath, name: tn.Name()},
+					iface:    iface,
+					marker:   mname,
+					variants: make(map[typeKey]struct{}),
+				}
+				sealedByKey[st.key] = st
+				pkgSums = append(pkgSums, st)
 			}
 		}
-	}
 
-	// Pass 2: collect all concrete variants implementing each sealed marker method.
-	for _, pf := range files {
-		sums := sumsByPkg[pf.pkgPath]
-		if len(sums) == 0 {
+		// Pass 2: collect all concrete variants implementing each sealed interface via value receiver.
+		if len(pkgSums) == 0 {
 			continue
 		}
-		for _, decl := range pf.file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Recv == nil || len(fd.Recv.List) != 1 {
+		for _, name := range scope.Names() {
+			tn, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || tn.IsAlias() {
 				continue
 			}
-			recvName := extractTypeName(fd.Recv.List[0].Type)
-			if recvName == "" {
+			if _, isIface := tn.Type().Underlying().(*types.Interface); isIface {
 				continue
 			}
-			for _, st := range sums {
-				if fd.Name.Name == st.marker {
-					if _, isPtr := fd.Recv.List[0].Type.(*ast.StarExpr); isPtr {
-						pos := fset.Position(fd.Pos())
-						t.Errorf("%s:%d sealed variant %s uses pointer receiver for %s(); use value receiver for type-switch soundness",
-							pos.Filename, pos.Line, recvName, st.marker)
-					}
-					st.variants[recvName] = struct{}{}
+			ptrType := types.NewPointer(tn.Type())
+			for _, st := range pkgSums {
+				switch {
+				case types.Implements(tn.Type(), st.iface):
+					st.variants[typeKey{pkg: lp.ImportPath, name: tn.Name()}] = struct{}{}
+				case types.Implements(ptrType, st.iface):
+					pos := fset.Position(tn.Pos())
+					t.Errorf("%s:%d sealed variant %s uses pointer receiver for %s(); use value receiver for type-switch soundness",
+						pos.Filename, pos.Line, tn.Name(), st.marker)
 				}
 			}
 		}
 	}
 
-	// Pass 3: verify every TypeSwitchStmt that matches a sealed Sum Type covers all variants.
+	// Pass 3: semantically verify every TypeSwitchStmt whose switched expression has a sealed Sum Type.
 	checkedSwitches := 0
-	for _, pf := range files {
-		imports := make(map[string]string)
-		for _, imp := range pf.file.Imports {
-			impPath := strings.Trim(imp.Path.Value, `"`)
-			if !strings.HasPrefix(impPath, moduleInternalPrefix) {
-				continue
-			}
-			alias := path.Base(impPath)
-			if imp.Name != nil && imp.Name.Name != "." && imp.Name.Name != "_" {
-				alias = imp.Name.Name
-			}
-			imports[alias] = impPath
-		}
-
-		ast.Inspect(pf.file, func(n ast.Node) bool {
-			tsw, ok := n.(*ast.TypeSwitchStmt)
-			if !ok || tsw.Body == nil {
-				return true
-			}
-			type qualifiedName struct {
-				pkg  string
-				name string
-			}
-			matched := make(map[qualifiedName]struct{})
-			for _, stmt := range tsw.Body.List {
-				cc, ok := stmt.(*ast.CaseClause)
+	for _, cp := range checked {
+		for _, file := range cp.files {
+			ast.Inspect(file, func(n ast.Node) bool {
+				tsw, ok := n.(*ast.TypeSwitchStmt)
+				if !ok || tsw.Body == nil {
+					return true
+				}
+				switched := extractTypeSwitchExpr(tsw)
+				if switched == nil {
+					return true
+				}
+				tv, ok := cp.info.Types[switched]
+				if !ok || tv.Type == nil {
+					return true
+				}
+				swKey, ok := canonicalNamedKey(tv.Type)
 				if !ok {
-					continue
+					return true
 				}
-				for _, expr := range cc.List {
-					switch e := expr.(type) {
-					case *ast.Ident:
-						matched[qualifiedName{pkg: pf.pkgPath, name: e.Name}] = struct{}{}
-					case *ast.StarExpr:
-						if id, ok := e.X.(*ast.Ident); ok {
-							matched[qualifiedName{pkg: pf.pkgPath, name: id.Name}] = struct{}{}
-						} else if sel, ok := e.X.(*ast.SelectorExpr); ok {
-							if pkgIdent, ok := sel.X.(*ast.Ident); ok {
-								if targetPkg, found := imports[pkgIdent.Name]; found {
-									matched[qualifiedName{pkg: targetPkg, name: sel.Sel.Name}] = struct{}{}
-								}
-							}
-						}
-					case *ast.SelectorExpr:
-						if pkgIdent, ok := e.X.(*ast.Ident); ok {
-							if targetPkg, found := imports[pkgIdent.Name]; found {
-								matched[qualifiedName{pkg: targetPkg, name: e.Sel.Name}] = struct{}{}
-							}
-						}
-					}
+				st, isSealed := sealedByKey[swKey]
+				if !isSealed {
+					return true
 				}
-			}
 
-			for qn := range matched {
-				for _, st := range sumsByPkg[qn.pkg] {
-					if _, isVariant := st.variants[qn.name]; !isVariant {
+				checkedSwitches++
+				covered := make(map[typeKey]struct{}, len(st.variants))
+				hasDefault := false
+				for _, stmt := range tsw.Body.List {
+					cc, ok := stmt.(*ast.CaseClause)
+					if !ok {
 						continue
 					}
-					checkedSwitches++
+					if len(cc.List) == 0 {
+						hasDefault = true
+						pos := fset.Position(cc.Pos())
+						t.Errorf("%s:%d forbidden default branch in exhaustive type switch on %s.%s (handle all variants explicitly; use `case nil:` if nil is expected)",
+							pos.Filename, pos.Line, path.Base(st.key.pkg), st.key.name)
+						continue
+					}
+					for _, caseExpr := range cc.List {
+						if id, ok := caseExpr.(*ast.Ident); ok && id.Name == "nil" {
+							continue
+						}
+						ctv, ok := cp.info.Types[caseExpr]
+						if !ok || ctv.Type == nil {
+							continue
+						}
+						if vk, ok := canonicalNamedKey(ctv.Type); ok {
+							covered[vk] = struct{}{}
+						}
+					}
+				}
+
+				if !hasDefault || len(covered) > 0 {
 					var missing []string
-					for variant := range st.variants {
-						if _, covered := matched[qualifiedName{pkg: st.pkgPath, name: variant}]; !covered {
-							missing = append(missing, variant)
+					for variantKey := range st.variants {
+						if _, ok := covered[variantKey]; !ok {
+							missing = append(missing, variantKey.name)
 						}
 					}
 					if len(missing) > 0 {
 						slices.Sort(missing)
 						pos := fset.Position(tsw.Pos())
 						t.Errorf("%s:%d non-exhaustive type switch on %s.%s: missing %v",
-							pos.Filename, pos.Line, path.Base(st.pkgPath), st.iface, missing)
+							pos.Filename, pos.Line, path.Base(st.key.pkg), st.key.name, missing)
 					}
 				}
-			}
-			return true
-		})
+				return true
+			})
+		}
 	}
 
 	if checkedSwitches == 0 {
@@ -345,14 +394,36 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 	}
 }
 
-func extractTypeName(expr ast.Expr) string {
-	switch t := expr.(type) {
-	case *ast.Ident:
-		return t.Name
-	case *ast.StarExpr:
-		if id, ok := t.X.(*ast.Ident); ok {
-			return id.Name
+func extractTypeSwitchExpr(tsw *ast.TypeSwitchStmt) ast.Expr {
+	switch s := tsw.Assign.(type) {
+	case *ast.AssignStmt:
+		if len(s.Rhs) == 1 {
+			if ta, ok := s.Rhs[0].(*ast.TypeAssertExpr); ok {
+				return ta.X
+			}
+		}
+	case *ast.ExprStmt:
+		if ta, ok := s.X.(*ast.TypeAssertExpr); ok {
+			return ta.X
 		}
 	}
-	return ""
+	return nil
+}
+
+func canonicalNamedKey(t types.Type) (typeKey, bool) {
+	if t == nil {
+		return typeKey{}, false
+	}
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return typeKey{}, false
+	}
+	return typeKey{
+		pkg:  named.Obj().Pkg().Path(),
+		name: named.Obj().Name(),
+	}, true
 }

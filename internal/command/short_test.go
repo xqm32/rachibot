@@ -35,7 +35,7 @@ func newMemKV() *memKV {
 func (m *memKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v, ok := m.kv[string(key)]
+	v, ok := m.kv[key.String()]
 	return v, ok, nil
 }
 func (m *memKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bool, error) {
@@ -44,14 +44,14 @@ func (m *memKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bo
 	vals := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
-		vals[i], found[i] = m.kv[string(k)]
+		vals[i], found[i] = m.kv[k.String()]
 	}
 	return vals, found, nil
 }
 func (m *memKV) Set(_ context.Context, key store.ScalarKey, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.kv[string(key)] = value
+	m.kv[key.String()] = value
 	return nil
 }
 func (m *memKV) SetEX(_ context.Context, key store.ScalarKey, value string, _ time.Duration) error {
@@ -64,18 +64,23 @@ func (m *memKV) UpdateScalar(
 	_ context.Context,
 	key store.ScalarKey,
 	_ time.Duration,
-	fn func(cur string, exists bool) (next string, write bool, err error),
+	fn func(cur string, exists bool) (store.ScalarMutation, error),
 ) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	raw := string(key)
+	raw := key.String()
 	cur, ok := m.kv[raw]
-	next, write, err := fn(cur, ok)
+	mut, err := fn(cur, ok)
 	if err != nil {
 		return err
 	}
-	if write {
-		m.kv[raw] = next
+	switch v := mut.(type) {
+	case store.KeepScalar:
+	case store.SetScalar:
+		m.kv[raw] = v.Value
+	case store.DeleteScalar:
+		delete(m.kv, raw)
+	case nil:
 	}
 	return nil
 }
@@ -91,7 +96,7 @@ func (m *memKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
 func (m *memKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	raw := string(key)
+	raw := key.String()
 	m.lists[raw] = append(m.lists[raw], values...)
 	if maxLen > 0 && int64(len(m.lists[raw])) > maxLen {
 		m.lists[raw] = m.lists[raw][int64(len(m.lists[raw]))-maxLen:]
@@ -101,20 +106,20 @@ func (m *memKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen in
 func (m *memKV) LRange(_ context.Context, key store.ListKey, _, _ int64) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]string, len(m.lists[string(key)]))
-	copy(out, m.lists[string(key)])
+	out := make([]string, len(m.lists[key.String()]))
+	copy(out, m.lists[key.String()])
 	return out, nil
 }
 func (m *memKV) HGet(_ context.Context, key store.HashKey, field string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v, ok := m.hashes[string(key)][field]
+	v, ok := m.hashes[key.String()][field]
 	return v, ok, nil
 }
 func (m *memKV) HSet(_ context.Context, key store.HashKey, field, value string) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	raw := string(key)
+	raw := key.String()
 	if m.hashes[raw] == nil {
 		m.hashes[raw] = make(map[string]string)
 	}
@@ -124,8 +129,8 @@ func (m *memKV) HSet(_ context.Context, key store.HashKey, field, value string) 
 func (m *memKV) HGetAll(_ context.Context, key store.HashKey) (map[string]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[string]string, len(m.hashes[string(key)]))
-	maps.Copy(out, m.hashes[string(key)])
+	out := make(map[string]string, len(m.hashes[key.String()]))
+	maps.Copy(out, m.hashes[key.String()])
 	return out, nil
 }
 
@@ -474,5 +479,29 @@ func TestUsageErrorFormat(t *testing.T) {
 		!strings.Contains(err.Error(), "支持回复消息") ||
 		!strings.Contains(err.Error(), "示例：/xset /g gemini/gemini-2.5-pro") {
 		t.Fatalf("unexpected usageError output:\n%s", err.Error())
+	}
+}
+
+func TestShortCommandIndexDisjointness(t *testing.T) {
+	exactOwners := make(map[string]string)
+	prefixOwners := make(map[string]string)
+	for _, cmd := range defaultShortCommands {
+		for _, k := range cmd.ExactKeys {
+			if prev, dup := exactOwners[k]; dup {
+				t.Fatalf("duplicate exact command key %q across %s and %s", k, prev, cmd.Name)
+			}
+			exactOwners[k] = cmd.Name
+		}
+		for _, p := range cmd.PrefixWords {
+			if prev, dup := prefixOwners[p]; dup {
+				t.Fatalf("duplicate command prefix %q across %s and %s", p, prev, cmd.Name)
+			}
+			prefixOwners[p] = cmd.Name
+		}
+	}
+	// Multi-word prefix rules must be sorted longest-first in firstWord buckets so "get history" wins over "get".
+	getRules := defaultCommandIndex.firstWord["get"]
+	if len(getRules) < 2 || getRules[0].prefix != "get history" || getRules[1].prefix != "get" {
+		t.Fatalf("unexpected get bucket ordering: %+v", getRules)
 	}
 }

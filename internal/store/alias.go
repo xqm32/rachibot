@@ -1,0 +1,59 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/xqm32/rachibot/internal/model"
+)
+
+// ResolveAliasChain evaluates the transitive closure over model/tag aliases stored in kv
+// until reaching a concrete "provider/model" target, rejecting cycles, empty aliases, and paths
+// deeper than maxHops.
+func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops int) (name string, chain []string, err error) {
+	chain = slices.Clone(start)
+	if len(chain) == 0 {
+		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好")
+	}
+	name = chain[len(chain)-1]
+	seen := map[string]struct{}{name: {}}
+
+	for !strings.Contains(name, "/") {
+		if len(chain) > maxHops {
+			return "", nil, model.ErrBadInput(fmt.Sprintf("模型别名跳转层级过深（最多 %d 层），请检查 /xset 配置", maxHops))
+		}
+		val, ok, getErr := kv.Get(ctx, AliasKey(name))
+		if getErr != nil {
+			return "", nil, getErr
+		}
+		if !ok {
+			last := chain[len(chain)-1]
+			return "", nil, model.ErrMissing(fmt.Sprintf(
+				"未找到模型别名 %s（调用链：%s），可用 /xset /%s <provider/model> 设置，或发 /xlist models 查看可用模型",
+				last, FormatAliasChain(chain), last,
+			))
+		}
+		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
+		if next == "" {
+			return "", nil, model.ErrBadInput(fmt.Sprintf("模型别名 /%s 的配置为空，请用 /xset 重新设置", name))
+		}
+		chain = append(chain, next)
+		if _, dup := seen[next]; dup {
+			return "", nil, model.ErrBadInput(fmt.Sprintf("检测到模型别名循环引用：%s，请用 /xset 修改", FormatAliasChain(chain)))
+		}
+		seen[next] = struct{}{}
+		name = next
+	}
+	return name, chain, nil
+}
+
+// FormatAliasChain formats an alias resolution chain as "/a -> /b -> /provider/model".
+func FormatAliasChain(chain []string) string {
+	parts := make([]string, len(chain))
+	for i, c := range chain {
+		parts[i] = "/" + c
+	}
+	return strings.Join(parts, " -> ")
+}

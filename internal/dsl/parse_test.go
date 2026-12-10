@@ -234,6 +234,16 @@ func TestExtractURLs(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ExtractURLs = %v, want %v", got, want)
 	}
+
+	punctGot := ExtractURLs("", "看下 https://en.wikipedia.org/wiki/Go_(programming_language) 和 (https://example.com/x)，还有 https://example.com/y。")
+	punctWant := []string{
+		"https://en.wikipedia.org/wiki/Go_(programming_language)",
+		"https://example.com/x",
+		"https://example.com/y",
+	}
+	if !reflect.DeepEqual(punctGot, punctWant) {
+		t.Fatalf("ExtractURLs punct = %v, want %v", punctGot, punctWant)
+	}
 }
 
 func BenchmarkParse(b *testing.B) {

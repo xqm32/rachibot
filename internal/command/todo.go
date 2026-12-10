@@ -128,14 +128,29 @@ type SetTodoDoneAction struct {
 
 func (SetTodoDoneAction) isTodoAction() {}
 
+// Optional models an explicit optional field without nil pointers or boolean flags.
+type Optional[T any] struct {
+	Set   bool
+	Value T
+}
+
+// Some constructs an Optional carrying v.
+func Some[T any](v T) Optional[T] {
+	return Optional[T]{Set: true, Value: v}
+}
+
+// None constructs an unset Optional.
+func None[T any]() Optional[T] {
+	return Optional[T]{}
+}
+
 // EditTodoAction modifies selected fields of an existing task.
 type EditTodoAction struct {
-	ID          int
-	Title       *string
-	Priority    *TodoPriority
-	Due         *string
-	Tags        []string
-	ReplaceTags bool
+	ID       int
+	Title    Optional[string]
+	Priority Optional[TodoPriority]
+	Due      Optional[string]
+	Tags     Optional[[]string]
 }
 
 func (EditTodoAction) isTodoAction() {}
@@ -292,28 +307,250 @@ func (b *TodoBoard) Remove(id int) (TodoItem, bool) {
 }
 
 // Edit updates selected fields on the item matching id.
-func (b *TodoBoard) Edit(id int, title *string, prio *TodoPriority, due *string, tags []string, replaceTags bool) (TodoItem, bool) {
+func (b *TodoBoard) Edit(
+	id int,
+	title Optional[string],
+	prio Optional[TodoPriority],
+	due Optional[string],
+	tags Optional[[]string],
+) (TodoItem, bool) {
 	for i := range b.items {
 		if b.items[i].ID != id {
 			continue
 		}
-		if title != nil {
-			if cleaned := normalizeTodoTitle(*title); cleaned != "" {
+		if title.Set {
+			if cleaned := normalizeTodoTitle(title.Value); cleaned != "" {
 				b.items[i].Title = cleaned
 			}
 		}
-		if prio != nil {
-			b.items[i].Priority = *prio
+		if prio.Set {
+			b.items[i].Priority = prio.Value
 		}
-		if due != nil {
-			b.items[i].Due = normalizeTodoDue(*due)
+		if due.Set {
+			b.items[i].Due = normalizeTodoDue(due.Value)
 		}
-		if replaceTags {
-			b.items[i].Tags = cleanTodoTags(tags)
+		if tags.Set {
+			b.items[i].Tags = cleanTodoTags(tags.Value)
 		}
 		return b.items[i], true
 	}
 	return TodoItem{}, false
+}
+
+// MergeTodoBoards performs an MRDT-style 3-way merge across base (lowest common ancestor),
+// local mutations, and a concurrently modified remote TodoBoard, preserving monotonic IDs,
+// disjoint updates, and concurrent item additions without duplicate IDs.
+func MergeTodoBoards(base, local, remote TodoBoard) TodoBoard {
+	base.normalize()
+	local.normalize()
+	remote.normalize()
+
+	baseByID := indexTodoItems(base.items)
+	localByID := indexTodoItems(local.items)
+	remoteByID := indexTodoItems(remote.items)
+
+	nextID := max(base.nextID, local.nextID, remote.nextID)
+	seen := make(map[int]struct{}, len(remote.items)+len(local.items))
+	merged := make([]TodoItem, 0, len(remote.items)+len(local.items))
+
+	// 1. Reconcile items present in remote (either inherited from base or newly added in remote).
+	for _, rItem := range remote.items {
+		bItem, inBase := baseByID[rItem.ID]
+		lItem, inLocal := localByID[rItem.ID]
+
+		if !inBase {
+			seen[rItem.ID] = struct{}{}
+			merged = append(merged, cloneTodoItem(rItem))
+			continue
+		}
+		if !inLocal {
+			// Deleted in local: delete wins iff untouched in remote; update wins on concurrent edit.
+			if todoItemEqual(bItem, rItem) {
+				continue
+			}
+			seen[rItem.ID] = struct{}{}
+			merged = append(merged, cloneTodoItem(rItem))
+			continue
+		}
+		seen[rItem.ID] = struct{}{}
+		merged = append(merged, mergeTodoItem3Way(bItem, lItem, rItem))
+	}
+
+	// 2. Append items modified or newly added only in local.
+	for _, lItem := range local.items {
+		bItem, inBase := baseByID[lItem.ID]
+		_, inRemote := remoteByID[lItem.ID]
+		if inBase && inRemote {
+			continue // already 3-way merged in Pass 1
+		}
+		if inBase {
+			// Deleted in remote: keep only if concurrently edited in local.
+			if todoItemEqual(bItem, lItem) {
+				continue
+			}
+			if _, used := seen[lItem.ID]; !used {
+				seen[lItem.ID] = struct{}{}
+				merged = append(merged, cloneTodoItem(lItem))
+			}
+			continue
+		}
+		// New item added concurrently in local: remap ID only if colliding with a remote item.
+		item := cloneTodoItem(lItem)
+		if _, used := seen[item.ID]; used || item.ID <= 0 {
+			item.ID = nextID
+			nextID++
+		}
+		seen[item.ID] = struct{}{}
+		if item.ID >= nextID {
+			nextID = item.ID + 1
+		}
+		merged = append(merged, item)
+	}
+
+	out := TodoBoard{nextID: nextID, items: merged}
+	out.normalize()
+	return out
+}
+
+func indexTodoItems(items []TodoItem) map[int]TodoItem {
+	out := make(map[int]TodoItem, len(items))
+	for _, it := range items {
+		out[it.ID] = it
+	}
+	return out
+}
+
+func cloneTodoItem(it TodoItem) TodoItem {
+	cp := it
+	cp.Tags = slices.Clone(it.Tags)
+	if it.DoneAt != nil {
+		ts := *it.DoneAt
+		cp.DoneAt = &ts
+	}
+	return cp
+}
+
+func todoBoardsEqual(a, b TodoBoard) bool {
+	if a.NextID() != b.NextID() || len(a.items) != len(b.items) {
+		return false
+	}
+	for i := range a.items {
+		if !todoItemEqual(a.items[i], b.items[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func todoItemEqual(a, b TodoItem) bool {
+	if a.ID != b.ID || a.Title != b.Title || a.Done != b.Done ||
+		a.Priority != b.Priority || a.Due != b.Due || a.CreatedBy != b.CreatedBy ||
+		!a.CreatedAt.Equal(b.CreatedAt) || !slices.Equal(a.Tags, b.Tags) {
+		return false
+	}
+	if (a.DoneAt == nil) != (b.DoneAt == nil) {
+		return false
+	}
+	if a.DoneAt != nil && !a.DoneAt.Equal(*b.DoneAt) {
+		return false
+	}
+	return true
+}
+
+func mergeTodoItem3Way(b, l, r TodoItem) TodoItem {
+	out := cloneTodoItem(r)
+
+	// Title: 3-way pick; deterministic tie-break on conflict.
+	if l.Title != b.Title && r.Title == b.Title {
+		out.Title = l.Title
+	} else if l.Title != b.Title && r.Title != b.Title && l.Title > r.Title {
+		out.Title = l.Title
+	}
+
+	// Priority: 3-way pick; higher urgency wins on concurrent conflict.
+	if l.Priority != b.Priority && r.Priority == b.Priority {
+		out.Priority = l.Priority
+	} else if l.Priority != b.Priority && r.Priority != b.Priority &&
+		todoPriorityRank(l.Priority) < todoPriorityRank(r.Priority) {
+		out.Priority = l.Priority
+	}
+
+	// Due: 3-way pick; lexicographically earlier non-empty due wins on conflict.
+	if l.Due != b.Due && r.Due == b.Due {
+		out.Due = l.Due
+	} else if l.Due != b.Due && r.Due != b.Due && l.Due != "" && (r.Due == "" || l.Due < r.Due) {
+		out.Due = l.Due
+	}
+
+	// Tags: commutative OR-set join over (base ∪ additions) \ removals.
+	out.Tags = mergeTodoTags3Way(b.Tags, l.Tags, r.Tags)
+
+	// Done/DoneAt: 3-way pick; later DoneAt wins on concurrent toggle.
+	if l.Done != b.Done && r.Done == b.Done {
+		out.Done = l.Done
+		if l.DoneAt != nil {
+			ts := *l.DoneAt
+			out.DoneAt = &ts
+		} else {
+			out.DoneAt = nil
+		}
+	} else if l.Done != b.Done && r.Done != b.Done {
+		var lts, rts time.Time
+		if l.DoneAt != nil {
+			lts = *l.DoneAt
+		}
+		if r.DoneAt != nil {
+			rts = *r.DoneAt
+		}
+		if lts.After(rts) || (lts.Equal(rts) && l.Done && !r.Done) {
+			out.Done = l.Done
+			if l.DoneAt != nil {
+				ts := *l.DoneAt
+				out.DoneAt = &ts
+			} else {
+				out.DoneAt = nil
+			}
+		}
+	}
+	return out
+}
+
+func mergeTodoTags3Way(base, local, remote []string) []string {
+	toSet := func(tags []string) map[string]struct{} {
+		m := make(map[string]struct{}, len(tags))
+		for _, t := range tags {
+			m[t] = struct{}{}
+		}
+		return m
+	}
+	bSet, lSet, rSet := toSet(base), toSet(local), toSet(remote)
+	var combined []string
+	seen := make(map[string]struct{}, len(local)+len(remote))
+	add := func(t string) {
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			combined = append(combined, t)
+		}
+	}
+	for _, t := range remote {
+		if _, inB := bSet[t]; !inB {
+			add(t) // added by remote
+			continue
+		}
+		if _, inL := lSet[t]; inL {
+			add(t) // kept by both
+		}
+	}
+	for _, t := range local {
+		if _, inB := bSet[t]; !inB {
+			add(t) // added by local
+			continue
+		}
+		if _, inR := rSet[t]; inR {
+			add(t) // kept by both
+		}
+	}
+	return cleanTodoTags(combined)
 }
 
 // ClearDone removes all completed items and returns the count removed.
@@ -648,44 +885,62 @@ func extractJSONObject(raw string) (string, bool) {
 		search = rest[end+3:]
 	}
 
+	// Single-pass O(N) bracket scanner: validates top-level balanced objects immediately and,
+	// if unclosed leading '{' prevented depth from returning to 0, falls back to the outermost
+	// balanced candidate in strictly linear time (no quadratic re-scan on adversarial "{{{{").
+	type jsonSpan struct {
+		start, end int
+	}
+	var braceStarts []int
+	var candidates []jsonSpan
+	inString := false
+	escaped := false
+
 	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] != '{' {
-			continue
-		}
-		depth := 0
-		inString := false
-		escaped := false
-		for j := i; j < len(trimmed); j++ {
-			ch := trimmed[j]
-			if inString {
-				if escaped {
-					escaped = false
-					continue
-				}
-				if ch == '\\' {
-					escaped = true
-					continue
-				}
-				if ch == '"' {
-					inString = false
-				}
+		ch := trimmed[i]
+		if inString {
+			if escaped {
+				escaped = false
 				continue
 			}
-			switch ch {
-			case '"':
-				inString = true
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					candidate := trimmed[i : j+1]
-					if json.Valid([]byte(candidate)) {
-						return candidate, true
-					}
-					j = len(trimmed)
-				}
+			if ch == '\\' {
+				escaped = true
+				continue
 			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if len(braceStarts) > 0 {
+				inString = true
+			}
+		case '{':
+			braceStarts = append(braceStarts, i)
+		case '}':
+			if len(braceStarts) == 0 {
+				continue
+			}
+			start := braceStarts[len(braceStarts)-1]
+			braceStarts = braceStarts[:len(braceStarts)-1]
+			if len(braceStarts) == 0 {
+				candidate := trimmed[start : i+1]
+				if json.Valid([]byte(candidate)) {
+					return candidate, true
+				}
+			} else {
+				candidates = append(candidates, jsonSpan{start: start, end: i + 1})
+			}
+		}
+	}
+
+	// Scan unmatched-depth candidates from largest/outermost downwards.
+	for _, span := range slices.Backward(candidates) {
+		candidate := trimmed[span.start:span.end]
+		if json.Valid([]byte(candidate)) {
+			return candidate, true
 		}
 	}
 	return "", false
@@ -711,24 +966,30 @@ func parseTodoWireAction(act todoAIWireAction) (TodoAction, string) {
 	case "undone":
 		return SetTodoDoneAction{ID: act.ID, Done: false}, ""
 	case "edit":
-		var titlePtr *string
+		var titleOpt Optional[string]
 		if strings.TrimSpace(act.Title) != "" {
-			t := act.Title
-			titlePtr = &t
+			titleOpt = Some(act.Title)
 		}
-		var prioPtr *TodoPriority
+		var prioOpt Optional[TodoPriority]
 		if act.Priority != "" {
 			if p, ok := parseTodoPriority(act.Priority); ok {
-				prioPtr = &p
+				prioOpt = Some(p)
 			}
 		}
+		var dueOpt Optional[string]
+		if act.Due != nil {
+			dueOpt = Some(*act.Due)
+		}
+		var tagsOpt Optional[[]string]
+		if act.Tags != nil {
+			tagsOpt = Some(act.Tags)
+		}
 		return EditTodoAction{
-			ID:          act.ID,
-			Title:       titlePtr,
-			Priority:    prioPtr,
-			Due:         act.Due,
-			Tags:        act.Tags,
-			ReplaceTags: act.Tags != nil,
+			ID:       act.ID,
+			Title:    titleOpt,
+			Priority: prioOpt,
+			Due:      dueOpt,
+			Tags:     tagsOpt,
 		}, ""
 	case "remove", "delete", "rm":
 		return RemoveTodoAction{ID: act.ID}, ""
@@ -802,7 +1063,7 @@ func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now 
 			logs = append(logs, fmt.Sprintf("%s #%d %s", icon, it.ID, it.Title))
 
 		case EditTodoAction:
-			it, ok := board.Edit(act.ID, act.Title, act.Priority, act.Due, act.Tags, act.ReplaceTags)
+			it, ok := board.Edit(act.ID, act.Title, act.Priority, act.Due, act.Tags)
 			if !ok {
 				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过编辑操作", act.ID))
 				continue

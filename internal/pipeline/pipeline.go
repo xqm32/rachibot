@@ -66,18 +66,20 @@ type Options struct {
 // Pipeline orchestrates the multi-pass request lifecycle:
 // Parse -> TagRoute -> ShortCircuit -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval.
 type Pipeline struct {
-	deps        *command.Deps
-	kv          store.KVStore
-	mainS3      ObjectStore
-	memos       MemoStore
-	gemini      provider.GeminiProvider
-	openRouter  provider.OpenRouterProvider
-	decider     provider.Decider
-	openCode    provider.OpenCodeProvider
-	tracer      trace.Tracer
-	raceTimeout time.Duration
-	pool        *bg.Pool
-	limiter     *bg.RateLimiter
+	deps            *command.Deps
+	kv              store.KVStore
+	mainS3          ObjectStore
+	memos           MemoStore
+	gemini          provider.GeminiProvider
+	openRouter      provider.OpenRouterProvider
+	decider         provider.Decider
+	openCode        provider.OpenCodeProvider
+	tracer          trace.Tracer
+	raceTimeout     time.Duration
+	pool            *bg.Pool
+	limiter         *bg.RateLimiter
+	backendLimiters map[string]*bg.AdaptiveLimiter
+	memoRetryBudget *bg.RetryBudget
 }
 
 // New constructs a Pipeline from opts.
@@ -111,7 +113,19 @@ func New(opts Options) *Pipeline {
 		raceTimeout: race,
 		pool:        bg.New(opts.BaseContext, maxBG, bgTimeout),
 		limiter:     bg.NewRateLimiter(opts.RateLimitPerMin),
+		backendLimiters: map[string]*bg.AdaptiveLimiter{
+			"gemini":     bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+			"openrouter": bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+			"opencode":   bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+			"jev":        bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+		},
+		memoRetryBudget: bg.NewRetryBudget(10, 0.2),
 	}
+}
+
+// Close stops admitting new background tasks to the pipeline worker pool.
+func (p *Pipeline) Close() {
+	p.pool.Close()
 }
 
 // Wait blocks until all detached background generation tasks have finished.
@@ -253,7 +267,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return textResp(name), "builtin", target.Backend(), nil
 	}
 	if !inv.Escaped && (inv.Tags.HasBare("chain") || msg == "chain") {
-		return textResp(formatChain(chain)), "builtin", target.Backend(), nil
+		return textResp(store.FormatAliasChain(chain)), "builtin", target.Backend(), nil
 	}
 
 	convContext, err := p.loadContext(ctx, inv, false)
@@ -290,15 +304,20 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 
 	userParts := buildUserParts(inv, delta.Parts, msg, ref)
 	if len(userParts) == 0 {
-		return textResp(formatChain(chain)), "builtin", target.Backend(), nil
+		return textResp(store.FormatAliasChain(chain)), "builtin", target.Backend(), nil
 	}
 	turnMessages := []model.Message{{Role: model.RoleUser, Parts: userParts}}
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 
+	call, err := buildProviderCall(target, instructions, allMessages, imageOpts, msg, ref)
+	if err != nil {
+		return nil, "error", target.Backend(), err
+	}
+
 	plan := ResolvedAIPlan{
 		QQ:           inv.QQ,
 		Group:        inv.Group,
-		Target:       target,
+		Call:         call,
 		Mode:         mode,
 		Instructions: instructions,
 		AllMessages:  allMessages,
@@ -306,11 +325,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		RawMsg:       msg,
 		RawRef:       ref,
 		WantMemo:     inv.Tags.Has("memo"),
-		ImageOpts:    imageOpts,
 		PostProcess:  delta.PostProcess,
 	}
 	resp, outcome, err := p.evalAIPlan(ctx, plan)
-	return resp, outcome, target.Backend(), err
+	return resp, outcome, call.Backend(), err
 }
 
 func (p *Pipeline) resolveEvalMode(ctx context.Context, primary provider.Target, tags *dsl.TagSet) (evalMode, error) {
@@ -449,7 +467,6 @@ func (p *Pipeline) findTagRoute(ctx context.Context, tags *dsl.TagSet) (string, 
 
 func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name string, chain []string, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.resolve_chain")
-	chain = slices.Clone(start)
 	defer func() {
 		span.SetAttributes(
 			attribute.Int("rachibot.chain_depth", len(chain)),
@@ -457,33 +474,7 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 		)
 		telemetry.EndSpan(span, err)
 	}()
-
-	if len(chain) == 0 {
-		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好")
-	}
-	name = chain[len(chain)-1]
-	seen := map[string]struct{}{name: {}}
-	for !strings.Contains(name, "/") {
-		if len(chain) > maxContextLength {
-			return "", nil, model.ErrBadInput("模型别名跳转层级过深（最多 42 层），请检查 /xset 配置")
-		}
-		val, ok, err := p.kv.Get(ctx, store.AliasKey(name))
-		if err != nil {
-			return "", nil, err
-		}
-		if !ok {
-			last := chain[len(chain)-1]
-			return "", nil, model.ErrMissing(fmt.Sprintf("未找到模型别名 %s（调用链：%s），可用 /xset /%s <provider/model> 设置，或发 /xlist models 查看可用模型", last, formatChain(chain), last))
-		}
-		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
-		chain = append(chain, next)
-		if _, dup := seen[next]; dup {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("检测到模型别名循环引用：%s，请用 /xset 修改", formatChain(chain)))
-		}
-		seen[next] = struct{}{}
-		name = next
-	}
-	return name, chain, nil
+	return store.ResolveAliasChain(ctx, p.kv, start, maxContextLength)
 }
 
 func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceInspect bool) (out []model.Message, err error) {

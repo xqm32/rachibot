@@ -133,6 +133,11 @@ func New(opts Options) *Server {
 	}
 }
 
+// Close stops admitting new detached webhook tasks.
+func (s *Server) Close() {
+	s.pool.Close()
+}
+
 // Wait blocks until all detached webhook tasks complete.
 func (s *Server) Wait() {
 	s.pool.Wait()

@@ -20,7 +20,12 @@ import (
 	"github.com/xqm32/rachibot/internal/model"
 )
 
-// ---------- Safe Recursive-Descent Calculator ----------
+// ---------- Safe TDOP (Pratt) Calculator ----------
+
+const (
+	maxCalcTokens = 1024
+	maxCalcDepth  = 64
+)
 
 type calcTokKind uint8
 
@@ -34,6 +39,12 @@ const (
 	tokDiv
 	tokMod
 	tokPow
+	tokBang
+	tokBitAnd
+	tokBitOr
+	tokShl
+	tokShr
+	tokComma
 	tokLParen
 	tokRParen
 )
@@ -60,6 +71,14 @@ var unitMultipliers = []struct {
 
 func tokenizeCalc(src string) ([]calcToken, error) {
 	var tokens []calcToken
+	push := func(tok calcToken) error {
+		if len(tokens) >= maxCalcTokens {
+			return fmt.Errorf("表达式过长（最多 %d 个词法单元）", maxCalcTokens)
+		}
+		tokens = append(tokens, tok)
+		return nil
+	}
+
 	i := 0
 	for i < len(src) {
 		ch := src[i]
@@ -69,33 +88,89 @@ func tokenizeCalc(src string) ([]calcToken, error) {
 		}
 		switch ch {
 		case '+':
-			tokens = append(tokens, calcToken{kind: tokPlus})
+			if err := push(calcToken{kind: tokPlus}); err != nil {
+				return nil, err
+			}
 			i++
 		case '-':
-			tokens = append(tokens, calcToken{kind: tokMinus})
+			if err := push(calcToken{kind: tokMinus}); err != nil {
+				return nil, err
+			}
 			i++
 		case '*':
 			if i+1 < len(src) && src[i+1] == '*' {
-				tokens = append(tokens, calcToken{kind: tokPow})
+				if err := push(calcToken{kind: tokPow}); err != nil {
+					return nil, err
+				}
 				i += 2
 			} else {
-				tokens = append(tokens, calcToken{kind: tokMul})
+				if err := push(calcToken{kind: tokMul}); err != nil {
+					return nil, err
+				}
 				i++
 			}
 		case '/':
-			tokens = append(tokens, calcToken{kind: tokDiv})
+			if err := push(calcToken{kind: tokDiv}); err != nil {
+				return nil, err
+			}
 			i++
 		case '%':
-			tokens = append(tokens, calcToken{kind: tokMod})
+			if err := push(calcToken{kind: tokMod}); err != nil {
+				return nil, err
+			}
 			i++
 		case '^':
-			tokens = append(tokens, calcToken{kind: tokPow})
+			if err := push(calcToken{kind: tokPow}); err != nil {
+				return nil, err
+			}
+			i++
+		case '!':
+			if err := push(calcToken{kind: tokBang}); err != nil {
+				return nil, err
+			}
+			i++
+		case '&':
+			if err := push(calcToken{kind: tokBitAnd}); err != nil {
+				return nil, err
+			}
+			i++
+		case '|':
+			if err := push(calcToken{kind: tokBitOr}); err != nil {
+				return nil, err
+			}
+			i++
+		case '<':
+			if i+1 < len(src) && src[i+1] == '<' {
+				if err := push(calcToken{kind: tokShl}); err != nil {
+					return nil, err
+				}
+				i += 2
+			} else {
+				return nil, fmt.Errorf("unexpected character %q", ch)
+			}
+		case '>':
+			if i+1 < len(src) && src[i+1] == '>' {
+				if err := push(calcToken{kind: tokShr}); err != nil {
+					return nil, err
+				}
+				i += 2
+			} else {
+				return nil, fmt.Errorf("unexpected character %q", ch)
+			}
+		case ',':
+			if err := push(calcToken{kind: tokComma}); err != nil {
+				return nil, err
+			}
 			i++
 		case '(':
-			tokens = append(tokens, calcToken{kind: tokLParen})
+			if err := push(calcToken{kind: tokLParen}); err != nil {
+				return nil, err
+			}
 			i++
 		case ')':
-			tokens = append(tokens, calcToken{kind: tokRParen})
+			if err := push(calcToken{kind: tokRParen}); err != nil {
+				return nil, err
+			}
 			i++
 		default:
 			switch {
@@ -115,13 +190,17 @@ func tokenizeCalc(src string) ([]calcToken, error) {
 						}
 					}
 				}
-				tokens = append(tokens, calcToken{kind: tokNum, val: val})
+				if err := push(calcToken{kind: tokNum, val: val}); err != nil {
+					return nil, err
+				}
 			case isIdentStart(ch):
 				start := i
 				for i < len(src) && isIdentChar(src[i]) {
 					i++
 				}
-				tokens = append(tokens, calcToken{kind: tokIdent, text: strings.ToLower(src[start:i])})
+				if err := push(calcToken{kind: tokIdent, text: strings.ToLower(src[start:i])}); err != nil {
+					return nil, err
+				}
 			default:
 				return nil, fmt.Errorf("unexpected character %q", ch)
 			}
@@ -217,119 +296,78 @@ func (p *calcParser) next() calcToken {
 	return tok
 }
 
-func (p *calcParser) parseExpr() (float64, error) {
-	left, err := p.parseTerm()
-	if err != nil {
-		return 0, err
-	}
-	for {
-		switch p.peek().kind {
-		case tokPlus:
-			p.next()
-			right, err := p.parseTerm()
-			if err != nil {
-				return 0, err
-			}
-			left += right
-		case tokMinus:
-			p.next()
-			right, err := p.parseTerm()
-			if err != nil {
-				return 0, err
-			}
-			left -= right
-		default:
-			return left, nil
-		}
-	}
-}
+const (
+	bpBitOr   = 10
+	bpBitAnd  = 20
+	bpShift   = 30
+	bpAdd     = 40
+	bpMul     = 50
+	bpUnary   = 60
+	bpPow     = 70
+	bpPostfix = 80
+)
 
-func (p *calcParser) parseTerm() (float64, error) {
-	left, err := p.parseUnary()
-	if err != nil {
-		return 0, err
-	}
-	for {
-		switch p.peek().kind {
-		case tokMul:
-			p.next()
-			right, err := p.parseUnary()
-			if err != nil {
-				return 0, err
-			}
-			left *= right
-		case tokDiv:
-			p.next()
-			right, err := p.parseUnary()
-			if err != nil {
-				return 0, err
-			}
-			if right == 0 {
-				return 0, model.ErrBadInput("除数不能为 0")
-			}
-			left /= right
-		case tokMod:
-			p.next()
-			right, err := p.parseUnary()
-			if err != nil {
-				return 0, err
-			}
-			if right == 0 {
-				return 0, model.ErrBadInput("取模运算的除数不能为 0")
-			}
-			left = math.Mod(left, right)
-		default:
-			return left, nil
-		}
-	}
-}
-
-func (p *calcParser) parseUnary() (float64, error) {
-	switch p.peek().kind {
-	case tokPlus:
-		p.next()
-		return p.parseUnary()
-	case tokMinus:
-		p.next()
-		v, err := p.parseUnary()
-		if err != nil {
-			return 0, err
-		}
-		return -v, nil
+func infixBindingPower(k calcTokKind) int {
+	switch k {
+	case tokBitOr:
+		return bpBitOr
+	case tokBitAnd:
+		return bpBitAnd
+	case tokShl, tokShr:
+		return bpShift
+	case tokPlus, tokMinus:
+		return bpAdd
+	case tokMul, tokDiv, tokMod:
+		return bpMul
+	case tokPow:
+		return bpPow
+	case tokBang:
+		return bpPostfix
 	default:
-		return p.parsePower()
+		return 0
 	}
 }
 
-func (p *calcParser) parsePower() (float64, error) {
-	base, err := p.parsePrimary()
-	if err != nil {
-		return 0, err
-	}
-	if p.peek().kind == tokPow {
-		p.next()
-		exp, err := p.parseUnary()
-		if err != nil {
-			return 0, err
-		}
-		return math.Pow(base, exp), nil
-	}
-	return base, nil
-}
-
-func (p *calcParser) parsePrimary() (float64, error) {
+func (p *calcParser) parseExpr(minBP int) (float64, error) {
 	p.depth++
-	if p.depth > 64 {
-		return 0, model.ErrBadInput("表达式括号嵌套过深（最多 64 层）")
+	if p.depth > maxCalcDepth {
+		return 0, model.ErrBadInput("表达式嵌套过深（最多 64 层）")
 	}
 	defer func() { p.depth-- }()
 
+	left, err := p.nud()
+	if err != nil {
+		return 0, err
+	}
+	for {
+		lbp := infixBindingPower(p.peek().kind)
+		if lbp <= minBP {
+			break
+		}
+		op := p.next()
+		left, err = p.led(op, left, lbp)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return left, nil
+}
+
+func (p *calcParser) nud() (float64, error) {
 	tok := p.next()
 	switch tok.kind {
 	case tokNum:
 		return tok.val, nil
+	case tokPlus:
+		return p.parseExpr(bpUnary)
+	case tokMinus:
+		v, err := p.parseExpr(bpUnary)
+		if err != nil {
+			return 0, err
+		}
+		return -v, nil
 	case tokLParen:
-		v, err := p.parseExpr()
+		v, err := p.parseExpr(0)
 		if err != nil {
 			return 0, err
 		}
@@ -340,14 +378,24 @@ func (p *calcParser) parsePrimary() (float64, error) {
 	case tokIdent:
 		if p.peek().kind == tokLParen {
 			p.next()
-			arg, err := p.parseExpr()
-			if err != nil {
-				return 0, err
+			var args []float64
+			if p.peek().kind != tokRParen {
+				for {
+					arg, err := p.parseExpr(0)
+					if err != nil {
+						return 0, err
+					}
+					args = append(args, arg)
+					if p.peek().kind != tokComma {
+						break
+					}
+					p.next()
+				}
 			}
 			if p.next().kind != tokRParen {
 				return 0, model.ErrBadInput("缺少右括号 )")
 			}
-			return evalCalcFunc(tok.text, arg)
+			return evalCalcFunc(tok.text, args)
 		}
 		switch tok.text {
 		case "pi":
@@ -362,37 +410,196 @@ func (p *calcParser) parsePrimary() (float64, error) {
 	}
 }
 
-func evalCalcFunc(name string, arg float64) (float64, error) {
+func (p *calcParser) led(op calcToken, left float64, lbp int) (float64, error) {
+	if op.kind == tokBang {
+		return evalCalcFactorial(left)
+	}
+	rbp := lbp
+	if op.kind == tokPow {
+		rbp = lbp - 1 // right-associative exponentiation
+	}
+	right, err := p.parseExpr(rbp)
+	if err != nil {
+		return 0, err
+	}
+	switch op.kind {
+	case tokPlus:
+		return left + right, nil
+	case tokMinus:
+		return left - right, nil
+	case tokMul:
+		return left * right, nil
+	case tokDiv:
+		if right == 0 {
+			return 0, model.ErrBadInput("除数不能为 0")
+		}
+		return left / right, nil
+	case tokMod:
+		if right == 0 {
+			return 0, model.ErrBadInput("取模运算的除数不能为 0")
+		}
+		return math.Mod(left, right), nil
+	case tokPow:
+		return math.Pow(left, right), nil
+	case tokBitAnd:
+		li, ri, err := calcIntPair(left, right)
+		if err != nil {
+			return 0, err
+		}
+		return float64(li & ri), nil
+	case tokBitOr:
+		li, ri, err := calcIntPair(left, right)
+		if err != nil {
+			return 0, err
+		}
+		return float64(li | ri), nil
+	case tokShl:
+		li, ri, err := calcIntPair(left, right)
+		if err != nil {
+			return 0, err
+		}
+		if ri < 0 || ri >= 63 {
+			return 0, model.ErrBadInput("移位位数需在 0~62 之间")
+		}
+		return float64(li << uint(ri)), nil
+	case tokShr:
+		li, ri, err := calcIntPair(left, right)
+		if err != nil {
+			return 0, err
+		}
+		if ri < 0 || ri >= 63 {
+			return 0, model.ErrBadInput("移位位数需在 0~62 之间")
+		}
+		return float64(li >> uint(ri)), nil
+	default:
+		return 0, model.ErrBadInput("未知运算符")
+	}
+}
+
+func calcIntPair(a, b float64) (int64, int64, error) {
+	if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) ||
+		a != math.Trunc(a) || b != math.Trunc(b) ||
+		a < math.MinInt64 || a >= float64(math.MaxInt64) ||
+		b < math.MinInt64 || b >= float64(math.MaxInt64) {
+		return 0, 0, model.ErrBadInput("位运算仅支持 64 位整数参数")
+	}
+	return int64(a), int64(b), nil
+}
+
+func evalCalcFactorial(v float64) (float64, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v != math.Trunc(v) {
+		return 0, model.ErrBadInput("阶乘 (!) 仅支持非负整数")
+	}
+	if v > 170 {
+		return 0, model.ErrBadInput("阶乘参数过大（最大 170!）")
+	}
+	n := int(v)
+	res := 1.0
+	for k := 2; k <= n; k++ {
+		res *= float64(k)
+	}
+	return res, nil
+}
+
+func evalCalcFunc(name string, args []float64) (float64, error) {
 	switch name {
 	case "sqrt":
-		if arg < 0 {
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("sqrt 需要 1 个参数")
+		}
+		if args[0] < 0 {
 			return 0, model.ErrBadInput("负数不能开平方 (sqrt)")
 		}
-		return math.Sqrt(arg), nil
+		return math.Sqrt(args[0]), nil
 	case "abs":
-		return math.Abs(arg), nil
-	case "sin":
-		return math.Sin(arg), nil
-	case "cos":
-		return math.Cos(arg), nil
-	case "tan":
-		return math.Tan(arg), nil
-	case "log":
-		if arg <= 0 {
-			return 0, model.ErrBadInput("对数 log 的参数必须大于 0")
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("abs 需要 1 个参数")
 		}
-		return math.Log10(arg), nil
+		return math.Abs(args[0]), nil
+	case "sin":
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("sin 需要 1 个参数")
+		}
+		return math.Sin(args[0]), nil
+	case "cos":
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("cos 需要 1 个参数")
+		}
+		return math.Cos(args[0]), nil
+	case "tan":
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("tan 需要 1 个参数")
+		}
+		return math.Tan(args[0]), nil
+	case "log":
+		switch len(args) {
+		case 1:
+			if args[0] <= 0 {
+				return 0, model.ErrBadInput("对数 log 的参数必须大于 0")
+			}
+			return math.Log10(args[0]), nil
+		case 2:
+			if args[0] <= 0 || args[1] <= 0 || args[1] == 1 {
+				return 0, model.ErrBadInput("对数 log(x, base) 参数无效")
+			}
+			return math.Log(args[0]) / math.Log(args[1]), nil
+		default:
+			return 0, model.ErrBadInput("log 需要 1 或 2 个参数")
+		}
 	case "ln":
-		if arg <= 0 {
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("ln 需要 1 个参数")
+		}
+		if args[0] <= 0 {
 			return 0, model.ErrBadInput("自然对数 ln 的参数必须大于 0")
 		}
-		return math.Log(arg), nil
+		return math.Log(args[0]), nil
 	case "ceil":
-		return math.Ceil(arg), nil
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("ceil 需要 1 个参数")
+		}
+		return math.Ceil(args[0]), nil
 	case "floor":
-		return math.Floor(arg), nil
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("floor 需要 1 个参数")
+		}
+		return math.Floor(args[0]), nil
 	case "round":
-		return math.Round(arg), nil
+		if len(args) != 1 {
+			return 0, model.ErrBadInput("round 需要 1 个参数")
+		}
+		return math.Round(args[0]), nil
+	case "pow":
+		if len(args) != 2 {
+			return 0, model.ErrBadInput("pow 需要 2 个参数")
+		}
+		return math.Pow(args[0], args[1]), nil
+	case "clamp":
+		if len(args) != 3 {
+			return 0, model.ErrBadInput("clamp 需要 3 个参数：clamp(x, lo, hi)")
+		}
+		if args[1] > args[2] {
+			return 0, model.ErrBadInput("clamp 下界不能大于上界")
+		}
+		return min(max(args[0], args[1]), args[2]), nil
+	case "min":
+		if len(args) == 0 {
+			return 0, model.ErrBadInput("min 至少需要 1 个参数")
+		}
+		best := args[0]
+		for _, a := range args[1:] {
+			best = min(best, a)
+		}
+		return best, nil
+	case "max":
+		if len(args) == 0 {
+			return 0, model.ErrBadInput("max 至少需要 1 个参数")
+		}
+		best := args[0]
+		for _, a := range args[1:] {
+			best = max(best, a)
+		}
+		return best, nil
 	default:
 		return 0, model.ErrBadInput("不支持的函数：" + name)
 	}
@@ -408,7 +615,7 @@ func evalCalcExpr(raw string) (string, error) {
 		return "", model.ErrBadInput(err.Error())
 	}
 	parser := &calcParser{tokens: tokens}
-	val, err := parser.parseExpr()
+	val, err := parser.parseExpr(0)
 	if err != nil {
 		return "", err
 	}
@@ -588,13 +795,9 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, wrap
 			if err != nil {
 				return cronField{}, err
 			}
-			b, err := parseCronAtom(bStr, minVal, maxVal, names, false)
+			b, err := parseCronAtom(bStr, minVal, maxVal, names, wrapSevenToZero)
 			if err != nil {
 				return cronField{}, err
-			}
-			if wrapSevenToZero && b == 7 {
-				b = 6
-				mask |= 1 << 0
 			}
 			if a > b {
 				return cronField{}, fmt.Errorf("invalid cron range %q", rangeStr)

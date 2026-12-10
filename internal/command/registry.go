@@ -2,6 +2,7 @@
 package command
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"slices"
@@ -92,97 +93,155 @@ func (d *Deps) now() time.Time {
 
 type shortRunner func(ctx context.Context, d *Deps) (model.Response, error)
 
-// ShortCommand defines a declarative Stage 1 command entry in the dispatch registry.
-// Bind parses inv once and returns a bound runner carrying the typed arguments.
+// ShortCommand defines a declarative Stage 1 command entry in the indexed dispatch table.
+// ExactKeys and PrefixWords enable O(1) relational projection before checking pattern fallbacks.
 type ShortCommand struct {
-	Name      string
-	AllowLong bool
-	Bind      func(inv dsl.Invocation) (shortRunner, bool)
+	Name        string
+	AllowLong   bool
+	ExactKeys   []string
+	PrefixWords []string
+	Bind        func(inv dsl.Invocation) (shortRunner, bool)
 }
 
-var defaultShortCommands = []ShortCommand{
-	{Name: "tags", AllowLong: true, Bind: bindExact(func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
-		return textResp(strings.Join(inv.Tags.Keys(), ", ")), nil
-	}, "tags")},
-	{Name: "labels", AllowLong: true, Bind: bindExact(handleLabels, "labels")},
-	{Name: "set", AllowLong: true, Bind: bindWord("set", handleSet)},
-	{Name: "get_history", AllowLong: true, Bind: bindWord("get history", handleGetHistory)},
-	{Name: "get", AllowLong: true, Bind: bindWord("get", handleGet)},
-	{Name: "logs", AllowLong: true, Bind: bindWord("logs", handleLogs)},
-	{Name: "log", AllowLong: true, Bind: bindWord("log", handleLog)},
-	{Name: "memo", AllowLong: true, Bind: bindWord("memo", handleMemo)},
-	{Name: "echo", AllowLong: true, Bind: bindWord("echo", handleEcho)},
-	{Name: "compile", AllowLong: true, Bind: bindWord("compile", handleCompile)},
+type wordRule struct {
+	prefix string
+	cmd    ShortCommand
+}
 
-	{Name: "ping", Bind: bindExact(func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
-		return textResp("pong"), nil
-	}, "ping")},
-	{Name: "snapshot", Bind: bindExact(handleSnapshot, "snapshot")},
-	{Name: "enable", Bind: bindWord("enable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-		return handleToggleFeature(ctx, d, inv, rest, true)
-	})},
-	{Name: "disable", Bind: bindWord("disable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-		return handleToggleFeature(ctx, d, inv, rest, false)
-	})},
-	{Name: "features", Bind: bindExact(handleFeatures, "features")},
-	{Name: "rooms", Bind: bindExact(handleRooms, "rooms", "r")},
-	{Name: "guyu", Bind: bindExact(handleGuyu, "guyu", "gy")},
-	{Name: "http_cat", Bind: bindCond(func(inv dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
-		return textResp("https://http.cat/" + inv.Msg + ".jpg"), nil
-	})},
-	{Name: "ip", Bind: bindWord(".ip", handleIP)},
-	{Name: "resolve", Bind: bindWord(".resolve", handleResolve)},
-	{Name: "list_models", Bind: bindWord("list models", handleListModels)},
-	{Name: "esports", Bind: bindParsed(parseEsportsMatchCmd, handleEsportsMatches)},
-	{Name: "decks", Bind: bindExact(handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks", "d")},
-	{Name: "usage", Bind: bindExact(handleUsage, "usage")},
-	{Name: "credits", Bind: bindExact(handleCredits, "credits")},
-	{Name: "aliyun_balance", Bind: bindExact(handleAliyunBalance, "💰💰", "ly", "yy")},
-	{Name: "memo_poll", Bind: bindCond(func(inv dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, handleMemoPoll)},
-	{Name: "market_quotes", AllowLong: true, Bind: bindParsed(func(inv dsl.Invocation) ([]quoteQuery, bool) {
-		return parseMarketQuery(inv.Msg)
-	}, handleMarketQuotes)},
-	{Name: "fx", Bind: bindParsed(func(inv dsl.Invocation) (fxQuery, bool) {
-		return parseFXQuery(inv.Msg)
-	}, handleFX)},
-	{Name: "weather", Bind: bindParsed(func(inv dsl.Invocation) (string, bool) {
-		return matchWeatherPrefix(inv.Msg)
-	}, handleWeather)},
-	{Name: "timestamp", Bind: bindWord("ts", handleTimestamp)},
-	{Name: "world_clock", Bind: bindParsed(parseWorldClockCmd, handleWorldClock)},
-	{Name: "roll", Bind: bindParsed(parseRollCmd, handleRoll)},
-	{Name: "pick", AllowLong: true, Bind: bindWord("pick", handlePick)},
-	{Name: "github_repo", Bind: bindWord("gh", handleGitHubRepo)},
-	{Name: "arxiv", Bind: bindWord("arxiv", handleArxiv)},
-	{Name: "steam", Bind: bindWord("steam", handleSteam)},
-	{Name: "jrrp", Bind: bindExact(handleJRRP, "jrrp", "今日人品")},
-	{Name: "jwt", AllowLong: true, Bind: bindWord("jwt", handleJWT)},
-	{Name: "tldr", Bind: bindWord("tldr", handleTLDR)},
-	{Name: "v2ex", Bind: bindExact(handleV2EX, "v2ex")},
-	{Name: "watchlist", AllowLong: true, Bind: bindWord("watch", handleWatch)},
-	{Name: "watchlist_short", Bind: bindWord("w", handleWatch)},
-	{Name: "todo", AllowLong: true, Bind: bindParsed(parseTodoShortCmd, handleTodoShort)},
-	{Name: "vote", AllowLong: true, Bind: bindWord("vote", handleVote)},
-	{Name: "quote", AllowLong: true, Bind: bindWord("quote", handleQuote)},
-	{Name: "bilibili", AllowLong: true, Bind: bindWord("bv", handleBilibili)},
-	{Name: "epic_free", Bind: bindExact(handleEpicFree, "free", "喜加一")},
-	{Name: "hoyo_calendar", AllowLong: true, Bind: bindWord("hoyo", handleHoyoCalendar)},
-	{Name: "hoyo_calendar_mhy", AllowLong: true, Bind: bindWord("mhy", handleHoyoCalendar)},
-	{Name: "hoyo_calendar_zh", AllowLong: true, Bind: bindWord("米哈游日历", handleHoyoCalendar)},
-	{Name: "hoyo_calendar_zh2", AllowLong: true, Bind: bindWord("米游日历", handleHoyoCalendar)},
-	{Name: "bangumi", Bind: bindWord("bgm", handleBangumi)},
-	{Name: "wikipedia", AllowLong: true, Bind: bindWord("wiki", handleWiki)},
-	{Name: "tls_cert", Bind: bindWord("tls", handleTLS)},
-	{Name: "tls_cert_alias", Bind: bindWord("cert", handleTLS)},
-	{Name: "package_info", Bind: bindWord("pkg", handlePkg)},
-	{Name: "calc", AllowLong: true, Bind: bindWord("calc", handleCalc)},
-	{Name: "cidr", Bind: bindWord("cidr", handleCIDR)},
-	{Name: "subnet", Bind: bindWord("subnet", handleCIDR)},
-	{Name: "cron", AllowLong: true, Bind: bindWord("cron", handleCron)},
-	{Name: "base64_encode", AllowLong: true, Bind: bindWord("b64e", handleB64Encode)},
-	{Name: "base64_decode", AllowLong: true, Bind: bindWord("b64d", handleB64Decode)},
-	{Name: "hash", AllowLong: true, Bind: bindWord("hash", handleHash)},
-	{Name: "uuid", Bind: bindWord("uuid", handleUUID)},
+type commandIndex struct {
+	exact     map[string][]ShortCommand
+	firstWord map[string][]wordRule
+	fallback  []ShortCommand
+}
+
+var (
+	defaultShortCommands = []ShortCommand{
+		{Name: "tags", AllowLong: true, ExactKeys: []string{"tags"}, Bind: bindExact(func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+			return textResp(strings.Join(inv.Tags.Keys(), ", ")), nil
+		}, "tags")},
+		{Name: "labels", AllowLong: true, ExactKeys: []string{"labels"}, Bind: bindExact(handleLabels, "labels")},
+		{Name: "set", AllowLong: true, PrefixWords: []string{"set"}, Bind: bindWord("set", handleSet)},
+		{Name: "get_history", AllowLong: true, PrefixWords: []string{"get history"}, Bind: bindWord("get history", handleGetHistory)},
+		{Name: "get", AllowLong: true, PrefixWords: []string{"get"}, Bind: bindWord("get", handleGet)},
+		{Name: "logs", AllowLong: true, PrefixWords: []string{"logs"}, Bind: bindWord("logs", handleLogs)},
+		{Name: "log", AllowLong: true, PrefixWords: []string{"log"}, Bind: bindWord("log", handleLog)},
+		{Name: "memo", AllowLong: true, PrefixWords: []string{"memo"}, Bind: bindWord("memo", handleMemo)},
+		{Name: "echo", AllowLong: true, PrefixWords: []string{"echo"}, Bind: bindWord("echo", handleEcho)},
+		{Name: "compile", AllowLong: true, PrefixWords: []string{"compile"}, Bind: bindWord("compile", handleCompile)},
+
+		{Name: "ping", ExactKeys: []string{"ping"}, Bind: bindExact(func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
+			return textResp("pong"), nil
+		}, "ping")},
+		{Name: "snapshot", ExactKeys: []string{"snapshot"}, Bind: bindExact(handleSnapshot, "snapshot")},
+		{Name: "enable", PrefixWords: []string{"enable"}, Bind: bindWord("enable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+			return handleToggleFeature(ctx, d, inv, rest, true)
+		})},
+		{Name: "disable", PrefixWords: []string{"disable"}, Bind: bindWord("disable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+			return handleToggleFeature(ctx, d, inv, rest, false)
+		})},
+		{Name: "features", ExactKeys: []string{"features"}, Bind: bindExact(handleFeatures, "features")},
+		{Name: "rooms", ExactKeys: []string{"rooms", "r"}, Bind: bindExact(handleRooms, "rooms", "r")},
+		{Name: "guyu", ExactKeys: []string{"guyu", "gy"}, Bind: bindExact(handleGuyu, "guyu", "gy")},
+		{Name: "http_cat", Bind: bindCond(func(inv dsl.Invocation) bool { return isThreeDigits(inv.Msg) }, func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+			return textResp("https://http.cat/" + inv.Msg + ".jpg"), nil
+		})},
+		{Name: "ip", PrefixWords: []string{".ip"}, Bind: bindWord(".ip", handleIP)},
+		{Name: "resolve", PrefixWords: []string{".resolve"}, Bind: bindWord(".resolve", handleResolve)},
+		{Name: "list_models", PrefixWords: []string{"list models"}, Bind: bindWord("list models", handleListModels)},
+		{Name: "esports", Bind: bindParsed(parseEsportsMatchCmd, handleEsportsMatches)},
+		{Name: "decks", ExactKeys: []string{"来点儿牌组", "来点牌组", "牌组", "decks", "d"}, Bind: bindExact(handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks", "d")},
+		{Name: "usage", ExactKeys: []string{"usage"}, Bind: bindExact(handleUsage, "usage")},
+		{Name: "credits", ExactKeys: []string{"credits"}, Bind: bindExact(handleCredits, "credits")},
+		{Name: "aliyun_balance", ExactKeys: []string{"💰💰", "ly", "yy"}, Bind: bindExact(handleAliyunBalance, "💰💰", "ly", "yy")},
+		{Name: "memo_poll", ExactKeys: []string{"m"}, Bind: bindCond(func(inv dsl.Invocation) bool { return inv.Ref != "" && inv.Msg == "m" }, handleMemoPoll)},
+		{Name: "market_quotes", AllowLong: true, Bind: bindParsed(func(inv dsl.Invocation) ([]quoteQuery, bool) {
+			return parseMarketQuery(inv.Msg)
+		}, handleMarketQuotes)},
+		{Name: "fx", Bind: bindParsed(func(inv dsl.Invocation) (fxQuery, bool) {
+			return parseFXQuery(inv.Msg)
+		}, handleFX)},
+		{Name: "weather", Bind: bindParsed(func(inv dsl.Invocation) (string, bool) {
+			return matchWeatherPrefix(inv.Msg)
+		}, handleWeather)},
+		{Name: "timestamp", PrefixWords: []string{"ts"}, Bind: bindWord("ts", handleTimestamp)},
+		{Name: "world_clock", Bind: bindParsed(parseWorldClockCmd, handleWorldClock)},
+		{Name: "roll", Bind: bindParsed(parseRollCmd, handleRoll)},
+		{Name: "pick", AllowLong: true, PrefixWords: []string{"pick"}, Bind: bindWord("pick", handlePick)},
+		{Name: "github_repo", PrefixWords: []string{"gh"}, Bind: bindWord("gh", handleGitHubRepo)},
+		{Name: "arxiv", PrefixWords: []string{"arxiv"}, Bind: bindWord("arxiv", handleArxiv)},
+		{Name: "steam", PrefixWords: []string{"steam"}, Bind: bindWord("steam", handleSteam)},
+		{Name: "jrrp", ExactKeys: []string{"jrrp", "今日人品"}, Bind: bindExact(handleJRRP, "jrrp", "今日人品")},
+		{Name: "jwt", AllowLong: true, PrefixWords: []string{"jwt"}, Bind: bindWord("jwt", handleJWT)},
+		{Name: "tldr", PrefixWords: []string{"tldr"}, Bind: bindWord("tldr", handleTLDR)},
+		{Name: "v2ex", ExactKeys: []string{"v2ex"}, Bind: bindExact(handleV2EX, "v2ex")},
+		{Name: "watchlist", AllowLong: true, PrefixWords: []string{"watch"}, Bind: bindWord("watch", handleWatch)},
+		{Name: "watchlist_short", PrefixWords: []string{"w"}, Bind: bindWord("w", handleWatch)},
+		{Name: "todo", AllowLong: true, PrefixWords: []string{"todo", "td", "待办"}, Bind: bindParsed(parseTodoShortCmd, handleTodoShort)},
+		{Name: "vote", AllowLong: true, PrefixWords: []string{"vote"}, Bind: bindWord("vote", handleVote)},
+		{Name: "quote", AllowLong: true, PrefixWords: []string{"quote"}, Bind: bindWord("quote", handleQuote)},
+		{Name: "bilibili", AllowLong: true, PrefixWords: []string{"bv"}, Bind: bindWord("bv", handleBilibili)},
+		{Name: "epic_free", ExactKeys: []string{"free", "喜加一"}, Bind: bindExact(handleEpicFree, "free", "喜加一")},
+		{
+			Name:        "hoyo_calendar",
+			AllowLong:   true,
+			PrefixWords: []string{"hoyo", "mhy", "米哈游日历", "米游日历"},
+			Bind:        bindWords([]string{"hoyo", "mhy", "米哈游日历", "米游日历"}, handleHoyoCalendar),
+		},
+		{Name: "bangumi", PrefixWords: []string{"bgm"}, Bind: bindWord("bgm", handleBangumi)},
+		{Name: "wikipedia", AllowLong: true, PrefixWords: []string{"wiki"}, Bind: bindWord("wiki", handleWiki)},
+		{
+			Name:        "tls_cert",
+			PrefixWords: []string{"tls", "cert"},
+			Bind:        bindWords([]string{"tls", "cert"}, handleTLS),
+		},
+		{Name: "package_info", PrefixWords: []string{"pkg"}, Bind: bindWord("pkg", handlePkg)},
+		{Name: "calc", AllowLong: true, PrefixWords: []string{"calc"}, Bind: bindWord("calc", handleCalc)},
+		{
+			Name:        "cidr",
+			PrefixWords: []string{"cidr", "subnet"},
+			Bind:        bindWords([]string{"cidr", "subnet"}, handleCIDR),
+		},
+		{Name: "cron", AllowLong: true, PrefixWords: []string{"cron"}, Bind: bindWord("cron", handleCron)},
+		{Name: "base64_encode", AllowLong: true, PrefixWords: []string{"b64e"}, Bind: bindWord("b64e", handleB64Encode)},
+		{Name: "base64_decode", AllowLong: true, PrefixWords: []string{"b64d"}, Bind: bindWord("b64d", handleB64Decode)},
+		{Name: "hash", AllowLong: true, PrefixWords: []string{"hash"}, Bind: bindWord("hash", handleHash)},
+		{Name: "uuid", PrefixWords: []string{"uuid"}, Bind: bindWord("uuid", handleUUID)},
+	}
+
+	defaultCommandIndex = compileCommandIndex(defaultShortCommands)
+)
+
+func compileCommandIndex(cmds []ShortCommand) commandIndex {
+	idx := commandIndex{
+		exact:     make(map[string][]ShortCommand),
+		firstWord: make(map[string][]wordRule),
+	}
+	for _, cmd := range cmds {
+		indexed := false
+		for _, k := range cmd.ExactKeys {
+			idx.exact[k] = append(idx.exact[k], cmd)
+			indexed = true
+		}
+		for _, p := range cmd.PrefixWords {
+			fw, _ := splitArg(p)
+			if fw == "" {
+				continue
+			}
+			idx.firstWord[fw] = append(idx.firstWord[fw], wordRule{prefix: p, cmd: cmd})
+			indexed = true
+		}
+		if !indexed {
+			idx.fallback = append(idx.fallback, cmd)
+		}
+	}
+	// Longest multi-word prefix first within each firstWord bucket (e.g. "get history" before "get").
+	for fw, rules := range idx.firstWord {
+		slices.SortStableFunc(rules, func(a, b wordRule) int {
+			return cmp.Compare(len(b.prefix), len(a.prefix))
+		})
+		idx.firstWord[fw] = rules
+	}
+	return idx
 }
 
 func bindExact(fn func(context.Context, *Deps, dsl.Invocation) (model.Response, error), words ...string) func(dsl.Invocation) (shortRunner, bool) {
@@ -216,6 +275,19 @@ func bindWord(prefix string, fn func(context.Context, *Deps, dsl.Invocation, str
 		return func(ctx context.Context, d *Deps) (model.Response, error) {
 			return fn(ctx, d, inv, rest)
 		}, true
+	}
+}
+
+func bindWords(prefixes []string, fn func(context.Context, *Deps, dsl.Invocation, string) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
+	return func(inv dsl.Invocation) (shortRunner, bool) {
+		for _, prefix := range prefixes {
+			if rest, ok := matchWord(inv.Msg, prefix); ok {
+				return func(ctx context.Context, d *Deps) (model.Response, error) {
+					return fn(ctx, d, inv, rest)
+				}, true
+			}
+		}
+		return nil, false
 	}
 }
 
@@ -261,8 +333,8 @@ func isThreeDigits(s string) bool {
 		s[2] >= '0' && s[2] <= '9'
 }
 
-// RunShortCircuit executes Stage 1 commands that return immediately without invoking an AI model.
-// If handled is false, the pipeline proceeds to Stage 2 enrichers and AI generation.
+// RunShortCircuit executes Stage 1 commands via O(1) relational projection before
+// falling back to pattern-matched commands. If handled is false, Stage 2 proceeds.
 func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp model.Response, handled bool, err error) {
 	if inv.Escaped || inv.Name != "" {
 		return nil, false, nil
@@ -274,7 +346,34 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp mod
 	}()
 
 	isShort := utf8.RuneCountInString(inv.Msg) < 42
-	for _, cmd := range defaultShortCommands {
+
+	for _, cmd := range defaultCommandIndex.exact[inv.Msg] {
+		if !cmd.AllowLong && !isShort {
+			continue
+		}
+		if run, ok := cmd.Bind(inv); ok {
+			span.SetAttributes(attribute.String("rachibot.command", cmd.Name))
+			r, runErr := run(ctx, d)
+			return r, true, runErr
+		}
+	}
+
+	firstTok, _ := splitArg(inv.Msg)
+	for _, rule := range defaultCommandIndex.firstWord[firstTok] {
+		if !rule.cmd.AllowLong && !isShort {
+			continue
+		}
+		if _, ok := matchWord(inv.Msg, rule.prefix); !ok {
+			continue
+		}
+		if run, ok := rule.cmd.Bind(inv); ok {
+			span.SetAttributes(attribute.String("rachibot.command", rule.cmd.Name))
+			r, runErr := run(ctx, d)
+			return r, true, runErr
+		}
+	}
+
+	for _, cmd := range defaultCommandIndex.fallback {
 		if !cmd.AllowLong && !isShort {
 			continue
 		}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -53,6 +52,8 @@ func (ImagesResponse) isResponse() {}
 // ResponseText extracts a plain-text representation from r for text-only channels (e.g., Memos).
 func ResponseText(r Response) string {
 	switch v := r.(type) {
+	case nil:
+		return ""
 	case TextResponse:
 		return v.Text
 	case ImagesResponse:
@@ -62,9 +63,8 @@ func ResponseText(r Response) string {
 			return string(raw)
 		}
 		return ""
-	default:
-		return ""
 	}
+	return ""
 }
 
 // HTTPError represents an error with an explicit HTTP status code.
@@ -263,11 +263,33 @@ func UUIDv7() (string, error) {
 	return id.String(), nil
 }
 
-var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-
-// StripANSI removes ANSI escape sequences from s.
+// StripANSI removes ANSI CSI escape sequences (`ESC [ params cmd`) from s via a zero-regex DFA,
+// returning s with zero allocations when no ESC byte is present.
 func StripANSI(s string) string {
-	return ansiRegex.ReplaceAllString(s, "")
+	first := strings.IndexByte(s, '\x1b')
+	if first < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastCopy := 0
+	for i := first; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';') {
+				j++
+			}
+			if j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+				b.WriteString(s[lastCopy:i])
+				i = j + 1
+				lastCopy = i
+				continue
+			}
+		}
+		i++
+	}
+	b.WriteString(s[lastCopy:])
+	return b.String()
 }
 
 // TruncateRunes truncates s to at most maxRunes Unicode code points in O(maxRunes)

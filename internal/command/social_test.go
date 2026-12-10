@@ -11,6 +11,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
 )
 
 func TestWatchlistCommands(t *testing.T) {
@@ -151,5 +152,38 @@ func TestVoteConcurrentNoLostUpdates(t *testing.T) {
 	txt := model.ResponseText(statusRes)
 	if !strings.Contains(txt, "共 20 票") || !strings.Contains(txt, "10票 (50%)") {
 		t.Fatalf("expected 20 votes with 10/10 split, got:\n%s", txt)
+	}
+}
+
+func TestVoteEpochIsolationPreventsGhostVotes(t *testing.T) {
+	kv := newMemKV()
+	d := &Deps{
+		KV:    kv,
+		Clock: func() time.Time { return time.Date(2026, 6, 1, 20, 0, 0, 0, shanghaiLoc) },
+	}
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "A | X | Y"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u2", Group: "g1"}, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an out-of-order delayed HSet from an older poll epoch surviving into a new poll.
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "B | P | Q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.HSet(t.Context(), store.VoteVotesKey("g1"), "ghost-voter", "stale-epoch:0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.HSet(t.Context(), store.VoteVotesKey("g1"), "legacy-ghost", "0"); err != nil {
+		t.Fatal(err)
+	}
+
+	statusRes, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt := model.ResponseText(statusRes); !strings.Contains(txt, "共 0 票") {
+		t.Fatalf("expected stale-epoch ghost votes to be ignored, got:\n%s", txt)
 	}
 }

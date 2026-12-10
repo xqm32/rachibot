@@ -300,6 +300,11 @@ func NewBot(cfg Config, handler Handler, httpClient *http.Client) *Bot {
 	}
 }
 
+// Close stops admitting new asynchronous update handlers.
+func (b *Bot) Close() {
+	b.pool.Close()
+}
+
 // Wait blocks until all in-flight asynchronous update handlers finish.
 func (b *Bot) Wait() {
 	b.pool.Wait()
@@ -466,6 +471,7 @@ func (b *Bot) StartPolling(ctx context.Context) error {
 		return fmt.Errorf("BOT_TOKEN is not set")
 	}
 	var offset int64
+	var pollRetryDelay time.Duration
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -476,7 +482,8 @@ func (b *Bot) StartPolling(ctx context.Context) error {
 				return ctx.Err()
 			}
 			slog.ErrorContext(ctx, "telegram getUpdates failed", "err", err)
-			timer := time.NewTimer(2 * time.Second)
+			pollRetryDelay = bg.DecorrelatedJitter(time.Second, 30*time.Second, pollRetryDelay)
+			timer := time.NewTimer(pollRetryDelay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -485,6 +492,7 @@ func (b *Bot) StartPolling(ctx context.Context) error {
 			}
 			continue
 		}
+		pollRetryDelay = 0
 		for _, upd := range updates {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1

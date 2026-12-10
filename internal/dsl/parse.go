@@ -2,16 +2,14 @@ package dsl
 
 import (
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/model"
 )
-
-var urlRe = regexp.MustCompile("https?://[^\\s`]+")
 
 // TagEntry represents a single parsed tag or key:value label in insertion order.
 type TagEntry struct {
@@ -476,7 +474,8 @@ func parseNonNegDigits(s string) (int, bool) {
 	return n, true
 }
 
-// ExtractURLs extracts deduplicated http/https URLs from ref followed by msg.
+// ExtractURLs extracts deduplicated http/https URLs from ref followed by msg
+// using a zero-regex linear scanner that balances parentheses and trims trailing sentence punctuation.
 func ExtractURLs(ref, msg string) []string {
 	seen := make(map[string]struct{})
 	var urls []string
@@ -484,13 +483,93 @@ func ExtractURLs(ref, msg string) []string {
 		if src == "" {
 			continue
 		}
-		for _, u := range urlRe.FindAllString(src, -1) {
+		scanURLs(src, func(u string) {
 			if _, ok := seen[u]; ok {
-				continue
+				return
 			}
 			seen[u] = struct{}{}
 			urls = append(urls, u)
-		}
+		})
 	}
 	return urls
+}
+
+func scanURLs(src string, emit func(string)) {
+	for i := 0; i < len(src); {
+		var schemeLen int
+		switch {
+		case strings.HasPrefix(src[i:], "https://"):
+			schemeLen = len("https://")
+		case strings.HasPrefix(src[i:], "http://"):
+			schemeLen = len("http://")
+		default:
+			i++
+			continue
+		}
+		end := i + schemeLen
+		for end < len(src) {
+			r, size := utf8.DecodeRuneInString(src[end:])
+			if isURLStopRune(r) {
+				break
+			}
+			end += size
+		}
+		candidate := trimTrailingURLPunct(src[i:end])
+		if len(candidate) > schemeLen {
+			emit(candidate)
+		}
+		i = end
+	}
+}
+
+func isURLStopRune(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	switch r {
+	case '`', '<', '>', '"', '，', '。', '；', '：', '！', '？', '、', '（', '）', '【', '】', '「', '」', '《', '》':
+		return true
+	default:
+		return false
+	}
+}
+
+func trimTrailingURLPunct(raw string) string {
+	for len(raw) > 0 {
+		r, size := utf8.DecodeLastRuneInString(raw)
+		switch r {
+		case '.', ',', ';', ':', '!', '?', '。', '，', '；', '！', '？', '、', '>', '"', '\'':
+			raw = raw[:len(raw)-size]
+		case ')':
+			if strings.Count(raw, ")") > strings.Count(raw, "(") {
+				raw = raw[:len(raw)-size]
+			} else {
+				return raw
+			}
+		case ']':
+			if strings.Count(raw, "]") > strings.Count(raw, "[") {
+				raw = raw[:len(raw)-size]
+			} else {
+				return raw
+			}
+		case '}':
+			if strings.Count(raw, "}") > strings.Count(raw, "{") {
+				raw = raw[:len(raw)-size]
+			} else {
+				return raw
+			}
+		case '）', '】', '」', '》':
+			return trimLastRune(raw, size)
+		default:
+			return raw
+		}
+	}
+	return raw
+}
+
+func trimLastRune(s string, size int) string {
+	if size <= 0 || size > len(s) {
+		return s
+	}
+	return s[:len(s)-size]
 }

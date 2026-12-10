@@ -3,13 +3,14 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -24,61 +25,9 @@ const (
 	memoDetachWaitTimeout = 5 * time.Second
 )
 
-const (
-	racePending int32 = iota
-	raceDelivered
-	raceDetached
-)
-
 type raceOutcome struct {
 	resp model.Response
 	err  error
-}
-
-// raceHandoffState coordinates single-owner atomic handoff between the background
-// AI worker (raceSender) and the foreground 90s timeout/cancel path (raceReceiver).
-type raceHandoffState struct {
-	state atomic.Int32
-	ch    chan raceOutcome
-}
-
-// raceSender is the write-only worker endpoint of a race handoff.
-type raceSender struct {
-	shared *raceHandoffState
-}
-
-// Deliver transfers out to the foreground requester if still attached.
-// Returns false iff the foreground has already detached.
-func (s raceSender) Deliver(out raceOutcome) bool {
-	if !s.shared.state.CompareAndSwap(racePending, raceDelivered) {
-		return false
-	}
-	s.shared.ch <- out
-	return true
-}
-
-// raceReceiver is the read/detach foreground endpoint of a race handoff.
-type raceReceiver struct {
-	shared *raceHandoffState
-}
-
-// Chan returns the receive-only channel awaiting Deliver.
-func (r raceReceiver) Chan() <-chan raceOutcome {
-	return r.shared.ch
-}
-
-// Detach claims ownership of the timeout/cancel transition. If Deliver already won
-// the race, Detach returns the completed outcome and delivered=true.
-func (r raceReceiver) Detach() (raceOutcome, bool) {
-	if r.shared.state.CompareAndSwap(racePending, raceDetached) {
-		return raceOutcome{}, false
-	}
-	return <-r.shared.ch, true
-}
-
-func newRaceHandoff() (raceSender, raceReceiver) {
-	st := &raceHandoffState{ch: make(chan raceOutcome, 1)}
-	return raceSender{shared: st}, raceReceiver{shared: st}
 }
 
 type memoFuture struct {
@@ -138,12 +87,12 @@ func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
 
 func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	hasMemos := p.memos != nil && p.memos.Configured()
-	sender, receiver := newRaceHandoff()
+	sender, receiver := bg.NewOneShot[raceOutcome]()
 	memoReady := make(chan *memoFuture, 1)
 
 	attrs := []attribute.KeyValue{
-		attribute.String("rachibot.provider", plan.Target.Backend()),
-		attribute.String("rachibot.model", plan.Target.ModelID()),
+		attribute.String("rachibot.provider", plan.Call.Backend()),
+		attribute.String("rachibot.model", plan.Call.ModelID()),
 	}
 	err := p.pool.SpawnWithPanic(
 		ctx,
@@ -187,7 +136,8 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 
 	handleSpan := trace.SpanFromContext(ctx)
 	select {
-	case out := <-receiver.Chan():
+	case <-receiver.Done():
+		out, _ := receiver.Value()
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
 		return out.resp, "ai", out.err
 	case <-timer.C:
@@ -222,7 +172,7 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 	var res provider.GenerateResult
 	var err error
 	switch mode := plan.Mode.(type) {
-	case singleMode:
+	case nil, singleMode:
 		res, err = p.generate(ctx, plan)
 	case versusMode:
 		res, err = p.generateVersus(ctx, plan, mode)
@@ -230,12 +180,10 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 		res, err = p.generateDebate(ctx, plan, mode)
 	case pipeMode:
 		res, err = p.generatePipe(ctx, plan, mode)
-	default:
-		res, err = p.generate(ctx, plan)
 	}
 	if err == nil && plan.PostProcess != nil {
 		var formatted string
-		formatted, err = plan.PostProcess.Apply(ctx, res.Text, plan.Target.RawSpec())
+		formatted, err = plan.PostProcess.Apply(ctx, res.Text, plan.Call.RawSpec())
 		if err == nil {
 			res.Text = formatted
 			res.Messages = []model.Message{{
@@ -269,7 +217,7 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	defer span.End()
 
 	contenders := make([]provider.Target, 0, 1+len(mode.Opponents))
-	contenders = append(contenders, plan.Target)
+	contenders = append(contenders, plan.Call.Target())
 	contenders = append(contenders, mode.Opponents...)
 
 	entries := make([]versusEntry, len(contenders))
@@ -277,13 +225,22 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	grp.SetLimit(4)
 	for i, contender := range contenders {
 		grp.Go(func() error {
-			subPlan := plan
-			subPlan.Target = contender
-			subPlan.Mode = singleMode{}
-			subPlan.PostProcess = nil
-
 			started := time.Now()
-			out, genErr := p.generate(grpCtx, subPlan)
+			var (
+				subPlan ResolvedAIPlan
+				out     provider.GenerateResult
+				genErr  error
+			)
+			if i == 0 {
+				subPlan = plan
+				subPlan.Mode = singleMode{}
+				subPlan.PostProcess = nil
+			} else {
+				subPlan, genErr = plan.withSingleSubCall(contender, plan.Instructions, plan.AllMessages, plan.RawMsg, plan.RawRef)
+			}
+			if genErr == nil {
+				out, genErr = p.generate(grpCtx, subPlan)
+			}
 			entries[i] = versusEntry{
 				Label:   formatContenderLabel(i, contender),
 				Text:    out.Text,
@@ -313,21 +270,19 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	var judgeLabel, judgeVerdict string
 	if mode.Judge != nil && succeeded >= 2 {
 		judgeLabel = mode.Judge.RawSpec()
-		judgePlan := plan
-		judgePlan.Target = mode.Judge
-		judgePlan.Mode = singleMode{}
-		judgePlan.PostProcess = nil
-		judgePlan.Instructions = nil
 		judgePrompt := buildJudgePrompt(plan.RawMsg, entries)
-		judgePlan.RawMsg = judgePrompt
-		judgePlan.RawRef = ""
-		judgePlan.AllMessages = []model.Message{{
+		judgePlan, jErr := plan.withSingleSubCall(mode.Judge, nil, []model.Message{{
 			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
-		}}
-		if jRes, jErr := p.generate(ctx, judgePlan); jErr == nil {
-			judgeVerdict = jRes.Text
-		} else {
+		}}, judgePrompt, "")
+		if jErr == nil {
+			var jRes provider.GenerateResult
+			jRes, jErr = p.generate(ctx, judgePlan)
+			if jErr == nil {
+				judgeVerdict = jRes.Text
+			}
+		}
+		if jErr != nil {
 			slog.WarnContext(ctx, "versus judge failed", "judge", judgeLabel, "err", jErr)
 		}
 	}
@@ -350,7 +305,7 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 		side   string
 		target provider.Target
 	}{
-		{side: "正方", target: plan.Target},
+		{side: "正方", target: plan.Call.Target()},
 		{side: "反方", target: mode.Opponent},
 	}
 
@@ -358,17 +313,13 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 	for round := 1; round <= mode.Rounds; round++ {
 		for _, s := range sides {
 			prompt := buildDebateTurnPrompt(plan.RawMsg, s.side, round, mode.Rounds, turns)
-			turnPlan := plan
-			turnPlan.Target = s.target
-			turnPlan.Mode = singleMode{}
-			turnPlan.PostProcess = nil
-			turnPlan.Instructions = nil
-			turnPlan.RawMsg = prompt
-			turnPlan.RawRef = ""
-			turnPlan.AllMessages = []model.Message{{
+			turnPlan, err := plan.withSingleSubCall(s.target, nil, []model.Message{{
 				Role:  model.RoleUser,
 				Parts: []model.Part{model.TextPart{Text: prompt}},
-			}}
+			}}, prompt, "")
+			if err != nil {
+				return provider.GenerateResult{}, fmt.Errorf("debate round %d (%s %s): %w", round, s.side, s.target.RawSpec(), err)
+			}
 
 			started := time.Now()
 			out, genErr := p.generate(ctx, turnPlan)
@@ -389,20 +340,18 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 	if mode.Judge != nil {
 		judgeLabel = mode.Judge.RawSpec()
 		judgePrompt := buildDebateJudgePrompt(plan.RawMsg, turns)
-		judgePlan := plan
-		judgePlan.Target = mode.Judge
-		judgePlan.Mode = singleMode{}
-		judgePlan.PostProcess = nil
-		judgePlan.Instructions = nil
-		judgePlan.RawMsg = judgePrompt
-		judgePlan.RawRef = ""
-		judgePlan.AllMessages = []model.Message{{
+		judgePlan, jErr := plan.withSingleSubCall(mode.Judge, nil, []model.Message{{
 			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
-		}}
-		if jRes, jErr := p.generate(ctx, judgePlan); jErr == nil {
-			judgeVerdict = jRes.Text
-		} else {
+		}}, judgePrompt, "")
+		if jErr == nil {
+			var jRes provider.GenerateResult
+			jRes, jErr = p.generate(ctx, judgePlan)
+			if jErr == nil {
+				judgeVerdict = jRes.Text
+			}
+		}
+		if jErr != nil {
 			slog.WarnContext(ctx, "debate judge failed", "judge", judgeLabel, "err", jErr)
 		}
 	}
@@ -410,7 +359,7 @@ func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode
 	combined := formatDebateResult(turns, judgeLabel, judgeVerdict)
 	return provider.GenerateResult{
 		Text:     combined,
-		ModelID:  "debate:" + plan.Target.RawSpec() + "+vs+" + mode.Opponent.RawSpec(),
+		ModelID:  "debate:" + plan.Call.RawSpec() + "+vs+" + mode.Opponent.RawSpec(),
 		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
 	}, nil
 }
@@ -427,27 +376,23 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 	firstPlan.PostProcess = nil
 	res, err := p.generate(ctx, firstPlan)
 	if err != nil {
-		return provider.GenerateResult{}, fmt.Errorf("pipe stage 1 (%s): %w", plan.Target.RawSpec(), err)
+		return provider.GenerateResult{}, fmt.Errorf("pipe stage 1 (%s): %w", plan.Call.RawSpec(), err)
 	}
 
 	labels := make([]string, 0, 1+len(mode.Stages))
-	labels = append(labels, plan.Target.RawSpec())
-	prevModel := plan.Target.RawSpec()
+	labels = append(labels, plan.Call.RawSpec())
+	prevModel := plan.Call.RawSpec()
 	totalStages := 1 + len(mode.Stages)
 
 	for i, stageTarget := range mode.Stages {
 		stagePrompt := buildPipeStagePrompt(plan.RawMsg, prevModel, res.Text, i+2, totalStages)
-		stagePlan := plan
-		stagePlan.Target = stageTarget
-		stagePlan.Mode = singleMode{}
-		stagePlan.PostProcess = nil
-		stagePlan.Instructions = nil
-		stagePlan.RawMsg = stagePrompt
-		stagePlan.RawRef = ""
-		stagePlan.AllMessages = []model.Message{{
+		stagePlan, buildErr := plan.withSingleSubCall(stageTarget, nil, []model.Message{{
 			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: stagePrompt}},
-		}}
+		}}, stagePrompt, "")
+		if buildErr != nil {
+			return provider.GenerateResult{}, fmt.Errorf("pipe stage %d (%s): %w", i+2, stageTarget.RawSpec(), buildErr)
+		}
 
 		res, err = p.generate(ctx, stagePlan)
 		if err != nil {
@@ -466,58 +411,86 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 	}, nil
 }
 
+func (p *Pipeline) limiterFor(backend string) *bg.AdaptiveLimiter {
+	if p.backendLimiters == nil {
+		return nil
+	}
+	return p.backendLimiters[backend]
+}
+
 func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
-	switch t := plan.Target.(type) {
-	case provider.GeminiTarget:
+	if plan.Call == nil {
+		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
+	}
+
+	limiter := p.limiterFor(plan.Call.Backend())
+	lease, acquireErr := limiter.Acquire(ctx)
+	if acquireErr != nil {
+		if errors.Is(acquireErr, bg.ErrAdaptiveShed) {
+			return provider.GenerateResult{}, model.ErrTooManyRequests("当前模型队列繁忙，请稍后再试")
+		}
+		return provider.GenerateResult{}, acquireErr
+	}
+
+	res, err := p.dispatchCall(ctx, plan.QQ, plan.Call)
+	if err == nil {
+		lease.Success()
+		return res, nil
+	}
+	spec := model.ClassifyError(err)
+	if ctx.Err() == nil && (spec.Kind == model.ErrorKindRateLimited || (spec.Kind == model.ErrorKindUnavailable && !spec.IsClient)) {
+		lease.Drop()
+	} else {
+		lease.Ignore()
+	}
+	return provider.GenerateResult{}, err
+}
+
+func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderCall) (provider.GenerateResult, error) {
+	switch c := call.(type) {
+	case nil:
+		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
+	case GeminiCall:
 		if p.gemini == nil {
 			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 Gemini 服务（缺少 API Key）")
 		}
 		return p.gemini.Generate(ctx, provider.GeminiRequest{
-			Target:       t,
-			User:         plan.QQ,
-			Instructions: plan.Instructions,
-			Messages:     plan.AllMessages,
-			Image:        plan.ImageOpts,
+			Target:       c.TargetVal,
+			User:         user,
+			Instructions: c.Instructions,
+			Messages:     c.Messages,
+			Image:        c.Image,
 		})
 
-	case provider.OpenCodeTarget:
+	case OpenCodeCall:
 		if p.openCode == nil {
 			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 OpenCode 服务（缺少 OPENCODE_URL）")
 		}
 		return p.openCode.Generate(ctx, provider.OpenCodeRequest{
-			Target: t,
-			User:   plan.QQ,
-			RawMsg: plan.RawMsg,
-			RawRef: plan.RawRef,
+			Target: c.TargetVal,
+			User:   user,
+			RawMsg: c.RawMsg,
+			RawRef: c.RawRef,
 		})
 
-	case provider.JevTarget:
+	case JevCall:
 		if p.decider == nil {
 			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置决策模型服务（缺少 OpenRouter Key）")
 		}
-		if len(plan.Instructions) == 0 {
-			return provider.GenerateResult{}, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容")
-		}
-		state := plan.RawMsg
-		if plan.RawRef != "" {
-			state = plan.RawRef
-		}
-		return p.decider.Decide(ctx, t, state, plan.Instructions[0], plan.QQ)
+		return p.decider.Decide(ctx, c.TargetVal, c.State, c.RuleYAML, user)
 
-	case provider.OpenRouterTarget:
+	case OpenRouterCall:
 		if p.openRouter == nil {
 			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
 		}
 		return p.openRouter.Generate(ctx, provider.OpenRouterRequest{
-			Target:       t,
-			User:         plan.QQ,
-			Instructions: plan.Instructions,
-			Messages:     plan.AllMessages,
+			Target:       c.TargetVal,
+			User:         user,
+			Instructions: c.Instructions,
+			Messages:     c.Messages,
 		})
-
-	default:
-		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
 	}
+	return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
 }
 
 func (p *Pipeline) postProcess(
@@ -598,13 +571,43 @@ func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content st
 	if p.memos == nil || !p.memos.Configured() || memoName == "" {
 		return false
 	}
-	if err := retryWithBackoff(ctx, 200*time.Millisecond, func() error {
+	if err := retryWithBackoffBudget(ctx, p.memoRetryBudget, 200*time.Millisecond, func() error {
 		return p.memos.PatchContent(ctx, memoName, content)
 	}); err != nil {
 		slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
 		return false
 	}
 	return true
+}
+
+func retryWithBackoff(ctx context.Context, baseDelay time.Duration, fn func() error) error {
+	return retryWithBackoffBudget(ctx, nil, baseDelay, fn)
+}
+
+func retryWithBackoffBudget(ctx context.Context, budget *bg.RetryBudget, baseDelay time.Duration, fn func() error) error {
+	const attempts = 3
+	budget.RecordAttempt()
+	var err error
+	for i := range attempts {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if i == attempts-1 || !isRetryableError(err) || ctx.Err() != nil || !budget.AllowRetry() {
+			return err
+		}
+		wait := bg.FullJitter(baseDelay, 2*time.Second, i)
+		if wait <= 0 {
+			wait = baseDelay
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+	}
+	return err
 }
 
 func imageExt(mediaType string) string {
@@ -632,27 +635,4 @@ func imageExt(mediaType string) string {
 
 func isRetryableError(err error) bool {
 	return model.ClassifyError(err).Retryable
-}
-
-func retryWithBackoff(ctx context.Context, baseDelay time.Duration, fn func() error) error {
-	const attempts = 3
-	var err error
-	delay := baseDelay
-	for i := range attempts {
-		if err = fn(); err == nil {
-			return nil
-		}
-		if i == attempts-1 || !isRetryableError(err) || ctx.Err() != nil {
-			return err
-		}
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return err
-		case <-t.C:
-		}
-		delay *= 2
-	}
-	return err
 }

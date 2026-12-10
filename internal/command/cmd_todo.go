@@ -46,27 +46,23 @@ func todoScope(inv dsl.Invocation) (scope string, groupMode bool) {
 	return watchOwner(inv), false
 }
 
-func decodeTodoBoard(raw string, exists bool) (TodoBoard, error) {
-	if !exists || strings.TrimSpace(raw) == "" {
-		return TodoBoard{nextID: 1}, nil
-	}
-	var board TodoBoard
-	if err := json.Unmarshal([]byte(raw), &board); err != nil {
-		return TodoBoard{}, fmt.Errorf("decode todo board: %w", err)
-	}
-	board.normalize()
-	return board, nil
+func todoTypedKey(scope string) store.TypedScalar[TodoBoard] {
+	return store.NewJSONScalar[TodoBoard](store.TodoKey(scope))
 }
 
 func loadTodoBoard(ctx context.Context, kv store.KVReader, scope string) (TodoBoard, error) {
 	if kv == nil {
 		return TodoBoard{}, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	raw, ok, err := kv.Get(ctx, store.TodoKey(scope))
+	board, ok, err := store.GetTyped(ctx, kv, todoTypedKey(scope))
 	if err != nil {
-		return TodoBoard{}, err
+		return TodoBoard{}, fmt.Errorf("decode todo board: %w", err)
 	}
-	return decodeTodoBoard(raw, ok)
+	if !ok {
+		return TodoBoard{nextID: 1}, nil
+	}
+	board.normalize()
+	return board, nil
 }
 
 func updateTodoBoard(
@@ -79,25 +75,21 @@ func updateTodoBoard(
 		return TodoBoard{}, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 	var finalBoard TodoBoard
-	err := kv.UpdateScalar(ctx, store.TodoKey(scope), 0, func(cur string, exists bool) (string, bool, error) {
-		board, err := decodeTodoBoard(cur, exists)
-		if err != nil {
-			return "", false, err
+	err := store.UpdateTyped(ctx, kv, todoTypedKey(scope), 0, func(board TodoBoard, exists bool) (TodoBoard, store.ScalarOp, error) {
+		if !exists {
+			board = TodoBoard{nextID: 1}
 		}
+		board.normalize()
 		changed, err := mutate(&board)
 		if err != nil {
-			return "", false, err
+			return TodoBoard{}, store.OpKeep, err
 		}
 		board.normalize()
 		finalBoard = board
 		if !changed {
-			return "", false, nil
+			return TodoBoard{}, store.OpKeep, nil
 		}
-		encoded, err := json.Marshal(board)
-		if err != nil {
-			return "", false, err
-		}
-		return string(encoded), true, nil
+		return board, store.OpWrite, nil
 	})
 	if err != nil {
 		return TodoBoard{}, err
@@ -110,67 +102,64 @@ func resolveAliasChainKV(ctx context.Context, kv store.KVStore, start string) (s
 		return "", nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 	cur := strings.TrimPrefix(strings.TrimSpace(start), "/")
-	chain := []string{cur}
-	seen := map[string]struct{}{cur: {}}
-	for !strings.Contains(cur, "/") {
-		if len(chain) > maxTodoModelHops {
-			return "", nil, model.ErrBadInput("模型别名跳转层级过深（最多 42 层），请检查 /xset 配置")
-		}
-		val, ok, err := kv.Get(ctx, store.AliasKey(cur))
-		if err != nil {
-			return "", nil, err
-		}
-		if !ok {
-			last := chain[len(chain)-1]
-			return "", nil, model.ErrMissing(fmt.Sprintf("未找到模型别名 /%s，可用 /xset /%s <provider/model> 设置，或发 /xlist models 查看可用模型", last, last))
-		}
-		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
-		if next == "" {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("模型别名 /%s 的配置为空，请用 /xset 重新设置", cur))
-		}
-		chain = append(chain, next)
-		if _, dup := seen[next]; dup {
-			return "", nil, model.ErrBadInput("检测到模型别名循环引用，请用 /xset 修改")
-		}
-		seen[next] = struct{}{}
-		cur = next
-	}
-	return cur, chain, nil
-}
-
-func formatModelChain(chain []string) string {
-	parts := make([]string, len(chain))
-	for i, c := range chain {
-		parts[i] = "/" + c
-	}
-	return strings.Join(parts, " -> ")
+	return store.ResolveAliasChain(ctx, kv, []string{cur}, maxTodoModelHops)
 }
 
 func resolveTodoModel(ctx context.Context, kv store.KVStore, inv dsl.Invocation) (route, source string, ok bool, err error) {
 	if kv == nil {
 		return "", "", false, nil
 	}
+	type modelCandidate struct {
+		key          store.ScalarKey
+		source       string
+		fixedRoute   string
+		useStoredVal bool
+	}
+	candidates := make([]modelCandidate, 0, 4)
 	if inv.Tags.Has("group") {
-		if val, found, err := kv.Get(ctx, store.TodoModelKey("group:"+groupScope(inv))); err != nil {
-			return "", "", false, err
-		} else if found && strings.TrimSpace(val) != "" {
-			return strings.TrimPrefix(strings.TrimSpace(val), "/"), "群组默认", true, nil
+		candidates = append(candidates, modelCandidate{
+			key:          store.TodoModelKey("group:" + groupScope(inv)),
+			source:       "群组默认",
+			useStoredVal: true,
+		})
+	}
+	candidates = append(candidates,
+		modelCandidate{
+			key:          store.TodoModelKey(watchOwner(inv)),
+			source:       "个人默认",
+			useStoredVal: true,
+		},
+		modelCandidate{
+			key:        store.AliasKey("todo"),
+			source:     "全局 /todo",
+			fixedRoute: "todo",
+		},
+		modelCandidate{
+			key:        store.AliasKey(""),
+			source:     "机器人默认 /",
+			fixedRoute: "",
+		},
+	)
+	keys := make([]store.ScalarKey, len(candidates))
+	for i, c := range candidates {
+		keys[i] = c.key
+	}
+	vals, found, err := kv.MGet(ctx, keys...)
+	if err != nil {
+		return "", "", false, err
+	}
+	for i, c := range candidates {
+		if i >= len(found) || !found[i] {
+			continue
 		}
-	}
-	if val, found, err := kv.Get(ctx, store.TodoModelKey(watchOwner(inv))); err != nil {
-		return "", "", false, err
-	} else if found && strings.TrimSpace(val) != "" {
-		return strings.TrimPrefix(strings.TrimSpace(val), "/"), "个人默认", true, nil
-	}
-	if _, found, err := kv.Get(ctx, store.AliasKey("todo")); err != nil {
-		return "", "", false, err
-	} else if found {
-		return "todo", "全局 /todo", true, nil
-	}
-	if _, found, err := kv.Get(ctx, store.AliasKey("")); err != nil {
-		return "", "", false, err
-	} else if found {
-		return "", "机器人默认 /", true, nil
+		if c.useStoredVal {
+			val := strings.TrimPrefix(strings.TrimSpace(vals[i]), "/")
+			if val == "" {
+				continue
+			}
+			return val, c.source, true, nil
+		}
+		return c.fixedRoute, c.source, true, nil
 	}
 	return "", "", false, nil
 }
@@ -316,21 +305,21 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		if newTitle == "" && !hasPrio && !hasDue {
 			return nil, usageError("/xtodo edit <编号> <新内容>", "/xtodo edit 1 买两盒全脂牛奶")
 		}
-		var titlePtr *string
+		var titleOpt Optional[string]
 		if newTitle != "" {
-			titlePtr = &newTitle
+			titleOpt = Some(newTitle)
 		}
-		var prioPtr *TodoPriority
+		var prioOpt Optional[TodoPriority]
 		if hasPrio {
-			prioPtr = &prio
+			prioOpt = Some(prio)
 		}
-		var duePtr *string
+		var dueOpt Optional[string]
 		if hasDue {
-			duePtr = &due
+			dueOpt = Some(due)
 		}
 		var edited TodoItem
 		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
-			it, ok := b.Edit(id, titlePtr, prioPtr, duePtr, nil, false)
+			it, ok := b.Edit(id, titleOpt, prioOpt, dueOpt, None[[]string]())
 			if !ok {
 				return false, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
 			}
@@ -353,7 +342,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		var edited TodoItem
 		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
-			it, found := b.Edit(id, nil, &prio, nil, nil, false)
+			it, found := b.Edit(id, None[string](), Some(prio), None[string](), None[[]string]())
 			if !found {
 				return false, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
 			}
@@ -376,7 +365,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		var edited TodoItem
 		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
-			it, found := b.Edit(id, nil, nil, &dueVal, nil, false)
+			it, found := b.Edit(id, None[string](), None[TodoPriority](), Some(dueVal), None[[]string]())
 			if !found {
 				return false, model.ErrMissing(fmt.Sprintf("未找到待办 #%d", id))
 			}
@@ -494,7 +483,7 @@ func handleTodoModel(ctx context.Context, d *Deps, inv dsl.Invocation, tail stri
 			}
 			fmt.Fprintf(&b, "🤖 当前待办 AI 默认模型：%s（来源：%s）", displayRoute, source)
 			if resolved, chain, cErr := resolveAliasChainKV(ctx, d.KV, route); cErr == nil && len(chain) > 1 {
-				fmt.Fprintf(&b, "\n🔗 解析链路：%s（目标：%s）", formatModelChain(chain), resolved)
+				fmt.Fprintf(&b, "\n🔗 解析链路：%s（目标：%s）", store.FormatAliasChain(chain), resolved)
 			}
 		}
 		b.WriteString("\n\n设置示例：")
@@ -561,7 +550,7 @@ func handleTodoModel(ctx context.Context, d *Deps, inv dsl.Invocation, tail stri
 		if err == nil {
 			_ = d.KV.AppendCappedList(ctx, store.KeyHistory("/todo"), 42, 0, string(histJSON))
 		}
-		return textResp(fmt.Sprintf("✅ 已设置全局待办默认模型（/todo）：%s\n🔗 解析链路：%s（目标：%s）", spec, formatModelChain(chain), resolved)), nil
+		return textResp(fmt.Sprintf("✅ 已设置全局待办默认模型（/todo）：%s\n🔗 解析链路：%s（目标：%s）", spec, store.FormatAliasChain(chain), resolved)), nil
 	}
 
 	if err := d.KV.Set(ctx, store.TodoModelKey(scope), spec); err != nil {
@@ -572,7 +561,7 @@ func handleTodoModel(ctx context.Context, d *Deps, inv dsl.Invocation, tail stri
 		scopeLabel = "群组"
 	}
 	if len(chain) > 1 {
-		return textResp(fmt.Sprintf("✅ 已设置%s待办 AI 默认模型：/%s\n🔗 解析链路：%s（目标：%s）", scopeLabel, spec, formatModelChain(chain), resolved)), nil
+		return textResp(fmt.Sprintf("✅ 已设置%s待办 AI 默认模型：/%s\n🔗 解析链路：%s（目标：%s）", scopeLabel, spec, store.FormatAliasChain(chain), resolved)), nil
 	}
 	return textResp(fmt.Sprintf("✅ 已设置%s待办 AI 默认模型：%s", scopeLabel, spec)), nil
 }
@@ -590,11 +579,100 @@ func todoHelpText() string {
 
 // ---------- Stage 2 AI Enricher & Post-Processor ----------
 
+type todoIntent interface {
+	isTodoIntent()
+}
+
+type todoAdviseIntent struct {
+	subCmd     string
+	userPrompt string
+}
+
+func (todoAdviseIntent) isTodoIntent() {}
+
+type todoMutateIntent struct {
+	subCmd      string
+	userPrompt  string
+	mode        TodoMode
+	splitID     int
+	extractMode bool
+	splitMode   bool
+}
+
+func (todoMutateIntent) isTodoIntent() {}
+
+func parseTodoIntent(inv dsl.Invocation, rest string) (todoIntent, error) {
+	sub, tail := splitArg(rest)
+	subLower := strings.ToLower(sub)
+	mode := TodoModeApply
+	if inv.Tags.Has("preview") {
+		mode = TodoModePreview
+	}
+
+	switch subLower {
+	case "ai":
+		userPrompt := combineTodoUserInput(tail, inv.Ref)
+		if userPrompt == "" && inv.Attachment == nil {
+			return nil, usageError("/xtodo ai <自然语言指令>（或回复一条消息）", "/xtodo ai 帮我加个明天下午3点开会的高优待办，顺便把1号标完成")
+		}
+		return todoMutateIntent{subCmd: "ai", userPrompt: userPrompt, mode: mode}, nil
+	case "extract", "提取":
+		userPrompt := combineTodoUserInput(tail, inv.Ref)
+		if userPrompt == "" && inv.Attachment == nil {
+			return nil, usageError("/xtodo extract <文本内容>（或回复消息/带图）", "/xtodo extract 今晚记得交报告，周末去买菜")
+		}
+		return todoMutateIntent{subCmd: "extract", userPrompt: userPrompt, mode: mode, extractMode: true}, nil
+	case "split", "拆解":
+		idStr, extraHint := splitArg(tail)
+		id, err := parseSingleTodoID(idStr)
+		if err != nil {
+			return nil, usageError("/xtodo split <待办编号> [补充说明]", "/xtodo split 1")
+		}
+		userPrompt := fmt.Sprintf("请把待办 #%d 拆解为 3~6 个具体可执行的子步骤并用 add 动作添加到清单。", id)
+		if extraHint != "" {
+			userPrompt += "\n补充要求：" + extraHint
+		}
+		return todoMutateIntent{subCmd: "split", userPrompt: userPrompt, mode: mode, splitID: id, splitMode: true}, nil
+	case "plan", "规划":
+		userPrompt := "请基于我当前的未完成待办清单，为我制定清晰可执行的今日/近期行动计划。"
+		if tail != "" {
+			userPrompt += "\n补充要求：" + tail
+		}
+		return todoAdviseIntent{subCmd: "plan", userPrompt: userPrompt}, nil
+	case "review", "总结":
+		userPrompt := "请帮我复盘目前的待办完成情况、识别潜在卡点，并给出改进建议。"
+		if tail != "" {
+			userPrompt += "\n补充要求：" + tail
+		}
+		return todoAdviseIntent{subCmd: "review", userPrompt: userPrompt}, nil
+	case "ask", "问":
+		userPrompt := combineTodoUserInput(tail, inv.Ref)
+		if userPrompt == "" {
+			return nil, usageError("/xtodo ask <问题>", "/xtodo ask 我这周最紧急的任务是什么？")
+		}
+		return todoAdviseIntent{subCmd: "ask", userPrompt: userPrompt}, nil
+	default:
+		// Reached when invoked with an explicit model prefix (e.g., /x/claude todo ...)
+		if strings.TrimSpace(rest) == "" && strings.TrimSpace(inv.Ref) == "" && inv.Attachment == nil {
+			return todoAdviseIntent{
+				subCmd:     "plan",
+				userPrompt: "请基于我当前的未完成待办清单，为我制定清晰可执行的今日/近期行动计划。",
+			}, nil
+		}
+		return todoMutateIntent{
+			subCmd:     "ai",
+			userPrompt: combineTodoUserInput(rest, inv.Ref),
+			mode:       mode,
+		}, nil
+	}
+}
+
 type todoPostProcessor struct {
 	kv        store.KVStore
 	scope     string
 	groupMode bool
 	mode      TodoMode
+	baseBoard *TodoBoard
 	actor     string
 	clock     func() time.Time
 }
@@ -609,7 +687,7 @@ func (p todoPostProcessor) Apply(ctx context.Context, rawText, modelLabel string
 	if p.clock != nil {
 		now = p.clock()
 	}
-	out, err := ApplyTodoAIResponse(ctx, p.kv, p.scope, p.groupMode, p.mode, p.actor, rawText, modelLabel, now)
+	out, err := applyTodoAIResponseWithBase(ctx, p.kv, p.scope, p.groupMode, p.mode, p.baseBoard, p.actor, rawText, modelLabel, now)
 	telemetry.EndSpan(span, err)
 	return out, err
 }
@@ -619,80 +697,9 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 
-	sub, tail := splitArg(rest)
-	subLower := strings.ToLower(sub)
-
-	var (
-		subCmd      string
-		userPrompt  string
-		todoMode    = TodoModeAdvise
-		extractMode bool
-		splitMode   bool
-	)
-
-	switch subLower {
-	case "ai":
-		subCmd = "ai"
-		todoMode = TodoModeApply
-		userPrompt = combineTodoUserInput(tail, inv.Ref)
-		if userPrompt == "" && inv.Attachment == nil {
-			return nil, usageError("/xtodo ai <自然语言指令>（或回复一条消息）", "/xtodo ai 帮我加个明天下午3点开会的高优待办，顺便把1号标完成")
-		}
-	case "extract", "提取":
-		subCmd = "extract"
-		todoMode = TodoModeApply
-		extractMode = true
-		userPrompt = combineTodoUserInput(tail, inv.Ref)
-		if userPrompt == "" && inv.Attachment == nil {
-			return nil, usageError("/xtodo extract <文本内容>（或回复消息/带图）", "/xtodo extract 今晚记得交报告，周末去买菜")
-		}
-	case "split", "拆解":
-		subCmd = "split"
-		todoMode = TodoModeApply
-		splitMode = true
-		idStr, extraHint := splitArg(tail)
-		id, err := parseSingleTodoID(idStr)
-		if err != nil {
-			return nil, usageError("/xtodo split <待办编号> [补充说明]", "/xtodo split 1")
-		}
-		userPrompt = fmt.Sprintf("请把待办 #%d 拆解为 3~6 个具体可执行的子步骤并用 add 动作添加到清单。", id)
-		if extraHint != "" {
-			userPrompt += "\n补充要求：" + extraHint
-		}
-		// Verify existence after board load below.
-		sub = idStr
-	case "plan", "规划":
-		subCmd = "plan"
-		userPrompt = "请基于我当前的未完成待办清单，为我制定清晰可执行的今日/近期行动计划。"
-		if tail != "" {
-			userPrompt += "\n补充要求：" + tail
-		}
-	case "review", "总结":
-		subCmd = "review"
-		userPrompt = "请帮我复盘目前的待办完成情况、识别潜在卡点，并给出改进建议。"
-		if tail != "" {
-			userPrompt += "\n补充要求：" + tail
-		}
-	case "ask", "问":
-		subCmd = "ask"
-		userPrompt = combineTodoUserInput(tail, inv.Ref)
-		if userPrompt == "" {
-			return nil, usageError("/xtodo ask <问题>", "/xtodo ask 我这周最紧急的任务是什么？")
-		}
-	default:
-		// Reached when invoked with an explicit model prefix (e.g., /x/claude todo ...)
-		if strings.TrimSpace(rest) == "" && strings.TrimSpace(inv.Ref) == "" && inv.Attachment == nil {
-			subCmd = "plan"
-			userPrompt = "请基于我当前的未完成待办清单，为我制定清晰可执行的今日/近期行动计划。"
-		} else {
-			subCmd = "ai"
-			todoMode = TodoModeApply
-			userPrompt = combineTodoUserInput(rest, inv.Ref)
-		}
-	}
-
-	if todoMode == TodoModeApply && inv.Tags.Has("preview") {
-		todoMode = TodoModePreview
+	intent, err := parseTodoIntent(inv, rest)
+	if err != nil {
+		return nil, err
 	}
 
 	scope, groupMode := todoScope(inv)
@@ -701,24 +708,38 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		return nil, err
 	}
 
-	if subCmd == "split" {
-		id, _ := parseSingleTodoID(sub)
-		if _, found := board.Find(id); !found {
-			return nil, model.ErrMissing(fmt.Sprintf("未找到待办 #%d，请先发 /xtodo 查看编号", id))
+	var (
+		todoMode   TodoMode
+		userPrompt string
+		sysPrompt  string
+	)
+	switch it := intent.(type) {
+	case todoAdviseIntent:
+		todoMode = TodoModeAdvise
+		userPrompt = it.userPrompt
+		if it.subCmd == "plan" {
+			pending, _ := board.Counts()
+			if pending == 0 {
+				return ShortCircuitOutcome{
+					Response: textResp("当前没有未完成的待办，无需规划。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
+				}, nil
+			}
 		}
-	}
-	if subCmd == "plan" {
-		pending, _ := board.Counts()
-		if pending == 0 {
+		if it.subCmd == "review" && board.Len() == 0 {
 			return ShortCircuitOutcome{
-				Response: textResp("当前没有未完成的待办，无需规划。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
+				Response: textResp("待办清单为空，暂时没有可复盘的内容。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
 			}, nil
 		}
-	}
-	if subCmd == "review" && board.Len() == 0 {
-		return ShortCircuitOutcome{
-			Response: textResp("待办清单为空，暂时没有可复盘的内容。\n可用 /xtodo add <内容> 或 /xtodo ai <描述> 添加"),
-		}, nil
+		sysPrompt = todoAdvisorySystemPrompt(it.subCmd)
+	case todoMutateIntent:
+		todoMode = it.mode
+		userPrompt = it.userPrompt
+		if it.splitMode {
+			if _, found := board.Find(it.splitID); !found {
+				return nil, model.ErrMissing(fmt.Sprintf("未找到待办 #%d，请先发 /xtodo 查看编号", it.splitID))
+			}
+		}
+		sysPrompt = todoAgentSystemPrompt(it.extractMode, it.splitMode)
 	}
 
 	var routeOverride string
@@ -735,13 +756,7 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		routeOverride = route
 	}
 
-	var sysPrompt string
-	if todoMode == TodoModeAdvise {
-		sysPrompt = todoAdvisorySystemPrompt(subCmd)
-	} else {
-		sysPrompt = todoAgentSystemPrompt(extractMode, splitMode)
-	}
-
+	baseSnapshot := board
 	boardContext := formatTodoBoardForPrompt(board, groupMode, d.now())
 	return ContinueOutcome{Delta: PromptDelta{
 		Parts:              []model.Part{model.TextPart{Text: boardContext}},
@@ -754,6 +769,7 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			scope:     scope,
 			groupMode: groupMode,
 			mode:      todoMode,
+			baseBoard: &baseSnapshot,
 			actor:     inv.QQ,
 			clock:     d.Clock,
 		},
@@ -780,6 +796,21 @@ func ApplyTodoAIResponse(
 	scope string,
 	groupMode bool,
 	mode TodoMode,
+	actor string,
+	rawText string,
+	modelLabel string,
+	now time.Time,
+) (string, error) {
+	return applyTodoAIResponseWithBase(ctx, kv, scope, groupMode, mode, nil, actor, rawText, modelLabel, now)
+}
+
+func applyTodoAIResponseWithBase(
+	ctx context.Context,
+	kv store.KVStore,
+	scope string,
+	groupMode bool,
+	mode TodoMode,
+	baseBoard *TodoBoard,
 	actor string,
 	rawText string,
 	modelLabel string,
@@ -830,6 +861,16 @@ func ApplyTodoAIResponse(
 		logs, actionWarnings, _ = applyTodoActions(&board, parsed.Actions, actor, now)
 	} else {
 		board, err = updateTodoBoard(ctx, kv, scope, func(b *TodoBoard) (bool, error) {
+			if baseBoard != nil && !todoBoardsEqual(*baseBoard, *b) {
+				local := TodoBoard{nextID: baseBoard.NextID(), items: baseBoard.Items()}
+				var changed bool
+				logs, actionWarnings, changed = applyTodoActions(&local, parsed.Actions, actor, now)
+				if !changed {
+					return false, nil
+				}
+				*b = MergeTodoBoards(*baseBoard, local, *b)
+				return true, nil
+			}
 			var changed bool
 			logs, actionWarnings, changed = applyTodoActions(b, parsed.Actions, actor, now)
 			return changed, nil

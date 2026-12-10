@@ -25,11 +25,153 @@ var roleEmoji = map[model.Role]string{
 	model.RoleTool:      "🔧",
 }
 
+// ProviderCall is a sealed Sum Type representing a provider-specific lowered generation call.
+// Mutually exclusive fields (Image options on Gemini, RuleYAML on Jev, RawMsg/RawRef on OpenCode)
+// are only representable on their corresponding concrete variants.
+type ProviderCall interface {
+	isProviderCall()
+	Backend() string
+	ModelID() string
+	RawSpec() string
+	Target() provider.Target
+}
+
+// GeminiCall carries a validated Google Gemini request payload.
+type GeminiCall struct {
+	TargetVal    provider.GeminiTarget
+	Instructions []string
+	Messages     []model.Message
+	Image        *provider.ImageOptions
+}
+
+func (GeminiCall) isProviderCall() {}
+
+// Backend returns the backend identifier.
+func (c GeminiCall) Backend() string { return c.TargetVal.Backend() }
+
+// ModelID returns the resolved model identifier.
+func (c GeminiCall) ModelID() string { return c.TargetVal.ModelID() }
+
+// RawSpec returns the normalized target specification.
+func (c GeminiCall) RawSpec() string { return c.TargetVal.RawSpec() }
+
+// Target returns the underlying provider.Target.
+func (c GeminiCall) Target() provider.Target { return c.TargetVal }
+
+// OpenRouterCall carries a validated OpenRouter chat/agent request payload.
+type OpenRouterCall struct {
+	TargetVal    provider.OpenRouterTarget
+	Instructions []string
+	Messages     []model.Message
+}
+
+func (OpenRouterCall) isProviderCall() {}
+
+// Backend returns the backend identifier.
+func (c OpenRouterCall) Backend() string { return c.TargetVal.Backend() }
+
+// ModelID returns the resolved model identifier.
+func (c OpenRouterCall) ModelID() string { return c.TargetVal.ModelID() }
+
+// RawSpec returns the normalized target specification.
+func (c OpenRouterCall) RawSpec() string { return c.TargetVal.RawSpec() }
+
+// Target returns the underlying provider.Target.
+func (c OpenRouterCall) Target() provider.Target { return c.TargetVal }
+
+// OpenCodeCall carries a validated OpenCode v2 request payload.
+type OpenCodeCall struct {
+	TargetVal provider.OpenCodeTarget
+	RawMsg    string
+	RawRef    string
+}
+
+func (OpenCodeCall) isProviderCall() {}
+
+// Backend returns the backend identifier.
+func (c OpenCodeCall) Backend() string { return c.TargetVal.Backend() }
+
+// ModelID returns the resolved model identifier.
+func (c OpenCodeCall) ModelID() string { return c.TargetVal.ModelID() }
+
+// RawSpec returns the normalized target specification.
+func (c OpenCodeCall) RawSpec() string { return c.TargetVal.RawSpec() }
+
+// Target returns the underlying provider.Target.
+func (c OpenCodeCall) Target() provider.Target { return c.TargetVal }
+
+// JevCall carries a validated Alpha Decisions evaluation request with a non-empty YAML rule.
+type JevCall struct {
+	TargetVal provider.JevTarget
+	State     string
+	RuleYAML  string
+}
+
+func (JevCall) isProviderCall() {}
+
+// Backend returns the backend identifier.
+func (c JevCall) Backend() string { return c.TargetVal.Backend() }
+
+// ModelID returns the resolved model identifier.
+func (c JevCall) ModelID() string { return c.TargetVal.ModelID() }
+
+// RawSpec returns the normalized target specification.
+func (c JevCall) RawSpec() string { return c.TargetVal.RawSpec() }
+
+// Target returns the underlying provider.Target.
+func (c JevCall) Target() provider.Target { return c.TargetVal }
+
+func buildProviderCall(
+	target provider.Target,
+	instructions []string,
+	messages []model.Message,
+	imageOpts *provider.ImageOptions,
+	rawMsg, rawRef string,
+) (ProviderCall, error) {
+	switch t := target.(type) {
+	case nil:
+		return nil, model.ErrBadInput("不支持的模型目标格式")
+	case provider.GeminiTarget:
+		return GeminiCall{
+			TargetVal:    t,
+			Instructions: instructions,
+			Messages:     messages,
+			Image:        imageOpts,
+		}, nil
+	case provider.OpenCodeTarget:
+		return OpenCodeCall{
+			TargetVal: t,
+			RawMsg:    rawMsg,
+			RawRef:    rawRef,
+		}, nil
+	case provider.JevTarget:
+		if len(instructions) == 0 || strings.TrimSpace(instructions[0]) == "" {
+			return nil, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容")
+		}
+		state := rawMsg
+		if rawRef != "" {
+			state = rawRef
+		}
+		return JevCall{
+			TargetVal: t,
+			State:     state,
+			RuleYAML:  instructions[0],
+		}, nil
+	case provider.OpenRouterTarget:
+		return OpenRouterCall{
+			TargetVal:    t,
+			Instructions: instructions,
+			Messages:     messages,
+		}, nil
+	}
+	return nil, model.ErrBadInput("不支持的模型目标格式")
+}
+
 // ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
 type ResolvedAIPlan struct {
 	QQ           string
 	Group        string
-	Target       provider.Target
+	Call         ProviderCall
 	Mode         evalMode
 	Instructions []string
 	AllMessages  []model.Message
@@ -37,8 +179,28 @@ type ResolvedAIPlan struct {
 	RawMsg       string
 	RawRef       string
 	WantMemo     bool
-	ImageOpts    *provider.ImageOptions
 	PostProcess  command.PostProcessor
+}
+
+func (p ResolvedAIPlan) withSingleSubCall(
+	target provider.Target,
+	instructions []string,
+	messages []model.Message,
+	rawMsg, rawRef string,
+) (ResolvedAIPlan, error) {
+	call, err := buildProviderCall(target, instructions, messages, nil, rawMsg, rawRef)
+	if err != nil {
+		return ResolvedAIPlan{}, err
+	}
+	sub := p
+	sub.Call = call
+	sub.Mode = singleMode{}
+	sub.Instructions = instructions
+	sub.AllMessages = messages
+	sub.RawMsg = rawMsg
+	sub.RawRef = rawRef
+	sub.PostProcess = nil
+	return sub, nil
 }
 
 type evalMode interface{ isEvalMode() }
@@ -195,14 +357,6 @@ func buildJudgePrompt(question string, entries []versusEntry) string {
 	return b.String()
 }
 
-func formatChain(chain []string) string {
-	parts := make([]string, len(chain))
-	for i, c := range chain {
-		parts[i] = "/" + c
-	}
-	return strings.Join(parts, " -> ")
-}
-
 func formatContextSummary(msgs []model.Message) string {
 	var lines []string
 	for _, m := range msgs {
@@ -273,12 +427,14 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 	return parsed, true
 }
 
+var reservedInstructionTags = []string{"", "memo", "context", "pipe", "debate", "vs", "rounds"}
+
 // planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
-// by combining request tags and enricher extra tags and subtracting consumed tags.
+// by combining request tags and enricher extra tags and subtracting reserved/consumed tags.
 func planInstructionTags(tags *dsl.TagSet, extraTags, consumedTags []string) (activeTags []string, keys []store.ScalarKey) {
 	extraSet := dsl.TagSetFromBare(extraTags...)
-	omit := make([]string, 0, 3+len(consumedTags))
-	omit = append(omit, "", "memo", "context")
+	omit := make([]string, 0, len(reservedInstructionTags)+len(consumedTags))
+	omit = append(omit, reservedInstructionTags...)
 	omit = append(omit, consumedTags...)
 
 	merged := tags.Merge(extraSet).Without(omit...)

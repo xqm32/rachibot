@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/cards"
@@ -136,18 +137,25 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 	}, nil
 }
 
-// Drain waits up to grace for in-flight background work to finish before canceling
-// any remaining detached jobs.
+// Drain stops new background task admissions, then waits up to grace for in-flight
+// background work to finish before canceling any remaining detached jobs.
 func (a *App) Drain(grace time.Duration) {
+	a.Server.Close()
+	a.Bot.Close()
+	a.Pipeline.Close()
+
 	if grace <= 0 {
 		a.cancelBG()
 		return
 	}
+	var wg sync.WaitGroup
+	wg.Go(a.Server.Wait)
+	wg.Go(a.Bot.Wait)
+	wg.Go(a.Pipeline.Wait)
+
 	done := make(chan struct{})
 	go func() {
-		a.Server.Wait()
-		a.Bot.Wait()
-		a.Pipeline.Wait()
+		wg.Wait()
 		close(done)
 	}()
 

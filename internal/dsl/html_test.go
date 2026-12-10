@@ -49,6 +49,18 @@ func TestExtractElementTextByID(t *testing.T) {
 	if gotMalformed != "FirstSecondNested" {
 		t.Fatalf("malformed ExtractElementTextByID = %q, want %q", gotMalformed, "FirstSecondNested")
 	}
+
+	// Nesting deeper than maxHTMLStackDepth (256) must preserve balanced tracking without premature truncation.
+	deepOpen := strings.Repeat("<div>", 300)
+	deepClose := strings.Repeat("</div>", 300)
+	deepHTML := `<div id="js_content">` + deepOpen + `DeepCore` + deepClose + `<span>AfterDeep</span></div><div>Outside</div>`
+	gotDeep, err := ExtractElementTextByID(strings.NewReader(deepHTML), "js_content")
+	if err != nil {
+		t.Fatalf("unexpected deep html error: %v", err)
+	}
+	if gotDeep != "DeepCoreAfterDeep" {
+		t.Fatalf("deep ExtractElementTextByID = %q, want %q", gotDeep, "DeepCoreAfterDeep")
+	}
 }
 
 func TestExtractOGImage(t *testing.T) {

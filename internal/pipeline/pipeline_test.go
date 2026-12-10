@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
@@ -41,14 +42,14 @@ func newFakeKV() *fakeKV {
 func (f *fakeKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	v, ok := f.kv[string(key)]
+	v, ok := f.kv[key.String()]
 	return v, ok, nil
 }
 
 func (f *fakeKV) Set(_ context.Context, key store.ScalarKey, value string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.kv[string(key)] = value
+	f.kv[key.String()] = value
 	return nil
 }
 
@@ -64,18 +65,23 @@ func (f *fakeKV) UpdateScalar(
 	_ context.Context,
 	key store.ScalarKey,
 	_ time.Duration,
-	fn func(cur string, exists bool) (next string, write bool, err error),
+	fn func(cur string, exists bool) (store.ScalarMutation, error),
 ) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	raw := string(key)
+	raw := key.String()
 	cur, ok := f.kv[raw]
-	next, write, err := fn(cur, ok)
+	mut, err := fn(cur, ok)
 	if err != nil {
 		return err
 	}
-	if write {
-		f.kv[raw] = next
+	switch v := mut.(type) {
+	case store.KeepScalar:
+	case store.SetScalar:
+		f.kv[raw] = v.Value
+	case store.DeleteScalar:
+		delete(f.kv, raw)
+	case nil:
 	}
 	return nil
 }
@@ -103,7 +109,7 @@ func (f *fakeKV) Del(_ context.Context, key store.RedisKey) (int64, error) {
 func (f *fakeKV) LRange(_ context.Context, key store.ListKey, start, stop int64) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	list := f.lists[string(key)]
+	list := f.lists[key.String()]
 	n := int64(len(list))
 	if n == 0 {
 		return nil, nil
@@ -131,7 +137,7 @@ func (f *fakeKV) LRange(_ context.Context, key store.ListKey, start, stop int64)
 func (f *fakeKV) HGet(_ context.Context, key store.HashKey, field string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	h, ok := f.hashes[string(key)]
+	h, ok := f.hashes[key.String()]
 	if !ok {
 		return "", false, nil
 	}
@@ -142,7 +148,7 @@ func (f *fakeKV) HGet(_ context.Context, key store.HashKey, field string) (strin
 func (f *fakeKV) HSet(_ context.Context, key store.HashKey, field, value string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	raw := string(key)
+	raw := key.String()
 	if f.hashes[raw] == nil {
 		f.hashes[raw] = make(map[string]string)
 	}
@@ -158,7 +164,7 @@ func (f *fakeKV) HGetAll(_ context.Context, key store.HashKey) (map[string]strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make(map[string]string)
-	maps.Copy(out, f.hashes[string(key)])
+	maps.Copy(out, f.hashes[key.String()])
 	return out, nil
 }
 
@@ -168,7 +174,7 @@ func (f *fakeKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []b
 	vals := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
-		vals[i], found[i] = f.kv[string(k)]
+		vals[i], found[i] = f.kv[k.String()]
 	}
 	return vals, found, nil
 }
@@ -176,7 +182,7 @@ func (f *fakeKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []b
 func (f *fakeKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	raw := string(key)
+	raw := key.String()
 	f.lists[raw] = append(f.lists[raw], values...)
 	if maxLen > 0 && int64(len(f.lists[raw])) > maxLen {
 		f.lists[raw] = f.lists[raw][int64(len(f.lists[raw]))-maxLen:]
@@ -802,7 +808,7 @@ func TestRetryWithBackoffAndIsRetryableError(t *testing.T) {
 
 func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
 	for range 1000 {
-		sender, receiver := newRaceHandoff()
+		sender, receiver := bg.NewOneShot[raceOutcome]()
 		start := make(chan struct{})
 		var deliveredByWorker, returnedByDetach bool
 		var gotResp model.Response
@@ -1183,7 +1189,7 @@ func TestErrorClassificationInvariants(t *testing.T) {
 
 func TestRaceHandoffEndpointSemantics(t *testing.T) {
 	// Deliver wins -> Detach still returns delivered outcome.
-	s1, r1 := newRaceHandoff()
+	s1, r1 := bg.NewOneShot[raceOutcome]()
 	if !s1.Deliver(raceOutcome{resp: model.TextResponse{Text: "ok"}}) {
 		t.Fatal("first Deliver must succeed")
 	}
@@ -1196,7 +1202,7 @@ func TestRaceHandoffEndpointSemantics(t *testing.T) {
 	}
 
 	// Detach wins -> subsequent Deliver fails cleanly.
-	s2, r2 := newRaceHandoff()
+	s2, r2 := bg.NewOneShot[raceOutcome]()
 	out, delivered = r2.Detach()
 	if delivered {
 		t.Fatalf("Detach before Deliver unexpectedly delivered: %#v", out)

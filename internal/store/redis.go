@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"strings"
 	"time"
@@ -128,7 +129,7 @@ func (s *RedisStore) MGet(ctx context.Context, keys ...ScalarKey) ([]string, []b
 	)
 	rawKeys := make([]string, len(keys))
 	for i, k := range keys {
-		rawKeys[i] = string(k)
+		rawKeys[i] = k.String()
 	}
 	raw, err := s.client.MGet(ctx, rawKeys...).Result()
 	telemetry.EndSpan(span, err)
@@ -151,18 +152,18 @@ func (s *RedisStore) AppendCappedList(ctx context.Context, key ListKey, maxLen i
 	if len(values) == 0 {
 		return nil
 	}
-	ctx, span := startRedisSpan(ctx, "PIPELINE APPEND_CAPPED_LIST", string(key), attribute.Int("redis.count", len(values)))
+	ctx, span := startRedisSpan(ctx, "PIPELINE APPEND_CAPPED_LIST", key.String(), attribute.Int("redis.count", len(values)))
 	args := make([]any, len(values))
 	for i, v := range values {
 		args[i] = v
 	}
-	_, err := s.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.RPush(ctx, string(key), args...)
+	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.RPush(ctx, key.String(), args...)
 		if maxLen > 0 {
-			pipe.LTrim(ctx, string(key), -maxLen, -1)
+			pipe.LTrim(ctx, key.String(), -maxLen, -1)
 		}
 		if ttl > 0 {
-			pipe.Expire(ctx, string(key), ttl)
+			pipe.Expire(ctx, key.String(), ttl)
 		}
 		return nil
 	})
@@ -177,8 +178,8 @@ func (s *RedisStore) Close() error {
 
 // Get retrieves key from Redis, returning ("", false, nil) on redis.Nil.
 func (s *RedisStore) Get(ctx context.Context, key ScalarKey) (string, bool, error) {
-	ctx, span := startRedisSpan(ctx, "GET", string(key))
-	val, err := s.client.Get(ctx, string(key)).Result()
+	ctx, span := startRedisSpan(ctx, "GET", key.String())
+	val, err := s.client.Get(ctx, key.String()).Result()
 	if errors.Is(err, redis.Nil) {
 		span.SetAttributes(attribute.Bool("redis.hit", false))
 		telemetry.EndSpan(span, nil)
@@ -195,16 +196,16 @@ func (s *RedisStore) Get(ctx context.Context, key ScalarKey) (string, bool, erro
 
 // Set stores key with value and no expiration.
 func (s *RedisStore) Set(ctx context.Context, key ScalarKey, value string) error {
-	ctx, span := startRedisSpan(ctx, "SET", string(key))
-	err := s.client.Set(ctx, string(key), value, 0).Err()
+	ctx, span := startRedisSpan(ctx, "SET", key.String())
+	err := s.client.Set(ctx, key.String(), value, 0).Err()
 	telemetry.EndSpan(span, err)
 	return err
 }
 
 // SetEX stores key with value and expiration ttl.
 func (s *RedisStore) SetEX(ctx context.Context, key ScalarKey, value string, ttl time.Duration) error {
-	ctx, span := startRedisSpan(ctx, "SETEX", string(key))
-	err := s.client.Set(ctx, string(key), value, ttl).Err()
+	ctx, span := startRedisSpan(ctx, "SETEX", key.String())
+	err := s.client.Set(ctx, key.String(), value, ttl).Err()
 	telemetry.EndSpan(span, err)
 	return err
 }
@@ -222,17 +223,22 @@ func (s *RedisStore) Expire(ctx context.Context, key RedisKey, ttl time.Duration
 }
 
 // UpdateScalar performs a linearizable read-modify-write on key using Redis WATCH/MULTI/EXEC
-// with bounded optimistic retries on concurrent modification.
+// with bounded optimistic retries and decorrelated jitter backoff on concurrent modification.
 func (s *RedisStore) UpdateScalar(
 	ctx context.Context,
 	key ScalarKey,
 	ttl time.Duration,
-	fn func(cur string, exists bool) (next string, write bool, err error),
+	fn func(cur string, exists bool) (ScalarMutation, error),
 ) error {
-	const maxCASAttempts = 5
-	ctx, span := startRedisSpan(ctx, "CAS_UPDATE", string(key))
-	rawKey := string(key)
+	const (
+		maxCASAttempts = 8
+		baseCASBackoff = 5 * time.Millisecond
+		maxCASBackoff  = 50 * time.Millisecond
+	)
+	ctx, span := startRedisSpan(ctx, "CAS_UPDATE", key.String())
+	rawKey := key.String()
 	var err error
+	delay := baseCASBackoff
 	for attempt := range maxCASAttempts {
 		if ctx.Err() != nil {
 			err = ctx.Err()
@@ -247,18 +253,29 @@ func (s *RedisStore) UpdateScalar(
 			} else if getErr != nil {
 				return getErr
 			}
-			next, write, fnErr := fn(val, exists)
+			mut, fnErr := fn(val, exists)
 			if fnErr != nil {
 				return fnErr
 			}
-			if !write {
+			switch m := mut.(type) {
+			case KeepScalar:
+				return nil
+			case SetScalar:
+				_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+					pipe.Set(ctx, rawKey, m.Value, ttl)
+					return nil
+				})
+				return pipeErr
+			case DeleteScalar:
+				_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+					pipe.Del(ctx, rawKey)
+					return nil
+				})
+				return pipeErr
+			case nil:
 				return nil
 			}
-			_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				pipe.Set(ctx, rawKey, next, ttl)
-				return nil
-			})
-			return pipeErr
+			return nil
 		}, rawKey)
 		if err == nil {
 			span.SetAttributes(attribute.Int("redis.cas_attempts", attempt+1))
@@ -269,12 +286,34 @@ func (s *RedisStore) UpdateScalar(
 			telemetry.EndSpan(span, err)
 			return err
 		}
+		if attempt < maxCASAttempts-1 {
+			delay = nextCASJitterDelay(baseCASBackoff, maxCASBackoff, delay)
+			t := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				err = ctx.Err()
+				telemetry.EndSpan(span, err)
+				return err
+			case <-t.C:
+			}
+		}
 	}
 	if errors.Is(err, redis.TxFailedErr) {
 		err = fmt.Errorf("redis cas conflict on %s: %w", rawKey, ErrCASConflict)
 	}
 	telemetry.EndSpan(span, err)
 	return err
+}
+
+func nextCASJitterDelay(baseDelay, maxDelay, prev time.Duration) time.Duration {
+	span := prev*3 - baseDelay
+	if span <= 0 {
+		return baseDelay
+	}
+	//nolint:gosec // Non-cryptographic jitter for optimistic CAS contention avoidance.
+	next := baseDelay + rand.N(span)
+	return min(next, maxDelay)
 }
 
 // Del removes key and returns the number of keys deleted.
@@ -291,8 +330,8 @@ func (s *RedisStore) Del(ctx context.Context, key RedisKey) (int64, error) {
 
 // LRange returns elements in the list at key from start to stop inclusive.
 func (s *RedisStore) LRange(ctx context.Context, key ListKey, start, stop int64) ([]string, error) {
-	ctx, span := startRedisSpan(ctx, "LRANGE", string(key))
-	out, err := s.client.LRange(ctx, string(key), start, stop).Result()
+	ctx, span := startRedisSpan(ctx, "LRANGE", key.String())
+	out, err := s.client.LRange(ctx, key.String(), start, stop).Result()
 	if err == nil {
 		span.SetAttributes(attribute.Int("redis.count", len(out)))
 	}
@@ -302,8 +341,8 @@ func (s *RedisStore) LRange(ctx context.Context, key ListKey, start, stop int64)
 
 // HGet retrieves field from hash key, returning ("", false, nil) on redis.Nil.
 func (s *RedisStore) HGet(ctx context.Context, key HashKey, field string) (string, bool, error) {
-	ctx, span := startRedisSpan(ctx, "HGET", string(key), attribute.String("redis.field", field))
-	val, err := s.client.HGet(ctx, string(key), field).Result()
+	ctx, span := startRedisSpan(ctx, "HGET", key.String(), attribute.String("redis.field", field))
+	val, err := s.client.HGet(ctx, key.String(), field).Result()
 	if errors.Is(err, redis.Nil) {
 		span.SetAttributes(attribute.Bool("redis.hit", false))
 		telemetry.EndSpan(span, nil)
@@ -320,16 +359,16 @@ func (s *RedisStore) HGet(ctx context.Context, key HashKey, field string) (strin
 
 // HSet sets field to value in hash key and returns the number of fields added.
 func (s *RedisStore) HSet(ctx context.Context, key HashKey, field, value string) (int64, error) {
-	ctx, span := startRedisSpan(ctx, "HSET", string(key), attribute.String("redis.field", field))
-	n, err := s.client.HSet(ctx, string(key), field, value).Result()
+	ctx, span := startRedisSpan(ctx, "HSET", key.String(), attribute.String("redis.field", field))
+	n, err := s.client.HSet(ctx, key.String(), field, value).Result()
 	telemetry.EndSpan(span, err)
 	return n, err
 }
 
 // HGetAll returns all fields and values stored in hash key.
 func (s *RedisStore) HGetAll(ctx context.Context, key HashKey) (map[string]string, error) {
-	ctx, span := startRedisSpan(ctx, "HGETALL", string(key))
-	out, err := s.client.HGetAll(ctx, string(key)).Result()
+	ctx, span := startRedisSpan(ctx, "HGETALL", key.String())
+	out, err := s.client.HGetAll(ctx, key.String()).Result()
 	if err == nil {
 		span.SetAttributes(attribute.Int("redis.count", len(out)))
 	}

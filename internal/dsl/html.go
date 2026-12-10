@@ -63,6 +63,7 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 	z := html.NewTokenizer(r)
 	var sb strings.Builder
 	stack := make([]string, 0, 16)
+	overflowDepth := 0
 	for {
 		switch z.Next() {
 		case html.ErrorToken:
@@ -85,6 +86,10 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 			if isVoidHTMLTag(tagName) {
 				continue
 			}
+			if overflowDepth > 0 {
+				overflowDepth++
+				continue
+			}
 			// Auto-close implicit HTML siblings inside the captured subtree without touching root stack[0].
 			if len(stack) > 1 {
 				top := stack[len(stack)-1]
@@ -94,9 +99,15 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 			}
 			if len(stack) < maxHTMLStackDepth {
 				stack = append(stack, name)
+			} else {
+				overflowDepth++
 			}
 		case html.EndTagToken:
 			if len(stack) == 0 {
+				continue
+			}
+			if overflowDepth > 0 {
+				overflowDepth--
 				continue
 			}
 			tagName, _ := z.TagName()

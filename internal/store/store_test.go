@@ -9,37 +9,37 @@ import (
 )
 
 func TestKeyBuilders(t *testing.T) {
-	if got := Key("foo"); got != "key:foo" {
+	if got := Key("foo").String(); got != "key:foo" {
 		t.Fatalf("Key = %q", got)
 	}
-	if got := KeyHistory("foo"); got != "key:foo:history" {
+	if got := KeyHistory("foo").String(); got != "key:foo:history" {
 		t.Fatalf("KeyHistory = %q", got)
 	}
-	if got := AliasKey("g"); got != "key:/g" {
+	if got := AliasKey("g").String(); got != "key:/g" {
 		t.Fatalf("AliasKey = %q", got)
 	}
-	if got := TagKey("concise"); got != "key:#concise" {
+	if got := TagKey("concise").String(); got != "key:#concise" {
 		t.Fatalf("TagKey = %q", got)
 	}
-	if got := FeatureKey("u1"); got != "feature:u1" {
+	if got := FeatureKey("u1").String(); got != "feature:u1" {
 		t.Fatalf("FeatureKey = %q", got)
 	}
-	if got := ContextKey("u1", "g1"); got != "context:u1:g1" {
+	if got := ContextKey("u1", "g1").String(); got != "context:u1:g1" {
 		t.Fatalf("ContextKey = %q", got)
 	}
-	if got := UsageKey("u1", "g1"); got != "usage:u1:g1:last" {
+	if got := UsageKey("u1", "g1").String(); got != "usage:u1:g1:last" {
 		t.Fatalf("UsageKey = %q", got)
 	}
-	if got := LogsKey("g1"); got != "logs:g1" {
+	if got := LogsKey("g1").String(); got != "logs:g1" {
 		t.Fatalf("LogsKey = %q", got)
 	}
-	if got := WatchKey("u1"); got != "watch:u1" {
+	if got := WatchKey("u1").String(); got != "watch:u1" {
 		t.Fatalf("WatchKey = %q", got)
 	}
-	if got := VoteKey("g1"); got != "vote:g1" {
+	if got := VoteKey("g1").String(); got != "vote:g1" {
 		t.Fatalf("VoteKey = %q", got)
 	}
-	if got := QuotesKey("g1"); got != "quotes:g1" {
+	if got := QuotesKey("g1").String(); got != "quotes:g1" {
 		t.Fatalf("QuotesKey = %q", got)
 	}
 }

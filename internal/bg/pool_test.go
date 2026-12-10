@@ -130,3 +130,37 @@ func TestPoolSetBaseContext(t *testing.T) {
 	}
 	pool.Wait()
 }
+
+func TestPoolDrainRejectsNewSpawns(t *testing.T) {
+	pool := New(context.Background(), 2, time.Second)
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	if err := pool.Spawn(t.Context(), nil, "", nil, func(context.Context) {
+		close(started)
+		<-release
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- pool.Drain(t.Context())
+	}()
+
+	// Wait until Drain has closed the pool.
+	<-pool.closing
+
+	if err := pool.Spawn(t.Context(), nil, "", nil, func(context.Context) {}); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("Spawn after Close = %v, want ErrPoolClosed", err)
+	}
+	if pool.TrySpawn(t.Context(), nil, "", nil, func(context.Context) {}) {
+		t.Fatal("TrySpawn after Close must return false")
+	}
+
+	close(release)
+	if err := <-drainDone; err != nil {
+		t.Fatalf("Drain failed: %v", err)
+	}
+}
