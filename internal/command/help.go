@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
@@ -12,10 +13,13 @@ import (
 // DefaultHelpImageModel is the default Gemini Nano Banana 3 image model used for generating visual help cards.
 const DefaultHelpImageModel = "gemini/gemini-nano-banana-3"
 
-var defaultHelpImageTags = dsl.NewTagSetBuilder().
-	AddLabel("ratio", "3:4").
-	AddLabel("size", "2K").
-	Build()
+var (
+	helpConsumedTags     = []string{"text", "raw", "image", "fresh", "refresh"}
+	defaultHelpImageTags = dsl.NewTagSetBuilder().
+				AddLabel("ratio", "3:4").
+				AddLabel("size", "2K").
+				Build()
+)
 
 const (
 	helpImageSystemPrompt = `你是一名擅长消费级产品引导与信息可视化（如 Linear / Raycast / Notion 速查卡）的资深平面设计师。
@@ -139,7 +143,7 @@ func enrichHelp(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:        &focus,
 			RouteOverride:      route,
-			ConsumedTags:       []string{"text", "raw"},
+			ConsumedTags:       slices.Clone(helpConsumedTags),
 			InlineInstructions: []string{textInstruction},
 			Parts:              []model.Part{model.TextPart{Text: "<reference>\n" + helpMarkdown + "\n</reference>"}},
 			SkipContext:        true,
@@ -184,7 +188,7 @@ func enrichHelp(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		MsgOverride:        &empty,
 		RouteOverride:      route,
 		ExtraTags:          defaultHelpImageTags,
-		ConsumedTags:       []string{"image", "fresh", "refresh"},
+		ConsumedTags:       slices.Clone(helpConsumedTags),
 		InlineInstructions: instructions,
 		Parts:              []model.Part{model.TextPart{Text: buildHelpImagePrompt(focus)}},
 		ImageCache:         cachePolicy,

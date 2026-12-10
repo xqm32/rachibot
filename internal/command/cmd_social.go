@@ -210,7 +210,10 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if !ok {
 			return textResp("当前没有进行中的投票\n发起示例: /xvote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳"), nil
 		}
-		return textResp(formatPollResult(poll, false)), nil
+		return model.TextResponse{
+			Text:    formatPollResult(poll, false),
+			Buttons: pollButtons(poll),
+		}, nil
 
 	case lower == "close" || lower == "clear" || lower == "end":
 		poll, ok, err := loadPollWithVotes(ctx, d.KV, key)
@@ -255,7 +258,10 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if err := savePollMeta(ctx, d.KV, key, poll); err != nil {
 			return nil, err
 		}
-		return textResp(formatPollResult(poll, false)), nil
+		return model.TextResponse{
+			Text:    formatPollResult(poll, false),
+			Buttons: pollButtons(poll),
+		}, nil
 
 	default:
 		choice, err := strconv.Atoi(trimmed)
@@ -283,8 +289,34 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if ok {
 			poll = pollWithVotes
 		}
-		return textResp(formatPollResult(poll, false)), nil
+		return model.TextResponse{
+			Text:    formatPollResult(poll, false),
+			Buttons: pollButtons(poll),
+		}, nil
 	}
+}
+
+func pollButtons(poll groupPoll) [][]model.ActionButton {
+	var rows [][]model.ActionButton
+	var cur []model.ActionButton
+	for i, opt := range poll.Options {
+		cur = append(cur, model.ActionButton{
+			Label: fmt.Sprintf("%d. %s", i+1, model.TruncateRunes(opt, 14)),
+			Data:  fmt.Sprintf("v:%d", i+1),
+		})
+		if len(cur) == 2 {
+			rows = append(rows, cur)
+			cur = nil
+		}
+	}
+	if len(cur) > 0 {
+		rows = append(rows, cur)
+	}
+	rows = append(rows, []model.ActionButton{{
+		Label: "🏁 结束投票",
+		Data:  "v:close",
+	}})
+	return rows
 }
 
 func encodePollVote(pollID string, idx int) string {
@@ -421,9 +453,14 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		id := int(seq)
+		var author string
+		if strings.TrimSpace(tail) == "" && inv.Ref != "" {
+			author = inv.RefAuthor
+		}
 		q := groupQuote{
 			ID:      id,
 			Text:    text,
+			Author:  author,
 			AddedBy: watchOwner(inv),
 			AddedAt: d.now().UTC(),
 		}

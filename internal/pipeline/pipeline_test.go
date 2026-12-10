@@ -386,14 +386,18 @@ func TestPipelineCommandsAndRouting(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// ping & http.cat
+	// ping
 	r, err := p.Handle(ctx, model.Request{Msg: "ping"})
 	if err != nil || model.ResponseText(r) != "pong" {
 		t.Fatalf("ping = (%+v, %v)", r, err)
 	}
-	r, err = p.Handle(ctx, model.Request{Msg: "404"})
-	if err != nil || model.ResponseText(r) != "https://http.cat/404.jpg" {
-		t.Fatalf("404 = (%+v, %v)", r, err)
+
+	// #tag model route skips Stage 1 short-circuit (so `#code ping` asks the model instead of returning pong)
+	_ = kv.Set(ctx, store.AliasKey("#code"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.TagKey("code"), "you are a coding assistant")
+	r, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g-tag", Msg: "#code ping"})
+	if err != nil || model.ResponseText(r) != "gem-reply" {
+		t.Fatalf("#code ping = (%+v, %v), want gem-reply", r, err)
 	}
 
 	// set/get & alias chain resolution (including leading-slash tolerance)
@@ -1314,14 +1318,14 @@ func TestPipelineTodoAIAndDefaultModel(t *testing.T) {
 	})
 
 	// 1. Before setting a default model, `todo ai` asks user to configure one.
-	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 明天交季度总结"}); err == nil || !strings.Contains(err.Error(), "todo model") {
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 明天交季度总结"}); err == nil || !strings.Contains(err.Error(), "/xset /todo") {
 		t.Fatalf("expected unconfigured todo model error, got %v", err)
 	}
 
-	// 2. Configure personal default model -> /g
-	resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo model g"})
-	if err != nil || !strings.Contains(model.ResponseText(resp), "gemini/gemini-2.5-flash") {
-		t.Fatalf("todo model g = (%q, %v)", model.ResponseText(resp), err)
+	// 2. Configure /todo default model -> /g
+	resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "set /todo g"})
+	if err != nil || !strings.Contains(model.ResponseText(resp), "/todo: g") {
+		t.Fatalf("set /todo g = (%q, %v)", model.ResponseText(resp), err)
 	}
 
 	// 3. Run `todo ai` using default model (Gemini)
@@ -1340,8 +1344,8 @@ func TestPipelineTodoAIAndDefaultModel(t *testing.T) {
 		t.Fatalf("todo list after AI add = (%q, %v)", model.ResponseText(listResp), err)
 	}
 
-	// 5. Switch default model to OpenRouter alias /c and run advisory `todo plan`
-	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo model c"}); err != nil {
+	// 5. Switch /todo model to OpenRouter alias /c and run advisory `todo plan`
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "set /todo c"}); err != nil {
 		t.Fatal(err)
 	}
 	planResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo plan"})

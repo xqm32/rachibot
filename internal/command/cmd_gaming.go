@@ -24,15 +24,6 @@ type esportsQuery struct {
 	rest string
 }
 
-func parseEsportsMatchCmd(inv dsl.Invocation) (esportsQuery, bool) {
-	for _, g := range []string{"lol", "cs", "val"} {
-		if r, ok := matchWord(inv.Msg, g+"m"); ok {
-			return esportsQuery{game: g, rest: r}, true
-		}
-	}
-	return esportsQuery{}, false
-}
-
 func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
 	if err != nil {
@@ -79,7 +70,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	g.SetLimit(8)
 	for i, entry := range entries {
 		g.Go(func() error {
-			bodyBytes, err := fetchBytes(gCtx, d.publicHTTP(), http.MethodGet, entry.url, nil, nil)
+			bodyBytes, err := fetchBytes(gCtx, d.publicHTTP(), entry.url, nil)
 			if err != nil {
 				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
 				return nil
@@ -132,6 +123,9 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 			}
 			lines = append(lines, fmt.Sprintf("%04d 👉 %s", room.ID, strings.Join(sides, " 🆚 ")))
 		}
+	}
+	if len(lines) == 0 {
+		return textResp("📭 当前暂无在线房间"), nil
 	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
@@ -218,6 +212,9 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 		}
 		out = append(out, strings.Join(lines, "\n"))
 	}
+	if len(out) == 0 {
+		return textResp("📭 当日暂无该赛事赛程"), nil
+	}
 	return textResp(strings.Join(out, "\n")), nil
 }
 
@@ -243,5 +240,32 @@ func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response
 			"🃏 " + deck.CardCode,
 		}, "\n")
 	}
+	if len(blocks) == 0 {
+		return textResp("📭 暂无推荐牌组"), nil
+	}
 	return textResp(strings.Join(blocks, "\n\n")), nil
+}
+
+func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
+	headers := map[string]string{
+		"Accept":               "application/vnd.github+json",
+		"X-GitHub-Api-Version": "2022-11-28",
+	}
+	if d.GitHubToken != "" {
+		headers["Authorization"] = "Bearer " + d.GitHubToken
+	}
+	pulls, err := fetchJSON[[]struct {
+		Title   string `json:"title"`
+		HTMLURL string `json:"html_url"`
+	}](ctx, d.http(), http.MethodGet,
+		"https://api.github.com/repos/genius-invokation/genius-invokation/pulls?state=all&sort=updated&direction=desc",
+		nil, headers, maxShortRespBytes,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(pulls) == 0 {
+		return nil, model.ErrMissing("暂无匹配的 Pull Request")
+	}
+	return textResp(pulls[0].Title + "\n" + pulls[0].HTMLURL), nil
 }

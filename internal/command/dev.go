@@ -289,25 +289,6 @@ func formatArxivEnrichPart(p arxivPaper) string {
 	)
 }
 
-func parseTLDRCommand(arg string) (platform, cmd string, ok bool) {
-	s := strings.ToLower(strings.TrimSpace(arg))
-	if s == "" {
-		return "", "", false
-	}
-	if strings.Contains(s, "/") {
-		p, c, hasSlash := strings.Cut(s, "/")
-		if !hasSlash || strings.Contains(c, "/") || !isSafeSlug(p) || !isSafeSlug(c) {
-			return "", "", false
-		}
-		return p, c, true
-	}
-	slug := strings.Join(strings.Fields(s), "-")
-	if !isSafeSlug(slug) {
-		return "", "", false
-	}
-	return "", slug, true
-}
-
 type v2exTopic struct {
 	Title   string `json:"title"`
 	URL     string `json:"url"`

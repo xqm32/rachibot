@@ -215,7 +215,7 @@ func TestShortCircuitCommands(t *testing.T) {
 		return RunShortCircuit(ctx, d, inv)
 	}
 
-	// tags & labels
+	// tags & labels (including empty state)
 	r, ok, err := run(model.Request{Msg: "#a#k:1#k:2 labels"})
 	if err != nil || !ok || model.ResponseText(r) != "a\nk: 1, 2" {
 		t.Fatalf("labels = (%+v, %v, %v)", r, ok, err)
@@ -223,6 +223,21 @@ func TestShortCircuitCommands(t *testing.T) {
 	r, ok, err = run(model.Request{Msg: "#a#k:1 tags"})
 	if err != nil || !ok || model.ResponseText(r) != "a, k" {
 		t.Fatalf("tags = (%+v, %v, %v)", r, ok, err)
+	}
+	r, ok, err = run(model.Request{Msg: "tags"})
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "未携带任何标签") {
+		t.Fatalf("empty tags = (%+v, %v, %v)", r, ok, err)
+	}
+	r, ok, err = run(model.Request{Msg: "labels"})
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "未携带任何标签") {
+		t.Fatalf("empty labels = (%+v, %v, %v)", r, ok, err)
+	}
+
+	// set English prose guard must not hijack natural English sentences
+	for _, prose := range []string{"set a timer for 5 minutes", "set up a local server", "set it to 10"} {
+		if _, handled, err := run(model.Request{QQ: "u1", Msg: prose}); err != nil || handled {
+			t.Fatalf("natural English %q should not match set: handled=%v err=%v", prose, handled, err)
+		}
 	}
 
 	// set, get, get history
@@ -302,7 +317,7 @@ func TestShortCircuitCommands(t *testing.T) {
 	d.PublicHTTPClient = roomSrv.Client()
 	_ = kv.Set(ctx, store.Key("$urls"), "S1: "+roomSrv.URL)
 	_ = kv.Set(ctx, store.Key("#announcement"), "🈚️")
-	r, ok, err = run(model.Request{Msg: "r"})
+	r, ok, err = run(model.Request{Msg: "rooms"})
 	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "0007 👉 Alice 🆚 Bob") {
 		t.Fatalf("rooms = (%+v, %v, %v)", r, ok, err)
 	}
@@ -333,7 +348,7 @@ func TestWordBoundariesAndModelSkip(t *testing.T) {
 	}
 
 	// Explicit /model skips pure utility short-circuit commands.
-	for _, msg := range []string{"/g ping", "/g 404", "/g set a b", "/g r", "/g credits"} {
+	for _, msg := range []string{"/g ping", "/g set a b", "/g rooms", "/g credits"} {
 		inv, err := dsl.Parse(model.Request{Msg: msg})
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", msg, err)
@@ -496,12 +511,12 @@ func TestNilMemosGuards(t *testing.T) {
 		t.Fatalf("memo with nil Memos = (handled=%v, err=%v), want ErrUnavailable", handled, err)
 	}
 
-	pollInv, err := dsl.Parse(model.Request{Msg: "m", Ref: "https://memos.example.com/memos/123"})
+	pollInv, err := dsl.Parse(model.Request{Msg: "memo", Ref: "https://memos.example.com/memos/123"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, handled, err := RunShortCircuit(t.Context(), d, pollInv); !handled || !errors.Is(err, model.ErrInvalidInput) {
-		t.Fatalf("m with nil Memos = (handled=%v, err=%v), want ErrInvalidInput", handled, err)
+	if _, handled, err := RunShortCircuit(t.Context(), d, pollInv); !handled || !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("memo poll with nil Memos = (handled=%v, err=%v), want ErrUnavailable", handled, err)
 	}
 }
 

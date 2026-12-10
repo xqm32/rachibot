@@ -43,20 +43,8 @@ func fetchBilibiliVideo(ctx context.Context, d *Deps, bvid string) (bilibiliVide
 	return payload.Data, nil
 }
 
-func handleBilibili(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	bvid, _, ok := resolveBVIDFromArgs(rest, inv.Ref)
-	if !ok {
-		return nil, usageError("/xbv <BV号或视频链接>", "/xbv BV1xx411c7mD")
-	}
-	v, err := fetchBilibiliVideo(ctx, d, bvid)
-	if err != nil {
-		return nil, err
-	}
-	return textResp(formatBilibiliCard(v)), nil
-}
-
 func handleEpicFree(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-	raw, err := fetchBytes(ctx, d.http(), http.MethodGet, epicFreeGamesURL, nil, map[string]string{
+	raw, err := fetchBytes(ctx, d.http(), epicFreeGamesURL, map[string]string{
 		"Accept":     "application/json",
 		"User-Agent": marketBrowserUA,
 	})
@@ -113,16 +101,4 @@ func fetchWikiSummary(ctx context.Context, d *Deps, query string, tags *dsl.TagS
 	}
 	summary.Lang = lang
 	return summary, nil
-}
-
-func handleWiki(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	query, err := mustNonEmptyArg(rest, inv.Ref, "/xwiki <词条>（可选 #zh / #en）", "/xwiki Go (programming language)")
-	if err != nil {
-		return nil, err
-	}
-	summary, err := fetchWikiSummary(ctx, d, query, inv.Tags)
-	if err != nil {
-		return nil, err
-	}
-	return textResp(formatWikiCard(summary)), nil
 }

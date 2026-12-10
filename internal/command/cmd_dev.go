@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
@@ -14,10 +15,24 @@ import (
 
 var (
 	githubAPIBaseURL = "https://api.github.com"
+	githubSearchURL  = "https://api.github.com/search/repositories"
 	arxivAPIBaseURL  = "https://export.arxiv.org/api/query"
-	tldrPagesBaseURL = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages"
 	v2exHotURL       = "https://www.v2ex.com/api/topics/hot.json"
+	hnTopStoriesURL  = "https://hacker-news.firebaseio.com/v0/topstories.json"
+	hnItemURLFmt     = "https://hacker-news.firebaseio.com/v0/item/%d.json"
 )
+
+func githubHeaders(d *Deps) map[string]string {
+	headers := map[string]string{
+		"Accept":               "application/vnd.github+json",
+		"X-GitHub-Api-Version": "2022-11-28",
+		"User-Agent":           "rachibot",
+	}
+	if d != nil && d.GitHubToken != "" {
+		headers["Authorization"] = "Bearer " + d.GitHubToken
+	}
+	return headers
+}
 
 type ghRepoPayload struct {
 	FullName        string `json:"full_name"`
@@ -44,14 +59,7 @@ func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 		return nil, usageError("/xgh <owner/repo>（或仓库 URL）", "/xgh golang/go")
 	}
 
-	headers := map[string]string{
-		"Accept":               "application/vnd.github+json",
-		"X-GitHub-Api-Version": "2022-11-28",
-		"User-Agent":           "rachibot",
-	}
-	if d != nil && d.GitHubToken != "" {
-		headers["Authorization"] = "Bearer " + d.GitHubToken
-	}
+	headers := githubHeaders(d)
 
 	basePath := fmt.Sprintf("%s/repos/%s/%s", githubAPIBaseURL, url.PathEscape(owner), url.PathEscape(repo))
 
@@ -116,7 +124,7 @@ func resolveArxivIDFromArgs(rest, ref string) (paperID, prompt string, ok bool) 
 
 func fetchArxivPaper(ctx context.Context, d *Deps, id string) (arxivPaper, error) {
 	u := fmt.Sprintf("%s?id_list=%s", arxivAPIBaseURL, url.QueryEscape(id))
-	xmlData, err := fetchBytes(ctx, d.http(), http.MethodGet, u, nil, map[string]string{
+	xmlData, err := fetchBytes(ctx, d.http(), u, map[string]string{
 		"Accept":     "application/atom+xml,application/xml",
 		"User-Agent": "rachibot",
 	})
@@ -126,42 +134,6 @@ func fetchArxivPaper(ctx context.Context, d *Deps, id string) (arxivPaper, error
 	return decodeArxivAtom(xmlData, id)
 }
 
-func handleArxiv(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	id, _, ok := resolveArxivIDFromArgs(rest, inv.Ref)
-	if !ok {
-		return nil, usageError("/xarxiv <论文ID或链接>", "/xarxiv 2401.00001")
-	}
-	paper, err := fetchArxivPaper(ctx, d, id)
-	if err != nil {
-		return nil, err
-	}
-	return textResp(formatArxivPaperCard(paper)), nil
-}
-
-func handleTLDR(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (model.Response, error) {
-	platform, cmd, ok := parseTLDRCommand(rest)
-	if !ok {
-		return nil, usageError("/xtldr [linux|osx|common] <命令名>", "/xtldr tar")
-	}
-	platforms := []string{"common", "linux", "osx"}
-	if platform != "" {
-		platforms = []string{platform}
-	}
-	var lastErr error
-	for _, p := range platforms {
-		u := fmt.Sprintf("%s/%s/%s.md", tldrPagesBaseURL, url.PathEscape(p), url.PathEscape(cmd))
-		body, err := fetchBytes(ctx, d.http(), http.MethodGet, u, nil, map[string]string{"User-Agent": "rachibot"})
-		if err == nil {
-			return textResp(strings.TrimSpace(string(body))), nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, model.ErrMissing("未找到命令手册：" + cmd)
-}
-
 func fetchV2EXHot(ctx context.Context, d *Deps) ([]v2exTopic, error) {
 	return fetchJSON[[]v2exTopic](ctx, d.http(), http.MethodGet, v2exHotURL, nil, map[string]string{
 		"Accept":     "application/json",
@@ -169,10 +141,91 @@ func fetchV2EXHot(ctx context.Context, d *Deps) ([]v2exTopic, error) {
 	}, maxShortRespBytes)
 }
 
-func handleV2EX(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-	topics, err := fetchV2EXHot(ctx, d)
-	if err != nil {
-		return nil, err
+func fetchHNTop(ctx context.Context, d *Deps, limit int) (string, error) {
+	if limit <= 0 {
+		limit = 10
 	}
-	return textResp(formatV2EXHot(topics, 10)), nil
+	ids, err := fetchJSON[[]int](ctx, d.http(), http.MethodGet, hnTopStoriesURL, nil, nil, maxShortRespBytes)
+	if err != nil {
+		return "", err
+	}
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+
+	type hnStory struct {
+		ID          int    `json:"id"`
+		Title       string `json:"title"`
+		URL         string `json:"url"`
+		Score       int    `json:"score"`
+		Descendants int    `json:"descendants"`
+	}
+	stories := make([]hnStory, len(ids))
+	grp, grpCtx := errgroup.WithContext(ctx)
+	grp.SetLimit(8)
+	for i, id := range ids {
+		grp.Go(func() error {
+			u := fmt.Sprintf(hnItemURLFmt, id)
+			item, itemErr := fetchJSON[hnStory](grpCtx, d.http(), http.MethodGet, u, nil, nil, maxShortRespBytes)
+			if itemErr == nil && strings.TrimSpace(item.Title) != "" {
+				if item.ID == 0 {
+					item.ID = id
+				}
+				stories[i] = item
+			}
+			return nil
+		})
+	}
+	_ = grp.Wait()
+
+	var lines []string
+	idx := 1
+	for _, s := range stories {
+		if strings.TrimSpace(s.Title) == "" {
+			continue
+		}
+		link := s.URL
+		if link == "" {
+			link = "https://news.ycombinator.com/item?id=" + strconv.Itoa(s.ID)
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s (▲%d · 💬%d)\n%s", idx, s.Title, s.Score, s.Descendants, link))
+		idx++
+	}
+	if len(lines) == 0 {
+		return "暂无 Hacker News 热门内容", nil
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func fetchGitHubTrending(ctx context.Context, d *Deps, limit int) (string, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	since := d.now().In(shanghaiLoc).AddDate(0, 0, -7).Format("2006-01-02")
+	u := fmt.Sprintf("%s?q=%s&sort=stars&order=desc&per_page=%d", githubSearchURL, url.QueryEscape("created:>="+since), limit)
+	payload, err := fetchJSON[struct {
+		Items []ghRepoPayload `json:"items"`
+	}](ctx, d.http(), http.MethodGet, u, nil, githubHeaders(d), maxShortRespBytes)
+	if err != nil {
+		return "", err
+	}
+	if len(payload.Items) == 0 {
+		return "暂无 GitHub 热门新项目", nil
+	}
+	lines := make([]string, 0, len(payload.Items))
+	for i, it := range payload.Items {
+		meta := fmt.Sprintf("⭐ %s", formatCompactCount(it.StargazersCount))
+		if it.Language != "" {
+			meta += " · " + it.Language
+		}
+		block := fmt.Sprintf("%d. %s (%s)", i+1, it.FullName, meta)
+		if it.Description != "" {
+			block += "\n   " + model.TruncateRunes(it.Description, 120)
+		}
+		if it.HTMLURL != "" {
+			block += "\n   " + it.HTMLURL
+		}
+		lines = append(lines, block)
+	}
+	return strings.Join(lines, "\n"), nil
 }

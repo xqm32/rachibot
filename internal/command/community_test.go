@@ -45,10 +45,12 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 		Clock:      func() time.Time { return fixedNow },
 	}
 
-	bvOut, err := handleBilibili(t.Context(), d, dsl.Invocation{}, "https://www.bilibili.com/video/BV1xx411c7mD/?spm=1")
+	bvCardInv, _ := dsl.Parse(model.Request{Msg: "bv https://www.bilibili.com/video/BV1xx411c7mD/?spm=1"})
+	bvCardOutcome, err := RunEnrichers(t.Context(), d, bvCardInv)
 	if err != nil {
 		t.Fatal(err)
 	}
+	bvOut := bvCardOutcome.(ShortCircuitOutcome).Response
 	if !strings.Contains(model.ResponseText(bvOut), "Go 调度器源码剖析") || !strings.Contains(model.ResponseText(bvOut), "12.5万") {
 		t.Fatalf("unexpected bv card: %s", model.ResponseText(bvOut))
 	}
@@ -70,16 +72,18 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 		t.Fatalf("unexpected bgm card: %s", model.ResponseText(bgmOut))
 	}
 
-	wikiOut, err := handleWiki(t.Context(), d, dsl.Invocation{Tags: dsl.NewTagSet()}, "Go语言")
+	wikiCardInv, _ := dsl.Parse(model.Request{Msg: "#zh wiki Go语言"})
+	wikiCardOutcome, err := RunEnrichers(t.Context(), d, wikiCardInv)
 	if err != nil {
 		t.Fatal(err)
 	}
+	wikiOut := wikiCardOutcome.(ShortCircuitOutcome).Response
 	if !strings.Contains(model.ResponseText(wikiOut), "Go语言") || !strings.Contains(model.ResponseText(wikiOut), "静态强类型") {
 		t.Fatalf("unexpected wiki card: %s", model.ResponseText(wikiOut))
 	}
 
-	// Stage 2 enrichers with /g
-	bvInv, err := dsl.Parse(model.Request{Msg: "/g bv BV1xx411c7mD 总结一下核心观点"})
+	// Stage 2 enrichers with trailing question or /g
+	bvInv, err := dsl.Parse(model.Request{Msg: "bv BV1xx411c7mD 总结一下核心观点"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +96,7 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 		t.Fatalf("unexpected bv enrich result: %#v", bvER)
 	}
 
-	wikiInv, err := dsl.Parse(model.Request{Msg: "/g#zh wiki Go语言"})
+	wikiInv, err := dsl.Parse(model.Request{Msg: "#zh wiki Go语言 | 用一句话概括"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +105,7 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 		t.Fatal(err)
 	}
 	wikiER := wikiOutcome.(ContinueOutcome).Delta
-	if len(wikiER.Parts) != 1 || len(wikiER.ConsumedTags) != 2 {
+	if len(wikiER.Parts) != 1 || wikiER.effectiveMsg("") != "用一句话概括" || len(wikiER.ConsumedTags) != 3 {
 		t.Fatalf("unexpected wiki enrich result: %#v", wikiER)
 	}
 }

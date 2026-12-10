@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -39,11 +38,50 @@ func isTodoAISubcommand(subLower string) bool {
 	}
 }
 
-func todoScope(inv dsl.Invocation) (scope string, groupMode bool) {
-	if inv.Tags.Has("group") {
-		return "group:" + groupScope(inv), true
+func stripTodoGroupPrefix(inv dsl.Invocation, rest string) (scope string, groupMode bool, effectiveRest string) {
+	groupMode = inv.Tags != nil && inv.Tags.Has("group")
+	effectiveRest = rest
+	if first, tail := splitArg(rest); strings.EqualFold(first, "group") || first == "群" {
+		groupMode = true
+		effectiveRest = tail
 	}
-	return watchOwner(inv), false
+	if groupMode {
+		return "group:" + groupScope(inv), true, effectiveRest
+	}
+	return watchOwner(inv), false, effectiveRest
+}
+
+func todoBoardButtons(board TodoBoard, groupMode bool) [][]model.ActionButton {
+	prefix := "t:"
+	if groupMode {
+		prefix = "tg:"
+	}
+	var rows [][]model.ActionButton
+	var curRow []model.ActionButton
+	for _, it := range sortTodoItems(board.Items(), true) {
+		if it.Done {
+			continue
+		}
+		curRow = append(curRow, model.ActionButton{
+			Label: fmt.Sprintf("✅ #%d %s", it.ID, model.TruncateRunes(it.Title, 12)),
+			Data:  prefix + "d:" + strconv.Itoa(it.ID),
+		})
+		if len(curRow) == 2 {
+			rows = append(rows, curRow)
+			curRow = nil
+		}
+		if len(rows) == 2 {
+			break
+		}
+	}
+	if len(curRow) > 0 {
+		rows = append(rows, curRow)
+	}
+	rows = append(rows, []model.ActionButton{{
+		Label: "🔄 刷新",
+		Data:  prefix + "ls",
+	}})
+	return rows
 }
 
 func todoTypedKey(scope string) store.TypedScalar[TodoBoard] {
@@ -97,71 +135,24 @@ func updateTodoBoard(
 	return finalBoard, nil
 }
 
-func resolveAliasChainKV(ctx context.Context, kv store.KVStore, start string) (string, []string, error) {
+func resolveTodoModel(ctx context.Context, kv store.KVReader) (route string, ok bool, err error) {
 	if kv == nil {
-		return "", nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return "", false, nil
 	}
-	cur := strings.TrimPrefix(strings.TrimSpace(start), "/")
-	return store.ResolveAliasChain(ctx, kv, []string{cur}, maxTodoModelHops)
-}
-
-func resolveTodoModel(ctx context.Context, kv store.KVStore, inv dsl.Invocation) (route, source string, ok bool, err error) {
-	if kv == nil {
-		return "", "", false, nil
-	}
-	type modelCandidate struct {
-		key          store.ScalarKey
-		source       string
-		fixedRoute   string
-		useStoredVal bool
-	}
-	candidates := make([]modelCandidate, 0, 4)
-	if inv.Tags.Has("group") {
-		candidates = append(candidates, modelCandidate{
-			key:          store.TodoModelKey("group:" + groupScope(inv)),
-			source:       "群组默认",
-			useStoredVal: true,
-		})
-	}
-	candidates = append(candidates,
-		modelCandidate{
-			key:          store.TodoModelKey(watchOwner(inv)),
-			source:       "个人默认",
-			useStoredVal: true,
-		},
-		modelCandidate{
-			key:        store.AliasKey("todo"),
-			source:     "全局 /todo",
-			fixedRoute: "todo",
-		},
-		modelCandidate{
-			key:        store.AliasKey(""),
-			source:     "机器人默认 /",
-			fixedRoute: "",
-		},
-	)
-	keys := make([]store.ScalarKey, len(candidates))
-	for i, c := range candidates {
-		keys[i] = c.key
+	keys := []store.ScalarKey{
+		store.AliasKey("todo"),
+		store.AliasKey(""),
 	}
 	vals, found, err := kv.MGet(ctx, keys...)
 	if err != nil {
-		return "", "", false, err
+		return "", false, err
 	}
-	for i, c := range candidates {
-		if i >= len(found) || !found[i] {
-			continue
+	for i, keyRoute := range []string{"todo", ""} {
+		if i < len(found) && found[i] && strings.TrimSpace(vals[i]) != "" {
+			return keyRoute, true, nil
 		}
-		if c.useStoredVal {
-			val := strings.TrimPrefix(strings.TrimSpace(vals[i]), "/")
-			if val == "" {
-				continue
-			}
-			return val, c.source, true, nil
-		}
-		return c.fixedRoute, c.source, true, nil
 	}
-	return "", "", false, nil
+	return "", false, nil
 }
 
 func extractTodoTagMeta(tags *dsl.TagSet) (prio TodoPriority, hasPrio bool, due string, hasDue bool) {
@@ -196,7 +187,8 @@ func parseTodoShortCmd(inv dsl.Invocation) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	sub, _ := splitArg(rest)
+	_, _, effectiveRest := stripTodoGroupPrefix(inv, rest)
+	sub, _ := splitArg(effectiveRest)
 	if isTodoAISubcommand(strings.ToLower(sub)) {
 		return "", false
 	}
@@ -207,17 +199,14 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 	if d == nil || d.KV == nil {
 		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	sub, tail := splitArg(rest)
+	scope, groupMode, effectiveRest := stripTodoGroupPrefix(inv, rest)
+	sub, tail := splitArg(effectiveRest)
 	subLower := strings.ToLower(sub)
 
-	if subLower == "model" || subLower == "m" || subLower == "模型" {
-		return handleTodoModel(ctx, d, inv, tail)
-	}
 	if subLower == "help" || subLower == "?" {
 		return textResp(todoHelpText()), nil
 	}
 
-	scope, groupMode := todoScope(inv)
 	now := d.now()
 
 	switch subLower {
@@ -232,14 +221,20 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		} else if inv.Tags.Has("done") {
 			filter = "done"
 		}
-		return textResp(formatTodoBoard(board, filter, groupMode, now)), nil
+		return model.TextResponse{
+			Text:    formatTodoBoard(board, filter, groupMode, now),
+			Buttons: todoBoardButtons(board, groupMode),
+		}, nil
 
 	case "all":
 		board, err := loadTodoBoard(ctx, d.KV, scope)
 		if err != nil {
 			return nil, err
 		}
-		return textResp(formatTodoBoard(board, "all", groupMode, now)), nil
+		return model.TextResponse{
+			Text:    formatTodoBoard(board, "all", groupMode, now),
+			Buttons: todoBoardButtons(board, groupMode),
+		}, nil
 
 	case "add", "a", "新增", "添加":
 		title := firstNonEmptyArg(tail, inv.Ref)
@@ -261,6 +256,13 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		return textResp("➕ 已添加：" + formatTodoItemLine(added, now)), nil
 
 	case "done", "ok", "finish", "完成":
+		if strings.TrimSpace(tail) == "" {
+			board, err := loadTodoBoard(ctx, d.KV, scope)
+			if err != nil {
+				return nil, err
+			}
+			return textResp(formatTodoBoard(board, "done", groupMode, now)), nil
+		}
 		return handleTodoDoneToggle(ctx, d.KV, scope, tail, true, now)
 
 	case "undone", "undo", "reopen", "未完成":
@@ -401,8 +403,8 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 
 	default:
 		return nil, usageError(
-			"/xtodo [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask|model]",
-			"/xtodo add 买牛奶 · /xtodo ai 帮我整理本周待办 · /xtodo model g",
+			"/xtodo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask]",
+			"/xtodo add 买牛奶 · /xtodo group add 聚餐 · /xtodo ai 整理本周待办",
 		)
 	}
 }
@@ -460,120 +462,13 @@ func handleTodoDoneToggle(
 	return textResp(strings.Join(updated, "\n")), nil
 }
 
-func handleTodoModel(ctx context.Context, d *Deps, inv dsl.Invocation, tail string) (model.Response, error) {
-	arg, extra := splitArg(tail)
-	if extra != "" {
-		return nil, usageError("/xtodo model <别名或provider/model>", "/xtodo model g · /xtodo model gemini/gemini-2.5-flash")
-	}
-	scope, groupMode := todoScope(inv)
-	isGlobal := inv.Tags.Has("global")
-
-	if arg == "" {
-		route, source, ok, err := resolveTodoModel(ctx, d.KV, inv)
-		if err != nil {
-			return nil, err
-		}
-		var b strings.Builder
-		if !ok {
-			b.WriteString("🤖 当前未配置待办 AI 默认模型（尚未生效任何默认路由）")
-		} else {
-			displayRoute := "/" + route
-			if route == "" {
-				displayRoute = "/"
-			}
-			fmt.Fprintf(&b, "🤖 当前待办 AI 默认模型：%s（来源：%s）", displayRoute, source)
-			if resolved, chain, cErr := resolveAliasChainKV(ctx, d.KV, route); cErr == nil && len(chain) > 1 {
-				fmt.Fprintf(&b, "\n🔗 解析链路：%s（目标：%s）", store.FormatAliasChain(chain), resolved)
-			}
-		}
-		b.WriteString("\n\n设置示例：")
-		b.WriteString("\n• /xtodo model g — 使用别名 /g 作为个人默认")
-		b.WriteString("\n• /xtodo model gemini/gemini-2.5-flash — 直接指定模型")
-		b.WriteString("\n• /x#group todo model claude — 设置当前群待办默认模型")
-		b.WriteString("\n• /x#global todo model g — 设置全局 /todo 默认模型")
-		b.WriteString("\n• /xtodo model reset — 恢复上一级默认（还可用 /x<模型> todo ... 临时覆盖）")
-		return textResp(b.String()), nil
-	}
-
-	argLower := strings.ToLower(arg)
-	if argLower == "reset" || argLower == "clear" || argLower == "default" || argLower == "off" {
-		targetName := "个人"
-		targetKey := store.TodoModelKey(scope)
-		if isGlobal {
-			targetName = "全局 /todo"
-			targetKey = store.AliasKey("todo")
-		} else if groupMode {
-			targetName = "群组"
-		}
-		if _, err := d.KV.Del(ctx, targetKey); err != nil {
-			return nil, err
-		}
-		route, source, ok, err := resolveTodoModel(ctx, d.KV, inv)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return textResp(fmt.Sprintf("已清除%s待办默认模型，当前无回退默认模型", targetName)), nil
-		}
-		displayRoute := "/" + route
-		if route == "" {
-			displayRoute = "/"
-		}
-		return textResp(fmt.Sprintf("已清除%s待办默认模型，当前回退至：%s（%s）", targetName, displayRoute, source)), nil
-	}
-
-	spec, isDirect, err := normalizeTodoModelSpec(arg)
-	if err != nil {
-		return nil, err
-	}
-	var resolved string
-	var chain []string
-	if isDirect {
-		resolved = spec
-		chain = []string{spec}
-	} else {
-		resolved, chain, err = resolveAliasChainKV(ctx, d.KV, spec)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if isGlobal {
-		if err := d.KV.Set(ctx, store.AliasKey("todo"), spec); err != nil {
-			return nil, err
-		}
-		histJSON, err := json.Marshal(historyEntry{
-			Value:     spec,
-			UpdatedAt: d.now().UTC(),
-			UpdatedBy: inv.QQ,
-		})
-		if err == nil {
-			_ = d.KV.AppendCappedList(ctx, store.KeyHistory("/todo"), 42, 0, string(histJSON))
-		}
-		return textResp(fmt.Sprintf("✅ 已设置全局待办默认模型（/todo）：%s\n🔗 解析链路：%s（目标：%s）", spec, store.FormatAliasChain(chain), resolved)), nil
-	}
-
-	if err := d.KV.Set(ctx, store.TodoModelKey(scope), spec); err != nil {
-		return nil, err
-	}
-	scopeLabel := "个人"
-	if groupMode {
-		scopeLabel = "群组"
-	}
-	if len(chain) > 1 {
-		return textResp(fmt.Sprintf("✅ 已设置%s待办 AI 默认模型：/%s\n🔗 解析链路：%s（目标：%s）", scopeLabel, spec, store.FormatAliasChain(chain), resolved)), nil
-	}
-	return textResp(fmt.Sprintf("✅ 已设置%s待办 AI 默认模型：%s", scopeLabel, spec)), nil
-}
-
 func todoHelpText() string {
 	return strings.Join([]string{
-		"📋 待办清单（触发词：/xtodo · /xtd · /x待办）",
-		"• 基础操作：/xtodo（看未完成）、/xtodo all（看全部）、/xtodo add <内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）",
+		"📋 待办清单（触发词：/xtodo · /xtd · /x待办，群待办可加 group 或 #group）",
+		"• 基础操作：/xtodo（看未完成）、/xtodo done（看已完成）、/xtodo all（看全部）、/xtodo add <内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）",
 		"• 状态管理：/xtodo done <编号...>、/xtodo undone <编号...>、/xtodo edit <编号> <新内容>、/xtodo prio <编号> <high|med|low|none>、/xtodo due <编号> <日期|clear>、/xtodo rm <编号...>、/xtodo clear [all]",
 		"• AI 助手：/xtodo ai <自然语言指令>、/xtodo extract <文本或回复消息>、/xtodo split <编号>、/xtodo plan、/xtodo review、/xtodo ask <问题>",
-		"• 模型设置：/xtodo model [别名或provider/model | reset]",
-		"• 常用标签：#group（群待办）、#preview（AI 只预览不落盘）、#global（配合 model 设全局 /todo）、/x<模型> todo ...（临时指定模型）",
+		"• 模型设置：/xset /todo <别名或模型>（未设置时回退到默认 /，也可用 /x/g todo ... 临时指定）",
 	}, "\n")
 }
 
@@ -672,7 +567,6 @@ type todoPostProcessor struct {
 	scope     string
 	groupMode bool
 	mode      TodoMode
-	baseBoard *TodoBoard
 	actor     string
 	clock     func() time.Time
 }
@@ -687,7 +581,7 @@ func (p todoPostProcessor) Apply(ctx context.Context, rawText, modelLabel string
 	if p.clock != nil {
 		now = p.clock()
 	}
-	out, err := applyTodoAIResponseWithBase(ctx, p.kv, p.scope, p.groupMode, p.mode, p.baseBoard, p.actor, rawText, modelLabel, now)
+	out, err := ApplyTodoAIResponse(ctx, p.kv, p.scope, p.groupMode, p.mode, p.actor, rawText, modelLabel, now)
 	telemetry.EndSpan(span, err)
 	return out, err
 }
@@ -697,12 +591,12 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
 
-	intent, err := parseTodoIntent(inv, rest)
+	scope, groupMode, effectiveRest := stripTodoGroupPrefix(inv, rest)
+	intent, err := parseTodoIntent(inv, effectiveRest)
 	if err != nil {
 		return nil, err
 	}
 
-	scope, groupMode := todoScope(inv)
 	board, err := loadTodoBoard(ctx, d.KV, scope)
 	if err != nil {
 		return nil, err
@@ -744,19 +638,22 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 
 	var routeOverride string
 	if inv.Name == "" {
-		route, _, ok, err := resolveTodoModel(ctx, d.KV, inv)
+		route, ok, err := resolveTodoModel(ctx, d.KV)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
+			exampleCmd := "/x/g todo"
+			if trimmed := strings.TrimSpace(rest); trimmed != "" {
+				exampleCmd += " " + trimmed
+			}
 			return nil, model.ErrBadInput(
-				"尚未配置待办 AI 默认模型，请先用 /xtodo model <别名或模型> 设置\n示例：/xtodo model g · /xtodo model gemini/gemini-2.5-flash\n（也可临时指定模型，例如：/x/g todo " + strings.TrimSpace(rest) + "）",
+				"尚未配置待办 AI 默认模型，请先用 /xset /todo <别名或模型> 设置（或直接指定模型，如 " + exampleCmd + "）",
 			)
 		}
 		routeOverride = route
 	}
 
-	baseSnapshot := board
 	boardContext := formatTodoBoardForPrompt(board, groupMode, d.now())
 	return ContinueOutcome{Delta: PromptDelta{
 		Parts:              []model.Part{model.TextPart{Text: boardContext}},
@@ -769,7 +666,6 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			scope:     scope,
 			groupMode: groupMode,
 			mode:      todoMode,
-			baseBoard: &baseSnapshot,
 			actor:     inv.QQ,
 			clock:     d.Clock,
 		},
@@ -789,28 +685,14 @@ func combineTodoUserInput(primary, ref string) string {
 }
 
 // ApplyTodoAIResponse parses structured AI actions according to mode, persists mutations
-// to KV when mode == TodoModeApply, and formats a concise user-facing summary.
+// directly against the live board under atomic CAS when mode == TodoModeApply, and formats
+// a concise user-facing summary.
 func ApplyTodoAIResponse(
 	ctx context.Context,
 	kv store.KVStore,
 	scope string,
 	groupMode bool,
 	mode TodoMode,
-	actor string,
-	rawText string,
-	modelLabel string,
-	now time.Time,
-) (string, error) {
-	return applyTodoAIResponseWithBase(ctx, kv, scope, groupMode, mode, nil, actor, rawText, modelLabel, now)
-}
-
-func applyTodoAIResponseWithBase(
-	ctx context.Context,
-	kv store.KVStore,
-	scope string,
-	groupMode bool,
-	mode TodoMode,
-	baseBoard *TodoBoard,
 	actor string,
 	rawText string,
 	modelLabel string,
@@ -861,16 +743,6 @@ func applyTodoAIResponseWithBase(
 		logs, actionWarnings, _ = applyTodoActions(&board, parsed.Actions, actor, now)
 	} else {
 		board, err = updateTodoBoard(ctx, kv, scope, func(b *TodoBoard) (bool, error) {
-			if baseBoard != nil && !todoBoardsEqual(*baseBoard, *b) {
-				local := TodoBoard{nextID: baseBoard.NextID(), items: baseBoard.Items()}
-				var changed bool
-				logs, actionWarnings, changed = applyTodoActions(&local, parsed.Actions, actor, now)
-				if !changed {
-					return false, nil
-				}
-				*b = MergeTodoBoards(*baseBoard, local, *b)
-				return true, nil
-			}
 			var changed bool
 			logs, actionWarnings, changed = applyTodoActions(b, parsed.Actions, actor, now)
 			return changed, nil

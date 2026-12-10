@@ -3,9 +3,7 @@ package command
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -120,7 +118,7 @@ func formatTimestampQuery(arg string, now time.Time) (string, error) {
 		}
 	}
 
-	return "", usageError("/xts [秒或毫秒时间戳 | 日期时间 | now]", "/xts 1700000000 · /xts 2026-12-10 08:00:00")
+	return "", usageError("/xtime [城市|时区|时间戳|日期时间|now]", "/xtime tokyo · /xtime 1700000000")
 }
 
 func formatRelativeTime(d time.Duration) string {
@@ -230,7 +228,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 		sidesStr, modStr, _ = strings.Cut(rest, "+")
 		parsedMod, err := strconv.Atoi(modStr)
 		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
-			return "", model.ErrBadInput("骰子加值格式有误（范围 -10000~10000）")
+			return "", model.ErrBadInput(fmt.Sprintf("骰子加值格式有误（范围 -%d~%d）", maxDiceMod, maxDiceMod))
 		}
 		mod = parsedMod
 	case strings.Contains(rest, "-"):
@@ -238,7 +236,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 		sidesStr, modStr, _ = strings.Cut(rest, "-")
 		parsedMod, err := strconv.Atoi(modStr)
 		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
-			return "", model.ErrBadInput("骰子加值格式有误（范围 -10000~10000）")
+			return "", model.ErrBadInput(fmt.Sprintf("骰子加值格式有误（范围 -%d~%d）", maxDiceMod, maxDiceMod))
 		}
 		mod = -parsedMod
 	}
@@ -279,12 +277,11 @@ func splitPickCandidates(raw string) []string {
 		return nil
 	}
 	var parts []string
-	switch {
-	case strings.Contains(trimmed, "\n"):
-		parts = strings.Split(trimmed, "\n")
-	case strings.ContainsAny(trimmed, ",，"):
-		parts = strings.FieldsFunc(trimmed, func(r rune) bool { return r == ',' || r == '，' })
-	default:
+	if strings.ContainsAny(trimmed, "\n|｜,，、") {
+		parts = strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == '\n' || r == '|' || r == '｜' || r == ',' || r == '，' || r == '、'
+		})
+	} else {
 		parts = strings.Fields(trimmed)
 	}
 	out := make([]string, 0, len(parts))
@@ -401,72 +398,4 @@ func computeJRRP(userID string, now time.Time) string {
 		fmt.Sprintf("🍀 今日人品 (%s): %d/100 · %s", dateStr, score, tier),
 		fmt.Sprintf("✅ 宜：%s  |  ❌ 忌：%s", jrrpActions[goodIdx], jrrpActions[badIdx]),
 	}, "\n")
-}
-
-func decodeBase64URLSegment(seg string) ([]byte, error) {
-	if b, err := base64.RawURLEncoding.DecodeString(seg); err == nil {
-		return b, nil
-	}
-	return base64.URLEncoding.DecodeString(seg)
-}
-
-func decodeJWTInspection(raw string, now time.Time) (string, error) {
-	tok := strings.TrimSpace(raw)
-	if len(tok) > 7 && strings.EqualFold(tok[:7], "Bearer ") {
-		tok = strings.TrimSpace(tok[7:])
-	}
-	parts := strings.Split(tok, ".")
-	if len(parts) != 3 {
-		return "", model.ErrBadInput("JWT 格式有误，应为 header.payload.signature 三段式")
-	}
-
-	hdrBytes, err := decodeBase64URLSegment(parts[0])
-	if err != nil {
-		return "", model.ErrBadInput("JWT Header Base64 解码失败")
-	}
-	payBytes, err := decodeBase64URLSegment(parts[1])
-	if err != nil {
-		return "", model.ErrBadInput("JWT Payload Base64 解码失败")
-	}
-
-	var hdr map[string]any
-	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		return "", model.ErrBadInput("JWT Header 不是合法 JSON")
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(payBytes, &payload); err != nil {
-		return "", model.ErrBadInput("JWT Payload 不是合法 JSON")
-	}
-
-	var lines []string
-	var meta []string
-	if alg, ok := hdr["alg"].(string); ok && alg != "" {
-		meta = append(meta, "alg="+alg)
-	}
-	if typ, ok := hdr["typ"].(string); ok && typ != "" {
-		meta = append(meta, "typ="+typ)
-	}
-	if iss, ok := payload["iss"].(string); ok && iss != "" {
-		meta = append(meta, "iss="+iss)
-	}
-	if sub, ok := payload["sub"].(string); ok && sub != "" {
-		meta = append(meta, "sub="+sub)
-	}
-	lines = append(lines, "🔐 JWT ("+strings.Join(meta, ", ")+")")
-
-	if expSec, ok := payload["exp"].(float64); ok {
-		expAt := time.Unix(int64(expSec), 0)
-		rel := formatRelativeTime(now.Sub(expAt))
-		status := "✅ 有效 (" + rel + ")"
-		if !expAt.After(now) {
-			status = "⚠️ 已过期 (" + rel + ")"
-		}
-		lines = append(lines, fmt.Sprintf("⏱️ exp: %s · %s", expAt.In(shanghaiLoc).Format("2006-01-02 15:04:05 MST"), status))
-	}
-
-	prettyPayload, err := json.MarshalIndent(payload, "", "  ")
-	if err == nil {
-		lines = append(lines, model.TruncateRunes(string(prettyPayload), 2048))
-	}
-	return strings.Join(lines, "\n"), nil
 }

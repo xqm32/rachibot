@@ -62,8 +62,8 @@ func doRequest(ctx context.Context, client *http.Client, method, targetURL strin
 	return client.Do(req)
 }
 
-func fetchBytes(ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string) ([]byte, error) {
-	resp, err := doRequest(ctx, client, method, targetURL, reqBody, headers)
+func fetchBytes(ctx context.Context, client *http.Client, targetURL string, headers map[string]string) ([]byte, error) {
+	resp, err := doRequest(ctx, client, http.MethodGet, targetURL, nil, headers)
 	if err != nil {
 		return nil, err
 	}

@@ -76,19 +76,34 @@ func TestGitHubRepoAndArxivCommands(t *testing.T) {
 		t.Fatalf("unexpected gh card:\n%s", text)
 	}
 
-	// Stage 1: arxiv card
+	// Hybrid arxiv: bare request short-circuits with card; trailing question or #pdf enriches for AI.
 	inv, _ = dsl.Parse(model.Request{Msg: "arxiv 1706.03762v5"})
-	r, ok, err = RunShortCircuit(t.Context(), d, inv)
-	if err != nil || !ok {
-		t.Fatalf("arxiv = (%v, %v, %v)", r, ok, err)
+	outcome, err := RunEnrichers(t.Context(), d, inv)
+	if err != nil {
+		t.Fatalf("arxiv bare enricher err=%v", err)
 	}
-	if text := model.ResponseText(r); !strings.Contains(text, "Attention Is All You Need") || !strings.Contains(text, "Ashish Vaswani") {
+	sc, ok := outcome.(ShortCircuitOutcome)
+	if !ok {
+		t.Fatalf("arxiv bare expected ShortCircuitOutcome, got %#v", outcome)
+	}
+	if text := model.ResponseText(sc.Response); !strings.Contains(text, "Attention Is All You Need") || !strings.Contains(text, "Ashish Vaswani") {
 		t.Fatalf("unexpected arxiv card:\n%s", text)
+	}
+
+	// Hybrid arxiv with trailing question (even without /g) enters AI mode
+	aiQInv, _ := dsl.Parse(model.Request{Msg: "arxiv 1706.03762v5 核心创新是什么"})
+	outcomeQ, err := RunEnrichers(t.Context(), d, aiQInv)
+	if err != nil {
+		t.Fatalf("arxiv question err=%v", err)
+	}
+	erQ := outcomeQ.(ContinueOutcome).Delta
+	if len(erQ.Parts) != 1 || erQ.MsgOverride == nil || *erQ.MsgOverride != "核心创新是什么" {
+		t.Fatalf("arxiv trailing question = %+v", erQ)
 	}
 
 	// Stage 2: /g#pdf arxiv 1706.03762v5 summarize
 	aiInv, _ := dsl.Parse(model.Request{Msg: "/g#pdf arxiv 1706.03762v5 summarize"})
-	outcome, err := RunEnrichers(t.Context(), d, aiInv)
+	outcome, err = RunEnrichers(t.Context(), d, aiInv)
 	if err != nil {
 		t.Fatalf("arxiv enricher err=%v", err)
 	}
@@ -101,54 +116,75 @@ func TestGitHubRepoAndArxivCommands(t *testing.T) {
 	}
 }
 
-func TestTLDRAndV2EXCommands(t *testing.T) {
+func TestNewsCommandSourcesAndAI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/tldr/common/tar.md":
-			_, _ = w.Write([]byte("# tar\n\n> Archiving utility.\n\n- Create an archive:\n\n`tar -cf target.tar file1 file2`"))
 		case "/v2ex":
 			_, _ = w.Write([]byte(`[{"title":"Go 1.27 发布体验","url":"https://www.v2ex.com/t/1","replies":42,"node":{"name":"go","title":"Go"}}]`))
+		case "/hn/top.json":
+			_, _ = w.Write([]byte(`[101]`))
+		case "/hn/item/101.json":
+			_, _ = w.Write([]byte(`{"id":101,"title":"Show HN: Zero-alloc Go parser","url":"https://example.test/hn","score":210,"descendants":38}`))
+		case "/gh/search":
+			_, _ = w.Write([]byte(`{"items":[{"full_name":"xqm32/rachibot","description":"Go AI bot","language":"Go","stargazers_count":1520,"html_url":"https://github.com/xqm32/rachibot"}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
 
-	origTLDR, origV2EX := tldrPagesBaseURL, v2exHotURL
-	tldrPagesBaseURL = srv.URL + "/tldr"
+	origV2EX, origHNTop, origHNItem, origGHSearch := v2exHotURL, hnTopStoriesURL, hnItemURLFmt, githubSearchURL
 	v2exHotURL = srv.URL + "/v2ex"
+	hnTopStoriesURL = srv.URL + "/hn/top.json"
+	hnItemURLFmt = srv.URL + "/hn/item/%d.json"
+	githubSearchURL = srv.URL + "/gh/search"
 	defer func() {
-		tldrPagesBaseURL = origTLDR
-		v2exHotURL = origV2EX
+		v2exHotURL, hnTopStoriesURL, hnItemURLFmt, githubSearchURL = origV2EX, origHNTop, origHNItem, origGHSearch
 	}()
 
 	d := &Deps{KV: newMemKV(), HTTPClient: srv.Client()}
 
-	// tldr common/tar
-	inv, _ := dsl.Parse(model.Request{Msg: "tldr tar"})
-	r, ok, err := RunShortCircuit(t.Context(), d, inv)
-	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "tar -cf target.tar") {
-		t.Fatalf("tldr = (%q, %v, %v)", model.ResponseText(r), ok, err)
-	}
-
-	// Stage 1 v2ex
-	inv, _ = dsl.Parse(model.Request{Msg: "v2ex"})
-	r, ok, err = RunShortCircuit(t.Context(), d, inv)
-	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "[Go] Go 1.27 发布体验 (💬 42)") {
-		t.Fatalf("v2ex = (%q, %v, %v)", model.ResponseText(r), ok, err)
-	}
-
-	// Stage 2 /g v2ex summarize
-	aiInv, _ := dsl.Parse(model.Request{Msg: "/g v2ex 总结热议"})
-	outcome, err := RunEnrichers(t.Context(), d, aiInv)
+	// Bare news -> defaults to v2ex short-circuit card
+	invV2, _ := dsl.Parse(model.Request{Msg: "news"})
+	outV2, err := RunEnrichers(t.Context(), d, invV2)
 	if err != nil {
-		t.Fatalf("v2ex enricher err=%v", err)
+		t.Fatal(err)
 	}
-	er := outcome.(ContinueOutcome).Delta
-	if len(er.Parts) != 1 || er.MsgOverride == nil || *er.MsgOverride != "总结热议" {
-		t.Fatalf("v2ex enricher = %+v", er)
+	if !strings.Contains(model.ResponseText(outV2.(ShortCircuitOutcome).Response), "[Go] Go 1.27 发布体验 (💬 42)") {
+		t.Fatalf("news bare = %#v", outV2)
 	}
-	if tp, ok := er.Parts[0].(model.TextPart); !ok || !strings.Contains(tp.Text, "<v2ex-hot>") {
-		t.Fatalf("expected <v2ex-hot> TextPart, got %#v", er.Parts[0])
+
+	// news hn card
+	invHN, _ := dsl.Parse(model.Request{Msg: "news hn"})
+	outHN, err := RunEnrichers(t.Context(), d, invHN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt := model.ResponseText(outHN.(ShortCircuitOutcome).Response); !strings.Contains(txt, "Zero-alloc Go parser") || !strings.Contains(txt, "▲210") {
+		t.Fatalf("news hn = %q", txt)
+	}
+
+	// news gh card
+	invGH, _ := dsl.Parse(model.Request{Msg: "news gh"})
+	outGH, err := RunEnrichers(t.Context(), d, invGH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt := model.ResponseText(outGH.(ShortCircuitOutcome).Response); !strings.Contains(txt, "xqm32/rachibot") || !strings.Contains(txt, "⭐ 1.5k") {
+		t.Fatalf("news gh = %q", txt)
+	}
+
+	// news hn <prompt> -> AI ContinueOutcome with built-in inline instruction (no extra Redis tag required)
+	invAI, _ := dsl.Parse(model.Request{Msg: "/g news hn 挑两条点评"})
+	outAI, err := RunEnrichers(t.Context(), d, invAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cont := outAI.(ContinueOutcome).Delta
+	if cont.ExtraTags != nil || len(cont.InlineInstructions) != 1 || *cont.MsgOverride != "挑两条点评" {
+		t.Fatalf("unexpected news AI delta: %+v", cont)
+	}
+	if tp, ok := cont.Parts[0].(model.TextPart); !ok || !strings.Contains(tp.Text, `<news source="hn">`) {
+		t.Fatalf("expected <news source=\"hn\"> part, got %#v", cont.Parts[0])
 	}
 }

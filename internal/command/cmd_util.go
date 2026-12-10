@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -20,25 +21,56 @@ var (
 	openMeteoForecastURL = "https://api.open-meteo.com/v1/forecast"
 )
 
-func parseWorldClockCmd(inv dsl.Invocation) (string, bool) {
+var timeProseStopwords = map[string]struct{}{
+	"to": {}, "is": {}, "for": {}, "of": {}, "in": {}, "on": {}, "at": {},
+	"the": {}, "a": {}, "an": {}, "was": {}, "will": {}, "has": {}, "have": {},
+	"with": {}, "out": {}, "up": {}, "off": {}, "back": {}, "ago": {}, "flies": {},
+	"money": {}, "left": {}, "zone": {}, "zones": {}, "it": {}, "as": {}, "or": {},
+}
+
+func isDateTimeOrTimestamp(s string) bool {
+	if s == "" || strings.EqualFold(s, "now") {
+		return true
+	}
+	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return true
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02"} {
+		if _, err := time.ParseInLocation(layout, s, shanghaiLoc); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTimeCmd(inv dsl.Invocation) (string, bool) {
 	arg, ok := matchWord(inv.Msg, "time")
 	if !ok {
 		return "", false
 	}
 	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" {
-		return arg, true
+	if isDateTimeOrTimestamp(trimmed) {
+		return trimmed, true
 	}
 	key := strings.ToLower(strings.ReplaceAll(trimmed, " ", ""))
 	if _, known := cityTimezones[key]; known {
-		return arg, true
+		return trimmed, true
 	}
-	if !strings.ContainsFunc(trimmed, unicode.IsSpace) {
-		if _, err := time.LoadLocation(trimmed); err == nil {
-			return arg, true
+	fields := strings.Fields(trimmed)
+	if len(fields) == 1 {
+		if _, err := time.LoadLocation(fields[0]); err == nil {
+			return trimmed, true
 		}
 	}
-	return "", false
+	if len(fields) > 2 {
+		return "", false
+	}
+	for _, f := range fields {
+		if _, stop := timeProseStopwords[strings.ToLower(f)]; stop {
+			return "", false
+		}
+	}
+	return trimmed, true
 }
 
 func parseRollCmd(inv dsl.Invocation) (string, bool) {
@@ -53,23 +85,68 @@ func parseRollCmd(inv dsl.Invocation) (string, bool) {
 	return "", false
 }
 
-func handleTimestamp(_ context.Context, d *Deps, inv dsl.Invocation, arg string) (model.Response, error) {
-	if arg == "" {
-		arg = strings.TrimSpace(inv.Ref)
+func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (model.Response, error) {
+	now := d.now()
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
+		clocks, err := formatWorldClock("", now)
+		if err != nil {
+			return nil, err
+		}
+		return textResp(clocks + "\n" + fmt.Sprintf("⏱️ %d s | %d ms", now.Unix(), now.UnixMilli())), nil
 	}
-	out, err := formatTimestampQuery(arg, d.now())
-	if err != nil {
-		return nil, err
+	if isDateTimeOrTimestamp(trimmed) {
+		out, err := formatTimestampQuery(trimmed, now)
+		if err != nil {
+			return nil, err
+		}
+		return textResp(out), nil
 	}
-	return textResp(out), nil
-}
+	key := strings.ToLower(strings.ReplaceAll(trimmed, " ", ""))
+	if _, known := cityTimezones[key]; known {
+		out, err := formatWorldClock(trimmed, now)
+		if err != nil {
+			return nil, err
+		}
+		return textResp(out), nil
+	}
+	if !strings.ContainsFunc(trimmed, unicode.IsSpace) {
+		if _, err := time.LoadLocation(trimmed); err == nil {
+			out, fmtErr := formatWorldClock(trimmed, now)
+			if fmtErr != nil {
+				return nil, fmtErr
+			}
+			return textResp(out), nil
+		}
+	}
 
-func handleWorldClock(_ context.Context, d *Deps, _ dsl.Invocation, arg string) (model.Response, error) {
-	out, err := formatWorldClock(arg, d.now())
+	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=zh&format=json", openMeteoGeoURL, url.QueryEscape(trimmed))
+	geo, err := fetchJSON[struct {
+		Results []struct {
+			Name     string `json:"name"`
+			Country  string `json:"country"`
+			Admin1   string `json:"admin1"`
+			Timezone string `json:"timezone"`
+		} `json:"results"`
+	}](ctx, d.http(), http.MethodGet, geoURL, nil, nil, maxShortRespBytes)
 	if err != nil {
 		return nil, err
 	}
-	return textResp(out), nil
+	if len(geo.Results) == 0 || strings.TrimSpace(geo.Results[0].Timezone) == "" {
+		return nil, model.ErrMissing("未找到城市或时区：" + trimmed)
+	}
+	locInfo := geo.Results[0]
+	tz, err := time.LoadLocation(locInfo.Timezone)
+	if err != nil {
+		return nil, model.ErrMissing("未找到城市或时区：" + trimmed)
+	}
+	place := locInfo.Name
+	if locInfo.Admin1 != "" && locInfo.Admin1 != locInfo.Name {
+		place += ", " + locInfo.Admin1
+	} else if locInfo.Country != "" {
+		place += ", " + locInfo.Country
+	}
+	return textResp(fmt.Sprintf("🕒 %s (%s)\n%s", place, locInfo.Timezone, now.In(tz).Format("2006-01-02 15:04:05 Mon MST (Z07:00)"))), nil
 }
 
 func handleRoll(_ context.Context, _ *Deps, _ dsl.Invocation, expr string) (model.Response, error) {
@@ -184,19 +261,4 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 
 func handleJRRP(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	return textResp(computeJRRP(inv.QQ, d.now())), nil
-}
-
-func handleJWT(_ context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	tok := strings.TrimSpace(rest)
-	if tok == "" {
-		tok = strings.TrimSpace(inv.Ref)
-	}
-	if tok == "" {
-		return nil, usageError("/xjwt <Token>（或回复 Token 发送 /xjwt）", "/xjwt eyJhbGciOi...")
-	}
-	out, err := decodeJWTInspection(tok, d.now())
-	if err != nil {
-		return nil, err
-	}
-	return textResp(out), nil
 }

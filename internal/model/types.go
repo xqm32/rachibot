@@ -17,6 +17,7 @@ type Request struct {
 	Group     string `json:"group,omitempty"`
 	Msg       string `json:"msg"`
 	Ref       string `json:"ref,omitempty"`
+	RefAuthor string `json:"ref_author,omitempty"`
 	Image     string `json:"image,omitempty"`
 	ImageData []byte `json:"-"`
 	ImageMIME string `json:"-"`
@@ -28,9 +29,16 @@ type Response interface {
 	isResponse()
 }
 
-// TextResponse represents a plain-text response body.
+// ActionButton defines an inline interactive button attached to a Telegram response.
+type ActionButton struct {
+	Label string
+	Data  string
+}
+
+// TextResponse represents a plain-text response body with optional interactive buttons.
 type TextResponse struct {
-	Text string
+	Text    string
+	Buttons [][]ActionButton
 }
 
 func (TextResponse) isResponse() {}

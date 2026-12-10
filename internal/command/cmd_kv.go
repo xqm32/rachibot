@@ -30,6 +30,9 @@ func handleLabels(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Respons
 			lines = append(lines, entry.Key)
 		}
 	}
+	if len(lines) == 0 {
+		return textResp("📭 当前消息未携带任何标签"), nil
+	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
@@ -126,6 +129,9 @@ func handleEcho(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 	}
 	if inv.Tags.Has("ref") && inv.Ref != "" {
 		return textResp(inv.Ref), nil
+	}
+	if rest == "" {
+		return nil, usageError("/xecho <内容>（支持 #ref / #image）", "/xecho hello")
 	}
 	return textResp(rest), nil
 }

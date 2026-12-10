@@ -22,8 +22,10 @@ import (
 )
 
 const (
-	maxEnrichRespBytes = 4 << 20 // 4 MiB
-	maxRawLinkBytes    = 2 << 20 // 2 MiB
+	maxEnrichRespBytes      = 4 << 20 // 4 MiB
+	maxRawLinkBytes         = 2 << 20 // 2 MiB
+	newsSummarySystemPrompt = "你是精炼高效的科技资讯主编。请结合下方 <news> 中的实时热门列表与用户的关注点，用清晰、客观、分点精炼的中文提炼核心看点与关键链接。"
+	lolAnalysisSystemPrompt = "你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘。"
 )
 
 //go:embed help.md
@@ -258,59 +260,13 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "help"))
 		return enrichHelp(ctx, d, inv, rest)
 	}
-	if rest, ok := matchWord(msg, "lol"); ok {
-		span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
-		p, sr, err := enrichLOL(ctx, d, inv, rest)
-		if err != nil {
-			return nil, err
-		}
-		if sr != nil {
-			return ShortCircuitOutcome{Response: sr}, nil
-		}
-		empty := ""
-		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride: &empty,
-			ExtraTags:   dsl.TagSetFromBare("lol"),
-			Parts:       p,
-		}}, nil
+	if rest, ok := matchWord(msg, "match"); ok {
+		span.SetAttributes(attribute.String("rachibot.enricher", "match"))
+		return enrichMatch(ctx, d, inv, rest)
 	}
-	if rest, ok := matchWord(msg, "hacker news"); ok {
-		span.SetAttributes(attribute.String("rachibot.enricher", "hacker_news"))
-		text, err := fetchText(ctx, d.http(), "https://news.ycombinator.com", nil)
-		if err != nil {
-			return nil, err
-		}
-		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride: &rest,
-			ExtraTags:   dsl.TagSetFromBare("hacker-news"),
-			Parts:       []model.Part{model.TextPart{Text: text}},
-		}}, nil
-	}
-	if _, ok := matchWord(msg, "github trending"); ok {
-		span.SetAttributes(attribute.String("rachibot.enricher", "github_trending"))
-		text, err := fetchText(ctx, d.http(), "https://github.com/trending", nil)
-		if err != nil {
-			return nil, err
-		}
-		empty := ""
-		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride: &empty,
-			ExtraTags:   dsl.TagSetFromBare("github-trending"),
-			Parts:       []model.Part{model.TextPart{Text: text}},
-		}}, nil
-	}
-	if rest, ok := matchWord(msg, "v2ex"); ok {
-		span.SetAttributes(attribute.String("rachibot.enricher", "v2ex"))
-		topics, err := fetchV2EXHot(ctx, d)
-		if err != nil {
-			return nil, err
-		}
-		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride: &rest,
-			Parts: []model.Part{model.TextPart{
-				Text: "<v2ex-hot>\n" + formatV2EXHot(topics, 15) + "\n</v2ex-hot>",
-			}},
-		}}, nil
+	if rest, ok := matchWord(msg, "news"); ok {
+		span.SetAttributes(attribute.String("rachibot.enricher", "news"))
+		return enrichNews(ctx, d, inv, rest)
 	}
 	if rest, ok := matchWord(msg, "xkcd"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "xkcd"))
@@ -328,28 +284,6 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 			Parts:        p,
 		}}, nil
 	}
-	if msg == "ask" && inv.Ref != "" {
-		span.SetAttributes(attribute.String("rachibot.enricher", "ask"))
-		text, ok, err := d.KV.Get(ctx, store.Key("$smart-questions"))
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			text, err = fetchText(ctx, d.http(), "http://www.catb.org/~esr/faqs/smart-questions.html", nil)
-			if err != nil {
-				return nil, err
-			}
-			if err := d.KV.SetEX(ctx, store.Key("$smart-questions"), text, 24*time.Hour); err != nil {
-				return nil, err
-			}
-		}
-		empty := ""
-		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride: &empty,
-			ExtraTags:   dsl.TagSetFromBare("ask"),
-			Parts:       []model.Part{model.TextPart{Text: text}},
-		}}, nil
-	}
 	if rest, ok := matchWord(msg, "arxiv"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
 		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
@@ -360,7 +294,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		if err != nil {
 			return nil, err
 		}
-		if inv.Tags.Has("card") {
+		if inv.Tags.Has("card") || (inv.Name == "" && strings.TrimSpace(tail) == "" && !inv.Tags.Has("pdf")) {
 			return ShortCircuitOutcome{Response: textResp(formatArxivPaperCard(paper))}, nil
 		}
 		parts := []model.Part{model.TextPart{Text: formatArxivEnrichPart(paper)}}
@@ -383,9 +317,13 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		if err != nil {
 			return nil, err
 		}
+		if inv.Tags.Has("card") || (inv.Name == "" && strings.TrimSpace(tail) == "") {
+			return ShortCircuitOutcome{Response: textResp(formatBilibiliCard(v))}, nil
+		}
 		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride: &tail,
-			Parts:       []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(v)}},
+			MsgOverride:  &tail,
+			ConsumedTags: []string{"card"},
+			Parts:        []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(v)}},
 		}}, nil
 	}
 	if rest, ok := matchTodoTrigger(msg); ok {
@@ -394,7 +332,8 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 	}
 	if rest, ok := matchWord(msg, "wiki"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))
-		query, err := mustNonEmptyArg(rest, inv.Ref, "/xwiki <词条>（可选 #zh / #en）", "/xwiki Go (programming language)")
+		rawTopic, rawQuestion, hasQ := strings.Cut(strings.ReplaceAll(rest, "｜", "|"), "|")
+		query, err := mustNonEmptyArg(rawTopic, inv.Ref, "/xwiki <词条> [| 提问]（可选 #zh / #en）", "/xwiki Go (programming language)")
 		if err != nil {
 			return nil, err
 		}
@@ -402,14 +341,108 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		if err != nil {
 			return nil, err
 		}
-		empty := ""
+		question := strings.TrimSpace(rawQuestion)
+		if inv.Tags.Has("card") || (inv.Name == "" && !hasQ) {
+			return ShortCircuitOutcome{Response: textResp(formatWikiCard(summary))}, nil
+		}
 		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride:  &empty,
-			ConsumedTags: []string{"zh", "en"},
+			MsgOverride:  &question,
+			ConsumedTags: []string{"zh", "en", "card"},
 			Parts:        []model.Part{model.TextPart{Text: formatWikiEnrichPart(summary)}},
 		}}, nil
 	}
 	return ContinueOutcome{}, nil
+}
+
+func enrichNews(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichOutcome, error) {
+	first, tail := splitArg(rest)
+	src := "v2ex"
+	prompt := rest
+	switch strings.ToLower(first) {
+	case "v2ex", "hn", "gh":
+		src = strings.ToLower(first)
+		prompt = tail
+	}
+
+	wantsAI := inv.Name != "" || strings.TrimSpace(prompt) != ""
+	limit := 10
+	if wantsAI {
+		limit = 15
+	}
+
+	var formatted string
+	var err error
+	switch src {
+	case "v2ex":
+		var topics []v2exTopic
+		topics, err = fetchV2EXHot(ctx, d)
+		if err == nil {
+			formatted = formatV2EXHot(topics, limit)
+		}
+	case "hn":
+		formatted, err = fetchHNTop(ctx, d, limit)
+	case "gh":
+		formatted, err = fetchGitHubTrending(ctx, d, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !wantsAI {
+		return ShortCircuitOutcome{Response: textResp(formatted)}, nil
+	}
+	trimmedPrompt := strings.TrimSpace(prompt)
+	return ContinueOutcome{Delta: PromptDelta{
+		MsgOverride:        &trimmedPrompt,
+		InlineInstructions: []string{newsSummarySystemPrompt},
+		Parts: []model.Part{model.TextPart{
+			Text: fmt.Sprintf("<news source=%q>\n%s\n</news>", src, formatted),
+		}},
+	}}, nil
+}
+
+func enrichMatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichOutcome, error) {
+	first, tail := splitArg(rest)
+	game := "lol"
+	gameRest := rest
+	switch strings.ToLower(first) {
+	case "lol", "cs", "val":
+		game = strings.ToLower(first)
+		gameRest = tail
+	}
+
+	useLOLDetail := false
+	if game == "lol" && !inv.Tags.Has("grade") {
+		if inv.Tags.Has("gaming") || inv.Tags.Has("last") || inv.Tags.Has("news") || inv.Tags.Has("detail") {
+			useLOLDetail = true
+		} else if arg1, _ := splitArg(gameRest); arg1 != "" {
+			if _, dateErr := time.ParseInLocation("2006-01-02", arg1, shanghaiLoc); dateErr != nil {
+				useLOLDetail = true
+			}
+		}
+	}
+
+	if useLOLDetail {
+		parts, sr, err := enrichLOL(ctx, d, inv, gameRest)
+		if err != nil {
+			return nil, err
+		}
+		if sr != nil {
+			return ShortCircuitOutcome{Response: sr}, nil
+		}
+		empty := ""
+		return ContinueOutcome{Delta: PromptDelta{
+			MsgOverride:        &empty,
+			ConsumedTags:       []string{"gaming", "last", "news", "detail", "grade"},
+			InlineInstructions: []string{lolAnalysisSystemPrompt},
+			Parts:              parts,
+		}}, nil
+	}
+
+	resp, err := handleEsportsMatches(ctx, d, inv, esportsQuery{game: game, rest: gameRest})
+	if err != nil {
+		return nil, err
+	}
+	return ShortCircuitOutcome{Response: resp}, nil
 }
 
 func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (EnrichOutcome, error) {
@@ -447,6 +480,9 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 	gaming := filterActiveLOLGames(allGames, q)
 
 	if inv.Tags.Has("gaming") {
+		if len(gaming) == 0 {
+			return nil, textResp("📭 当前暂无进行中的 LOL 赛事"), nil
+		}
 		lines := make([]string, len(gaming))
 		for i, g := range gaming {
 			lines[i] = fmt.Sprintf("%s %s ~ %s", g.GameName, g.SDate, g.EDate)
@@ -478,6 +514,9 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 
 	selected := selectLOLMatches(matches, q)
 	if q.Filter == "all" {
+		if len(selected) == 0 {
+			return nil, textResp("📭 当日暂无 LOL 赛程"), nil
+		}
 		lines := make([]string, len(selected))
 		for i, mt := range selected {
 			lines[i] = formatLOLMatch(mt)
@@ -505,12 +544,21 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 		return nil, textResp(strings.Join(titles, "\n")), nil
 	}
 
-	auth, ok, err := d.KV.Get(ctx, store.Key("$lol"))
-	if err != nil {
-		return nil, nil, err
+	var auth string
+	if d != nil {
+		auth = strings.TrimSpace(d.LOLAPIToken)
 	}
-	if !ok || auth == "" {
-		return nil, nil, model.ErrDenied("未配置 LOL 数据接口授权（$lol）")
+	if auth == "" && d != nil && d.KV != nil {
+		val, ok, kvErr := d.KV.Get(ctx, store.Key("$lol"))
+		if kvErr != nil {
+			return nil, nil, kvErr
+		}
+		if ok {
+			auth = strings.TrimSpace(val)
+		}
+	}
+	if auth == "" {
+		return nil, nil, model.ErrDenied("未配置 LOL 数据接口授权（LOL_API_TOKEN 或 $lol）")
 	}
 	detailURL := "https://open.tjstats.com/match-auth-app/open/v1/compound/matchDetail?matchId=" + url.QueryEscape(last.BMatchID)
 	detail, err := fetchText(ctx, d.http(), detailURL, map[string]string{"authorization": auth})
@@ -697,7 +745,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 }
 
 func fetchText(ctx context.Context, client *http.Client, targetURL string, headers map[string]string) (string, error) {
-	data, err := fetchBytes(ctx, client, http.MethodGet, targetURL, nil, headers)
+	data, err := fetchBytes(ctx, client, targetURL, headers)
 	if err != nil {
 		return "", err
 	}

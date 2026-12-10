@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -23,11 +22,16 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 	if d.Memos == nil || !d.Memos.Configured() {
 		return nil, model.ErrServiceUnavailable("未配置 Memos 服务")
 	}
+	if content == "" && inv.Ref != "" {
+		if name, isMemoURL := parseMemoRefPath(inv.Ref, d.Memos.BaseURL()); isMemoURL {
+			return pollMemoURL(ctx, d, inv, name)
+		}
+	}
 	if content == "" {
 		content = inv.Ref
 	}
 	if content == "" {
-		return nil, usageError("/xmemo <内容>（或回复消息发 /xmemo）", "/xmemo 明天记得更新依赖")
+		return nil, usageError("/xmemo <内容>（或回复消息/Memos链接发 /xmemo）", "/xmemo 明天记得更新依赖")
 	}
 	name, err := d.Memos.Create(ctx, content)
 	if err != nil {
@@ -36,14 +40,23 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 	return textResp(d.Memos.MemoURL(name)), nil
 }
 
+func parseMemoRefPath(rawRef, baseURL string) (string, bool) {
+	link, err := url.Parse(strings.TrimSpace(rawRef))
+	memosBase, baseErr := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || baseErr != nil || link.Hostname() == "" || link.Hostname() != memosBase.Hostname() || !strings.HasPrefix(link.Path, "/memos/") {
+		return "", false
+	}
+	return strings.TrimLeft(link.Path, "/"), true
+}
+
 func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter string) (model.Response, error) {
 	if inv.Tags.Has("gemini") {
 		if d.GoogleAPIKey == "" {
 			return nil, model.ErrServiceUnavailable("未配置 Gemini 服务（缺少 API Key）")
 		}
-		bodyBytes, err := fetchBytes(ctx, d.http(), http.MethodGet,
+		bodyBytes, err := fetchBytes(ctx, d.http(),
 			"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
-			nil, map[string]string{"x-goog-api-key": d.GoogleAPIKey},
+			map[string]string{"x-goog-api-key": d.GoogleAPIKey},
 		)
 		if err != nil {
 			return nil, err
@@ -69,6 +82,9 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 			if strings.Contains(id, filter) {
 				lines = append(lines, id)
 			}
+		}
+		if len(lines) == 0 {
+			return textResp("📭 未找到匹配的模型"), nil
 		}
 		return textResp(strings.Join(lines, "\n")), nil
 	}
@@ -108,6 +124,9 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 		} else {
 			lines = append(lines, mod.ID)
 		}
+	}
+	if len(lines) == 0 {
+		return textResp("📭 未找到匹配的模型"), nil
 	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
@@ -153,6 +172,9 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		}
 		lines = append(lines, fmt.Sprintf("累计: %s 次调用 · 输入 %s / 输出 %s tokens", totalCalls, inTot, outTot))
 	}
+	if len(lines) == 0 {
+		return textResp("📭 未找到匹配的模型"), nil
+	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
@@ -189,18 +211,7 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.
 	return textResp(bal), nil
 }
 
-func handleMemoPoll(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	if d.Memos == nil || !d.Memos.Configured() {
-		return nil, usageError("回复一条 Memos 链接发送 /xm（需配置 Memos 服务，加 #now 立即拉取）", "/xm")
-	}
-	link, err := url.Parse(inv.Ref)
-	memosBase, baseErr := url.Parse(d.Memos.BaseURL())
-	if err != nil || baseErr != nil ||
-		link.Hostname() != memosBase.Hostname() ||
-		!strings.HasPrefix(link.Path, "/memos/") {
-		return nil, usageError("回复一条 Memos 链接发送 /xm（加 #now 立即拉取）", "/xm")
-	}
-	name := strings.TrimLeft(link.Path, "/")
+func pollMemoURL(ctx context.Context, d *Deps, inv dsl.Invocation, name string) (model.Response, error) {
 	deadline := d.now().Add(90 * time.Second)
 	var content string
 	for d.now().Before(deadline) {

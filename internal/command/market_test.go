@@ -131,8 +131,11 @@ func TestMarketQuotesStage1FallbackAndStage2Enrich(t *testing.T) {
 		t.Fatalf("unexpected batch quote output:\n%s", text)
 	}
 
-	// Stage 2: model-prefixed prompt embeds <market-quotes> context without short-circuiting.
-	aiInv, err := dsl.Parse(model.Request{Msg: "/g compare $NVDA and $100 budget"})
+	// Stage 2: model-prefixed prompt embeds <market-quotes> context without short-circuiting,
+	// while skipping shell env vars ($PATH, $API_KEY) and markdown code blocks/inline code.
+	aiInv, err := dsl.Parse(model.Request{
+		Msg: "/g compare $NVDA and $100 budget with $PATH $API_KEY `$MSFT` ```bash\necho $AAPL\n```",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +151,14 @@ func TestMarketQuotesStage1FallbackAndStage2Enrich(t *testing.T) {
 		t.Fatalf("RunEnrichers = (%#v)", outcome)
 	}
 	tp, ok := cont.Delta.Parts[0].(model.TextPart)
-	if !ok || !strings.Contains(tp.Text, "<market-quotes>") || !strings.Contains(tp.Text, "138.50 USD") {
+	if !ok || !strings.Contains(tp.Text, "<market-quotes>") || !strings.Contains(tp.Text, "138.50 USD") || strings.Contains(tp.Text, "AAPL") || strings.Contains(tp.Text, "MSFT") {
 		t.Fatalf("unexpected Stage 2 market part: %#v", cont.Delta.Parts[0])
+	}
+
+	// parseMarketQuery supports all 12 watchlist tickers without hitting the old 6-query cap.
+	twelve, ok := parseMarketQuery("$NVDA $AAPL $MSFT $GOOG $AMZN $META $TSLA $AMD $INTC $NFLX $AVGO $BTC")
+	if !ok || len(twelve) != 12 {
+		t.Fatalf("expected 12 tickers parsed, got len=%d ok=%v", len(twelve), ok)
 	}
 }
 

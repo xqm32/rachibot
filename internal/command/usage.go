@@ -29,3 +29,19 @@ func mustNonEmptyArg(rest, ref, syntax, example string) (string, error) {
 	}
 	return "", usageError(syntax, example)
 }
+
+func firstNonEmptyArg(rest, ref string) string {
+	if s := strings.TrimSpace(rest); s != "" {
+		return s
+	}
+	return strings.TrimSpace(ref)
+}
+
+func modelTruncateSingleLine(s string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	return string(runes[:maxRunes]) + "…"
+}

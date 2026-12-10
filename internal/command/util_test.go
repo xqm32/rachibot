@@ -1,7 +1,6 @@
 package command
 
 import (
-	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,29 +12,48 @@ import (
 	"github.com/xqm32/rachibot/internal/store"
 )
 
-func TestTimestampAndWorldClock(t *testing.T) {
+func TestTimeAndWorldClock(t *testing.T) {
 	fixed := time.Date(2026, time.May, 10, 4, 30, 0, 0, time.UTC)
-	d := &Deps{KV: newMemKV(), Clock: func() time.Time { return fixed }}
 
-	// ts now
-	inv, _ := dsl.Parse(model.Request{Msg: "ts"})
+	geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("name") == "Reykjavik" {
+			_, _ = w.Write([]byte(`{"results":[{"name":"Reykjavík","country":"Iceland","timezone":"Atlantic/Reykjavik"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer geoSrv.Close()
+
+	origGeo := openMeteoGeoURL
+	openMeteoGeoURL = geoSrv.URL
+	defer func() { openMeteoGeoURL = origGeo }()
+
+	d := &Deps{KV: newMemKV(), HTTPClient: geoSrv.Client(), Clock: func() time.Time { return fixed }}
+
+	// bare time shows world clocks + unix timestamp
+	inv, _ := dsl.Parse(model.Request{Msg: "time"})
 	r, ok, err := RunShortCircuit(t.Context(), d, inv)
-	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "2026-05-10 12:30:00 CST") {
-		t.Fatalf("ts now = (%q, %v, %v)", model.ResponseText(r), ok, err)
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "上海:") || !strings.Contains(model.ResponseText(r), "⏱️") {
+		t.Fatalf("time bare = (%q, %v, %v)", model.ResponseText(r), ok, err)
 	}
 
-	// ts milliseconds
-	inv, _ = dsl.Parse(model.Request{Msg: "ts 1778387400000"})
+	// time milliseconds
+	inv, _ = dsl.Parse(model.Request{Msg: "time 1778387400000"})
 	r, ok, err = RunShortCircuit(t.Context(), d, inv)
 	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "(ms,") {
-		t.Fatalf("ts ms = (%q, %v, %v)", model.ResponseText(r), ok, err)
+		t.Fatalf("time ms = (%q, %v, %v)", model.ResponseText(r), ok, err)
 	}
 
-	// time tokyo + false positive guard ("time to sleep" should NOT trigger)
+	// time tokyo + Open-Meteo city geocoding fallback ("time Reykjavik") + false positive guard ("time to sleep")
 	inv, _ = dsl.Parse(model.Request{Msg: "time tokyo"})
 	r, ok, err = RunShortCircuit(t.Context(), d, inv)
 	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "Asia/Tokyo") {
 		t.Fatalf("time tokyo = (%q, %v, %v)", model.ResponseText(r), ok, err)
+	}
+	inv, _ = dsl.Parse(model.Request{Msg: "time Reykjavik"})
+	r, ok, err = RunShortCircuit(t.Context(), d, inv)
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "Atlantic/Reykjavik") {
+		t.Fatalf("time Reykjavik = (%q, %v, %v)", model.ResponseText(r), ok, err)
 	}
 	inv, _ = dsl.Parse(model.Request{Msg: "time to sleep"})
 	if _, handled, err := RunShortCircuit(t.Context(), d, inv); err != nil || handled {
@@ -51,9 +69,12 @@ func TestRollAndPick(t *testing.T) {
 	if _, err := parseAndRollDice("99d6", nil); err == nil {
 		t.Fatal("expected error for dice count > 20")
 	}
+	if _, err := parseAndRollDice("1d6+999999", nil); err == nil || !strings.Contains(err.Error(), "-100000~100000") {
+		t.Fatalf("expected -100000~100000 modifier error, got %v", err)
+	}
 
 	kv := newMemKV()
-	_ = kv.Set(t.Context(), store.Key("lunch"), "火锅\n烧烤\n日料")
+	_ = kv.Set(t.Context(), store.Key("lunch"), "火锅 | 烧烤 | 日料")
 	d := &Deps{KV: kv}
 
 	// "roll back" without digits must not falsely trigger dice roller.
@@ -62,7 +83,12 @@ func TestRollAndPick(t *testing.T) {
 		t.Fatalf("'roll back deploy' should not trigger roll: handled=%v err=%v", handled, err)
 	}
 
-	// pick from Redis key
+	// pick with 、 delimiter
+	if got := splitPickCandidates("拉面、牛肉面、乌冬"); len(got) != 3 {
+		t.Fatalf("splitPickCandidates(、) = %v", got)
+	}
+
+	// pick from Redis key with | delimiters
 	inv, _ = dsl.Parse(model.Request{Msg: "pick lunch"})
 	r, ok, err := RunShortCircuit(t.Context(), d, inv)
 	if err != nil || !ok {
@@ -107,7 +133,7 @@ func TestWeatherCommand(t *testing.T) {
 	}
 }
 
-func TestJRRPAndJWTCommands(t *testing.T) {
+func TestJRRPCommand(t *testing.T) {
 	fixed := time.Date(2026, time.May, 10, 4, 0, 0, 0, time.UTC)
 	d := &Deps{KV: newMemKV(), Clock: func() time.Time { return fixed }}
 
@@ -120,19 +146,5 @@ func TestJRRPAndJWTCommands(t *testing.T) {
 	r2, _, _ := RunShortCircuit(t.Context(), d, inv1)
 	if model.ResponseText(r1) != model.ResponseText(r2) || !strings.Contains(model.ResponseText(r1), "/100") {
 		t.Fatalf("jrrp not deterministic or malformed: %q vs %q", model.ResponseText(r1), model.ResponseText(r2))
-	}
-
-	// JWT local decode + expiration check
-	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
-	pay := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u-42","iss":"rachibot","exp":1778392800}`))
-	tok := hdr + "." + pay + ".sig"
-	invJWT, _ := dsl.Parse(model.Request{Msg: "jwt Bearer " + tok})
-	jr, ok, err := RunShortCircuit(t.Context(), d, invJWT)
-	if err != nil || !ok {
-		t.Fatalf("jwt = (%v, %v, %v)", jr, ok, err)
-	}
-	jt := model.ResponseText(jr)
-	if !strings.Contains(jt, "alg=HS256") || !strings.Contains(jt, "sub=u-42") || !strings.Contains(jt, "✅ 有效") {
-		t.Fatalf("unexpected jwt decode output:\n%s", jt)
 	}
 }

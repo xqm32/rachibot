@@ -64,6 +64,9 @@ func TestVoteLifecycle(t *testing.T) {
 	if err != nil || !strings.Contains(model.ResponseText(res), "今晚吃啥") {
 		t.Fatalf("vote create = (%q, %v)", model.ResponseText(res), err)
 	}
+	if tr, ok := res.(model.TextResponse); !ok || len(tr.Buttons) != 2 {
+		t.Fatalf("expected 2 button rows (options + close) on open poll, got %#v", res)
+	}
 
 	// Cast + overwrite vote from u1, second vote from u2
 	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "1"); err != nil {
@@ -86,6 +89,9 @@ func TestVoteLifecycle(t *testing.T) {
 	if err != nil || !strings.Contains(model.ResponseText(closed), "投票已结束") {
 		t.Fatalf("vote close = (%q, %v)", model.ResponseText(closed), err)
 	}
+	if tr, ok := closed.(model.TextResponse); !ok || len(tr.Buttons) != 0 {
+		t.Fatalf("expected no buttons on closed poll, got %#v", closed)
+	}
 }
 
 func TestQuoteBoard(t *testing.T) {
@@ -95,7 +101,7 @@ func TestQuoteBoard(t *testing.T) {
 		Clock: func() time.Time { return fixed },
 	}
 
-	if _, err := handleQuote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1", Ref: "代码能跑就行"}, "add"); err != nil {
+	if _, err := handleQuote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1", Ref: "代码能跑就行", RefAuthor: "Alice"}, "add"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := handleQuote(t.Context(), d, dsl.Invocation{QQ: "u2", Group: "g1"}, "add 需求又改了"); err != nil {
@@ -103,7 +109,7 @@ func TestQuoteBoard(t *testing.T) {
 	}
 
 	searchRes, err := handleQuote(t.Context(), d, dsl.Invocation{Group: "g1"}, "代码")
-	if err != nil || !strings.Contains(model.ResponseText(searchRes), "代码能跑就行") {
+	if err != nil || !strings.Contains(model.ResponseText(searchRes), "代码能跑就行") || !strings.Contains(model.ResponseText(searchRes), "Alice") {
 		t.Fatalf("quote search = (%q, %v)", model.ResponseText(searchRes), err)
 	}
 

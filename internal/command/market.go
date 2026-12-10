@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	maxMarketQueries = 6
+	maxMarketQueries = 12
 	maxEnrichTickers = 4
 )
 
@@ -351,17 +351,81 @@ func parseMarketQuery(msg string) ([]quoteQuery, bool) {
 	return out, len(out) > 0
 }
 
+var shellEnvStopwords = map[string]struct{}{
+	"PATH": {}, "HOME": {}, "USER": {}, "PWD": {}, "SHELL": {}, "TERM": {}, "LANG": {},
+	"PORT": {}, "HOST": {}, "ENV": {}, "APP": {}, "NOW": {}, "KEY": {}, "URL": {},
+	"API": {}, "SQL": {}, "LOG": {}, "DIR": {}, "TMP": {}, "VAR": {}, "SRC": {},
+	"OUT": {}, "ERR": {}, "EOF": {}, "PID": {}, "UID": {}, "GID": {}, "IFS": {},
+	"OPT": {}, "ARG": {}, "ARGS": {}, "VAL": {}, "DATA": {}, "TEST": {}, "PROD": {},
+	"DEV": {}, "AUTH": {}, "JWT": {}, "AWS": {}, "GCP": {}, "CI": {}, "CD": {},
+	"ID": {}, "OK": {}, "NO": {}, "YES": {}, "ALL": {}, "NEW": {}, "OLD": {},
+	"MAX": {}, "MIN": {}, "SUM": {}, "AVG": {}, "LEN": {}, "NUM": {}, "STR": {},
+	"INT": {}, "MAP": {}, "SET": {}, "GET": {}, "PUT": {}, "DEL": {}, "RUN": {},
+	"END": {}, "TOP": {}, "BOT": {}, "DAY": {}, "TIME": {}, "DATE": {}, "YEAR": {},
+	"NAME": {}, "TYPE": {}, "CODE": {}, "FILE": {}, "LINE": {}, "WORD": {}, "TEXT": {},
+	"BODY": {}, "HEAD": {}, "ROOT": {}, "BASE": {}, "NODE": {}, "REDIS": {}, "TOKEN": {},
+	"DEBUG": {}, "TRACE": {}, "LEVEL": {}, "LIMIT": {}, "COUNT": {}, "INDEX": {},
+	"TOTAL": {}, "VALUE": {}, "STATE": {}, "STAGE": {}, "BUILD": {}, "IMAGE": {},
+	"MODEL": {}, "GROUP": {}, "QUERY": {}, "TITLE": {}, "LABEL": {}, "ERROR": {},
+	"WATCH": {}, "PROXY": {}, "CACHE": {}, "STORE": {}, "QUEUE": {}, "EVENT": {},
+	"TOPIC": {}, "SCOPE": {}, "OWNER": {}, "ADMIN": {}, "GUEST": {}, "LOCAL": {},
+	"CLOUD": {}, "EMAIL": {}, "PHONE": {}, "PRICE": {}, "SCORE": {}, "ORDER": {},
+}
+
+func stripMarkdownCodeSpans(s string) string {
+	if !strings.ContainsRune(s, '`') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "```") {
+			if end := strings.Index(s[i+3:], "```"); end >= 0 {
+				i += 3 + end + 3
+				b.WriteByte(' ')
+				continue
+			}
+			break
+		}
+		if s[i] == '`' {
+			end := -1
+			for j := i + 1; j < len(s) && s[j] != '\n'; j++ {
+				if s[j] == '`' {
+					end = j
+					break
+				}
+			}
+			if end >= 0 {
+				i = end + 1
+				b.WriteByte(' ')
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 func extractMarketTokens(msg string, limit int) []quoteQuery {
 	if limit <= 0 {
 		limit = maxEnrichTickers
 	}
+	cleaned := stripMarkdownCodeSpans(msg)
 	seen := make(map[string]struct{})
 	var out []quoteQuery
-	for f := range strings.FieldsSeq(msg) {
+	for f := range strings.FieldsSeq(cleaned) {
 		if !strings.HasPrefix(f, "$") {
 			continue
 		}
 		tok := strings.TrimRight(f, ",;!?，。！？）)】")
+		body := strings.TrimSpace(tok[1:])
+		if body == "" || strings.ContainsRune(body, '_') {
+			continue
+		}
+		if _, isEnv := shellEnvStopwords[strings.ToUpper(body)]; isEnv {
+			continue
+		}
 		q, ok := resolveQuoteSymbol(tok)
 		if !ok {
 			continue

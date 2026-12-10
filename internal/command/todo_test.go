@@ -122,23 +122,31 @@ func TestTodoShortCircuitCRUDAndGroupScope(t *testing.T) {
 		t.Fatalf("td add = (%q, %v, %v)", model.ResponseText(resp), handled, err)
 	}
 
-	// List
+	// List includes inline buttons for pending tasks
 	resp, handled, err = run("待办", "")
 	if err != nil || !handled || !strings.Contains(model.ResponseText(resp), "2 未完成 / 0 已完成") {
 		t.Fatalf("list = (%q, %v, %v)", model.ResponseText(resp), handled, err)
 	}
+	tr, ok := resp.(model.TextResponse)
+	if !ok || len(tr.Buttons) == 0 {
+		t.Fatalf("expected inline buttons on todo list, got %#v", resp)
+	}
 
-	// Group scope isolation
+	// Group scope isolation via both #group and `todo group`
 	resp, handled, err = run("#group todo add 群活动筹备", "")
 	if err != nil || !handled || !strings.Contains(model.ResponseText(resp), "#1 群活动筹备") {
 		t.Fatalf("group add = (%q, %v, %v)", model.ResponseText(resp), handled, err)
 	}
-	resp, handled, err = run("#group todo", "")
-	if err != nil || !handled || !strings.Contains(model.ResponseText(resp), "群待办清单（1 未完成") {
-		t.Fatalf("group list = (%q, %v, %v)", model.ResponseText(resp), handled, err)
+	resp, handled, err = run("todo group add 购买饮料", "")
+	if err != nil || !handled || !strings.Contains(model.ResponseText(resp), "#2 购买饮料") {
+		t.Fatalf("todo group add = (%q, %v, %v)", model.ResponseText(resp), handled, err)
+	}
+	resp, handled, err = run("todo group", "")
+	if err != nil || !handled || !strings.Contains(model.ResponseText(resp), "群待办清单（2 未完成") {
+		t.Fatalf("todo group list = (%q, %v, %v)", model.ResponseText(resp), handled, err)
 	}
 
-	// Edit, prio, due, multi-done, clear
+	// Edit, prio, due, multi-done, empty `todo done` view, clear
 	if _, _, err := run("todo edit 2 买意式咖啡豆", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +160,10 @@ func TestTodoShortCircuitCRUDAndGroupScope(t *testing.T) {
 	if err != nil || !strings.Contains(model.ResponseText(resp), "✅ #1") || !strings.Contains(model.ResponseText(resp), "✅ #2") {
 		t.Fatalf("multi done = (%q, %v)", model.ResponseText(resp), err)
 	}
+	resp, handled, err = run("todo done", "")
+	if err != nil || !handled || !strings.Contains(model.ResponseText(resp), "2 已完成") || !strings.Contains(model.ResponseText(resp), "#1") {
+		t.Fatalf("empty todo done view = (%q, %v, %v)", model.ResponseText(resp), handled, err)
+	}
 	resp, _, err = run("todo clear", "")
 	if err != nil || !strings.Contains(model.ResponseText(resp), "已清理 2 条已完成待办") {
 		t.Fatalf("clear = (%q, %v)", model.ResponseText(resp), err)
@@ -164,79 +176,45 @@ func TestTodoShortCircuitCRUDAndGroupScope(t *testing.T) {
 	}
 }
 
-func TestTodoModelSelectionPriorityAndConfig(t *testing.T) {
+func TestTodoModelSelectionAndDirectCASReplay(t *testing.T) {
 	now := time.Date(2026, 12, 10, 9, 0, 0, 0, shanghaiLoc)
 	kv := newMemKV()
 	d := &Deps{KV: kv, Clock: func() time.Time { return now }}
 	ctx := t.Context()
 
-	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
-	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
-
-	runShort := func(msg string) (string, error) {
-		inv, err := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: msg})
-		if err != nil {
-			return "", err
-		}
-		resp, handled, err := RunShortCircuit(ctx, d, inv)
-		if !handled && err == nil {
-			t.Fatalf("expected short-circuit for %q", msg)
-		}
-		return model.ResponseText(resp), err
+	// Unconfigured /todo and / returns clear guidance mentioning /xset /todo
+	invNone, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 加个会"})
+	if _, err := RunEnrichers(ctx, d, invNone); err == nil || !strings.Contains(err.Error(), "/xset /todo") {
+		t.Fatalf("expected unconfigured todo model error, got %v", err)
 	}
 
-	// Reject nonexistent alias
-	if _, err := runShort("todo model nonexistent"); err == nil || !strings.Contains(err.Error(), "未找到模型别名") {
-		t.Fatalf("expected missing alias error, got %v", err)
+	// Default `/` fallback works when /todo is not set
+	_ = kv.Set(ctx, store.AliasKey(""), "gemini/gemini-2.5-flash")
+	outDefault, err := RunEnrichers(ctx, d, invNone)
+	if err != nil {
+		t.Fatalf("default / fallback err = %v", err)
+	}
+	if cont := outDefault.(ContinueOutcome).Delta; cont.RouteOverride != "" {
+		t.Fatalf("expected RouteOverride=\"\" (bot default), got %q", cont.RouteOverride)
 	}
 
-	// Set personal model via alias
-	out, err := runShort("todo model g")
-	if err != nil || !strings.Contains(out, "个人待办 AI 默认模型：/g") || !strings.Contains(out, "gemini/gemini-2.5-flash") {
-		t.Fatalf("set personal model = (%q, %v)", out, err)
+	// Global `/todo` overrides `/`
+	_ = kv.Set(ctx, store.AliasKey("todo"), "anthropic/claude-sonnet-4")
+	outTodo, err := RunEnrichers(ctx, d, invNone)
+	if err != nil {
+		t.Fatalf("/todo RouteOverride err = %v", err)
+	}
+	if cont := outTodo.(ContinueOutcome).Delta; cont.RouteOverride != "todo" {
+		t.Fatalf("expected RouteOverride=\"todo\", got %q", cont.RouteOverride)
 	}
 
-	// Set global /todo model
-	out, err = runShort("#global todo model c")
-	if err != nil || !strings.Contains(out, "全局待办默认模型（/todo）：c") {
-		t.Fatalf("set global model = (%q, %v)", out, err)
-	}
-
-	// Set group model directly
-	out, err = runShort("#group todo model openai/gpt-5")
-	if err != nil || !strings.Contains(out, "群组待办 AI 默认模型：openai/gpt-5") {
-		t.Fatalf("set group model = (%q, %v)", out, err)
-	}
-
-	// Check group priority in RunEnrichers: #group uses openai/gpt-5 over personal /g
-	invGrp, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "#group todo ai 加个会"})
+	// `todo group ai ...` consumes group tags cleanly
+	invGrp, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "#p1 todo group ai 买矿泉水"})
 	outGrp, err := RunEnrichers(ctx, d, invGrp)
 	if err != nil {
-		t.Fatalf("group RunEnrichers err = %v", err)
+		t.Fatalf("todo group ai err = %v", err)
 	}
 	erGrp := outGrp.(ContinueOutcome).Delta
-	if erGrp.RouteOverride != "openai/gpt-5" {
-		t.Fatalf("group RouteOverride = %q", erGrp.RouteOverride)
-	}
-
-	// Personal AI uses /g
-	invPers, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 加个会"})
-	outPers, err := RunEnrichers(ctx, d, invPers)
-	if err != nil {
-		t.Fatalf("personal RunEnrichers err = %v", err)
-	}
-	erPers := outPers.(ContinueOutcome).Delta
-	if erPers.RouteOverride != "g" {
-		t.Fatalf("personal RouteOverride = %q", erPers.RouteOverride)
-	}
-
-	// Reset personal -> falls back to global /todo
-	out, err = runShort("todo model reset")
-	if err != nil || !strings.Contains(out, "回退至：/todo（全局 /todo）") {
-		t.Fatalf("reset personal model = (%q, %v)", out, err)
-	}
-
-	// Check all todo tags are consumed so loadInstructions won't look up key:#group
 	for _, consumedTag := range []string{"group", "preview", "p1", "due"} {
 		if !slices.Contains(erGrp.ConsumedTags, consumedTag) {
 			t.Fatalf("expected %q in ConsumedTags: %v", consumedTag, erGrp.ConsumedTags)
@@ -249,9 +227,21 @@ func TestTodoModelSelectionPriorityAndConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("explicit RunEnrichers err = %v", err)
 	}
-	erExplicit := outExplicit.(ContinueOutcome).Delta
-	if erExplicit.RouteOverride != "" {
+	if erExplicit := outExplicit.(ContinueOutcome).Delta; erExplicit.RouteOverride != "" {
 		t.Fatalf("expected empty RouteOverride for explicit model, got %q", erExplicit.RouteOverride)
+	}
+
+	// Direct CAS replay against concurrently mutated live board assigns accurate live IDs
+	_, err = updateTodoBoard(ctx, kv, "u1", func(b *TodoBoard) (bool, error) {
+		_, addErr := b.Add("并发先写入的 #1", "", "", nil, "u2", now)
+		return addErr == nil, addErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aiOut, err := ApplyTodoAIResponse(ctx, kv, "u1", false, TodoModeApply, "u1", `{"reply":"ok","actions":[{"op":"add","title":"后发写入"}]}`, "m", now)
+	if err != nil || !strings.Contains(aiOut, "➕ #2 后发写入") {
+		t.Fatalf("direct CAS replay should assign #2 on live board, got: %q (err=%v)", aiOut, err)
 	}
 }
 

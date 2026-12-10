@@ -214,8 +214,28 @@ func TestEnrichHelpModes(t *testing.T) {
 		if !cont.Delta.SkipContext {
 			t.Fatal("expected SkipContext=true")
 		}
-		if len(cont.Delta.ConsumedTags) != 2 {
-			t.Fatalf("ConsumedTags = %v, want [text raw]", cont.Delta.ConsumedTags)
+		if len(cont.Delta.ConsumedTags) != 5 {
+			t.Fatalf("ConsumedTags = %v, want all 5 help tags", cont.Delta.ConsumedTags)
+		}
+	})
+
+	t.Run("all 5 help tags are consumed across mixed invocations", func(t *testing.T) {
+		d := &Deps{KV: newMemKV()}
+		for _, msg := range []string{"#fresh help text todo怎么用", "#text#image help todo怎么用", "#text#fresh help 极简风格"} {
+			inv, err := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: msg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := RunEnrichers(ctx, d, inv)
+			if err != nil {
+				t.Fatalf("RunEnrichers(%q) error: %v", msg, err)
+			}
+			cont := out.(ContinueOutcome)
+			for _, tag := range []string{"text", "raw", "image", "fresh", "refresh"} {
+				if !slices.Contains(cont.Delta.ConsumedTags, tag) {
+					t.Fatalf("%q missing %q in ConsumedTags: %v", msg, tag, cont.Delta.ConsumedTags)
+				}
+			}
 		}
 	})
 

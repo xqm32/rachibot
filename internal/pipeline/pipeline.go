@@ -215,8 +215,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	)
 
 	chainStart := slices.Clone(inv.Chain)
+	var tagRoute string
 	if inv.Name == "" {
-		tagRoute, err := p.findTagRoute(ctx, inv.Tags)
+		tagRoute, err = p.findTagRoute(ctx, inv.Tags)
 		if err != nil {
 			return nil, "error", "", err
 		}
@@ -226,8 +227,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		}
 	}
 
-	if resp, handled, err := command.RunShortCircuit(ctx, p.deps, inv); err != nil || handled {
-		return resp, "short_circuit", "", err
+	if inv.Name == "" && tagRoute == "" {
+		if resp, handled, err := command.RunShortCircuit(ctx, p.deps, inv); err != nil || handled {
+			return resp, "short_circuit", "", err
+		}
 	}
 
 	if !inv.Escaped {

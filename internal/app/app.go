@@ -84,6 +84,7 @@ func newCore(ctx context.Context, serviceName string) (*App, error) {
 		OpenRouter:       orProvider,
 		GitHubToken:      cfg.GitHubToken,
 		GoogleAPIKey:     cfg.GoogleAPIKey,
+		LOLAPIToken:      cfg.LOLAPIToken,
 		HTTPClient:       apiHTTPClient,
 		PublicHTTPClient: publicHTTPClient,
 	}

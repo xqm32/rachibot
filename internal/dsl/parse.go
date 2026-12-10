@@ -261,6 +261,7 @@ type Invocation struct {
 	RawMsg     string
 	Msg        string
 	Ref        string
+	RefAuthor  string
 	Image      string
 	Attachment model.Part
 	Name       string
@@ -286,6 +287,7 @@ func Parse(req model.Request) (Invocation, error) {
 		RawMsg:     req.Msg,
 		Msg:        req.Msg,
 		Ref:        req.Ref,
+		RefAuthor:  req.RefAuthor,
 		Image:      req.Image,
 		Attachment: parseAttachment(req.Image, req.ImageData, req.ImageMIME),
 		Chain:      []string{""},

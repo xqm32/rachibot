@@ -38,6 +38,7 @@ type Config struct {
 	MemosURL               string
 	MemosToken             string
 	GitHubToken            string
+	LOLAPIToken            string
 	OpenCodeURL            string
 	OpenCodeServerPassword string
 	APIToken               string
@@ -79,6 +80,7 @@ func Load() Config {
 		MemosURL:               strings.TrimRight(os.Getenv("MEMOS_URL"), "/"),
 		MemosToken:             os.Getenv("MEMOS_TOKEN"),
 		GitHubToken:            os.Getenv("GITHUB_TOKEN"),
+		LOLAPIToken:            os.Getenv("LOL_API_TOKEN"),
 		OpenCodeURL:            strings.TrimRight(os.Getenv("OPENCODE_URL"), "/"),
 		OpenCodeServerPassword: os.Getenv("OPENCODE_SERVER_PASSWORD"),
 		APIToken:               cmp.Or(os.Getenv("API_TOKEN"), os.Getenv("RACHIBOT_API_TOKEN")),
