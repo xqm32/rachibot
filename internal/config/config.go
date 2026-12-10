@@ -77,7 +77,7 @@ func Load() Config {
 			os.Getenv("GOOGLE_API_KEY"),
 		),
 		GoogleGenAIAPIVersion:  strings.TrimSpace(os.Getenv("GOOGLE_GENAI_API_VERSION")),
-		BotToken:               os.Getenv("BOT_TOKEN"),
+		BotToken:               strings.TrimSpace(os.Getenv("BOT_TOKEN")),
 		FuzzyMatchURL:          os.Getenv("FUZZY_MATCH_URL"),
 		CER:                    os.Getenv("CER"),
 		MemosURL:               strings.TrimRight(os.Getenv("MEMOS_URL"), "/"),

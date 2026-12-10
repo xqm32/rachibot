@@ -272,6 +272,21 @@ func (f *fakeKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen i
 	return nil
 }
 
+func (f *fakeKV) ReplaceCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw := key.String()
+	delete(f.lists, raw)
+	if len(values) == 0 {
+		return nil
+	}
+	f.lists[raw] = append([]string(nil), values...)
+	if maxLen > 0 && int64(len(f.lists[raw])) > maxLen {
+		f.lists[raw] = f.lists[raw][int64(len(f.lists[raw]))-maxLen:]
+	}
+	return nil
+}
+
 type fakeGemini struct {
 	mu      sync.Mutex
 	calls   atomic.Int32

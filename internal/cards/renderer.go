@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 	"github.com/xqm32/rachibot/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/singleflight"
 )
 
 var cardsTracer = otel.Tracer("rachibot/cards")
@@ -39,11 +41,12 @@ type Renderer struct {
 	versionTTL      time.Duration
 	nowFn           func() time.Time
 	verMu           sync.Mutex
+	verGroup        singleflight.Group
 	cachedVersion   string
 	cachedVersionAt time.Time
 }
 
-// NewRenderer constructs a card Renderer.
+// NewRenderer constructs a card Renderer with an SSRF-hardened default download client.
 func NewRenderer(fuzzyMatchURL, cer string, httpClient *http.Client) *Renderer {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
@@ -54,7 +57,7 @@ func NewRenderer(fuzzyMatchURL, cer string, httpClient *http.Client) *Renderer {
 		versionURL:     "https://beta.play.piovium.org/api/version",
 		renderURL:      "https://card-img-renderer.7shengzhaohuan.online/render",
 		httpClient:     httpClient,
-		downloadClient: httpClient,
+		downloadClient: netguard.NewSafePublicHTTPClient(20 * time.Second),
 		versionTTL:     defaultVersionCacheTTL,
 		nowFn:          time.Now,
 	}
@@ -102,10 +105,17 @@ func (r *Renderer) RenderCard(ctx context.Context, query string, isCHS bool) (im
 		out := make([]string, 0, len(fuzzy.Fallback))
 		for _, pair := range fuzzy.Fallback {
 			var name string
-			if isCHS && len(pair) > 0 {
+			switch {
+			case len(pair) == 0:
+			case isCHS:
 				name = strings.TrimSpace(pair[0])
-			} else if !isCHS && len(pair) > 1 {
+			case len(pair) > 1:
 				name = strings.TrimSpace(pair[1])
+				if name == "" {
+					name = strings.TrimSpace(pair[0])
+				}
+			default:
+				name = strings.TrimSpace(pair[0])
 			}
 			if name != "" {
 				out = append(out, name)
@@ -128,6 +138,41 @@ func (r *Renderer) RenderCard(ctx context.Context, query string, isCHS bool) (im
 	return imgBytes, nil, nil
 }
 
+func (r *Renderer) doJSON(ctx context.Context, method, targetURL string, reqBody, dst any) error {
+	var body io.Reader
+	if reqBody != nil {
+		payload, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		model.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
+		return httpStatusDomainError("cards request", resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxCardRespBytes)).Decode(dst)
+}
+
+func httpStatusDomainError(op string, statusCode int) error {
+	msg := fmt.Sprintf("%s failed: status %d", op, statusCode)
+	return model.WrapDomainError(model.DomainKindForStatus(statusCode), msg, model.NewHTTPError(statusCode, msg))
+}
+
 func (r *Renderer) fuzzyMatchCard(ctx context.Context, query string) (fuzzy fuzzyMatchResponse, err error) {
 	ctx, span := cardsTracer.Start(ctx, "cards.fuzzy_match", trace.WithSpanKind(trace.SpanKindClient))
 	defer func() { telemetry.EndSpan(span, err) }()
@@ -140,22 +185,7 @@ func (r *Renderer) fuzzyMatchCard(ctx context.Context, query string) (fuzzy fuzz
 	q.Set("query", query)
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return fuzzyMatchResponse{}, err
-	}
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return fuzzyMatchResponse{}, err
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		return fuzzyMatchResponse{}, fmt.Errorf("fuzzy match request failed")
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxCardRespBytes)).Decode(&fuzzy); err != nil {
+	if err := r.doJSON(ctx, http.MethodGet, u.String(), nil, &fuzzy); err != nil {
 		return fuzzyMatchResponse{}, err
 	}
 	return fuzzy, nil
@@ -183,7 +213,10 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 	if isCHS {
 		lang = "CHS"
 	}
-	renderPayload, err := json.Marshal(cardRenderRequest{
+	var rendered struct {
+		URL string `json:"url"`
+	}
+	if err := r.doJSON(ctx, http.MethodPost, r.renderURL, cardRenderRequest{
 		ID:             id,
 		Version:        version,
 		AuthorImageURL: "https://7s-1304005994.cos.ap-singapore.myqcloud.com/clezn.jpg",
@@ -192,30 +225,7 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 		RenderQuality:  0.75,
 		Language:       lang,
 		DisplayID:      false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	renderReq, err := http.NewRequestWithContext(ctx, http.MethodPost, r.renderURL, bytes.NewReader(renderPayload))
-	if err != nil {
-		return nil, err
-	}
-	renderReq.Header.Set("Content-Type", "application/json")
-	renderResp, err := r.httpClient.Do(renderReq)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		model.DrainBody(renderResp.Body)
-		_ = renderResp.Body.Close()
-	}()
-	if renderResp.StatusCode >= 400 {
-		return nil, fmt.Errorf("render request failed: status %d", renderResp.StatusCode)
-	}
-	var rendered struct {
-		URL string `json:"url"`
-	}
-	if err := json.NewDecoder(io.LimitReader(renderResp.Body, maxCardRespBytes)).Decode(&rendered); err != nil {
+	}, &rendered); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(rendered.URL) == "" {
@@ -228,7 +238,7 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 	}
 	dlClient := r.downloadClient
 	if dlClient == nil {
-		dlClient = r.httpClient
+		dlClient = netguard.NewSafePublicHTTPClient(20 * time.Second)
 	}
 	imgResp, err := dlClient.Do(imgReq)
 	if err != nil {
@@ -239,7 +249,7 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 		_ = imgResp.Body.Close()
 	}()
 	if imgResp.StatusCode >= 400 {
-		return nil, fmt.Errorf("fetch rendered image failed: status %d", imgResp.StatusCode)
+		return nil, httpStatusDomainError("fetch rendered image", imgResp.StatusCode)
 	}
 	imgBytes, err = io.ReadAll(io.LimitReader(imgResp.Body, maxCardRespBytes))
 	if err != nil {
@@ -252,6 +262,9 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 }
 
 func (r *Renderer) resolveGameVersion(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	now := r.nowFn()
 	r.verMu.Lock()
 	if r.cachedVersion != "" && now.Sub(r.cachedVersionAt) < r.versionTTL {
@@ -261,31 +274,39 @@ func (r *Renderer) resolveGameVersion(ctx context.Context) (string, error) {
 	}
 	r.verMu.Unlock()
 
-	verReq, err := http.NewRequestWithContext(ctx, http.MethodGet, r.versionURL, nil)
-	if err != nil {
-		return "", err
-	}
-	verResp, err := r.httpClient.Do(verReq)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		model.DrainBody(verResp.Body)
-		_ = verResp.Body.Close()
-	}()
-	if verResp.StatusCode >= 400 {
-		return "", fmt.Errorf("version request failed: status %d", verResp.StatusCode)
-	}
-	var v struct {
-		CurrentGameVersion string `json:"currentGameVersion"`
-	}
-	if err := json.NewDecoder(io.LimitReader(verResp.Body, maxCardRespBytes)).Decode(&v); err != nil {
-		return "", err
-	}
+	ch := r.verGroup.DoChan("version", func() (any, error) {
+		r.verMu.Lock()
+		if r.cachedVersion != "" && r.nowFn().Sub(r.cachedVersionAt) < r.versionTTL {
+			v := r.cachedVersion
+			r.verMu.Unlock()
+			return v, nil
+		}
+		r.verMu.Unlock()
 
-	r.verMu.Lock()
-	r.cachedVersion = v.CurrentGameVersion
-	r.cachedVersionAt = r.nowFn()
-	r.verMu.Unlock()
-	return v.CurrentGameVersion, nil
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		var v struct {
+			CurrentGameVersion string `json:"currentGameVersion"`
+		}
+		if err := r.doJSON(fetchCtx, http.MethodGet, r.versionURL, nil, &v); err != nil {
+			return "", err
+		}
+
+		r.verMu.Lock()
+		r.cachedVersion = v.CurrentGameVersion
+		r.cachedVersionAt = r.nowFn()
+		r.verMu.Unlock()
+		return v.CurrentGameVersion, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		v, _ := res.Val.(string)
+		return v, nil
+	}
 }

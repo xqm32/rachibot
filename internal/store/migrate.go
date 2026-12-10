@@ -119,9 +119,23 @@ var legacyScanPatterns = []string{
 	"logs:*",
 }
 
+// DryRunMigrateV1ToV2 previews a V1 -> V2 Redis migration using only read-only KVReadScanner
+// operations, making dry-run passes statically incapable of mutating Redis.
+func DryRunMigrateV1ToV2(ctx context.Context, kv KVReadScanner, opts MigrateOptions) (MigrateReport, error) {
+	opts.DryRun = true
+	return runMigrateV1ToV2(ctx, kv, nil, opts)
+}
+
 // MigrateV1ToV2 idempotently copies legacy V1 Redis keys into the rb:v2: schema.
 // Unless Cleanup is true (and DryRun is false), legacy V1 keys are left intact for instant rollback.
 func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (MigrateReport, error) {
+	if opts.DryRun {
+		return DryRunMigrateV1ToV2(ctx, kv, opts)
+	}
+	return runMigrateV1ToV2(ctx, kv, kv, opts)
+}
+
+func runMigrateV1ToV2(ctx context.Context, reader KVReadScanner, writer KVStore, opts MigrateOptions) (MigrateReport, error) {
 	report := MigrateReport{
 		DryRun:     opts.DryRun,
 		Cleanup:    opts.Cleanup,
@@ -131,7 +145,7 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 	seen := make(map[string]struct{})
 	var legacyKeys []string
 	for _, pat := range legacyScanPatterns {
-		batch, err := kv.Scan(ctx, pat, 256)
+		batch, err := reader.Scan(ctx, pat, 256)
 		if err != nil {
 			return report, err
 		}
@@ -149,15 +163,14 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 	slices.SortFunc(legacyKeys, compareLegacyKeyOrder)
 	report.Scanned = len(legacyKeys)
 
-	var writer KVStore
-	if !opts.DryRun {
-		writer = kv
+	type cleanupCandidate struct {
+		dstSlot string
+		v1Key   RedisKey
 	}
-
-	var cleanupKeys []RedisKey
+	var candidates []cleanupCandidate
 	dstSources := make(map[string][]string)
 	for _, rawKey := range legacyKeys {
-		res, err := migrateSingleV1Key(ctx, kv, writer, rawKey)
+		res, err := migrateSingleV1Key(ctx, reader, writer, rawKey)
 		if err != nil {
 			return report, fmt.Errorf("migrate key %q: %w", rawKey, err)
 		}
@@ -178,14 +191,23 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 			}
 		}
 		if res.v1Key != nil && res.v2Exists {
-			cleanupKeys = append(cleanupKeys, res.v1Key)
+			candidates = append(candidates, cleanupCandidate{dstSlot: res.dstSlot, v1Key: res.v1Key})
 		}
 	}
+	collidedSlots := make(map[string]struct{})
 	for _, dstSlot := range slices.Sorted(maps.Keys(dstSources)) {
 		srcs := dstSources[dstSlot]
 		if len(srcs) > 1 {
+			collidedSlots[dstSlot] = struct{}{}
 			report.Collisions = append(report.Collisions, fmt.Sprintf("%s <= %s", dstSlot, strings.Join(srcs, ", ")))
 		}
+	}
+	cleanupKeys := make([]RedisKey, 0, len(candidates))
+	for _, cand := range candidates {
+		if _, collided := collidedSlots[cand.dstSlot]; collided {
+			continue
+		}
+		cleanupKeys = append(cleanupKeys, cand.v1Key)
 	}
 
 	if writer != nil {
@@ -195,8 +217,10 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 		if _, err := writer.HSet(ctx, MetaKey(), "migrated_at", time.Now().UTC().Format(time.RFC3339)); err != nil {
 			return report, err
 		}
-		if _, err := writer.HSet(ctx, MetaKey(), "migrated_keys", strconv.Itoa(report.Migrated)); err != nil {
-			return report, err
+		if report.Migrated > 0 {
+			if _, err := writer.HSet(ctx, MetaKey(), "migrated_keys", strconv.Itoa(report.Migrated)); err != nil {
+				return report, err
+			}
 		}
 	}
 
@@ -242,6 +266,9 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "key:"):
 		name := strings.TrimPrefix(rawKey, "key:")
+		if name == "" {
+			return migrateKeyResult{}, nil
+		}
 		kind, dst, _ := ParseConfigKey(name)
 		var warn string
 		if name == "$lol" {
@@ -256,6 +283,9 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "feature:"):
 		qq := strings.TrimPrefix(rawKey, "feature:")
+		if qq == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawHashKey(rawKey)
 		dst := PrefGlobalKey(qq)
 		mig, exists, mErr := migrateHashFields(ctx, reader, writer, v1, dst, "", 0)
@@ -303,6 +333,9 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "watch:"):
 		qq := strings.TrimPrefix(rawKey, "watch:")
+		if qq == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawScalarKey(rawKey)
 		dst := WatchKey(qq)
 		mig, exists, mErr := migrateScalarKey(ctx, reader, writer, v1, dst, 0)
@@ -310,6 +343,9 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "quotes:"):
 		group := strings.TrimPrefix(rawKey, "quotes:")
+		if group == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawListKey(rawKey)
 		dst := QuoteKey(group)
 		items, lErr := reader.LRange(ctx, v1, 0, -1)
@@ -342,13 +378,22 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "vote:") && strings.HasSuffix(rawKey, ":votes"):
 		group := strings.TrimSuffix(strings.TrimPrefix(rawKey, "vote:"), ":votes")
+		if group == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawHashKey(rawKey)
 		dst := VoteKey(group)
-		mig, exists, mErr := migrateHashFields(ctx, reader, writer, v1, dst, "v:", voteDefaultTTL)
+		mig, exists, mErr := migrateHashFields(ctx, reader, writer, v1, dst, "v:", 0)
+		if mErr == nil && mig && writer != nil {
+			_ = writer.Expire(ctx, dst, resolveVoteTTL(ctx, reader, group, dst))
+		}
 		return migrateKeyResult{cat: "vote_choices", dstSlot: dst.String() + "#votes", migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "vote:"):
 		group := strings.TrimPrefix(rawKey, "vote:")
+		if group == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawScalarKey(rawKey)
 		dst := VoteKey(group)
 		slot := dst.String() + "#meta"
@@ -366,7 +411,7 @@ func migrateSingleV1Key(
 		if writer == nil {
 			return migrateKeyResult{cat: "vote", dstSlot: slot, migrated: true, v2Exists: true, v1Key: v1}, nil
 		}
-		ttl := resolveTTL(ctx, reader, v1, voteDefaultTTL)
+		ttl := resolveVoteTTL(ctx, reader, group, dst)
 		if _, err := writer.HSet(ctx, dst, "_meta", metaJSON); err != nil {
 			return migrateKeyResult{cat: "vote", dstSlot: slot, v1Key: v1}, err
 		}
@@ -378,6 +423,9 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "todo:"):
 		scope := strings.TrimPrefix(rawKey, "todo:")
+		if scope == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawScalarKey(rawKey)
 		dst := TodoKey(scope)
 		mig, exists, mErr := migrateScalarKey(ctx, reader, writer, v1, dst, 0)
@@ -385,6 +433,9 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "logs:"):
 		group := strings.TrimPrefix(rawKey, "logs:")
+		if group == "" {
+			return migrateKeyResult{}, nil
+		}
 		v1 := rawScalarKey(rawKey)
 		dst := LogsKey(group)
 		mig, exists, mErr := migrateScalarKey(ctx, reader, writer, v1, dst, logsDefaultTTL)
@@ -395,15 +446,37 @@ func migrateSingleV1Key(
 	}
 }
 
-func resolveTTL(ctx context.Context, kv KVReadScanner, key RedisKey, fallback time.Duration) time.Duration {
-	if kv == nil || fallback <= 0 {
-		return fallback
+func resolveOptionalTTL(ctx context.Context, kv KVReadScanner, key RedisKey) time.Duration {
+	if kv == nil {
+		return 0
 	}
 	ttl, err := kv.TTL(ctx, key)
 	if err == nil && ttl > 0 {
 		return ttl
 	}
+	return 0
+}
+
+func resolveTTL(ctx context.Context, kv KVReadScanner, key RedisKey, fallback time.Duration) time.Duration {
+	if fallback <= 0 {
+		return fallback
+	}
+	if ttl := resolveOptionalTTL(ctx, kv, key); ttl > 0 {
+		return ttl
+	}
 	return fallback
+}
+
+func resolveVoteTTL(ctx context.Context, kv KVReadScanner, group string, dst HashKey) time.Duration {
+	best := max(
+		resolveOptionalTTL(ctx, kv, rawScalarKey("vote:"+group)),
+		resolveOptionalTTL(ctx, kv, rawHashKey("vote:"+group+":votes")),
+		resolveOptionalTTL(ctx, kv, dst),
+	)
+	if best > 0 {
+		return best
+	}
+	return voteDefaultTTL
 }
 
 func migrateScalarKey(ctx context.Context, reader KVReadScanner, writer KVStore, src, dst ScalarKey, defaultTTL time.Duration) (migrated, exists bool, err error) {
@@ -561,9 +634,18 @@ func mergeHistoryListKey(ctx context.Context, reader KVReadScanner, writer KVSto
 		}
 		return parsedHistoryTime{}
 	}
+	hasOrder := func(has bool) int {
+		if has {
+			return 1
+		}
+		return 0
+	}
 	slices.SortStableFunc(merged, func(a, b string) int {
 		ta, tb := parseTime(a), parseTime(b)
-		if ta.has && tb.has {
+		if c := cmp.Compare(hasOrder(ta.has), hasOrder(tb.has)); c != 0 {
+			return c
+		}
+		if ta.has {
 			return ta.ts.Compare(tb.ts)
 		}
 		return 0
@@ -571,9 +653,6 @@ func mergeHistoryListKey(ctx context.Context, reader KVReadScanner, writer KVSto
 	if int64(len(merged)) > capLen {
 		merged = merged[int64(len(merged))-capLen:]
 	}
-	if _, err := writer.Del(ctx, dst); err != nil {
-		return false, false, err
-	}
-	err = writer.AppendCappedList(ctx, dst, capLen, 0, merged...)
+	err = writer.ReplaceCappedList(ctx, dst, capLen, 0, merged...)
 	return err == nil, err == nil, err
 }

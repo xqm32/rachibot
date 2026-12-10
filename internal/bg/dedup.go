@@ -21,6 +21,24 @@ type dedupNode struct {
 	gen     uint64
 }
 
+type monotonicClock struct {
+	nowFn   func() time.Time
+	lastNow time.Time
+}
+
+func (c *monotonicClock) now() time.Time {
+	fn := c.nowFn
+	if fn == nil {
+		fn = time.Now
+	}
+	now := fn()
+	if !c.lastNow.IsZero() && now.Before(c.lastNow) {
+		return c.lastNow
+	}
+	c.lastNow = now
+	return now
+}
+
 // Deduper is an O(1)-amortized, bounded-memory, ABA-safe TTL idempotency set
 // implementing CALM-safe monotonic duplicate suppression for webhooks and polling.
 //
@@ -32,12 +50,11 @@ type Deduper struct {
 	mu         sync.Mutex
 	ttl        time.Duration
 	maxEntries int
-	nowFn      func() time.Time
-	lastNow    time.Time
-	nextGen    uint64
-	entries    map[string]dedupSlot
-	queue      []dedupNode
-	head       int
+	monotonicClock
+	nextGen uint64
+	entries map[string]dedupSlot
+	queue   []dedupNode
+	head    int
 }
 
 // NewDeduper constructs a Deduper retaining claimed keys for ttl up to maxEntries.
@@ -51,7 +68,6 @@ func NewDeduper(ttl time.Duration, maxEntries int) *Deduper {
 	return &Deduper{
 		ttl:        ttl,
 		maxEntries: maxEntries,
-		nowFn:      time.Now,
 		entries:    make(map[string]dedupSlot),
 	}
 }
@@ -87,7 +103,7 @@ func (d *Deduper) Claim(key string) (ClaimLease, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	now := d.nowLocked()
+	now := d.now()
 	d.purgeExpiredLocked(now)
 
 	if slot, exists := d.entries[key]; exists && now.Before(slot.expires) {
@@ -113,15 +129,6 @@ func (d *Deduper) Claim(key string) (ClaimLease, bool) {
 		d.compactQueueLocked()
 	}
 	return ClaimLease{d: d, key: key, gen: gen}, true
-}
-
-func (d *Deduper) nowLocked() time.Time {
-	now := d.nowFn()
-	if !d.lastNow.IsZero() && now.Before(d.lastNow) {
-		return d.lastNow
-	}
-	d.lastNow = now
-	return now
 }
 
 func (d *Deduper) purgeExpiredLocked(now time.Time) {

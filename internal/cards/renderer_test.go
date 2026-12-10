@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 )
 
 func TestRenderCardMatchAndFallback(t *testing.T) {
@@ -22,6 +24,11 @@ func TestRenderCardMatchAndFallback(t *testing.T) {
 			switch r.URL.Query().Get("query") {
 			case "amber":
 				_ = json.NewEncoder(w).Encode(fuzzyMatchResponse{Matched: true, Query: "1101"})
+			case "single":
+				_ = json.NewEncoder(w).Encode(fuzzyMatchResponse{
+					Matched:  false,
+					Fallback: [][]string{{"安柏"}},
+				})
 			default:
 				_ = json.NewEncoder(w).Encode(fuzzyMatchResponse{
 					Matched:  false,
@@ -39,7 +46,7 @@ func TestRenderCardMatchAndFallback(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	ren := NewRenderer(srv.URL+"/fuzzy", "", srv.Client())
+	ren := NewRenderer(srv.URL+"/fuzzy", "", srv.Client()).WithDownloadHTTPClient(srv.Client())
 	ren.renderURL = srv.URL + "/render"
 
 	img, suggestions, err := ren.RenderCard(t.Context(), "amber", true)
@@ -50,6 +57,11 @@ func TestRenderCardMatchAndFallback(t *testing.T) {
 	img, suggestions, err = ren.RenderCard(t.Context(), "amb", false)
 	if err != nil || img != nil || !reflect.DeepEqual(suggestions, []string{"Amber", "Kaeya"}) {
 		t.Fatalf("fallback = (img=%v, sug=%v, err=%v)", img, suggestions, err)
+	}
+
+	img, suggestions, err = ren.RenderCard(t.Context(), "single", false)
+	if err != nil || img != nil || !reflect.DeepEqual(suggestions, []string{"安柏"}) {
+		t.Fatalf("single-element fallback (!isCHS) = (img=%v, sug=%v, err=%v)", img, suggestions, err)
 	}
 }
 
@@ -80,7 +92,7 @@ func TestRenderCardEdgeErrors(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	ren := NewRenderer(srv.URL+"/fuzzy", "", srv.Client())
+	ren := NewRenderer(srv.URL+"/fuzzy", "", srv.Client()).WithDownloadHTTPClient(srv.Client())
 	if _, _, err := ren.RenderCard(t.Context(), "empty_fb", false); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("empty fallback err = %v, want ErrNotFound", err)
 	}
@@ -156,5 +168,79 @@ func TestRendererVersionCacheAndDownloadClient(t *testing.T) {
 	}
 	if got := versionHits.Load(); got != 2 {
 		t.Fatalf("/version hits after TTL expiry = %d, want 2", got)
+	}
+}
+
+func TestRendererDefaultSafeDownloadClientSingleflightAndDomainErrors(t *testing.T) {
+	var versionHits atomic.Int32
+	gate := make(chan struct{})
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fuzzy":
+			if r.URL.Query().Get("query") == "404" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(fuzzyMatchResponse{Matched: true, Query: "1101"})
+		case "/render":
+			_ = json.NewEncoder(w).Encode(map[string]string{"url": srvURL + "/img.webp"})
+		case "/render_429":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/version":
+			versionHits.Add(1)
+			<-gate
+			_ = json.NewEncoder(w).Encode(map[string]string{"currentGameVersion": "5.3.0"})
+		case "/img.webp":
+			_, _ = w.Write([]byte("webp"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	// Default downloadClient must reject loopback image URLs via netguard.
+	safeRen := NewRenderer(srv.URL+"/fuzzy", "", srv.Client())
+	safeRen.renderURL = srv.URL + "/render"
+	if _, _, err := safeRen.RenderCard(t.Context(), "amber", true); !errors.Is(err, netguard.ErrSSRFBlocked) {
+		t.Fatalf("default downloadClient loopback err = %v, want ErrSSRFBlocked", err)
+	}
+
+	// HTTP status errors map via model.DomainKindForStatus.
+	if _, _, err := safeRen.RenderCard(t.Context(), "404", true); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("fuzzy 404 err = %v, want ErrNotFound", err)
+	}
+	safeRen.renderURL = srv.URL + "/render_429"
+	if _, _, err := safeRen.RenderCard(t.Context(), "amber", true); !errors.Is(err, model.ErrRateLimited) {
+		t.Fatalf("render 429 err = %v, want ErrRateLimited", err)
+	}
+
+	// Concurrent resolveGameVersion calls coalesce via singleflight.Group.
+	sfRen := NewRenderer(srv.URL+"/fuzzy", "cer", srv.Client())
+	sfRen.versionURL = srv.URL + "/version"
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Go(func() {
+			v, err := sfRen.resolveGameVersion(t.Context())
+			if err == nil && v != "5.3.0" {
+				err = errors.New("unexpected version: " + v)
+			}
+			errs <- err
+		})
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent resolveGameVersion err = %v", err)
+		}
+	}
+	if got := versionHits.Load(); got != 1 {
+		t.Fatalf("singleflight /version hits = %d, want 1", got)
 	}
 }

@@ -106,6 +106,20 @@ func (m *memKV) AppendCappedList(_ context.Context, key store.ListKey, maxLen in
 	}
 	return nil
 }
+func (m *memKV) ReplaceCappedList(_ context.Context, key store.ListKey, maxLen int64, _ time.Duration, values ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw := key.String()
+	delete(m.lists, raw)
+	if len(values) == 0 {
+		return nil
+	}
+	m.lists[raw] = append([]string(nil), values...)
+	if maxLen > 0 && int64(len(m.lists[raw])) > maxLen {
+		m.lists[raw] = m.lists[raw][int64(len(m.lists[raw]))-maxLen:]
+	}
+	return nil
+}
 func (m *memKV) LRange(_ context.Context, key store.ListKey, _, _ int64) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

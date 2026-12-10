@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +18,7 @@ func TestLoadDefaultsAndFallbacks(t *testing.T) {
 	t.Setenv("GOOGLE_GENERATIVE_AI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "gem-key")
 	t.Setenv("GOOGLE_GENAI_API_VERSION", " v1alpha ")
+	t.Setenv("BOT_TOKEN", " 123:abc \n")
 	t.Setenv("MEMOS_URL", "https://memos.example.com/")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
 	t.Setenv("API_TOKEN", "")
@@ -42,6 +42,9 @@ func TestLoadDefaultsAndFallbacks(t *testing.T) {
 	}
 	if cfg.GoogleGenAIAPIVersion != "v1alpha" {
 		t.Fatalf("GoogleGenAIAPIVersion = %q, want v1alpha", cfg.GoogleGenAIAPIVersion)
+	}
+	if cfg.BotToken != "123:abc" {
+		t.Fatalf("BotToken = %q, want 123:abc", cfg.BotToken)
 	}
 	if cfg.MemosURL != "https://memos.example.com" {
 		t.Fatalf("MemosURL = %q, expected trailing slash trimmed", cfg.MemosURL)
@@ -81,39 +84,6 @@ func TestS3ConfiguredAndHTTPClient(t *testing.T) {
 	}
 }
 
-func TestIsBlockedIP(t *testing.T) {
-	cases := []struct {
-		ip   string
-		want bool
-	}{
-		{"127.0.0.1", true},
-		{"::1", true},
-		{"::ffff:127.0.0.1", true},
-		{"10.0.0.5", true},
-		{"172.16.0.1", true},
-		{"192.168.1.1", true},
-		{"169.254.169.254", true},
-		{"100.64.0.1", true},
-		{"fc00::1", true},
-		{"0.0.0.0", true},
-		{"8.8.8.8", false},
-		{"1.1.1.1", false},
-		{"2606:4700:4700::1111", false},
-	}
-	for _, tc := range cases {
-		addr, err := netip.ParseAddr(tc.ip)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := IsBlockedIP(addr); got != tc.want {
-			t.Errorf("IsBlockedIP(%s) = %v, want %v", tc.ip, got, tc.want)
-		}
-	}
-	if !IsBlockedIP(netip.Addr{}) {
-		t.Error("invalid Addr should be blocked")
-	}
-}
-
 func TestSafePublicHTTPClientBlocksLoopback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("secret metadata"))
@@ -137,9 +107,13 @@ func TestSafePublicHTTPClientBlocksLoopback(t *testing.T) {
 
 func TestSafePublicHTTPClientDisablesProxy(t *testing.T) {
 	safeClient := NewSafePublicHTTPClient(time.Second)
-	safeTr, ok := safeClient.Transport.(*http.Transport)
+	unwrapper, ok := safeClient.Transport.(interface{ Unwrap() http.RoundTripper })
 	if !ok {
-		t.Fatal("expected *http.Transport for safe client")
+		t.Fatalf("expected wrapped safe transport, got %T", safeClient.Transport)
+	}
+	safeTr, ok := unwrapper.Unwrap().(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport underneath, got %T", unwrapper.Unwrap())
 	}
 	if safeTr.Proxy != nil {
 		t.Fatal("expected safe public HTTP transport to disable environment proxy")

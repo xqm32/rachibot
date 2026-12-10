@@ -413,6 +413,38 @@ func TestParseAttachmentAndContextDirective(t *testing.T) {
 		t.Fatalf("unsupported URL scheme should yield nil Attachment, got %#v", inv.Attachment)
 	}
 
+	inv, err = Parse(model.Request{Msg: "/g hi", Image: "data:text/plain,hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Attachment != nil {
+		t.Fatalf("non-image data URL should yield nil Attachment, got %#v", inv.Attachment)
+	}
+
+	inv, err = Parse(model.Request{Msg: "/g hi", Image: "data:,hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Attachment != nil {
+		t.Fatalf("default text/plain data URL should yield nil Attachment, got %#v", inv.Attachment)
+	}
+
+	inv, err = Parse(model.Request{Msg: "/g hi", Image: "DATA:IMAGE/JPG;charset=utf-8;base64,AAAA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp, ok := inv.Attachment.(model.FilePart); !ok || fp.MediaType != "image/jpeg" {
+		t.Fatalf("image data URL Attachment = %#v, want MediaType=image/jpeg", inv.Attachment)
+	}
+
+	inv, err = Parse(model.Request{Msg: "/g hi", Image: "https://example.com/a.webp", ImageMIME: "image/webp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp, ok := inv.Attachment.(model.FilePart); !ok || fp.MediaType != "image/webp" {
+		t.Fatalf("http image URL with ImageMIME Attachment = %#v, want MediaType=image/webp", inv.Attachment)
+	}
+
 	if (ContextDirective{}).Enabled() {
 		t.Fatal("zero ContextDirective must be disabled")
 	}

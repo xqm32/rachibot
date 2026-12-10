@@ -76,6 +76,18 @@ func TestExtractElementTextByID(t *testing.T) {
 	if err != nil || gotSelfClosing != "" {
 		t.Fatalf("self-closing ExtractElementTextByID = (%q, %v), want (\"\", nil)", gotSelfClosing, err)
 	}
+
+	// Stray void end tags (</br>, </img>) at >1280 overflow depth must not corrupt overflowDepth.
+	veryDeepOpen := strings.Repeat("<div>", 1300)
+	veryDeepClose := strings.Repeat("</div>", 1300)
+	voidAtOverflow := `<div id="js_content">` + veryDeepOpen + `Core</br></img>` + veryDeepClose + `<span>AfterOverflow</span></div><div>Outside</div>`
+	gotOverflow, err := ExtractElementTextByID(strings.NewReader(voidAtOverflow), "js_content")
+	if err != nil {
+		t.Fatalf("unexpected voidAtOverflow html error: %v", err)
+	}
+	if gotOverflow != "CoreAfterOverflow" {
+		t.Fatalf("voidAtOverflow ExtractElementTextByID = %q, want %q", gotOverflow, "CoreAfterOverflow")
+	}
 }
 
 func TestExtractOGImage(t *testing.T) {

@@ -2,11 +2,15 @@
 package netguard
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"syscall"
+	"time"
 )
 
 // ErrSSRFBlocked indicates an outbound connection or redirect targeted a blocked private or reserved IP.
@@ -69,4 +73,97 @@ func Control(_, address string, _ syscall.RawConn) error {
 		return fmt.Errorf("%w: target ip %s is not allowed", ErrSSRFBlocked, addr.Unmap().String())
 	}
 	return nil
+}
+
+const maxSafeRedirects = 10
+
+// ValidatePublicURL enforces that u uses http or https, specifies a non-empty host,
+// carries no embedded userinfo credentials, and does not directly target a blocked IP.
+func ValidatePublicURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("disallowed URL: nil URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("disallowed URL scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("disallowed URL with credentials")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("disallowed URL with empty host")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && IsBlockedIP(ip) {
+		return fmt.Errorf("%w: target ip %s is not allowed", ErrSSRFBlocked, ip.Unmap().String())
+	}
+	return nil
+}
+
+// SafeCheckRedirect enforces a bounded redirect count (at most 10 hops) and ValidatePublicURL on each redirect target.
+func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxSafeRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxSafeRedirects)
+	}
+	if req == nil {
+		return errors.New("disallowed redirect with nil request")
+	}
+	return ValidatePublicURL(req.URL)
+}
+
+// safePublicTransport validates every outbound hop (including the initial request) before
+// delegating to the underlying RoundTripper.
+type safePublicTransport struct {
+	base http.RoundTripper
+}
+
+func (t *safePublicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return nil, errors.New("disallowed nil request")
+	}
+	if err := ValidatePublicURL(req.URL); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+// Unwrap returns the underlying RoundTripper for transport inspection and idle-connection cleanup.
+func (t *safePublicTransport) Unwrap() http.RoundTripper {
+	return t.base
+}
+
+// CloseIdleConnections forwards idle connection cleanup to the underlying transport if supported.
+func (t *safePublicTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+// NewSafePublicHTTPClient returns an *http.Client hardened against SSRF for fetching
+// untrusted user-supplied URLs. It validates every hop (initial request and redirects),
+// disables environment proxies, enforces TLS 1.2+, bounds header waits, and blocks private,
+// loopback, link-local, CGNAT, and multicast IPs after DNS resolution.
+func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   Control,
+	}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   2,
+		MaxConnsPerHost:       16,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     &safePublicTransport{base: tr},
+		CheckRedirect: SafeCheckRedirect,
+	}
 }

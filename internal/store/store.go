@@ -56,6 +56,7 @@ type KVStore interface {
 	Del(ctx context.Context, key RedisKey) (int64, error)
 	UpdateScalar(ctx context.Context, key ScalarKey, ttl time.Duration, fn func(cur string, exists bool) (next string, op ScalarOp, err error)) error
 	AppendCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error
+	ReplaceCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error
 	HSet(ctx context.Context, key HashKey, field, value string) (int64, error)
 	HDel(ctx context.Context, key HashKey, fields ...string) (int64, error)
 	HIncrBy(ctx context.Context, key HashKey, field string, incr int64) (int64, error)

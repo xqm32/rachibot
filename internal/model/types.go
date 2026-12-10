@@ -92,16 +92,25 @@ type HTTPError struct {
 }
 
 func (e *HTTPError) Error() string {
+	if e == nil {
+		return ""
+	}
 	return e.Message
 }
 
 // Unwrap returns the underlying cause error if present.
 func (e *HTTPError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.Cause
 }
 
 // LogValue formats the HTTPError as a structured slog group for JSON logging.
 func (e *HTTPError) LogValue() slog.Value {
+	if e == nil {
+		return slog.GroupValue()
+	}
 	attrs := make([]slog.Attr, 0, 3)
 	attrs = append(attrs,
 		slog.Int("code", e.Code),

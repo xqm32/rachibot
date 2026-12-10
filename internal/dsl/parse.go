@@ -382,7 +382,7 @@ func Parse(req model.Request) (Invocation, error) {
 
 func parseAttachment(rawURL string, data []byte, mimeType string) model.Part {
 	if len(data) > 0 {
-		ct := strings.TrimSpace(mimeType)
+		ct := model.NormalizeMIME(mimeType)
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
@@ -391,24 +391,41 @@ func parseAttachment(rawURL string, data []byte, mimeType string) model.Part {
 			MediaType: ct,
 		}
 	}
-	if img := strings.TrimSpace(rawURL); isSupportedImageURL(img) {
-		return model.FilePart{
-			MediaType: "image",
-			URL:       img,
+	if img := strings.TrimSpace(rawURL); img != "" {
+		if mediaType, ok := parseSupportedImageURL(img, mimeType); ok {
+			return model.FilePart{
+				MediaType: mediaType,
+				URL:       img,
+			}
 		}
 	}
 	return nil
 }
 
-func isSupportedImageURL(raw string) bool {
+func parseSupportedImageURL(raw, hintMIME string) (string, bool) {
 	if raw == "" {
-		return false
+		return "", false
 	}
 	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
-		return strings.Contains(raw, ",")
+		meta, _, ok := strings.Cut(raw[len("data:"):], ",")
+		if !ok {
+			return "", false
+		}
+		rawMIME, _, _ := strings.Cut(meta, ";")
+		mediaType := model.NormalizeMIME(rawMIME)
+		if !strings.HasPrefix(mediaType, "image/") || len(mediaType) <= len("image/") {
+			return "", false
+		}
+		return mediaType, true
 	}
 	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", false
+	}
+	if hint := model.NormalizeMIME(hintMIME); strings.HasPrefix(hint, "image/") && len(hint) > len("image/") {
+		return hint, true
+	}
+	return "image", true
 }
 
 // FormatHeader renders the canonical whitespace-free DSL header for inv.
@@ -589,18 +606,9 @@ func trimTrailingURLPunct(raw string) string {
 			} else {
 				return raw
 			}
-		case '）', '】', '」', '》':
-			return trimLastRune(raw, size)
 		default:
 			return raw
 		}
 	}
 	return raw
-}
-
-func trimLastRune(s string, size int) string {
-	if size <= 0 || size > len(s) {
-		return s
-	}
-	return s[:len(s)-size]
 }

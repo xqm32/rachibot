@@ -23,11 +23,10 @@ type RateLimiter struct {
 	interval       time.Duration
 	delayVariation time.Duration
 	maxEntries     int
-	nowFn          func() time.Time
-	lastNow        time.Time
-	entries        map[string]*gcraNode
-	head           *gcraNode
-	tail           *gcraNode
+	monotonicClock
+	entries map[string]*gcraNode
+	head    *gcraNode
+	tail    *gcraNode
 }
 
 // NewRateLimiter creates a RateLimiter allowing ratePerMin sustained requests per key.
@@ -52,7 +51,6 @@ func NewRateLimiter(ratePerMin int) *RateLimiter {
 		interval:       interval,
 		delayVariation: delayVariation,
 		maxEntries:     defaultLimiterMaxEntries,
-		nowFn:          time.Now,
 		entries:        make(map[string]*gcraNode),
 		head:           head,
 		tail:           tail,
@@ -71,7 +69,7 @@ func (l *RateLimiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := l.nowLocked()
+	now := l.now()
 	if node, ok := l.entries[key]; ok {
 		l.moveToFrontLocked(node)
 		allowAt := node.tat.Add(-l.delayVariation)
@@ -97,15 +95,6 @@ func (l *RateLimiter) Allow(key string) bool {
 	l.entries[key] = node
 	l.pushFrontLocked(node)
 	return true
-}
-
-func (l *RateLimiter) nowLocked() time.Time {
-	now := l.nowFn()
-	if !l.lastNow.IsZero() && now.Before(l.lastNow) {
-		return l.lastNow
-	}
-	l.lastNow = now
-	return now
 }
 
 func (l *RateLimiter) pushFrontLocked(n *gcraNode) {

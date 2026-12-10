@@ -194,6 +194,25 @@ func (m *memMigrateKV) AppendCappedList(_ context.Context, key ListKey, maxLen i
 	return nil
 }
 
+func (m *memMigrateKV) ReplaceCappedList(_ context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw := key.String()
+	delete(m.lists, raw)
+	delete(m.ttls, raw)
+	if len(values) == 0 {
+		return nil
+	}
+	m.lists[raw] = slices.Clone(values)
+	if maxLen > 0 && int64(len(m.lists[raw])) > maxLen {
+		m.lists[raw] = m.lists[raw][int64(len(m.lists[raw]))-maxLen:]
+	}
+	if ttl > 0 {
+		m.ttls[raw] = ttl
+	}
+	return nil
+}
+
 func (m *memMigrateKV) HGet(_ context.Context, key HashKey, field string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -318,13 +337,16 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 		t.Fatalf("MetaKey version = (%q, %v)", ver, ok)
 	}
 
-	// 3. Re-running migration is 100% idempotent (migrated=0, skipped=15).
+	// 3. Re-running migration is 100% idempotent (migrated=0, skipped=15) and preserves migrated_keys.
 	rep2, err := MigrateV1ToV2(ctx, kv, MigrateOptions{})
 	if err != nil {
 		t.Fatalf("2nd Migrate failed: %v", err)
 	}
 	if rep2.Migrated != 0 || rep2.Skipped != 15 {
 		t.Fatalf("expected full idempotent skip on 2nd run, got %+v", rep2)
+	}
+	if mk, ok, _ := kv.HGet(ctx, MetaKey(), "migrated_keys"); !ok || mk != "15" {
+		t.Fatalf("MetaKey migrated_keys after idempotent re-run = (%q, %v), want (\"15\", true)", mk, ok)
 	}
 
 	// 4. Cleanup removes verified v1 keys while keeping v2 keys.
@@ -502,5 +524,83 @@ func TestMigrateQuotesPartialRetryAndCleanupGuard(t *testing.T) {
 	}
 	if _, exists := base.lists["quotes:g1"]; exists {
 		t.Fatal("expected quotes:g1 cleaned up after complete retry")
+	}
+}
+
+type readOnlyScanner struct {
+	KVReadScanner
+}
+
+func TestMigrateDryRunReadOnlyCollisionCleanupVoteTTLAndEmptySuffixes(t *testing.T) {
+	kv := newMemMigrateKV()
+	kv.kv["key:/"] = "winner/root"
+	kv.kv["key:/default"] = "loser/default"
+	kv.kv["key:cleanme"] = "plain-val"
+	kv.kv["vote:g1"] = `{"id":"p1"}`
+	kv.ttls["vote:g1"] = 20 * time.Hour
+	kv.hashes["vote:g1:votes"] = map[string]string{"u1": "p1:0"}
+	kv.ttls["vote:g1:votes"] = 2 * time.Hour
+	kv.kv["vote:g2"] = `{"id":"p2"}`
+	kv.ttls["vote:g2"] = 3 * time.Hour
+	kv.hashes["vote:g2:votes"] = map[string]string{"u2": "p2:1"}
+	kv.ttls["vote:g2:votes"] = 18 * time.Hour
+
+	// Empty suffixes must be rejected as unmatched and never cleaned.
+	for _, badScalar := range []string{"key:", "watch:", "vote:", "todo:", "logs:"} {
+		kv.kv[badScalar] = "ignored"
+	}
+	kv.hashes["feature:"] = map[string]string{"lang": "en"}
+	kv.hashes["vote::votes"] = map[string]string{"u1": "x"}
+	kv.lists["quotes:"] = []string{"q"}
+
+	// Mixed timestamped and non-timestamped audit entries must satisfy strict weak ordering.
+	kv.lists["key:/m:history"] = []string{
+		`{"value":"no-ts-1"}`,
+		`{"value":"ts-late","updatedAt":"2026-03-01T00:00:00Z"}`,
+	}
+	kv.lists["key://m:history"] = []string{
+		`{"value":"ts-early","updatedAt":"2026-01-01T00:00:00Z"}`,
+		`{"value":"no-ts-2"}`,
+	}
+
+	// DryRunMigrateV1ToV2 compiles against a strict KVReadScanner.
+	dryRep, err := DryRunMigrateV1ToV2(t.Context(), readOnlyScanner{kv}, MigrateOptions{Cleanup: true})
+	if err != nil {
+		t.Fatalf("DryRunMigrateV1ToV2 failed: %v", err)
+	}
+	if !dryRep.DryRun || len(dryRep.Unmatched) != 8 {
+		t.Fatalf("unexpected DryRun report: unmatched=%v dry=%v", dryRep.Unmatched, dryRep.DryRun)
+	}
+
+	rep, err := MigrateV1ToV2(t.Context(), kv, MigrateOptions{Cleanup: true})
+	if err != nil {
+		t.Fatalf("MigrateV1ToV2 failed: %v", err)
+	}
+	if rep.Cleaned != 5 { // key:cleanme, vote:g1, vote:g1:votes, vote:g2, vote:g2:votes
+		t.Fatalf("Cleaned = %d, want 5 (colliding and unmatched keys must be preserved)", rep.Cleaned)
+	}
+	if _, ok := kv.kv["key:/"]; !ok {
+		t.Fatal("colliding key:/ must not be deleted during cleanup")
+	}
+	if _, ok := kv.kv["key:/default"]; !ok {
+		t.Fatal("colliding key:/default must not be deleted during cleanup")
+	}
+	if _, ok := kv.kv["key:cleanme"]; ok {
+		t.Fatal("non-colliding key:cleanme should be cleaned up")
+	}
+	for _, bad := range []string{"key:", "watch:", "vote:", "todo:", "logs:"} {
+		if _, ok := kv.kv[bad]; !ok {
+			t.Fatalf("empty-suffix key %q must not be cleaned", bad)
+		}
+	}
+	if ttl1, _ := kv.TTL(t.Context(), VoteKey("g1")); ttl1 != 20*time.Hour {
+		t.Fatalf("VoteKey(g1) TTL = %v, want 20h", ttl1)
+	}
+	if ttl2, _ := kv.TTL(t.Context(), VoteKey("g2")); ttl2 != 18*time.Hour {
+		t.Fatalf("VoteKey(g2) TTL = %v, want 18h", ttl2)
+	}
+	hist, _ := kv.LRange(t.Context(), AuditKey(KindAlias, "m"), 0, -1)
+	if len(hist) != 4 || !strings.Contains(hist[2], "ts-early") || !strings.Contains(hist[3], "ts-late") {
+		t.Fatalf("unexpected merged history order: %v", hist)
 	}
 }

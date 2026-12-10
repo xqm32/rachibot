@@ -164,3 +164,26 @@ func TestPoolDrainRejectsNewSpawns(t *testing.T) {
 		t.Fatalf("Drain failed: %v", err)
 	}
 }
+
+func TestPoolDrainTimeoutAndLateExit(t *testing.T) {
+	baseCtx, cancelBase := context.WithCancel(t.Context())
+	pool := New(baseCtx, 1, time.Second)
+	started := make(chan struct{})
+
+	if err := pool.Spawn(t.Context(), nil, "", nil, func(ctx context.Context) {
+		close(started)
+		<-ctx.Done()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	drainCtx, cancelDrain := context.WithTimeout(t.Context(), 15*time.Millisecond)
+	defer cancelDrain()
+	if err := pool.Drain(drainCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Drain err = %v, want context.DeadlineExceeded", err)
+	}
+
+	cancelBase()
+	pool.Wait()
+}

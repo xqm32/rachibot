@@ -45,19 +45,33 @@ func DecodeDataURL(rawURL string, maxBytes int) ([]byte, string, error) {
 
 	var declaredMIME string
 	isBase64 := false
-	for i, seg := range strings.Split(meta, ";") {
+	i := 0
+	for seg := range strings.SplitSeq(meta, ";") {
 		seg = strings.TrimSpace(seg)
 		if i == 0 {
 			declaredMIME = seg
-			continue
-		}
-		if strings.EqualFold(seg, "base64") {
+		} else if strings.EqualFold(seg, "base64") {
 			isBase64 = true
 		}
+		i++
 	}
 
 	var data []byte
 	if isBase64 {
+		if maxBytes > 0 {
+			// Bound non-whitespace encoded length before strings.Map allocates a copy.
+			nonWS := 0
+			for i := 0; i < len(payload); i++ {
+				switch payload[i] {
+				case '\r', '\n', ' ', '\t':
+				default:
+					nonWS++
+					if base64.StdEncoding.DecodedLen(nonWS) > maxBytes+4 {
+						return nil, "", fmt.Errorf("data url exceeds %d bytes", maxBytes)
+					}
+				}
+			}
+		}
 		cleaned := payload
 		if strings.ContainsAny(payload, "\r\n \t") {
 			cleaned = strings.Map(func(r rune) rune {
@@ -87,6 +101,21 @@ func DecodeDataURL(rawURL string, maxBytes int) ([]byte, string, error) {
 			return nil, "", fmt.Errorf("decode data url base64: %w", err)
 		}
 	} else {
+		if maxBytes > 0 {
+			if (len(payload)+2)/3 > maxBytes {
+				return nil, "", fmt.Errorf("data url exceeds %d bytes", maxBytes)
+			}
+			decodedEst := len(payload)
+			for i := 0; i+2 < len(payload); i++ {
+				if payload[i] == '%' && isHexByte(payload[i+1]) && isHexByte(payload[i+2]) {
+					decodedEst -= 2
+					i += 2
+				}
+			}
+			if decodedEst > maxBytes {
+				return nil, "", fmt.Errorf("data url exceeds %d bytes", maxBytes)
+			}
+		}
 		unescaped, err := url.PathUnescape(payload)
 		if err != nil {
 			return nil, "", fmt.Errorf("decode data url payload: %w", err)
@@ -98,4 +127,8 @@ func DecodeDataURL(rawURL string, maxBytes int) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("data url exceeds %d bytes", maxBytes)
 	}
 	return data, declaredMIME, nil
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }

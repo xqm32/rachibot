@@ -125,11 +125,14 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 			if len(stack) == 0 {
 				continue
 			}
+			tagName, _ := z.TagName()
+			if isVoidHTMLTag(tagName) {
+				continue
+			}
 			if overflowDepth > 0 {
 				overflowDepth--
 				continue
 			}
-			tagName, _ := z.TagName()
 			endName := string(tagName)
 			matchedOverflow := false
 			for idx, openTag := range slices.Backward(overflow) {

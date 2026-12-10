@@ -83,10 +83,10 @@ func ClassifyError(err error) ErrorSpec {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ErrorSpec{Kind: ErrorKindUnavailable, HTTPStatus: http.StatusGatewayTimeout, Retryable: false}
 	}
-	if de, ok := errors.AsType[*DomainError](err); ok && de.Kind != ErrorKindInternal {
+	if de, ok := errors.AsType[*DomainError](err); ok && de != nil && de.Kind != ErrorKindInternal {
 		return classifyErrorKind(de.Kind)
 	}
-	if he, ok := errors.AsType[*HTTPError](err); ok {
+	if he, ok := errors.AsType[*HTTPError](err); ok && he != nil {
 		return classifyHTTPStatus(he.Code)
 	}
 	if kind, ok := errors.AsType[ErrorKind](err); ok {
@@ -154,6 +154,9 @@ type DomainError struct {
 
 // Error returns the user-facing descriptive message, falling back to Kind when empty.
 func (e *DomainError) Error() string {
+	if e == nil {
+		return "domain error"
+	}
 	if e.Message != "" {
 		return e.Message
 	}
@@ -165,6 +168,9 @@ func (e *DomainError) Error() string {
 
 // Unwrap returns Kind and Cause so errors.Is and errors.As work across layers.
 func (e *DomainError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
 	var out []error
 	if e.Kind != ErrorKindInternal {
 		out = append(out, e.Kind)
@@ -177,6 +183,9 @@ func (e *DomainError) Unwrap() []error {
 
 // LogValue formats the DomainError as a structured slog group for JSON logging.
 func (e *DomainError) LogValue() slog.Value {
+	if e == nil {
+		return slog.GroupValue()
+	}
 	attrs := make([]slog.Attr, 0, 3)
 	attrs = append(attrs, slog.String("message", e.Error()))
 	if e.Kind != ErrorKindInternal {
@@ -196,22 +205,7 @@ func WrapDomainError(kind ErrorKind, msg string, cause error) error {
 // DomainKindForStatus maps an HTTP status code to the corresponding ErrorKind,
 // matching classifyHTTPStatus client-vs-unavailable retry semantics.
 func DomainKindForStatus(status int) ErrorKind {
-	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return ErrForbidden
-	case status == http.StatusNotFound:
-		return ErrNotFound
-	case status == http.StatusUnprocessableEntity:
-		return ErrUnprocessable
-	case status == http.StatusTooManyRequests:
-		return ErrRateLimited
-	case status == http.StatusRequestTimeout:
-		return ErrUnavailable
-	case status >= 400 && status < 500:
-		return ErrInvalidInput
-	default:
-		return ErrUnavailable
-	}
+	return classifyHTTPStatus(status).Kind
 }
 
 // ErrBadInput builds an ErrInvalidInput domain error.
@@ -249,12 +243,12 @@ func UserErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	if de, ok := errors.AsType[*DomainError](err); ok && de.Message != "" {
+	if de, ok := errors.AsType[*DomainError](err); ok && de != nil && de.Message != "" {
 		if msg := ExtractErrorMessage(de.Message); msg != "" {
 			return msg
 		}
 	}
-	if he, ok := errors.AsType[*HTTPError](err); ok && he.Message != "" {
+	if he, ok := errors.AsType[*HTTPError](err); ok && he != nil && he.Message != "" {
 		if msg := ExtractErrorMessage(he.Message); msg != "" {
 			return msg
 		}
@@ -273,18 +267,22 @@ func ExtractErrorMessage(raw string) string {
 		return ""
 	}
 
-	if looksLikeJSON(s) {
-		if msg := extractJSONErrorText([]byte(s)); msg != "" {
-			return msg
+	for i := 0; i < len(s); {
+		rel := strings.IndexAny(s[i:], "{[")
+		if rel < 0 {
+			break
 		}
-		return "upstream request failed"
-	}
-
-	if idx := strings.IndexAny(s, "{["); idx > 0 {
-		prefix := strings.TrimSpace(strings.TrimRight(s[:idx], ": \t\r\n"))
-		candidate := strings.TrimSpace(s[idx:])
-		if looksLikeJSON(candidate) {
-			if msg := extractJSONErrorText([]byte(candidate)); msg != "" {
+		idx := i + rel
+		parsed, trailingNonEmpty, ok := decodeJSONContainer(s[idx:])
+		if ok {
+			msg := extractFromJSONValue(parsed, 0)
+			_, isSlice := parsed.([]any)
+			if msg == "" && isSlice && trailingNonEmpty {
+				i = idx + 1
+				continue
+			}
+			prefix := strings.TrimSpace(strings.TrimRight(s[:idx], ": \t\r\n"))
+			if msg != "" {
 				if prefix != "" && !strings.HasPrefix(prefix, "API error occurred") {
 					return prefix + ": " + msg
 				}
@@ -295,31 +293,24 @@ func ExtractErrorMessage(raw string) string {
 			}
 			return "upstream request failed"
 		}
+		i = idx + 1
 	}
 
 	return s
 }
 
-func looksLikeJSON(s string) bool {
-	if len(s) < 2 {
-		return false
+func decodeJSONContainer(s string) (parsed any, trailingNonEmpty bool, ok bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, false, false
 	}
-	return (s[0] == '{' && s[len(s)-1] == '}') || (s[0] == '[' && s[len(s)-1] == ']')
-}
-
-func extractJSONErrorText(data []byte) string {
-	return extractJSONErrorTextDepth(data, 0)
-}
-
-func extractJSONErrorTextDepth(data []byte, depth int) string {
-	if depth > 8 {
-		return ""
+	switch parsed.(type) {
+	case map[string]any, []any:
+		off := min(int(dec.InputOffset()), len(s))
+		return parsed, strings.TrimSpace(s[off:]) != "", true
+	default:
+		return nil, false, false
 	}
-	var parsed any
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return ""
-	}
-	return extractFromJSONValue(parsed, depth)
 }
 
 func extractFromJSONValue(v any, depth int) string {
@@ -332,8 +323,10 @@ func extractFromJSONValue(v any, depth int) string {
 		if s == "" {
 			return ""
 		}
-		if looksLikeJSON(s) {
-			return extractJSONErrorTextDepth([]byte(s), depth+1)
+		if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+			if parsed, trailingNonEmpty, ok := decodeJSONContainer(s); ok && !trailingNonEmpty {
+				return extractFromJSONValue(parsed, depth+1)
+			}
 		}
 		return s
 	case map[string]any:

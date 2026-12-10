@@ -90,6 +90,8 @@ func (p *Pool) Wait() {
 }
 
 // Drain closes the pool to new admissions and waits for in-flight tasks until they exit or ctx expires.
+// Because Go WaitGroup waits are not preemptible, tasks must honor baseCtx cancellation; if ctx
+// expires first, the waiter goroutine stays blocked until remaining tasks exit and markClosed runs.
 func (p *Pool) Drain(ctx context.Context) error {
 	p.Close()
 	if ctx == nil {

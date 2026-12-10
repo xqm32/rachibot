@@ -122,6 +122,26 @@ func TestExtractAndUserErrorMessage(t *testing.T) {
 			in:   ErrServiceUnavailable(`{"message":"service overloaded"}`),
 			want: "service overloaded",
 		},
+		{
+			name: "prefix bracket before json error",
+			in:   errors.New(`API [id-42]: {"error":"bad gateway"}`),
+			want: "API [id-42]: bad gateway",
+		},
+		{
+			name: "trailing suffix after json error",
+			in:   errors.New(`{"error":"bad request"} (400)`),
+			want: "bad request",
+		},
+		{
+			name: "numeric bracket before json error",
+			in:   errors.New(`[200] {"error":"delayed failure"}`),
+			want: "[200]: delayed failure",
+		},
+		{
+			name: "numeric bracket plain text preserved",
+			in:   errors.New(`[200] plain error`),
+			want: "[200] plain error",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,7 +272,7 @@ func TestDomainErrorLatticeInvariants(t *testing.T) {
 		{422, ErrUnprocessable},
 		{500, ErrUnavailable},
 		{503, ErrUnavailable},
-		{200, ErrUnavailable},
+		{200, ErrorKindInternal},
 	}
 	for _, tc := range statusCases {
 		got := DomainKindForStatus(tc.code)
@@ -315,4 +335,20 @@ func TestDomainErrorLatticeInvariants(t *testing.T) {
 	if got := ResponseText(ImagesResponse{URLs: []string{"https://img.example/1.png"}, Text: "caption"}); got != "https://img.example/1.png\n\ncaption" {
 		t.Fatalf("ResponseText(ImagesResponse with text) = %q", got)
 	}
+
+	// Typed nil pointer errors must never panic in ClassifyError, UserErrorMessage, or pointer methods.
+	var nilDE *DomainError
+	var nilHE *HTTPError
+	for _, err := range []error{nilDE, nilHE} {
+		if sp := ClassifyError(err); sp.Kind != ErrorKindInternal || sp.HTTPStatus != http.StatusInternalServerError {
+			t.Fatalf("ClassifyError(%T(nil)) = %+v", err, sp)
+		}
+		_ = UserErrorMessage(err)
+	}
+	_ = nilDE.Error()
+	_ = nilDE.Unwrap()
+	_ = nilDE.LogValue()
+	_ = nilHE.Error()
+	_ = nilHE.Unwrap()
+	_ = nilHE.LogValue()
 }

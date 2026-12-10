@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -88,9 +90,13 @@ func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, er
 			attribute.String("aws.s3.prefix", prefix),
 		),
 	)
+	truncated := false
 	defer func() {
 		if err == nil {
-			span.SetAttributes(attribute.Int("aws.s3.object_count", len(out)))
+			span.SetAttributes(
+				attribute.Int("aws.s3.object_count", len(out)),
+				attribute.Bool("aws.s3.truncated", truncated),
+			)
 		}
 		telemetry.EndSpan(span, err)
 	}()
@@ -104,7 +110,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, er
 		if err != nil {
 			return nil, err
 		}
-		for _, obj := range page.Contents {
+		for i, obj := range page.Contents {
 			var lm time.Time
 			if obj.LastModified != nil {
 				lm = *obj.LastModified
@@ -119,9 +125,19 @@ func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, er
 				Size:         size,
 			})
 			if len(out) >= maxListObjects {
+				if i+1 < len(page.Contents) || paginator.HasMorePages() {
+					truncated = true
+				}
 				break
 			}
 		}
+	}
+	if truncated {
+		slog.WarnContext(ctx, "s3 list truncated at max object limit",
+			"bucket", s.bucket,
+			"prefix", prefix,
+			"limit", maxListObjects,
+		)
 	}
 	return out, nil
 }
@@ -192,7 +208,16 @@ func (s *S3Store) GetJSON(ctx context.Context, key string, dst any) (err error) 
 		model.DrainBody(resp.Body)
 		_ = resp.Body.Close()
 	}()
-	return json.NewDecoder(io.LimitReader(resp.Body, maxS3JSONBytes)).Decode(dst)
+	lr := &io.LimitedReader{R: resp.Body, N: maxS3JSONBytes + 1}
+	decErr := json.NewDecoder(lr).Decode(dst)
+	if lr.N == 0 {
+		return model.WrapDomainError(
+			model.ErrUnprocessable,
+			fmt.Sprintf("s3 object %q exceeds %d-byte JSON limit", key, maxS3JSONBytes),
+			decErr,
+		)
+	}
+	return decErr
 }
 
 // Put uploads data to key with an optional contentType.

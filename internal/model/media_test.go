@@ -64,6 +64,24 @@ func TestDecodeDataURL(t *testing.T) {
 		if _, _, err := DecodeDataURL("data:text/plain,"+strings.Repeat("a", 64), 32); err == nil {
 			t.Fatal("expected size limit error for oversized plain data url")
 		}
+		if _, _, err := DecodeDataURL("data:text/plain,"+strings.Repeat("%41", 33), 32); err == nil {
+			t.Fatal("expected size limit error for oversized percent-encoded data url")
+		}
+		// Whitespace-padded oversized base64 and oversized plain payloads must be rejected in O(1) allocs.
+		padded := "data:image/png;base64," + huge[:20] + "\n " + huge[20:] + strings.Repeat("AAAA\n", 1024)
+		allocs := testing.AllocsPerRun(50, func() {
+			_, _, _ = DecodeDataURL(padded, 32)
+		})
+		if allocs > 4 {
+			t.Fatalf("expected O(1) error allocs on oversized whitespace base64, got %v", allocs)
+		}
+		plainOver := "data:text/plain," + strings.Repeat("a", 16*1024)
+		plainAllocs := testing.AllocsPerRun(50, func() {
+			_, _, _ = DecodeDataURL(plainOver, 32)
+		})
+		if plainAllocs > 4 {
+			t.Fatalf("expected O(1) error allocs on oversized plain data url, got %v", plainAllocs)
+		}
 	})
 
 	t.Run("invalid inputs", func(t *testing.T) {

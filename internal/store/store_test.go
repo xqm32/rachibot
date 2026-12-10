@@ -1,9 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -217,5 +221,96 @@ func TestResolveAliasChainSlashMapsToDefault(t *testing.T) {
 	}
 	if want := "/g -> /default -> /gemini/gemini-2.5-flash"; FormatAliasChain(chain) != want {
 		t.Fatalf("chain = %q, want %q", FormatAliasChain(chain), want)
+	}
+}
+
+func TestResolveAliasChainNormalizationAndRootError(t *testing.T) {
+	ctx := t.Context()
+
+	// Unset root alias renders "/" instead of blank string.
+	emptyKV := newMemMigrateKV()
+	_, _, err := ResolveAliasChain(ctx, emptyKV, []string{""}, 42)
+	if !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("unset root alias err = %v, want ErrNotFound", err)
+	}
+	if !strings.Contains(err.Error(), "别名 /（") {
+		t.Fatalf("unset root alias error should render '/' instead of blank: %q", err.Error())
+	}
+
+	// Self-referential root alias ("/" -> "/") detects cycle immediately.
+	cycleKV := newMemMigrateKV()
+	cycleKV.kv[AliasKey("default").String()] = "/"
+	if _, _, err := ResolveAliasChain(ctx, cycleKV, []string{""}, 42); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("root alias cycle err = %v, want ErrInvalidInput", err)
+	}
+
+	// Double-slash "//foo" normalizes via TrimLeft instead of exiting as bogus "/foo" provider/model.
+	normKV := newMemMigrateKV()
+	normKV.kv[AliasKey("g").String()] = "//foo"
+	normKV.kv[AliasKey("foo").String()] = "gemini/gemini-2.5-flash"
+	name, chain, err := ResolveAliasChain(ctx, normKV, []string{"g"}, 42)
+	if err != nil || name != "gemini/gemini-2.5-flash" {
+		t.Fatalf("double-slash alias = (%q, %v, %v), want gemini/gemini-2.5-flash", name, chain, err)
+	}
+
+	// Whitespace-only alias value fails with ErrInvalidInput rather than mapping to "default".
+	blankKV := newMemMigrateKV()
+	blankKV.kv[AliasKey("g").String()] = "   "
+	if _, _, err := ResolveAliasChain(ctx, blankKV, []string{"g"}, 42); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("blank alias value err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestS3StoreGetJSONLimitAndListTruncationWarning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "big.json"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":"`))
+			_, _ = w.Write(bytes.Repeat([]byte("a"), maxS3JSONBytes+128))
+			_, _ = w.Write([]byte(`"}`))
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			w.Header().Set("Content-Type", "application/xml")
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>test-bucket</Name><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>`)
+			for i := range maxListObjects {
+				fmt.Fprintf(&b, "<Contents><Key>logs/%04d</Key><Size>1</Size></Contents>", i)
+			}
+			b.WriteString(`</ListBucketResult>`)
+			_, _ = w.Write([]byte(b.String()))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	s3 := NewS3StoreWithHTTPClient(config.S3Config{
+		AccessKeyID:     "test-ak",
+		SecretAccessKey: "test-sk",
+		Bucket:          "test-bucket",
+		Endpoint:        srv.URL,
+		Region:          "us-east-1",
+	}, srv.Client())
+
+	var dst map[string]string
+	err := s3.GetJSON(t.Context(), "big.json", &dst)
+	if !errors.Is(err, model.ErrUnprocessable) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized GetJSON err = %v, want explicit size-limit DomainError", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prevLogger)
+
+	items, err := s3.List(t.Context(), "logs/")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(items) != maxListObjects {
+		t.Fatalf("List len = %d, want %d", len(items), maxListObjects)
+	}
+	if !strings.Contains(logBuf.String(), "s3 list truncated") {
+		t.Fatalf("expected structured truncation warning in logs, got %q", logBuf.String())
 	}
 }

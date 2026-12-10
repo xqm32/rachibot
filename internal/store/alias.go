@@ -20,10 +20,10 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 			"No model specified. Prefix your message with /alias or /provider/model\nExample: /x/g hello",
 		))
 	}
-	name = chain[len(chain)-1]
+	name = normalizeAliasName(chain[len(chain)-1])
 	seen := make(map[string]struct{}, len(chain))
 	for _, entry := range chain {
-		seen[entry] = struct{}{}
+		seen[normalizeAliasName(entry)] = struct{}{}
 	}
 
 	for !strings.Contains(name, "/") {
@@ -40,26 +40,26 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 		}
 		if !ok {
 			last := chain[len(chain)-1]
+			display := last
+			setSuffix := strings.TrimLeft(last, "/")
+			if setSuffix == "" {
+				display = "/"
+			}
 			return "", nil, model.ErrMissing(i18n.PickF(ctx,
 				"未找到模型别名 %s（调用链：%s），可用 /x set /%s <provider/model> 设置，或发 /x list models 查看可用模型",
 				"Model alias %s not found (chain: %s); set it with /x set /%s <provider/model> or run /x list models",
-				last, FormatAliasChain(chain), last,
+				display, FormatAliasChain(chain), setSuffix,
 			))
 		}
 		trimmed := strings.TrimSpace(val)
-		var next string
-		if trimmed == "/" {
-			next = "default"
-		} else {
-			next = strings.TrimPrefix(trimmed, "/")
-		}
-		if next == "" {
+		if trimmed == "" {
 			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
 				"模型别名 /%s 的配置为空，请用 /x set 重新设置",
 				"Model alias /%s is empty; reconfigure it with /x set",
 				name,
 			))
 		}
+		next := normalizeAliasName(trimmed)
 		chain = append(chain, next)
 		if _, dup := seen[next]; dup {
 			return "", nil, model.ErrBadInput(i18n.PickF(ctx,

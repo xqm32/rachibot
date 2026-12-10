@@ -172,22 +172,41 @@ func (s *RedisStore) AppendCappedList(ctx context.Context, key ListKey, maxLen i
 		return nil
 	}
 	ctx, span := startRedisSpan(ctx, "PIPELINE APPEND_CAPPED_LIST", key.String(), attribute.Int("redis.count", len(values)))
-	args := make([]any, len(values))
-	for i, v := range values {
-		args[i] = v
-	}
 	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.RPush(ctx, key.String(), args...)
-		if maxLen > 0 {
-			pipe.LTrim(ctx, key.String(), -maxLen, -1)
-		}
-		if ttl > 0 {
-			pipe.Expire(ctx, key.String(), ttl)
+		appendCappedListPipe(ctx, pipe, key.String(), maxLen, ttl, values)
+		return nil
+	})
+	telemetry.EndSpan(span, err)
+	return err
+}
+
+// ReplaceCappedList atomically replaces key with values (DEL + RPUSH + LTRIM + optional EXPIRE) in 1 RTT.
+func (s *RedisStore) ReplaceCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error {
+	rawKey := key.String()
+	ctx, span := startRedisSpan(ctx, "PIPELINE REPLACE_CAPPED_LIST", rawKey, attribute.Int("redis.count", len(values)))
+	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Del(ctx, rawKey)
+		if len(values) > 0 {
+			appendCappedListPipe(ctx, pipe, rawKey, maxLen, ttl, values)
 		}
 		return nil
 	})
 	telemetry.EndSpan(span, err)
 	return err
+}
+
+func appendCappedListPipe(ctx context.Context, pipe redis.Pipeliner, rawKey string, maxLen int64, ttl time.Duration, values []string) {
+	args := make([]any, len(values))
+	for i, v := range values {
+		args[i] = v
+	}
+	pipe.RPush(ctx, rawKey, args...)
+	if maxLen > 0 {
+		pipe.LTrim(ctx, rawKey, -maxLen, -1)
+	}
+	if ttl > 0 {
+		pipe.Expire(ctx, rawKey, ttl)
+	}
 }
 
 // Close closes the underlying Redis client connection pool.
