@@ -179,6 +179,8 @@ type ResolvedAIPlan struct {
 	RawMsg       string
 	RawRef       string
 	WantMemo     bool
+	SkipContext  bool
+	FallbackText string
 	PostProcess  command.PostProcessor
 }
 
@@ -199,6 +201,8 @@ func (p ResolvedAIPlan) withSingleSubCall(
 	sub.AllMessages = messages
 	sub.RawMsg = rawMsg
 	sub.RawRef = rawRef
+	sub.SkipContext = false
+	sub.FallbackText = ""
 	sub.PostProcess = nil
 	return sub, nil
 }
@@ -374,7 +378,12 @@ func formatContextSummary(msgs []model.Message) string {
 	return strings.Join(lines, "\n")
 }
 
-func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.ImageOptions, []string) {
+func isGeminiImageCall(call ProviderCall) bool {
+	gc, ok := call.(GeminiCall)
+	return ok && provider.IsGeminiImageModel(gc.TargetVal.Model)
+}
+
+func extractImageOptions(target provider.Target, tags *dsl.TagSet, defaults command.ImageHint) (*provider.ImageOptions, []string) {
 	gt, ok := target.(provider.GeminiTarget)
 	if !ok || !provider.IsGeminiImageModel(gt.Model) {
 		return nil, nil
@@ -409,6 +418,13 @@ func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.Im
 			}
 		}
 	}
+	opts = opts.Merge(provider.ImageOptions{
+		AspectRatio: defaults.AspectRatio,
+		ImageSize:   defaults.ImageSize,
+		Background:  defaults.Background,
+		Task:        defaults.Task,
+		Search:      defaults.Search,
+	})
 	if opts.IsZero() {
 		return nil, consumed
 	}

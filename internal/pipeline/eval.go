@@ -193,21 +193,32 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 		}
 	}
 	if err != nil {
-		if memoFut != nil {
-			patchCtx, cancelPatch := context.WithTimeout(ctx, 100*time.Millisecond)
-			memoName := memoFut.wait(patchCtx)
-			cancelPatch()
-			if memoName != "" {
-				p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
-			} else if cancelMemo != nil {
-				cancelMemo()
-			}
+		if plan.FallbackText != "" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			slog.WarnContext(ctx, "ai generation failed; returning fallback text",
+				"qq", plan.QQ, "group", plan.Group, "model", plan.Call.ModelID(), "err", err)
+			p.settleErrorMemo(ctx, memoFut, cancelMemo, plan.FallbackText)
+			return textResp(plan.FallbackText), nil
 		}
+		p.settleErrorMemo(ctx, memoFut, cancelMemo, "❌ "+model.UserErrorMessage(err))
 		return nil, err
 	}
 
 	memoName := memoFut.wait(ctx)
 	return p.postProcess(ctx, res, plan, memoName)
+}
+
+func (p *Pipeline) settleErrorMemo(ctx context.Context, memoFut *memoFuture, cancelMemo context.CancelFunc, content string) {
+	if memoFut == nil {
+		return
+	}
+	patchCtx, cancelPatch := context.WithTimeout(ctx, 100*time.Millisecond)
+	memoName := memoFut.wait(patchCtx)
+	cancelPatch()
+	if memoName != "" {
+		p.patchMemoBestEffort(ctx, memoName, content)
+	} else if cancelMemo != nil {
+		cancelMemo()
+	}
 }
 
 func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode versusMode) (provider.GenerateResult, error) {
@@ -564,33 +575,28 @@ func (p *Pipeline) postProcess(
 		slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
 	}
 
-	turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), res.Messages...))
-	if ctxJSON, err := json.Marshal(turnToSave); err != nil {
-		slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", err)
-	} else {
-		ctxKey := store.ContextKey(plan.QQ, plan.Group)
-		if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
-			slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+	if !plan.SkipContext {
+		turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), res.Messages...))
+		if ctxJSON, err := json.Marshal(turnToSave); err != nil {
+			slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+		} else {
+			ctxKey := store.ContextKey(plan.QQ, plan.Group)
+			if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
+				slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+			}
 		}
 	}
 
 	if len(res.Images) > 0 && p.mainS3 != nil {
-		urls := make([]string, 0, len(res.Images))
-		for _, img := range res.Images {
-			ext := imageExt(img.MediaType)
-			id, err := model.UUIDv7()
-			if err != nil {
-				return nil, err
+		urls, uploadErr := p.uploadGeneratedImages(ctx, res.Images)
+		if uploadErr != nil {
+			if plan.FallbackText != "" {
+				slog.WarnContext(ctx, "image upload failed; returning fallback text",
+					"qq", plan.QQ, "group", plan.Group, "model", plan.Call.ModelID(), "err", uploadErr)
+				memoPatched = p.patchMemoBestEffort(ctx, memoName, plan.FallbackText)
+				return textResp(plan.FallbackText), nil
 			}
-			key := id + "." + ext
-			if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
-				return nil, err
-			}
-			presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
-			if err != nil {
-				return nil, err
-			}
-			urls = append(urls, presigned)
+			return nil, uploadErr
 		}
 		imagesUploaded = len(urls)
 		memoBody := strings.Join(urls, "\n")
@@ -599,6 +605,13 @@ func (p *Pipeline) postProcess(
 		}
 		memoPatched = p.patchMemoBestEffort(ctx, memoName, memoBody)
 		return model.ImagesResponse{URLs: urls}, nil
+	}
+
+	if plan.FallbackText != "" && (isGeminiImageCall(plan.Call) || strings.TrimSpace(res.Text) == "") {
+		slog.WarnContext(ctx, "expected image or text output missing; returning fallback text",
+			"qq", plan.QQ, "group", plan.Group, "model", plan.Call.ModelID())
+		memoPatched = p.patchMemoBestEffort(ctx, memoName, plan.FallbackText)
+		return textResp(plan.FallbackText), nil
 	}
 
 	memoPatched = p.patchMemoBestEffort(ctx, memoName, res.Text)
@@ -611,6 +624,27 @@ func (p *Pipeline) postProcess(
 	}
 
 	return textResp(res.Text), nil
+}
+
+func (p *Pipeline) uploadGeneratedImages(ctx context.Context, images []model.ImageFile) ([]string, error) {
+	urls := make([]string, 0, len(images))
+	for _, img := range images {
+		ext := imageExt(img.MediaType)
+		id, err := model.UUIDv7()
+		if err != nil {
+			return nil, err
+		}
+		key := id + "." + ext
+		if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
+			return nil, err
+		}
+		presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
+		if err != nil {
+			return nil, err
+		}
+		urls = append(urls, presigned)
+	}
+	return urls, nil
 }
 
 func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content string) bool {

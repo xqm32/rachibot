@@ -179,7 +179,18 @@ func parseBotCommand(upd Update) (botCommand, bool) {
 			return startCommand{Target: target}, true
 		case cmd == "help":
 			forwarded := "help"
-			if tail != "" {
+			if strings.HasPrefix(tail, "#") {
+				tagHead := tail
+				after := ""
+				if idx := strings.IndexFunc(tail, unicode.IsSpace); idx >= 0 {
+					tagHead = tail[:idx]
+					after = strings.TrimLeftFunc(tail[idx:], unicode.IsSpace)
+				}
+				forwarded = tagHead + " help"
+				if after != "" {
+					forwarded += " " + after
+				}
+			} else if tail != "" {
 				forwarded += " " + tail
 			}
 			return buildXCommand(msg, target, forwarded), true
@@ -318,7 +329,7 @@ func (b *Bot) SetMyCommands(ctx context.Context) error {
 		{"command": "xhoyo", "description": "米哈游游戏日历（原神/星铁/绝区零/星布谷地/崩坏3）"},
 		{"command": "7s", "description": "七圣召唤卡牌查询（中文）"},
 		{"command": "card", "description": "Genius Invokation TCG card lookup (EN)"},
-		{"command": "help", "description": "查看全部可用命令与语法帮助"},
+		{"command": "help", "description": "生成高清命令速查图（/help text 查看文字版）"},
 	}
 	return b.postJSON(ctx, "setMyCommands", map[string]any{
 		"commands": commands,
@@ -367,7 +378,7 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 				"• 对话 / 模型：/x/g 你好 或 /x/<provider/model> 提问（私聊可直接发消息，支持直接传图/回复消息）",
 				"• 智能待办：/xtodo、/xtodo add <内容>、/xtodo ai <指令>、/xtodo plan、/xtodo model <模型>",
 				"• 游戏与工具：/xhoyo（米哈游日历）、/x$<代码>（行情）、/x天气 <城市>、/7s <卡牌>、/card <card>",
-				"• 完整文档：发送 /help 或 /xhelp",
+				"• 完整帮助：发送 /help 生成高清速查图（/help text 看文字版）",
 			}, "\n")
 			if sendErr := b.sendMessage(bgCtx, cmd.Target, welcome); sendErr != nil {
 				slog.ErrorContext(bgCtx, "telegram send start reply failed", "chat_id", cmd.Target.ChatID, "err", sendErr)

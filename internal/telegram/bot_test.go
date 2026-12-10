@@ -65,8 +65,20 @@ func TestParseBotCommand(t *testing.T) {
 	} else if _, isStart := cmd.(startCommand); !isStart {
 		t.Fatalf("expected startCommand, got %#v", cmd)
 	}
-	if cmd, ok := parseBotCommand(Update{Message: &Message{Chat: Chat{ID: 10}, Text: "/help todo"}}); !ok || cmd.(xCommand).Req.Msg != "help todo" {
-		t.Fatalf("unexpected /help parse: (%v, %#v)", ok, cmd)
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"/help", "help"},
+		{"/help todo", "help todo"},
+		{"/help text", "help text"},
+		{"/help #text", "#text help"},
+		{"/help #ratio:16:9#size:4K 极简风", "#ratio:16:9#size:4K help 极简风"},
+	} {
+		cmd, ok := parseBotCommand(Update{Message: &Message{Chat: Chat{ID: 10}, Text: tc.raw}})
+		if !ok || cmd.(xCommand).Req.Msg != tc.want {
+			t.Fatalf("parseBotCommand(%q) = (%v, %#v), want %q", tc.raw, ok, cmd, tc.want)
+		}
 	}
 
 	// Compact /x prefixes and DSL headers

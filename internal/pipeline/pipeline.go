@@ -261,7 +261,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if err != nil {
 		return nil, "error", "", err
 	}
-	imageOpts, imgConsumed := extractImageOptions(target, inv.Tags)
+	imageOpts, imgConsumed := extractImageOptions(target, inv.Tags, delta.DefaultImageOpts)
 
 	if !inv.Escaped && (inv.Tags.HasBare("name") || msg == "name") {
 		return textResp(name), "builtin", target.Backend(), nil
@@ -270,9 +270,13 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return textResp(store.FormatAliasChain(chain)), "builtin", target.Backend(), nil
 	}
 
-	convContext, err := p.loadContext(ctx, inv, false)
-	if err != nil {
-		return nil, "error", target.Backend(), err
+	skipCtx := delta.SkipContext && !inv.Context.Enabled() && !inv.Tags.Has("context")
+	var convContext []model.Message
+	if !skipCtx {
+		convContext, err = p.loadContext(ctx, inv, false)
+		if err != nil {
+			return nil, "error", target.Backend(), err
+		}
 	}
 
 	consumed := append(slices.Clone(delta.ConsumedTags), imgConsumed...)
@@ -325,6 +329,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		RawMsg:       msg,
 		RawRef:       ref,
 		WantMemo:     inv.Tags.Has("memo"),
+		SkipContext:  skipCtx,
+		FallbackText: delta.FallbackText,
 		PostProcess:  delta.PostProcess,
 	}
 	resp, outcome, err := p.evalAIPlan(ctx, plan)

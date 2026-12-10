@@ -195,10 +195,14 @@ type fakeGemini struct {
 	lastReq provider.GeminiRequest
 	reply   string
 	images  []model.ImageFile
+	err     error
 }
 
 func (p *fakeGemini) Generate(ctx context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
 	p.lastReq = req
+	if p.err != nil {
+		return provider.GenerateResult{}, p.err
+	}
 	if p.delay > 0 {
 		select {
 		case <-time.After(p.delay):
@@ -260,11 +264,15 @@ func (p *fakeOpenCode) Generate(_ context.Context, req provider.OpenCodeRequest)
 }
 
 type fakeS3 struct {
-	mu    sync.Mutex
-	saved map[string]string
+	mu     sync.Mutex
+	saved  map[string]string
+	putErr error
 }
 
 func (s *fakeS3) Put(_ context.Context, key string, data []byte, contentType string) error {
+	if s.putErr != nil {
+		return s.putErr
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.saved == nil {
@@ -1235,4 +1243,132 @@ func TestEvalAIPlanFastErrorCancelsHungMemo(t *testing.T) {
 	if elapsed > 300*time.Millisecond {
 		t.Fatalf("fast provider error stalled waiting on hung memo: elapsed=%v", elapsed)
 	}
+}
+
+func TestPipelineHelpImageAndFallbacks(t *testing.T) {
+	t.Run("bare help generates 2K 3:4 infographic without reading or polluting context", func(t *testing.T) {
+		kv := newFakeKV()
+		_, _ = kv.HSet(t.Context(), store.FeatureKey("u1"), "context", "true")
+		_ = kv.AppendCappedList(t.Context(), store.ContextKey("u1", "g1"), 42, time.Hour, `[{"role":"user","parts":[{"type":"text","text":"prior"}]}]`)
+		s3 := &fakeS3{}
+		gem := &fakeGemini{
+			reply:  "infographic ready",
+			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png-help")}},
+		}
+		p := New(Options{
+			Deps:   &command.Deps{KV: kv},
+			KV:     kv,
+			MainS3: s3,
+			Gemini: gem,
+		})
+
+		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
+		if err != nil {
+			t.Fatalf("Handle(help) error: %v", err)
+		}
+		if gem.lastReq.Target.Model != "gemini-nano-banana-3" {
+			t.Fatalf("Gemini model = %q, want gemini-nano-banana-3", gem.lastReq.Target.Model)
+		}
+		if gem.lastReq.Image == nil || gem.lastReq.Image.AspectRatio != "3:4" || gem.lastReq.Image.ImageSize != "2K" {
+			t.Fatalf("unexpected default ImageOptions: %+v", gem.lastReq.Image)
+		}
+		if len(gem.lastReq.Messages) != 1 {
+			t.Fatalf("expected SkipContext to keep len(Messages)==1, got %d", len(gem.lastReq.Messages))
+		}
+		imgResp, ok := resp.(model.ImagesResponse)
+		if !ok || len(imgResp.URLs) != 1 || !strings.HasSuffix(imgResp.URLs[0], ".png") {
+			t.Fatalf("unexpected response: %#v", resp)
+		}
+		// Prior context must remain unchanged (no help image bloat saved to Redis context).
+		items, _ := kv.LRange(t.Context(), store.ContextKey("u1", "g1"), 0, -1)
+		if len(items) != 1 {
+			t.Fatalf("expected context list untouched (len 1), got %d", len(items))
+		}
+	})
+
+	t.Run("user ratio and size tags override help defaults", func(t *testing.T) {
+		kv := newFakeKV()
+		s3 := &fakeS3{}
+		gem := &fakeGemini{
+			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png-wide")}},
+		}
+		p := New(Options{
+			Deps:   &command.Deps{KV: kv},
+			KV:     kv,
+			MainS3: s3,
+			Gemini: gem,
+		})
+		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "#ratio:16:9#size:4K help"})
+		if err != nil {
+			t.Fatalf("Handle error: %v", err)
+		}
+		if _, ok := resp.(model.ImagesResponse); !ok {
+			t.Fatalf("expected ImagesResponse, got %#v", resp)
+		}
+		if gem.lastReq.Image == nil || gem.lastReq.Image.AspectRatio != "16:9" || gem.lastReq.Image.ImageSize != "4K" {
+			t.Fatalf("expected user override 16:9/4K, got %+v", gem.lastReq.Image)
+		}
+	})
+
+	t.Run("graceful text fallbacks on Gemini error, S3 error, and empty images", func(t *testing.T) {
+		cases := []struct {
+			name string
+			s3   ObjectStore
+			gem  *fakeGemini
+		}{
+			{
+				name: "gemini error",
+				s3:   &fakeS3{},
+				gem:  &fakeGemini{err: errors.New("quota exceeded")},
+			},
+			{
+				name: "s3 put error",
+				s3:   &fakeS3{putErr: errors.New("s3 down")},
+				gem:  &fakeGemini{images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png")}}},
+			},
+			{
+				name: "empty images from image model",
+				s3:   &fakeS3{},
+				gem:  &fakeGemini{reply: "sorry, no image"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				kv := newFakeKV()
+				p := New(Options{
+					Deps:   &command.Deps{KV: kv},
+					KV:     kv,
+					MainS3: tc.s3,
+					Gemini: tc.gem,
+				})
+				resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
+				if err != nil {
+					t.Fatalf("expected fallback instead of error, got %v", err)
+				}
+				txt := model.ResponseText(resp)
+				if !strings.Contains(txt, "已切换为文字版") || !strings.Contains(txt, "rachibot Command & Syntax Reference") {
+					t.Fatalf("unexpected fallback text: %q", txt)
+				}
+			})
+		}
+	})
+
+	t.Run("help text and #text help bypass Gemini", func(t *testing.T) {
+		kv := newFakeKV()
+		gem := &fakeGemini{err: errors.New("must not be called")}
+		p := New(Options{
+			Deps:   &command.Deps{KV: kv},
+			KV:     kv,
+			Gemini: gem,
+		})
+		for _, msg := range []string{"help text", "#text help", "help raw"} {
+			resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: msg})
+			if err != nil {
+				t.Fatalf("Handle(%q) error: %v", msg, err)
+			}
+			if txt := model.ResponseText(resp); !strings.Contains(txt, "rachibot Command & Syntax Reference") {
+				t.Fatalf("Handle(%q) missing reference markdown: %q", msg, txt)
+			}
+		}
+	})
 }

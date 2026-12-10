@@ -34,5 +34,5 @@
 - `todo` / `td` / `待办` (`[add|done|undone|edit|prio|due|rm|clear|all]` / `ai|extract|split|plan|review|ask` / `model [<alias|provider/model>|reset]`, tags: `#group`, `#preview`, `#global`, `#p1..#p3`, `#due:<date>`)
 - `tls|cert <domain>`, `pkg <npm|pypi|crate|go> <name>`, `calc <expr>`, `cidr|subnet <ip/mask>`, `cron <5-field>`, `b64e`/`b64d`, `hash [sha256|sha384|sha512|crc32]`, `uuid [v4|v7] [1..10]`
 - `#vs:<alias>`, `#debate:<alias>` (`#rounds:1..3`), `#pipe:<alias>`, (`#judge:<alias>`) with `/model` — multi-model PK arena, debate, and sequential pipeline
-- `hacker news [prompt]`, `v2ex [prompt]`, `github trending`, `xkcd [comic]` (`#random`, `#image`), `ask` (reply), `help [prompt]`
+- `hacker news [prompt]`, `v2ex [prompt]`, `github trending`, `xkcd [comic]` (`#random`, `#image`), `ask` (reply), `help [style|topic]` (default Nano Banana 3 visual card; `help text` / `help raw` / `#text` for plain text; supports `#ratio:` / `#size:`)
 - `#links` (`#raw`, `#cheerio`) — fetch and attach URLs from message/reply
