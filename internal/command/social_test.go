@@ -35,7 +35,7 @@ func TestWatchlistCommands(t *testing.T) {
 
 	// List
 	res, err = handleWatch(t.Context(), d, dsl.Invocation{QQ: "u1"}, "list")
-	if err != nil || !strings.Contains(model.ResponseText(res), "当前自选 (1): $NVDA") {
+	if err != nil || !strings.Contains(model.ResponseText(res), "当前自选 (1)：$NVDA") {
 		t.Fatalf("watch list = (%q, %v)", model.ResponseText(res), err)
 	}
 
@@ -80,7 +80,7 @@ func TestVoteLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	txt := model.ResponseText(res)
-	if !strings.Contains(txt, "共 2 票") || !strings.Contains(txt, "2. 烧烤\n   [██████████] 2票 (100%)") {
+	if !strings.Contains(txt, "共 2 票") || !strings.Contains(txt, "2. 烧烤\n   [▰▰▰▰▰▰▰▰] 2票 (100%)") {
 		t.Fatalf("unexpected vote tally:\n%s", txt)
 	}
 

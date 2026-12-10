@@ -262,8 +262,9 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	var judgeUsage map[string]any
 	if mode.Judge != nil && succeeded >= 2 {
 		judgeLabel = mode.Judge.RawSpec()
-		judgePrompt := buildJudgePrompt(i18n.FromContext(ctx), plan.JudgeQuestion, entries)
-		judgeCall, jErr := buildProviderCall(mode.Judge, nil, []model.Message{{
+		loc := i18n.FromContext(ctx)
+		judgePrompt := buildJudgePrompt(loc, plan.JudgeQuestion, entries)
+		judgeCall, jErr := buildProviderCall(loc, mode.Judge, nil, []model.Message{{
 			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
 		}}, nil, "", judgePrompt, "")
@@ -305,7 +306,7 @@ func (p *Pipeline) limiterForCall(call ProviderCall) *bg.AdaptiveLimiter {
 
 func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
 	if plan.Call == nil {
-		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
+		return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
 	}
 
 	backend := plan.Call.Backend()
@@ -323,7 +324,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 		if errors.Is(acquireErr, bg.ErrAdaptiveShed) {
 			telemetry.RecordAdaptiveShed(ctx, backend)
 			telemetry.RecordGenAICall(ctx, backend, modelName, "adaptive_shed", 0, 0, 0, 0)
-			return provider.GenerateResult{}, model.ErrTooManyRequests("当前模型队列繁忙，请稍后再试")
+			return provider.GenerateResult{}, model.ErrTooManyRequests(i18n.Pick(ctx, "当前模型队列繁忙，请稍后再试", "Model queue is busy; please try again shortly"))
 		}
 		return provider.GenerateResult{}, acquireErr
 	}
@@ -350,10 +351,10 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderCall) (provider.GenerateResult, error) {
 	switch c := call.(type) {
 	case nil:
-		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
+		return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
 	case GeminiCall:
 		if p.gemini == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 Gemini 服务（缺少 API Key）")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
 		}
 		return p.gemini.Generate(ctx, provider.GeminiRequest{
 			Target:       c.TargetVal,
@@ -365,7 +366,7 @@ func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderC
 
 	case OpenCodeCall:
 		if p.openCode == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 OpenCode 服务（缺少 OPENCODE_URL）")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenCode 服务（缺少 OPENCODE_URL）", "OpenCode service not configured (missing OPENCODE_URL)"))
 		}
 		return p.openCode.Generate(ctx, provider.OpenCodeRequest{
 			Target: c.TargetVal,
@@ -376,13 +377,13 @@ func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderC
 
 	case JevCall:
 		if p.decider == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置决策模型服务（缺少 OpenRouter Key）")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置决策模型服务（缺少 OpenRouter Key）", "Decision model service not configured (missing OpenRouter key)"))
 		}
 		return p.decider.Decide(ctx, c.TargetVal, c.State, c.RuleYAML, user)
 
 	case OpenRouterCall:
 		if p.openRouter == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
+			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
 		}
 		return p.openRouter.Generate(ctx, provider.OpenRouterRequest{
 			Target:       c.TargetVal,
@@ -391,7 +392,7 @@ func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderC
 			Messages:     c.Messages,
 		})
 	}
-	return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
+	return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
 }
 
 func (p *Pipeline) postProcessCore(

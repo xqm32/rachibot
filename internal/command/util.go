@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -20,66 +21,68 @@ const (
 )
 
 var cityTimezones = map[string]struct {
-	label string
-	zone  string
+	label   string
+	labelEn string
+	zone    string
 }{
-	"utc":       {"UTC", "UTC"},
-	"gmt":       {"UTC", "UTC"},
-	"shanghai":  {"上海", "Asia/Shanghai"},
-	"sh":        {"上海", "Asia/Shanghai"},
-	"上海":        {"上海", "Asia/Shanghai"},
-	"beijing":   {"北京", "Asia/Shanghai"},
-	"bj":        {"北京", "Asia/Shanghai"},
-	"北京":        {"北京", "Asia/Shanghai"},
-	"hk":        {"香港", "Asia/Hong_Kong"},
-	"hongkong":  {"香港", "Asia/Hong_Kong"},
-	"香港":        {"香港", "Asia/Hong_Kong"},
-	"taipei":    {"台北", "Asia/Taipei"},
-	"台北":        {"台北", "Asia/Taipei"},
-	"tokyo":     {"东京", "Asia/Tokyo"},
-	"jp":        {"东京", "Asia/Tokyo"},
-	"东京":        {"东京", "Asia/Tokyo"},
-	"seoul":     {"首尔", "Asia/Seoul"},
-	"kr":        {"首尔", "Asia/Seoul"},
-	"首尔":        {"首尔", "Asia/Seoul"},
-	"singapore": {"新加坡", "Asia/Singapore"},
-	"sg":        {"新加坡", "Asia/Singapore"},
-	"新加坡":       {"新加坡", "Asia/Singapore"},
-	"nyc":       {"纽约", "America/New_York"},
-	"ny":        {"纽约", "America/New_York"},
-	"newyork":   {"纽约", "America/New_York"},
-	"纽约":        {"纽约", "America/New_York"},
-	"美东":        {"美东", "America/New_York"},
-	"sf":        {"旧金山", "America/Los_Angeles"},
-	"la":        {"洛杉矶", "America/Los_Angeles"},
-	"pt":        {"美西", "America/Los_Angeles"},
-	"pst":       {"美西", "America/Los_Angeles"},
-	"旧金山":       {"旧金山", "America/Los_Angeles"},
-	"洛杉矶":       {"洛杉矶", "America/Los_Angeles"},
-	"美西":        {"美西", "America/Los_Angeles"},
-	"london":    {"伦敦", "Europe/London"},
-	"uk":        {"伦敦", "Europe/London"},
-	"伦敦":        {"伦敦", "Europe/London"},
-	"paris":     {"巴黎", "Europe/Paris"},
-	"巴黎":        {"巴黎", "Europe/Paris"},
-	"berlin":    {"柏林", "Europe/Berlin"},
-	"柏林":        {"柏林", "Europe/Berlin"},
-	"sydney":    {"悉尼", "Australia/Sydney"},
-	"悉尼":        {"悉尼", "Australia/Sydney"},
+	"utc":       {"UTC", "UTC", "UTC"},
+	"gmt":       {"UTC", "UTC", "UTC"},
+	"shanghai":  {"上海", "Shanghai", "Asia/Shanghai"},
+	"sh":        {"上海", "Shanghai", "Asia/Shanghai"},
+	"上海":        {"上海", "Shanghai", "Asia/Shanghai"},
+	"beijing":   {"北京", "Beijing", "Asia/Shanghai"},
+	"bj":        {"北京", "Beijing", "Asia/Shanghai"},
+	"北京":        {"北京", "Beijing", "Asia/Shanghai"},
+	"hk":        {"香港", "Hong Kong", "Asia/Hong_Kong"},
+	"hongkong":  {"香港", "Hong Kong", "Asia/Hong_Kong"},
+	"香港":        {"香港", "Hong Kong", "Asia/Hong_Kong"},
+	"taipei":    {"台北", "Taipei", "Asia/Taipei"},
+	"台北":        {"台北", "Taipei", "Asia/Taipei"},
+	"tokyo":     {"东京", "Tokyo", "Asia/Tokyo"},
+	"jp":        {"东京", "Tokyo", "Asia/Tokyo"},
+	"东京":        {"东京", "Tokyo", "Asia/Tokyo"},
+	"seoul":     {"首尔", "Seoul", "Asia/Seoul"},
+	"kr":        {"首尔", "Seoul", "Asia/Seoul"},
+	"首尔":        {"首尔", "Seoul", "Asia/Seoul"},
+	"singapore": {"新加坡", "Singapore", "Asia/Singapore"},
+	"sg":        {"新加坡", "Singapore", "Asia/Singapore"},
+	"新加坡":       {"新加坡", "Singapore", "Asia/Singapore"},
+	"nyc":       {"纽约", "New York", "America/New_York"},
+	"ny":        {"纽约", "New York", "America/New_York"},
+	"newyork":   {"纽约", "New York", "America/New_York"},
+	"纽约":        {"纽约", "New York", "America/New_York"},
+	"美东":        {"美东", "US Eastern", "America/New_York"},
+	"sf":        {"旧金山", "San Francisco", "America/Los_Angeles"},
+	"la":        {"洛杉矶", "Los Angeles", "America/Los_Angeles"},
+	"pt":        {"美西", "US Pacific", "America/Los_Angeles"},
+	"pst":       {"美西", "US Pacific", "America/Los_Angeles"},
+	"旧金山":       {"旧金山", "San Francisco", "America/Los_Angeles"},
+	"洛杉矶":       {"洛杉矶", "Los Angeles", "America/Los_Angeles"},
+	"美西":        {"美西", "US Pacific", "America/Los_Angeles"},
+	"london":    {"伦敦", "London", "Europe/London"},
+	"uk":        {"伦敦", "London", "Europe/London"},
+	"伦敦":        {"伦敦", "London", "Europe/London"},
+	"paris":     {"巴黎", "Paris", "Europe/Paris"},
+	"巴黎":        {"巴黎", "Paris", "Europe/Paris"},
+	"berlin":    {"柏林", "Berlin", "Europe/Berlin"},
+	"柏林":        {"柏林", "Berlin", "Europe/Berlin"},
+	"sydney":    {"悉尼", "Sydney", "Australia/Sydney"},
+	"悉尼":        {"悉尼", "Sydney", "Australia/Sydney"},
 }
 
 var defaultWorldClocks = []struct {
-	label string
-	zone  string
+	labelZh string
+	labelEn string
+	zone    string
 }{
-	{"🇨🇳 上海", "Asia/Shanghai"},
-	{"🇯🇵 东京", "Asia/Tokyo"},
-	{"🇺🇸 纽约", "America/New_York"},
-	{"🇬🇧 伦敦", "Europe/London"},
-	{"🌐 UTC", "UTC"},
+	{"🇨🇳 上海", "🇨🇳 Shanghai", "Asia/Shanghai"},
+	{"🇯🇵 东京", "🇯🇵 Tokyo", "Asia/Tokyo"},
+	{"🇺🇸 纽约", "🇺🇸 New York", "America/New_York"},
+	{"🇬🇧 伦敦", "🇬🇧 London", "Europe/London"},
+	{"🌐 UTC", "🌐 UTC", "UTC"},
 }
 
-func formatTimestampQuery(arg string, now time.Time) (string, error) {
+func formatTimestampQueryLocale(loc i18n.Locale, arg string, now time.Time) (string, error) {
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "" || strings.EqualFold(trimmed, "now") {
 		sh := now.In(shanghaiLoc)
@@ -118,7 +121,10 @@ func formatTimestampQuery(arg string, now time.Time) (string, error) {
 		}
 	}
 
-	return "", usageError("/xtime [城市|时区|时间戳|日期时间|now]", "/xtime tokyo · /xtime 1700000000")
+	return "", usageErrorLocale(loc,
+		i18n.ByLocale(loc, "time [城市|时区|时间戳|日期时间|now]", "time [city|zone|epoch|datetime|now]"),
+		"time tokyo · time 1700000000",
+	)
 }
 
 func formatRelativeTime(d time.Duration) string {
@@ -152,16 +158,17 @@ func formatRelativeTime(d time.Duration) string {
 	return d.String() + " ago"
 }
 
-func formatWorldClock(arg string, now time.Time) (string, error) {
+func formatWorldClockLocale(loc i18n.Locale, arg string, now time.Time) (string, error) {
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "" {
 		lines := make([]string, 0, len(defaultWorldClocks))
 		for _, c := range defaultWorldClocks {
-			loc, err := time.LoadLocation(c.zone)
+			tz, err := time.LoadLocation(c.zone)
 			if err != nil {
 				continue
 			}
-			lines = append(lines, fmt.Sprintf("%s: %s", c.label, now.In(loc).Format("2006-01-02 15:04:05 (Mon MST)")))
+			lbl := i18n.ByLocale(loc, c.labelZh, c.labelEn)
+			lines = append(lines, fmt.Sprintf("%s · %s", lbl, now.In(tz).Format("2006-01-02 15:04:05 (Mon MST)")))
 		}
 		return strings.Join(lines, "\n"), nil
 	}
@@ -170,14 +177,17 @@ func formatWorldClock(arg string, now time.Time) (string, error) {
 	label := trimmed
 	zone := trimmed
 	if c, ok := cityTimezones[key]; ok {
-		label = c.label
+		label = i18n.ByLocale(loc, c.label, c.labelEn)
 		zone = c.zone
 	}
-	loc, err := time.LoadLocation(zone)
+	tz, err := time.LoadLocation(zone)
 	if err != nil {
-		return "", model.ErrBadInput("未知城市或时区：" + trimmed + "（支持如 北京、东京、UTC、America/New_York）")
+		return "", model.ErrBadInput(i18n.ByLocale(loc,
+			"未知城市或时区："+trimmed+"（支持如 北京、东京、UTC、America/New_York）",
+			"Unknown city or timezone: "+trimmed+" (e.g. Tokyo, UTC, America/New_York)",
+		))
 	}
-	return fmt.Sprintf("🕒 %s (%s)\n%s", label, zone, now.In(loc).Format("2006-01-02 15:04:05 Mon MST (Z07:00)")), nil
+	return fmt.Sprintf("🕒 %s (%s)\n%s", label, zone, now.In(tz).Format("2006-01-02 15:04:05 Mon MST (Z07:00)")), nil
 }
 
 func cryptoRandIntn(n int) int {
@@ -192,6 +202,10 @@ func cryptoRandIntn(n int) int {
 }
 
 func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
+	return parseAndRollDiceLocale(i18n.Zh, expr, randIntn)
+}
+
+func parseAndRollDiceLocale(loc i18n.Locale, expr string, randIntn func(int) int) (string, error) {
 	if randIntn == nil {
 		randIntn = cryptoRandIntn
 	}
@@ -204,7 +218,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 	if !strings.Contains(s, "d") {
 		sides, err := strconv.Atoi(s)
 		if err != nil || sides < 2 || sides > maxDiceSides {
-			return "", model.ErrBadInput("骰子面数需在 2~10000 之间")
+			return "", model.ErrBadInput(i18n.ByLocale(loc, "骰子面数需在 2~10000 之间", "Dice sides must be between 2 and 10000"))
 		}
 		roll := randIntn(sides) + 1
 		return fmt.Sprintf("🎲 1d%d = %d", sides, roll), nil
@@ -215,7 +229,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 	if countStr != "" {
 		parsed, err := strconv.Atoi(countStr)
 		if err != nil || parsed < 1 || parsed > maxDiceCount {
-			return "", model.ErrBadInput("骰子数量需在 1~20 之间")
+			return "", model.ErrBadInput(i18n.ByLocale(loc, "骰子数量需在 1~20 之间", "Dice count must be between 1 and 20"))
 		}
 		count = parsed
 	}
@@ -228,7 +242,7 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 		sidesStr, modStr, _ = strings.Cut(rest, "+")
 		parsedMod, err := strconv.Atoi(modStr)
 		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
-			return "", model.ErrBadInput(fmt.Sprintf("骰子加值格式有误（范围 -%d~%d）", maxDiceMod, maxDiceMod))
+			return "", model.ErrBadInput(fmt.Sprintf(i18n.ByLocale(loc, "骰子加值格式有误（范围 -%d~%d）", "Invalid dice modifier (range -%d~%d)"), maxDiceMod, maxDiceMod))
 		}
 		mod = parsedMod
 	case strings.Contains(rest, "-"):
@@ -236,14 +250,14 @@ func parseAndRollDice(expr string, randIntn func(int) int) (string, error) {
 		sidesStr, modStr, _ = strings.Cut(rest, "-")
 		parsedMod, err := strconv.Atoi(modStr)
 		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
-			return "", model.ErrBadInput(fmt.Sprintf("骰子加值格式有误（范围 -%d~%d）", maxDiceMod, maxDiceMod))
+			return "", model.ErrBadInput(fmt.Sprintf(i18n.ByLocale(loc, "骰子加值格式有误（范围 -%d~%d）", "Invalid dice modifier (range -%d~%d)"), maxDiceMod, maxDiceMod))
 		}
 		mod = -parsedMod
 	}
 
 	sides, err := strconv.Atoi(sidesStr)
 	if err != nil || sides < 2 || sides > maxDiceSides {
-		return "", model.ErrBadInput("骰子面数需在 2~10000 之间")
+		return "", model.ErrBadInput(i18n.ByLocale(loc, "骰子面数需在 2~10000 之间", "Dice sides must be between 2 and 10000"))
 	}
 
 	rolls := make([]string, count)
@@ -293,9 +307,12 @@ func splitPickCandidates(raw string) []string {
 	return out
 }
 
-func pickItems(items []string, randIntn func(int) int) (string, error) {
+func pickItemsLocale(loc i18n.Locale, items []string, randIntn func(int) int) (string, error) {
 	if len(items) == 0 {
-		return "", usageError("/xpick <选项1> <选项2>...（或 /xpick <键名>）", "/xpick 火锅 烧烤 寿司")
+		return "", usageErrorLocale(loc,
+			i18n.ByLocale(loc, "pick <选项1> <选项2>...（或 pick <键名>）", "pick <option1> <option2>... (or pick <key>)"),
+			i18n.ByLocale(loc, "pick 火锅 烧烤 寿司", "pick ramen sushi tacos"),
+		)
 	}
 	if randIntn == nil {
 		randIntn = cryptoRandIntn
@@ -303,24 +320,24 @@ func pickItems(items []string, randIntn func(int) int) (string, error) {
 	return "🎯 " + items[randIntn(len(items))], nil
 }
 
-func wmoWeatherDesc(code int) (emoji, desc string) {
+func wmoWeatherDesc(loc i18n.Locale, code int) (emoji, desc string) {
 	switch code {
 	case 0:
-		return "☀️", "晴"
+		return "☀️", i18n.ByLocale(loc, "晴", "Clear")
 	case 1, 2:
-		return "⛅", "多云"
+		return "⛅", i18n.ByLocale(loc, "多云", "Partly Cloudy")
 	case 3:
-		return "☁️", "阴"
+		return "☁️", i18n.ByLocale(loc, "阴", "Overcast")
 	case 45, 48:
-		return "🌫️", "雾"
+		return "🌫️", i18n.ByLocale(loc, "雾", "Fog")
 	case 51, 53, 55, 56, 57:
-		return "🌦️", "毛毛雨"
+		return "🌦️", i18n.ByLocale(loc, "毛毛雨", "Drizzle")
 	case 61, 63, 65, 66, 67, 80, 81, 82:
-		return "🌧️", "雨"
+		return "🌧️", i18n.ByLocale(loc, "雨", "Rain")
 	case 71, 73, 75, 77, 85, 86:
-		return "❄️", "雪"
+		return "❄️", i18n.ByLocale(loc, "雪", "Snow")
 	case 95, 96, 99:
-		return "⛈️", "雷暴"
+		return "⛈️", i18n.ByLocale(loc, "雷暴", "Thunderstorm")
 	default:
 		return "🌡️", fmt.Sprintf("WMO %d", code)
 	}
@@ -340,34 +357,46 @@ type weatherForecast struct {
 	DailyPrecipProb []int
 }
 
-func formatWeatherReport(w weatherForecast) string {
-	emoji, desc := wmoWeatherDesc(w.Code)
+func formatWeatherReportLocale(loc i18n.Locale, w weatherForecast) string {
+	emoji, desc := wmoWeatherDesc(loc, w.Code)
 	lines := []string{
-		fmt.Sprintf("%s %s · %s %.1f°C (体感 %.1f°C)", emoji, w.Place, desc, w.TempC, w.ApparentC),
-		fmt.Sprintf("💧 湿度 %d%% | 💨 风速 %.1f km/h", w.HumidityPct, w.WindKMH),
+		fmt.Sprintf(i18n.ByLocale(loc,
+			"%s %s · %s %.1f°C（体感 %.1f°C）",
+			"%s %s · %s %.1f°C (Feels %.1f°C)",
+		), emoji, w.Place, desc, w.TempC, w.ApparentC),
+		fmt.Sprintf(i18n.ByLocale(loc,
+			"💧 湿度 %d%% · 💨 风速 %.1f km/h",
+			"💧 Humidity %d%% · 💨 Wind %.1f km/h",
+		), w.HumidityPct, w.WindKMH),
 	}
 	for i := 0; i < len(w.DailyDates) && i < 3; i++ {
 		if i >= len(w.DailyCodes) || i >= len(w.DailyMaxC) || i >= len(w.DailyMinC) {
 			break
 		}
-		de, dd := wmoWeatherDesc(w.DailyCodes[i])
+		de, dd := wmoWeatherDesc(loc, w.DailyCodes[i])
 		prob := ""
 		if i < len(w.DailyPrecipProb) && w.DailyPrecipProb[i] > 0 {
 			prob = fmt.Sprintf(" ☔%d%%", w.DailyPrecipProb[i])
 		}
-		lines = append(lines, fmt.Sprintf("📅 %s %s%s %.0f~%.0f°C%s",
+		lines = append(lines, fmt.Sprintf("📅 %s · %s %s %.0f~%.0f°C%s",
 			w.DailyDates[i], de, dd, w.DailyMinC[i], w.DailyMaxC[i], prob))
 	}
 	return strings.Join(lines, "\n")
 }
 
-var jrrpActions = []string{
+var jrrpActionsZh = []string{
 	"写单测", "Refactor", "合并 PR", "上线", "摸鱼",
 	"买显卡", "抽卡", "清缓存", "调参", "早睡",
 	"Code Review", "加仓", "升级依赖", "吃火锅", "发版本",
 }
 
-func computeJRRP(userID string, now time.Time) string {
+var jrrpActionsEn = []string{
+	"Write tests", "Refactor", "Merge PR", "Ship it", "Coffee break",
+	"Upgrade GPU", "Pull gacha", "Clear cache", "Tune params", "Sleep early",
+	"Code Review", "Buy the dip", "Update deps", "Hotpot", "Tag release",
+}
+
+func computeJRRPLocale(loc i18n.Locale, userID string, now time.Time) string {
 	dateStr := now.In(shanghaiLoc).Format("2006-01-02")
 	sum := sha256.Sum256([]byte("jrrp:" + userID + ":" + dateStr))
 	score := int(binary.BigEndian.Uint16(sum[:2]) % 101)
@@ -375,27 +404,31 @@ func computeJRRP(userID string, now time.Time) string {
 	var tier string
 	switch {
 	case score == 100:
-		tier = "👑 大吉 (SSR)"
+		tier = i18n.ByLocale(loc, "👑 大吉 (SSR)", "👑 Legendary (SSR)")
 	case score >= 80:
-		tier = "🌟 大吉"
+		tier = i18n.ByLocale(loc, "🌟 大吉", "🌟 Great Luck")
 	case score >= 60:
-		tier = "✨ 吉"
+		tier = i18n.ByLocale(loc, "✨ 吉", "✨ Good")
 	case score >= 40:
-		tier = "🌤️ 中平"
+		tier = i18n.ByLocale(loc, "🌤️ 中平", "🌤️ Neutral")
 	case score >= 20:
-		tier = "☁️ 小凶"
+		tier = i18n.ByLocale(loc, "☁️ 小凶", "☁️ Rocky")
 	default:
-		tier = "💀 凶 (宜备份)"
+		tier = i18n.ByLocale(loc, "💀 凶 (宜备份)", "💀 Cursed (Back up now)")
 	}
 
-	goodIdx := int(sum[2]) % len(jrrpActions)
-	badIdx := int(sum[3]) % len(jrrpActions)
+	actions := jrrpActionsZh
+	if loc == i18n.En {
+		actions = jrrpActionsEn
+	}
+	goodIdx := int(sum[2]) % len(actions)
+	badIdx := int(sum[3]) % len(actions)
 	if badIdx == goodIdx {
-		badIdx = (badIdx + 1) % len(jrrpActions)
+		badIdx = (badIdx + 1) % len(actions)
 	}
 
 	return strings.Join([]string{
-		fmt.Sprintf("🍀 今日人品 (%s): %d/100 · %s", dateStr, score, tier),
-		fmt.Sprintf("✅ 宜：%s  |  ❌ 忌：%s", jrrpActions[goodIdx], jrrpActions[badIdx]),
+		fmt.Sprintf(i18n.ByLocale(loc, "🍀 今日人品 (%s): %d/100 · %s", "🍀 Daily Luck (%s): %d/100 · %s"), dateStr, score, tier),
+		fmt.Sprintf(i18n.ByLocale(loc, "✅ 宜：%s · ❌ 忌：%s", "✅ Do: %s · ❌ Avoid: %s"), actions[goodIdx], actions[badIdx]),
 	}, "\n")
 }

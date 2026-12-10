@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -297,16 +298,16 @@ func (p *Provider) downloadURL(ctx context.Context, targetURL, fallbackMIME stri
 	if resp.StatusCode >= 400 {
 		cause := fmt.Errorf("download %s: status %d", targetURL, resp.StatusCode)
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-			return nil, "", model.WrapDomainError(model.ErrInvalidInput, "附件链接无效或已过期", cause)
+			return nil, "", model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "附件链接无效或已过期", "Attachment URL is invalid or expired"), cause)
 		}
-		return nil, "", model.WrapDomainError(model.ErrUnavailable, "下载附件失败", cause)
+		return nil, "", model.WrapDomainError(model.ErrUnavailable, i18n.Pick(ctx, "下载附件失败", "Failed to download attachment"), cause)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if err != nil {
 		return nil, "", err
 	}
 	if int64(len(data)) > maxDownloadBytes {
-		return nil, "", model.ErrBadInput("附件体积超过 25 MiB 限制")
+		return nil, "", model.ErrBadInput(i18n.Pick(ctx, "附件体积超过 25 MiB 限制", "Attachment exceeds 25 MiB limit"))
 	}
 
 	mimeType := resolveMIMEType(resp.Header.Get("Content-Type"), fallbackMIME, data)

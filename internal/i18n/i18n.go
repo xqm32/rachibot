@@ -94,19 +94,18 @@ type Key string
 
 // Stable translation catalog keys verified across all locales.
 const (
-	KeyRateLimited         Key = "rate_limited"
-	KeyTimeoutUnavailable  Key = "timeout_unavailable"
-	KeyClearEmpty          Key = "clear_empty"
-	KeyClearDone           Key = "clear_done"
-	KeyContextEmpty        Key = "context_empty"
-	KeyContextHeader       Key = "context_header"
-	KeyVersusJudgeTitle    Key = "versus_judge_title"
-	KeyVersusUsageHeader   Key = "versus_usage_header"
-	KeyTodoBtnRefresh      Key = "todo_btn_refresh"
-	KeyVoteBtnClose        Key = "vote_btn_close"
-	KeyTelegramCardChoose  Key = "telegram_card_choose"
-	KeyTelegramFileTooBig  Key = "telegram_file_too_big"
-	KeyTelegramReplyTooBig Key = "telegram_reply_too_big"
+	KeyRateLimited        Key = "rate_limited"
+	KeyTimeoutUnavailable Key = "timeout_unavailable"
+	KeyDSLContextFormat   Key = "dsl_context_format"
+	KeyDSLContextRange    Key = "dsl_context_range"
+	KeyClearEmpty         Key = "clear_empty"
+	KeyClearDone          Key = "clear_done"
+	KeyContextEmpty       Key = "context_empty"
+	KeyVersusJudgeTitle   Key = "versus_judge_title"
+	KeyTodoBtnRefresh     Key = "todo_btn_refresh"
+	KeyVoteBtnClose       Key = "vote_btn_close"
+	KeyTelegramCardChoose Key = "telegram_card_choose"
+	KeyTelegramFileTooBig Key = "telegram_file_too_big"
 )
 
 type entry struct {
@@ -123,6 +122,14 @@ var catalog = map[Key]entry{
 		zh: "请求处理超时，请稍后重试",
 		en: "Request timed out; please try again later",
 	},
+	KeyDSLContextFormat: {
+		zh: "上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下",
+		en: "Invalid context length format; use <N> (0-42)\nExample: /x/g<10> summarize",
+	},
+	KeyDSLContextRange: {
+		zh: "上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下",
+		en: "Context length must be between 0 and 42\nExample: /x/g<10> summarize",
+	},
 	KeyClearEmpty: {
 		zh: "📭 当前没有需要清空的会话记忆",
 		en: "📭 No conversation memory to clear",
@@ -135,17 +142,9 @@ var catalog = map[Key]entry{
 		zh: "📭 当前暂无对话记忆",
 		en: "📭 No conversation memory yet",
 	},
-	KeyContextHeader: {
-		zh: "🧠 当前对话记忆 (%d 条)：\n\n",
-		en: "🧠 Conversation memory (%d turns):\n\n",
-	},
 	KeyVersusJudgeTitle: {
-		zh: "## ⚖️ 评审结论（%s）\n\n%s",
-		en: "## ⚖️ Judge Verdict (%s)\n\n%s",
-	},
-	KeyVersusUsageHeader: {
-		zh: "**总用量**",
-		en: "**Total Usage**",
+		zh: "⚖️ 【评审结论 · %s】\n\n%s",
+		en: "⚖️ [Judge Verdict · %s]\n\n%s",
 	},
 	KeyTodoBtnRefresh: {
 		zh: "🔄 刷新",
@@ -162,10 +161,6 @@ var catalog = map[Key]entry{
 	KeyTelegramFileTooBig: {
 		zh: "❌ 文件过大（上限 %d MB）",
 		en: "❌ File too large (max %d MB)",
-	},
-	KeyTelegramReplyTooBig: {
-		zh: "❌ 回复内容过长，无法通过 Telegram 发送",
-		en: "❌ Reply is too long to send via Telegram",
 	},
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
 const (
@@ -125,6 +126,7 @@ func (c JevCall) RawSpec() string { return c.TargetVal.RawSpec() }
 func (c JevCall) Target() provider.Target { return c.TargetVal }
 
 func buildProviderCall(
+	loc i18n.Locale,
 	target provider.Target,
 	instructions []string,
 	messages []model.Message,
@@ -133,7 +135,7 @@ func buildProviderCall(
 ) (ProviderCall, error) {
 	switch t := target.(type) {
 	case nil:
-		return nil, model.ErrBadInput("不支持的模型目标格式")
+		return nil, model.ErrBadInput(i18n.ByLocale(loc, "不支持的模型目标格式", "Unsupported model target format"))
 	case provider.GeminiTarget:
 		return GeminiCall{
 			TargetVal:    t,
@@ -149,7 +151,10 @@ func buildProviderCall(
 		}, nil
 	case provider.JevTarget:
 		if len(instructions) == 0 || strings.TrimSpace(instructions[0]) == "" {
-			return nil, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容")
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容",
+				"This decision model requires a #tag pointing to a YAML rule\nExample: /x/jev/openai/gpt-5#judge content",
+			))
 		}
 		return JevCall{
 			TargetVal: t,
@@ -163,7 +168,7 @@ func buildProviderCall(
 			Messages:     messages,
 		}, nil
 	}
-	return nil, model.ErrBadInput("不支持的模型目标格式")
+	return nil, model.ErrBadInput(i18n.ByLocale(loc, "不支持的模型目标格式", "Unsupported model target format"))
 }
 
 // ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
@@ -229,7 +234,7 @@ func formatContenderLabel(idx int, t provider.Target) string {
 func formatVersusResult(loc i18n.Locale, entries []versusEntry, judgeLabel, judgeVerdict string) string {
 	blocks := make([]string, 0, len(entries)+1)
 	for _, e := range entries {
-		hdr := fmt.Sprintf("━━ %s · %.2fs ━━", e.Label, e.Latency.Seconds())
+		hdr := fmt.Sprintf("▸ %s · %.2fs", e.Label, e.Latency.Seconds())
 		body := strings.TrimSpace(e.Text)
 		if e.Err != nil {
 			body = "❌ " + model.UserErrorMessage(e.Err)
@@ -238,12 +243,12 @@ func formatVersusResult(loc i18n.Locale, entries []versusEntry, judgeLabel, judg
 	}
 	if judgeVerdict != "" {
 		blocks = append(blocks, fmt.Sprintf(
-			i18n.ByLocale(loc, "━━ ⚖️ 裁判 %s ━━\n%s", "━━ ⚖️ Judge %s ━━\n%s"),
+			i18n.ByLocaleKey(loc, i18n.KeyVersusJudgeTitle),
 			judgeLabel,
 			strings.TrimSpace(judgeVerdict),
 		))
 	}
-	return strings.Join(blocks, "\n\n")
+	return strings.Join(blocks, "\n\n"+ui.Divider+"\n\n")
 }
 
 func aggregateVersusUsage(entries []versusEntry, judgeUsage map[string]any) map[string]any {

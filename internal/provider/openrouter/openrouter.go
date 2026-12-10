@@ -18,6 +18,7 @@ import (
 	"github.com/OpenRouterTeam/go-sdk/models/components"
 	"github.com/OpenRouterTeam/go-sdk/models/sdkerrors"
 	"github.com/OpenRouterTeam/go-sdk/optionalnullable"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -508,16 +509,16 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 	if resp.StatusCode >= 400 {
 		cause := fmt.Errorf("fetch image %s: status %d", raw, resp.StatusCode)
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-			return model.ImageFile{}, model.WrapDomainError(model.ErrInvalidInput, "生成图片链接无效或已过期", cause)
+			return model.ImageFile{}, model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "生成图片链接无效或已过期", "Generated image URL is invalid or expired"), cause)
 		}
-		return model.ImageFile{}, model.WrapDomainError(model.ErrUnavailable, "拉取生成图片失败", cause)
+		return model.ImageFile{}, model.WrapDomainError(model.ErrUnavailable, i18n.Pick(ctx, "拉取生成图片失败", "Failed to fetch generated image"), cause)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageDownloadBytes+1))
 	if err != nil {
 		return model.ImageFile{}, err
 	}
 	if int64(len(data)) > maxImageDownloadBytes {
-		return model.ImageFile{}, model.ErrBadInput("生成图片体积超过 25 MiB 限制")
+		return model.ImageFile{}, model.ErrBadInput(i18n.Pick(ctx, "生成图片体积超过 25 MiB 限制", "Generated image exceeds 25 MiB limit"))
 	}
 	mediaType := "image/png"
 	if ct := model.NormalizeMIME(resp.Header.Get("Content-Type")); ct != "" {

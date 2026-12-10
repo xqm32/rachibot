@@ -81,8 +81,8 @@ Prioritize **"a first-time user understands it in 10 seconds"** and **"large, ra
 
 func helpTextSystemPrompt(loc i18n.Locale) string {
 	return i18n.ByLocale(loc,
-		`你是 rachibot 的贴心使用向导。请严格依据附带的 <reference> 文档，用清晰、通俗、中英文留白规范的中文回答用户问题：优先直接给出可复制粘贴的示例（例如 Telegram 群聊可发 /x/g 你好），再用一句话说明怎么用，避免堆砌生涩的底层术语；若文档未提及某功能，请如实说明。`,
-		`You are a friendly guide for rachibot. Rely strictly on the attached <reference> manual and answer in clear, concise English: lead with a ready-to-copy example (noting that Telegram groups prefix commands with /x), then explain it in one short sentence without jargon. If a feature is not in the manual, say so honestly.`,
+		`你是 rachibot 的贴心使用向导。请严格依据附带的 <reference> 文档，用清晰、通俗、中英文留白规范的中文回答用户问题：优先直接给出可复制粘贴的示例（例如 Telegram 群聊可发 /x/g 你好），再用一句话说明怎么用；使用简洁分点列表，不要输出 Markdown 表格或代码块围栏，避免堆砌底层术语；若文档未提及某功能，请如实说明。`,
+		`You are a friendly guide for rachibot. Rely strictly on the attached <reference> manual and answer in clear, concise English: lead with a ready-to-copy example (noting that Telegram groups prefix commands with /x), then explain it in one short sentence. Use clean bullet points without Markdown tables or heavy formatting. If a feature is not in the manual, say so honestly.`,
 	)
 }
 

@@ -8,7 +8,10 @@ import (
 	"unicode"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 )
+
+func isHanRune(r rune) bool { return unicode.Is(unicode.Han, r) }
 
 // ---------- Bilibili Video ----------
 
@@ -90,16 +93,16 @@ func formatDurationClock(sec int) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
-func formatBilibiliCard(v bilibiliVideo) string {
+func formatBilibiliCardLocale(loc i18n.Locale, v bilibiliVideo) string {
 	lines := []string{
 		fmt.Sprintf("📺 %s (%s)", v.Title, v.BVID),
 		fmt.Sprintf("👤 UP: %s · 🏷️ %s · ⏱️ %s", v.Owner.Name, v.TName, formatDurationClock(v.Duration)),
 		fmt.Sprintf("▶️ %s · 💬 %s · 👍 %s · 🪙 %s · ⭐ %s",
-			formatCNCount(v.Stat.View),
-			formatCNCount(v.Stat.Danmaku),
-			formatCNCount(v.Stat.Like),
-			formatCNCount(v.Stat.Coin),
-			formatCNCount(v.Stat.Favorite),
+			formatCompactCountLocale(loc, v.Stat.View),
+			formatCompactCountLocale(loc, v.Stat.Danmaku),
+			formatCompactCountLocale(loc, v.Stat.Like),
+			formatCompactCountLocale(loc, v.Stat.Coin),
+			formatCompactCountLocale(loc, v.Stat.Favorite),
 		),
 	}
 	if desc := strings.TrimSpace(v.Desc); desc != "" && desc != "-" {
@@ -215,18 +218,18 @@ func decodeEpicFreeGames(raw []byte, now time.Time) (current, upcoming []epicFre
 	return current, upcoming, nil
 }
 
-func formatEpicFreeGames(current, upcoming []epicFreeGame) string {
+func formatEpicFreeGamesLocale(loc i18n.Locale, current, upcoming []epicFreeGame) string {
 	var blocks []string
 	if len(current) > 0 {
-		lines := []string{"🎁 本周 Epic 喜加一:"}
+		lines := []string{i18n.ByLocale(loc, "🎁 本周 Epic 喜加一：", "🎁 Free Now on Epic:")}
 		for _, g := range current {
-			lines = append(lines, fmt.Sprintf("• %s (截至 %s)\n  %s",
+			lines = append(lines, fmt.Sprintf(i18n.ByLocale(loc, "• %s (截至 %s)\n  %s", "• %s (until %s)\n  %s"),
 				g.Title, g.End.In(shanghaiLoc).Format("01-02 15:04"), g.URL))
 		}
 		blocks = append(blocks, strings.Join(lines, "\n"))
 	}
 	if len(upcoming) > 0 {
-		lines := []string{"🔜 下期即将免费:"}
+		lines := []string{i18n.ByLocale(loc, "🔜 下期即将免费：", "🔜 Coming Soon:")}
 		for _, g := range upcoming {
 			lines = append(lines, fmt.Sprintf("• %s (%s ~ %s)",
 				g.Title,
@@ -237,7 +240,7 @@ func formatEpicFreeGames(current, upcoming []epicFreeGame) string {
 		blocks = append(blocks, strings.Join(lines, "\n"))
 	}
 	if len(blocks) == 0 {
-		return "暂无 Epic 免费游戏信息"
+		return i18n.ByLocale(loc, "📭 暂无 Epic 免费游戏信息", "📭 No Epic free games available right now")
 	}
 	return strings.Join(blocks, "\n\n")
 }
@@ -259,24 +262,24 @@ type bgmSubject struct {
 	} `json:"rating"`
 }
 
-func bgmTypeLabel(t int) string {
+func bgmTypeLabel(loc i18n.Locale, t int) string {
 	switch t {
 	case 1:
-		return "📚 书籍"
+		return i18n.ByLocale(loc, "📚 书籍", "📚 Book")
 	case 2:
-		return "🎬 动画"
+		return i18n.ByLocale(loc, "🎬 动画", "🎬 Anime")
 	case 3:
-		return "🎵 音乐"
+		return i18n.ByLocale(loc, "🎵 音乐", "🎵 Music")
 	case 4:
-		return "🎮 游戏"
+		return i18n.ByLocale(loc, "🎮 游戏", "🎮 Game")
 	case 6:
-		return "📺 三次元"
+		return i18n.ByLocale(loc, "📺 三次元", "📺 Real")
 	default:
-		return "🔖 条目"
+		return i18n.ByLocale(loc, "🔖 条目", "🔖 Entry")
 	}
 }
 
-func formatBangumiResults(items []bgmSubject) string {
+func formatBangumiResultsLocale(loc i18n.Locale, items []bgmSubject) string {
 	top := items[0]
 	title := top.NameCN
 	if title == "" {
@@ -285,18 +288,24 @@ func formatBangumiResults(items []bgmSubject) string {
 	if top.Name != "" && top.Name != title {
 		title += " (" + top.Name + ")"
 	}
+	if loc == i18n.En && top.Name != "" {
+		title = top.Name
+		if top.NameCN != "" && top.NameCN != top.Name {
+			title += " (" + top.NameCN + ")"
+		}
+	}
 	lines := []string{
-		fmt.Sprintf("%s %s", bgmTypeLabel(top.Type), title),
+		fmt.Sprintf("%s %s", bgmTypeLabel(loc, top.Type), title),
 	}
 	var meta []string
 	if top.Rating.Score > 0 {
-		meta = append(meta, fmt.Sprintf("⭐ %.1f (%d评)", top.Rating.Score, top.Rating.Total))
+		meta = append(meta, fmt.Sprintf(i18n.ByLocale(loc, "⭐ %.1f (%d评)", "⭐ %.1f (%d votes)"), top.Rating.Score, top.Rating.Total))
 	}
 	if top.Rating.Rank > 0 {
 		meta = append(meta, fmt.Sprintf("🏆 #%d", top.Rating.Rank))
 	}
 	if top.Eps > 0 {
-		meta = append(meta, fmt.Sprintf("📀 %d话", top.Eps))
+		meta = append(meta, fmt.Sprintf(i18n.ByLocale(loc, "📀 %d话", "📀 %d eps"), top.Eps))
 	}
 	if top.Date != "" {
 		meta = append(meta, "📅 "+top.Date)
@@ -313,12 +322,12 @@ func formatBangumiResults(items []bgmSubject) string {
 		var others []string
 		for _, it := range items[1:min(len(items), 4)] {
 			name := it.NameCN
-			if name == "" {
+			if name == "" || (loc == i18n.En && it.Name != "") {
 				name = it.Name
 			}
 			others = append(others, fmt.Sprintf("• %s (⭐ %.1f) https://bgm.tv/subject/%d", name, it.Rating.Score, it.ID))
 		}
-		lines = append(lines, "相关条目:\n"+strings.Join(others, "\n"))
+		lines = append(lines, i18n.ByLocale(loc, "相关条目：", "Related:")+"\n"+strings.Join(others, "\n"))
 	}
 	return strings.Join(lines, "\n")
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -103,15 +104,26 @@ func (t JevTarget) RawSpec() string { return t.Raw }
 //   - jev/<model>
 //   - <model>[@provider][$variant]
 func ParseTarget(raw string) (Target, error) {
+	return ParseTargetLocale(raw, i18n.Zh)
+}
+
+// ParseTargetLocale parses a model specification using loc for validation error messages.
+func ParseTargetLocale(raw string, loc i18n.Locale) (Target, error) {
 	cleaned := strings.TrimPrefix(strings.TrimSpace(raw), "/")
 	if cleaned == "" || strings.ContainsAny(cleaned, " \t\r\n") {
-		return nil, model.ErrBadInput("模型配置无效，请检查 /xset 别名设置")
+		return nil, model.ErrBadInput(i18n.ByLocale(loc,
+			"模型配置无效，请检查 set 别名设置",
+			"Invalid model target; check your set alias settings",
+		))
 	}
 	switch {
 	case strings.HasPrefix(cleaned, "gemini/"):
 		m, v := splitVariant(strings.TrimPrefix(cleaned, "gemini/"))
 		if strings.TrimSpace(m) == "" {
-			return nil, model.ErrBadInput("Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro")
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro",
+				"Gemini model name cannot be empty\nExample: gemini/gemini-2.5-pro",
+			))
 		}
 		return GeminiTarget{Raw: cleaned, Model: m, Variant: v}, nil
 	case strings.HasPrefix(cleaned, "opencode/"):
@@ -136,28 +148,43 @@ func ParseTarget(raw string) (Target, error) {
 			}
 		}
 		if strings.TrimSpace(t.Provider) == "" || strings.TrimSpace(t.Model) == "" {
-			return nil, model.ErrBadInput("OpenCode 模型格式需为 opencode/<provider>/<model>")
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"OpenCode 模型格式需为 opencode/<provider>/<model>",
+				"OpenCode target must be opencode/<provider>/<model>",
+			))
 		}
 		return t, nil
 	case strings.HasPrefix(cleaned, "agent/"):
 		m, p, v := splitModelProviderVariant(strings.TrimPrefix(cleaned, "agent/"))
 		if strings.TrimSpace(m) == "" {
-			return nil, model.ErrBadInput("Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4")
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4",
+				"Agent model name cannot be empty\nExample: agent/anthropic/claude-sonnet-4",
+			))
 		}
 		return OpenRouterTarget{Raw: cleaned, Model: m, Provider: p, Variant: v, AgentMode: true}, nil
 	case strings.HasPrefix(cleaned, "jev/"):
 		m := strings.TrimPrefix(cleaned, "jev/")
 		if strings.TrimSpace(m) == "" {
-			return nil, model.ErrBadInput("Jev 决策模型名不能为空\n示例：jev/openai/gpt-5")
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"Jev 决策模型名不能为空\n示例：jev/openai/gpt-5",
+				"Jev decision model name cannot be empty\nExample: jev/openai/gpt-5",
+			))
 		}
 		return JevTarget{Raw: cleaned, Model: m}, nil
 	default:
 		if strings.HasSuffix(cleaned, "/") || strings.Contains(cleaned, "//") {
-			return nil, model.ErrBadInput("模型路径格式无效：" + cleaned)
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"模型路径格式无效：",
+				"Invalid model path format: ",
+			) + cleaned)
 		}
 		m, p, v := splitModelProviderVariant(cleaned)
 		if strings.TrimSpace(m) == "" {
-			return nil, model.ErrBadInput("模型名不能为空")
+			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+				"模型名不能为空",
+				"Model name cannot be empty",
+			))
 		}
 		return OpenRouterTarget{Raw: cleaned, Model: m, Provider: p, Variant: v}, nil
 	}

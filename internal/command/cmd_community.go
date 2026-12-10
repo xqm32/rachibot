@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -36,7 +37,7 @@ func fetchBilibiliVideo(ctx context.Context, d *Deps, bvid string) (bilibiliVide
 	if payload.Code != 0 || payload.Data.BVID == "" {
 		msg := strings.TrimSpace(payload.Message)
 		if msg == "" {
-			msg = "未找到该 B站视频：" + bvid
+			msg = i18n.Pick(ctx, "未找到该 B站视频：", "Bilibili video not found: ") + bvid
 		}
 		return bilibiliVideo{}, model.ErrMissing(msg)
 	}
@@ -44,7 +45,12 @@ func fetchBilibiliVideo(ctx context.Context, d *Deps, bvid string) (bilibiliVide
 }
 
 func handleEpicFree(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-	raw, err := fetchBytes(ctx, d.http(), epicFreeGamesURL, map[string]string{
+	loc := i18n.FromContext(ctx)
+	epicURL := epicFreeGamesURL
+	if loc == i18n.En {
+		epicURL = strings.Replace(epicURL, "locale=zh-CN", "locale=en-US", 1)
+	}
+	raw, err := fetchBytes(ctx, d.http(), epicURL, map[string]string{
 		"Accept":     "application/json",
 		"User-Agent": marketBrowserUA,
 	})
@@ -55,11 +61,14 @@ func handleEpicFree(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Respo
 	if err != nil {
 		return nil, err
 	}
-	return textResp(formatEpicFreeGames(current, upcoming)), nil
+	return textResp(formatEpicFreeGamesLocale(loc, current, upcoming)), nil
 }
 
 func handleBangumi(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	keyword, err := mustNonEmptyArg(rest, inv.Ref, "/xbgm <作品关键词>", "/xbgm 葬送的芙莉莲")
+	keyword, err := mustNonEmptyArgCtx(ctx, rest, inv.Ref,
+		"bgm <作品关键词>", "bgm 葬送的芙莉莲",
+		"bgm <title keyword>", "bgm Frieren",
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -78,13 +87,16 @@ func handleBangumi(ctx context.Context, d *Deps, inv dsl.Invocation, rest string
 		return nil, err
 	}
 	if len(res.Data) == 0 {
-		return nil, model.ErrMissing("未找到 Bangumi 词条：" + keyword)
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到 Bangumi 词条：", "Bangumi entry not found: ") + keyword)
 	}
-	return textResp(formatBangumiResults(res.Data)), nil
+	return textResp(formatBangumiResultsLocale(i18n.FromContext(ctx), res.Data)), nil
 }
 
 func fetchWikiSummary(ctx context.Context, d *Deps, query string, tags *dsl.TagSet) (wikiSummary, error) {
 	lang := detectWikiLang(query, tags)
+	if !tags.Has("zh") && !tags.Has("en") && i18n.FromContext(ctx) == i18n.En && !strings.ContainsFunc(query, isHanRune) {
+		lang = "en"
+	}
 	slug := strings.ReplaceAll(strings.TrimSpace(query), " ", "_")
 	base := fmt.Sprintf(wikiAPIBaseFmt, lang)
 	u := strings.TrimRight(base, "/") + "/" + url.PathEscape(slug)
@@ -97,7 +109,7 @@ func fetchWikiSummary(ctx context.Context, d *Deps, query string, tags *dsl.TagS
 		return wikiSummary{}, err
 	}
 	if summary.Title == "" && summary.Extract == "" {
-		return wikiSummary{}, model.ErrMissing("未找到维基百科词条：" + query)
+		return wikiSummary{}, model.ErrMissing(i18n.Pick(ctx, "未找到维基百科词条：", "Wikipedia article not found: ") + query)
 	}
 	summary.Lang = lang
 	return summary, nil

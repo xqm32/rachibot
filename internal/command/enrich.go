@@ -283,7 +283,10 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
 		id, tail, ok := resolveArxivIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return nil, usageError("/xarxiv <论文ID或链接> [提问]", "/xarxiv 2401.00001")
+			return nil, usageErrorCtx(ctx,
+				"arxiv <论文ID或链接> [提问]", "arxiv 2401.00001",
+				"arxiv <paper ID or URL> [question]", "arxiv 2401.00001",
+			)
 		}
 		paper, err := fetchArxivPaper(ctx, d, id)
 		if err != nil {
@@ -306,14 +309,17 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "bv"))
 		bvid, tail, ok := resolveBVIDFromArgs(rest, inv.Ref)
 		if !ok {
-			return nil, usageError("/xbv <BV号或视频链接> [提问]", "/xbv BV1xx411c7mD")
+			return nil, usageErrorCtx(ctx,
+				"bv <BV号或视频链接> [提问]", "bv BV1xx411c7mD",
+				"bv <BV ID or video URL> [question]", "bv BV1xx411c7mD",
+			)
 		}
 		v, err := fetchBilibiliVideo(ctx, d, bvid)
 		if err != nil {
 			return nil, err
 		}
 		if inv.Tags.Has("card") || (inv.Name == "" && strings.TrimSpace(tail) == "") {
-			return ShortCircuitOutcome{Response: textResp(formatBilibiliCard(v))}, nil
+			return ShortCircuitOutcome{Response: textResp(formatBilibiliCardLocale(i18n.FromContext(ctx), v))}, nil
 		}
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:  &tail,
@@ -328,7 +334,10 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 	if rest, ok := matchWord(msg, "wiki"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "wiki"))
 		rawTopic, rawQuestion, hasQ := strings.Cut(strings.ReplaceAll(rest, "｜", "|"), "|")
-		query, err := mustNonEmptyArg(rawTopic, inv.Ref, "/xwiki <词条> [| 提问]（可选 #zh / #en）", "/xwiki Go (programming language)")
+		query, err := mustNonEmptyArgCtx(ctx, rawTopic, inv.Ref,
+			"wiki <词条> [| 提问]（可选 #zh / #en）", "wiki Go (programming language)",
+			"wiki <topic> [| question] (optional #zh / #en)", "wiki Go (programming language)",
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -389,8 +398,8 @@ func enrichNews(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	return ContinueOutcome{Delta: PromptDelta{
 		MsgOverride: &trimmedPrompt,
 		InlineInstructions: []string{i18n.Pick(ctx,
-			"你是精炼高效的科技资讯主编。请结合下方 <news> 中的实时热门列表与用户的关注点，用清晰、客观、分点精炼的中文提炼核心看点与关键链接。",
-			"You are a concise tech news editor. Synthesize key takeaways and notable links from the <news> feed below, tailored to the user's focus, in clear bullet points in English.",
+			"你是精炼高效的科技资讯主编。请结合下方 <news> 中的实时热门列表与用户的关注点，用清晰、客观、分点精炼的中文提炼核心看点与关键链接；不要输出 Markdown 表格。",
+			"You are a concise tech news editor. Synthesize key takeaways and notable links from the <news> feed below, tailored to the user's focus, using clean bullet points without Markdown tables.",
 		)},
 		Parts: []model.Part{model.TextPart{
 			Text: fmt.Sprintf("<news source=%q>\n%s\n</news>", src, formatted),
@@ -432,8 +441,8 @@ func enrichMatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			MsgOverride:  &empty,
 			ConsumedTags: []string{"gaming", "last", "news", "detail", "grade"},
 			InlineInstructions: []string{i18n.Pick(ctx,
-				"你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘。",
-				"You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance based on the data below.",
+				"你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘，使用清晰分点列表，不要输出 Markdown 表格。",
+				"You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance using clean bullet points without Markdown tables.",
 			)},
 			Parts: parts,
 		}}, nil
@@ -465,7 +474,8 @@ func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (
 }
 
 func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([]model.Part, model.Response, error) {
-	q, err := parseLOLQuery(rest, d.now())
+	loc := i18n.FromContext(ctx)
+	q, err := parseLOLQueryLocale(loc, rest, d.now())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -482,7 +492,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 
 	if inv.Tags.Has("gaming") {
 		if len(gaming) == 0 {
-			return nil, textResp("📭 当前暂无进行中的 LOL 赛事"), nil
+			return nil, textResp(i18n.ByLocale(loc, "📭 当前暂无进行中的 LOL 赛事", "📭 No active LOL tournaments right now")), nil
 		}
 		lines := make([]string, len(gaming))
 		for i, g := range gaming {
@@ -516,7 +526,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 	selected := selectLOLMatches(matches, q)
 	if q.Filter == "all" {
 		if len(selected) == 0 {
-			return nil, textResp("📭 当日暂无 LOL 赛程"), nil
+			return nil, textResp(i18n.ByLocale(loc, "📭 当日暂无 LOL 赛程", "📭 No LOL matches scheduled for that date")), nil
 		}
 		lines := make([]string, len(selected))
 		for i, mt := range selected {
@@ -525,7 +535,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 		return nil, textResp(strings.Join(lines, "\n")), nil
 	}
 	if len(selected) == 0 {
-		return nil, nil, model.ErrMissing(fmt.Sprintf("未找到匹配的 LOL 赛程：%s", q.Filter))
+		return nil, nil, model.ErrMissing(i18n.ByLocaleF(loc, "未找到匹配的 LOL 赛程：%s", "No matching LOL match found: %s", q.Filter))
 	}
 	last := selected[0]
 
@@ -538,7 +548,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 		if err != nil {
 			return nil, nil, err
 		}
-		titles, err := decodeLOLNewsTitles(rawNews)
+		titles, err := decodeLOLNewsTitlesLocale(loc, rawNews)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -559,7 +569,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 		}
 	}
 	if auth == "" {
-		return nil, nil, model.ErrDenied("未配置 LOL 数据接口授权（LOL_API_TOKEN 或 $lol）")
+		return nil, nil, model.ErrDenied(i18n.ByLocale(loc, "未配置 LOL 数据接口授权（LOL_API_TOKEN 或 $lol）", "LOL match API token is not configured (LOL_API_TOKEN)"))
 	}
 	detailURL := "https://open.tjstats.com/match-auth-app/open/v1/compound/matchDetail?matchId=" + url.QueryEscape(last.BMatchID)
 	detail, err := fetchText(ctx, d.http(), detailURL, map[string]string{"authorization": auth})
@@ -599,7 +609,7 @@ func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 	imgURL, ok := dsl.ExtractOGImage(io.LimitReader(resp.Body, maxEnrichRespBytes))
 	if !ok {
-		return nil, "", nil, model.ErrServiceUnavailable("未获取到 xkcd 漫画图片")
+		return nil, "", nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未获取到 xkcd 漫画图片", "Failed to extract xkcd comic image"))
 	}
 	if inv.Tags.Has("image") {
 		return nil, tail, textResp(imgURL), nil

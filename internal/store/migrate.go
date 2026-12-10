@@ -1,13 +1,17 @@
 package store
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xqm32/rachibot/internal/i18n"
 )
 
 const (
@@ -37,20 +41,28 @@ type MigrateReport struct {
 	Warnings   []string
 }
 
-// Format renders r as a human-readable Chinese report.
+// Format renders r as a human-readable simplified Chinese report.
 func (r MigrateReport) Format() string {
-	mode := "正式迁移"
+	return r.FormatLocale(i18n.Zh)
+}
+
+// FormatLocale renders r as a clean, proportional-font friendly report in loc (keys only, never values).
+func (r MigrateReport) FormatLocale(loc i18n.Locale) string {
+	mode := i18n.ByLocale(loc, "正式迁移", "Live Migration")
 	if r.DryRun {
-		mode = "预演（Dry-Run，未写入）"
+		mode = i18n.ByLocale(loc, "预演（Dry-Run，未写入）", "Dry-Run (no writes)")
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "📦 Redis Schema v2 %s\n", mode)
-	fmt.Fprintf(&b, "• 扫描旧键：%d\n• 迁移成功：%d\n• 幂等跳过：%d\n", r.Scanned, r.Migrated, r.Skipped)
+	fmt.Fprintf(&b, "📦 Redis Schema v2 · %s\n", mode)
+	fmt.Fprintf(&b, i18n.ByLocale(loc,
+		"• 扫描旧键：%d\n• 迁移成功：%d\n• 幂等跳过：%d\n",
+		"• Scanned legacy keys: %d\n• Migrated: %d\n• Skipped (idempotent): %d\n",
+	), r.Scanned, r.Migrated, r.Skipped)
 	if r.Cleanup {
-		fmt.Fprintf(&b, "• 清理旧键：%d\n", r.Cleaned)
+		fmt.Fprintf(&b, i18n.ByLocale(loc, "• 清理旧键：%d\n", "• Cleaned legacy keys: %d\n"), r.Cleaned)
 	}
 	if len(r.ByCategory) > 0 {
-		b.WriteString("• 分类明细：")
+		b.WriteString(i18n.ByLocale(loc, "• 分类明细：", "• By category: "))
 		cats := slices.Sorted(maps.Keys(r.ByCategory))
 		parts := make([]string, len(cats))
 		for i, c := range cats {
@@ -70,7 +82,10 @@ func (r MigrateReport) Format() string {
 			suffix = fmt.Sprintf(" ... (+%d)", len(shown)-maxShow)
 			shown = shown[:maxShow]
 		}
-		fmt.Fprintf(&b, "• 未匹配旧键（%d，不会清理）：%s%s\n", len(r.Unmatched), strings.Join(shown, ", "), suffix)
+		fmt.Fprintf(&b, i18n.ByLocale(loc,
+			"• 未匹配旧键（%d，不会清理）：%s%s\n",
+			"• Unmatched keys (%d, preserved): %s%s\n",
+		), len(r.Unmatched), strings.Join(shown, ", "), suffix)
 	}
 	if len(r.Collisions) > 0 {
 		const maxShow = 50
@@ -78,7 +93,10 @@ func (r MigrateReport) Format() string {
 		if len(shown) > maxShow {
 			shown = shown[:maxShow]
 		}
-		fmt.Fprintf(&b, "• 重名冲突键（%d，映射到同一 v2 键）：\n", len(r.Collisions))
+		fmt.Fprintf(&b, i18n.ByLocale(loc,
+			"• 重名冲突键（%d，映射到同一 v2 键）：\n",
+			"• Key collisions (%d, mapped to same v2 key):\n",
+		), len(r.Collisions))
 		for _, entry := range shown {
 			fmt.Fprintf(&b, "  - %s\n", entry)
 		}
@@ -128,7 +146,7 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 			legacyKeys = append(legacyKeys, k)
 		}
 	}
-	slices.Sort(legacyKeys)
+	slices.SortFunc(legacyKeys, compareLegacyKeyOrder)
 	report.Scanned = len(legacyKeys)
 
 	var cleanupKeys []RedisKey
@@ -214,7 +232,7 @@ func migrateSingleV1Key(
 		name := strings.TrimSuffix(strings.TrimPrefix(rawKey, "key:"), ":history")
 		_, _, dst := ParseConfigKey(name)
 		v1 := rawListKey(rawKey)
-		mig, exists, mErr := migrateListKey(ctx, kv, v1, dst, 42, 0, dryRun)
+		mig, exists, mErr := mergeHistoryListKey(ctx, kv, v1, dst, 42, dryRun)
 		return migrateKeyResult{cat: "audit", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "key:"):
@@ -222,7 +240,10 @@ func migrateSingleV1Key(
 		kind, dst, _ := ParseConfigKey(name)
 		var warn string
 		if name == "$lol" {
-			warn = "检测到旧配置 key:$lol，已迁移至 rb:v2:cfg:lol，建议长期改用环境变量配置秘钥"
+			warn = i18n.Pick(ctx,
+				"检测到旧配置 key:$lol，已迁移至 rb:v2:cfg:lol，建议长期改用环境变量配置秘钥",
+				"Legacy key:$lol migrated to rb:v2:cfg:lol; consider moving secrets to environment variables",
+			)
 		}
 		v1 := rawScalarKey(rawKey)
 		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, dst, 0, dryRun)
@@ -237,10 +258,10 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "context:"):
 		rest := strings.TrimPrefix(rawKey, "context:")
-		qq, group, ok := strings.Cut(rest, ":")
-		if !ok {
+		if rest == "" {
 			return migrateKeyResult{}, nil
 		}
+		qq, group, _ := strings.Cut(rest, ":")
 		v1 := rawListKey(rawKey)
 		dst := ContextKey(qq, group)
 		mig, exists, mErr := migrateListKey(ctx, kv, v1, dst, 42, contextDefaultTTL, dryRun)
@@ -248,10 +269,10 @@ func migrateSingleV1Key(
 
 	case strings.HasPrefix(rawKey, "usage:") && strings.HasSuffix(rawKey, ":last"):
 		rest := strings.TrimSuffix(strings.TrimPrefix(rawKey, "usage:"), ":last")
-		qq, group, ok := strings.Cut(rest, ":")
-		if !ok {
+		if rest == "" {
 			return migrateKeyResult{}, nil
 		}
+		qq, group, _ := strings.Cut(rest, ":")
 		v1 := rawScalarKey(rawKey)
 		val, found, getErr := kv.Get(ctx, v1)
 		if getErr != nil || !found {
@@ -456,4 +477,98 @@ func migrateHashFields(ctx context.Context, kv KVStore, src, dst HashKey, fieldP
 		_ = kv.Expire(ctx, dst, resolveTTL(ctx, kv, src, defaultTTL))
 	}
 	return true, true, nil
+}
+
+func canonicalLegacyPriority(rawKey string) int {
+	if !strings.HasPrefix(rawKey, "key:") {
+		return 0
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(rawKey, "key:"), ":history")
+	switch {
+	case strings.HasPrefix(name, "//"), name == "/default":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareLegacyKeyOrder(a, b string) int {
+	if p := cmp.Compare(canonicalLegacyPriority(a), canonicalLegacyPriority(b)); p != 0 {
+		return p
+	}
+	return cmp.Compare(a, b)
+}
+
+func mergeHistoryListKey(ctx context.Context, kv KVStore, src, dst ListKey, capLen int64, dryRun bool) (migrated, exists bool, err error) {
+	srcItems, err := kv.LRange(ctx, src, 0, -1)
+	if err != nil || len(srcItems) == 0 {
+		return false, false, err
+	}
+	dstItems, err := kv.LRange(ctx, dst, 0, -1)
+	if err != nil {
+		return false, false, err
+	}
+	if len(dstItems) == 0 {
+		if dryRun {
+			return true, true, nil
+		}
+		err = kv.AppendCappedList(ctx, dst, capLen, 0, srcItems...)
+		return err == nil, err == nil, err
+	}
+
+	seen := make(map[string]struct{}, len(dstItems)+len(srcItems))
+	merged := make([]string, 0, len(dstItems)+len(srcItems))
+	for _, item := range dstItems {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		merged = append(merged, item)
+	}
+	added := false
+	for _, item := range srcItems {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		merged = append(merged, item)
+		added = true
+	}
+	if !added {
+		return false, true, nil
+	}
+	if dryRun {
+		return true, true, nil
+	}
+
+	type parsedHistoryTime struct {
+		has bool
+		ts  time.Time
+	}
+	parseTime := func(raw string) parsedHistoryTime {
+		var obj struct {
+			UpdatedAt string `json:"updatedAt"`
+		}
+		if json.Unmarshal([]byte(raw), &obj) == nil && obj.UpdatedAt != "" {
+			if ts, parseErr := time.Parse(time.RFC3339Nano, obj.UpdatedAt); parseErr == nil {
+				return parsedHistoryTime{has: true, ts: ts}
+			}
+		}
+		return parsedHistoryTime{}
+	}
+	slices.SortStableFunc(merged, func(a, b string) int {
+		ta, tb := parseTime(a), parseTime(b)
+		if ta.has && tb.has {
+			return ta.ts.Compare(tb.ts)
+		}
+		return 0
+	})
+	if int64(len(merged)) > capLen {
+		merged = merged[int64(len(merged))-capLen:]
+	}
+	if _, err := kv.Del(ctx, dst); err != nil {
+		return false, false, err
+	}
+	err = kv.AppendCappedList(ctx, dst, capLen, 0, merged...)
+	return err == nil, err == nil, err
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -36,6 +37,10 @@ type lolMatch struct {
 }
 
 func parseLOLQuery(rest string, now time.Time) (lolQuery, error) {
+	return parseLOLQueryLocale(i18n.Zh, rest, now)
+}
+
+func parseLOLQueryLocale(loc i18n.Locale, rest string, now time.Time) (lolQuery, error) {
 	fields := strings.Fields(rest)
 	var filter, start, end string
 	if len(fields) > 0 {
@@ -52,7 +57,10 @@ func parseLOLQuery(rest string, now time.Time) (lolQuery, error) {
 	if start != "" {
 		t, err := time.ParseInLocation("2006-01-02", start, shanghaiLoc)
 		if err != nil {
-			return lolQuery{}, model.ErrBadInput("开始日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）")
+			return lolQuery{}, model.ErrBadInput(i18n.ByLocale(loc,
+				"开始日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
+				"Invalid start date format; use YYYY-MM-DD (e.g. 2026-12-10)",
+			))
 		}
 		stime = t
 	}
@@ -60,7 +68,10 @@ func parseLOLQuery(rest string, now time.Time) (lolQuery, error) {
 	if end != "" {
 		t, err := time.ParseInLocation("2006-01-02", end, shanghaiLoc)
 		if err != nil {
-			return lolQuery{}, model.ErrBadInput("结束日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）")
+			return lolQuery{}, model.ErrBadInput(i18n.ByLocale(loc,
+				"结束日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
+				"Invalid end date format; use YYYY-MM-DD (e.g. 2026-12-10)",
+			))
 		}
 		etime = t
 	}
@@ -160,6 +171,10 @@ func formatLOLMatch(m lolMatch) string {
 }
 
 func decodeLOLNewsTitles(rawNews string) ([]string, error) {
+	return decodeLOLNewsTitlesLocale(i18n.Zh, rawNews)
+}
+
+func decodeLOLNewsTitlesLocale(loc i18n.Locale, rawNews string) ([]string, error) {
 	trimmedNews := strings.TrimSuffix(strings.TrimPrefix(rawNews, "var dataObj="), ";")
 	var detailObj struct {
 		SExt4 *string `json:"sExt4"`
@@ -168,7 +183,7 @@ func decodeLOLNewsTitles(rawNews string) ([]string, error) {
 		return nil, err
 	}
 	if detailObj.SExt4 == nil || *detailObj.SExt4 == "" {
-		return nil, model.ErrMissing("暂无该场比赛的战报资讯")
+		return nil, model.ErrMissing(i18n.ByLocale(loc, "暂无该场比赛的战报资讯", "No post-match news available for this match"))
 	}
 	var news []struct {
 		Title string `json:"title"`

@@ -12,6 +12,7 @@ import (
 	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
 type historyEntry struct {
@@ -58,7 +59,10 @@ func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 	loc, ok := i18n.ParseLocale(arg)
 	if !ok {
-		return nil, usageError("lang [zh|en|reset]", "lang en")
+		return nil, usageErrorCtx(ctx,
+			"lang [zh|en|reset]", "lang en",
+			"lang [zh|en|reset]", "lang en",
+		)
 	}
 	if _, err := d.KV.HSet(ctx, prefKey, "lang", loc.String()); err != nil {
 		return nil, err
@@ -86,7 +90,10 @@ func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		value = inv.Ref
 	}
 	if key == "" || value == "" {
-		return nil, usageError("/xset <键名> <内容>（或回复消息发 /xset <键名>）", "/xset /g gemini/gemini-2.5-pro")
+		return nil, usageErrorCtx(ctx,
+			"set <键名> <内容>（或回复消息发 set <键名>）", "set /g gemini/gemini-2.5-pro",
+			"set <key> <value> (or reply to a message with set <key>)", "set /g gemini/gemini-2.5-pro",
+		)
 	}
 
 	if err := d.KV.Set(ctx, store.Key(key), value); err != nil {
@@ -112,7 +119,10 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 		key = inv.Ref
 	}
 	if key == "" {
-		return nil, usageError("/xget history <键名>（或回复键名）", "/xget history /g")
+		return nil, usageErrorCtx(ctx,
+			"get history <键名>（或回复键名）", "get history /g",
+			"get history <key> (or reply to a key)", "get history /g",
+		)
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
 	if err != nil {
@@ -136,7 +146,7 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 			"✍️ " + entry.UpdatedBy,
 		}, "\n"))
 	}
-	return textResp(strings.Join(blocks, "\n=====\n")), nil
+	return textResp(strings.Join(blocks, "\n"+ui.Divider+"\n")), nil
 }
 
 func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
@@ -145,7 +155,10 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		key = inv.Ref
 	}
 	if key == "" {
-		return nil, usageError("/xget <键名>（或回复键名）", "/xget /g")
+		return nil, usageErrorCtx(ctx,
+			"get <键名>（或回复键名）", "get /g",
+			"get <key> (or reply to a key)", "get /g",
+		)
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
 	if err != nil {
@@ -157,7 +170,7 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	return textResp(val), nil
 }
 
-func handleEcho(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+func handleEcho(ctx context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if inv.Tags.Has("image") && inv.Image != "" {
 		return textResp(inv.Image), nil
 	}
@@ -165,7 +178,10 @@ func handleEcho(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 		return textResp(inv.Ref), nil
 	}
 	if rest == "" {
-		return nil, usageError("/xecho <内容>（支持 #ref / #image）", "/xecho hello")
+		return nil, usageErrorCtx(ctx,
+			"echo <内容>（支持 #ref / #image）", "echo hello",
+			"echo <text> (supports #ref / #image)", "echo hello",
+		)
 	}
 	return textResp(rest), nil
 }
@@ -181,9 +197,9 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest 
 	featureLower := strings.ToLower(strings.TrimSpace(feature))
 	if featureLower == "" {
 		if enable {
-			return nil, usageError("enable <feature>", "enable context")
+			return nil, usageErrorCtx(ctx, "enable <功能名>", "enable context", "enable <feature>", "enable context")
 		}
-		return nil, usageError("disable <feature>", "disable context")
+		return nil, usageErrorCtx(ctx, "disable <功能名>", "disable context", "disable <feature>", "disable context")
 	}
 	switch featureLower {
 	case "context", "cheerio":
@@ -236,7 +252,7 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 
 func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	arg := strings.ToLower(strings.TrimSpace(rest))
 	dryRun := inv.Tags.Has("dry") || inv.Tags.Has("dry-run")
@@ -248,7 +264,7 @@ func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string
 	case "cleanup":
 		cleanup = true
 	default:
-		return nil, usageError("/xmigrate [dry|cleanup]", "/xmigrate dry")
+		return nil, usageErrorCtx(ctx, "migrate [dry|cleanup]", "migrate dry", "migrate [dry|cleanup]", "migrate dry")
 	}
 	report, err := store.MigrateV1ToV2(ctx, d.KV, store.MigrateOptions{
 		DryRun:  dryRun,
@@ -257,5 +273,5 @@ func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string
 	if err != nil {
 		return nil, err
 	}
-	return textResp(report.Format()), nil
+	return textResp(report.FormatLocale(i18n.FromContext(ctx))), nil
 }

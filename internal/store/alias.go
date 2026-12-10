@@ -2,10 +2,10 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -15,7 +15,10 @@ import (
 func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops int) (name string, chain []string, err error) {
 	chain = slices.Clone(start)
 	if len(chain) == 0 {
-		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好")
+		return "", nil, model.ErrBadInput(i18n.Pick(ctx,
+			"未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好",
+			"No model specified. Prefix your message with /alias or /provider/model\nExample: /x/g hello",
+		))
 	}
 	name = chain[len(chain)-1]
 	seen := make(map[string]struct{}, len(chain))
@@ -25,7 +28,11 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 
 	for !strings.Contains(name, "/") {
 		if len(chain) > maxHops {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("模型别名跳转层级过深（最多 %d 层），请检查 /xset 配置", maxHops))
+			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
+				"模型别名跳转层级过深（最多 %d 层），请检查 set 配置",
+				"Model alias chain exceeded max depth (%d hops); check your set aliases",
+				maxHops,
+			))
 		}
 		val, ok, getErr := kv.Get(ctx, AliasKey(name))
 		if getErr != nil {
@@ -33,18 +40,27 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 		}
 		if !ok {
 			last := chain[len(chain)-1]
-			return "", nil, model.ErrMissing(fmt.Sprintf(
-				"未找到模型别名 %s（调用链：%s），可用 /xset /%s <provider/model> 设置，或发 /xlist models 查看可用模型",
+			return "", nil, model.ErrMissing(i18n.PickF(ctx,
+				"未找到模型别名 %s（调用链：%s），可用 set /%s <provider/model> 设置，或发 list models 查看可用模型",
+				"Model alias %s not found (chain: %s); set it with set /%s <provider/model> or run list models",
 				last, FormatAliasChain(chain), last,
 			))
 		}
 		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
 		if next == "" {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("模型别名 /%s 的配置为空，请用 /xset 重新设置", name))
+			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
+				"模型别名 /%s 的配置为空，请用 set 重新设置",
+				"Model alias /%s is empty; reconfigure it with set",
+				name,
+			))
 		}
 		chain = append(chain, next)
 		if _, dup := seen[next]; dup {
-			return "", nil, model.ErrBadInput(fmt.Sprintf("检测到模型别名循环引用：%s，请用 /xset 修改", FormatAliasChain(chain)))
+			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
+				"检测到模型别名循环引用：%s，请用 set 修改",
+				"Cycle detected in model aliases: %s; fix with set",
+				FormatAliasChain(chain),
+			))
 		}
 		seen[next] = struct{}{}
 		name = next

@@ -182,9 +182,9 @@ func TestTodoModelSelectionAndDirectCASReplay(t *testing.T) {
 	d := &Deps{KV: kv, Clock: func() time.Time { return now }}
 	ctx := t.Context()
 
-	// Unconfigured /todo and / returns clear guidance mentioning /xset /todo
+	// Unconfigured /todo and / returns clear guidance mentioning set /todo
 	invNone, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 加个会"})
-	if _, err := RunEnrichers(ctx, d, invNone); err == nil || !strings.Contains(err.Error(), "/xset /todo") {
+	if _, err := RunEnrichers(ctx, d, invNone); err == nil || !strings.Contains(err.Error(), "set /todo") {
 		t.Fatalf("expected unconfigured todo model error, got %v", err)
 	}
 

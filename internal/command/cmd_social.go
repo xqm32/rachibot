@@ -16,6 +16,7 @@ import (
 	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
 const (
@@ -45,7 +46,7 @@ func groupScope(inv dsl.Invocation) string {
 
 func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	key := store.WatchKey(watchOwner(inv))
 	typedList := store.NewJSONScalar[[]string](key)
@@ -59,19 +60,26 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		if len(list) == 0 {
-			return textResp("自选股/币列表为空，添加示例: /xwatch add NVDA 600519 00700 btc"), nil
+			return textResp(i18n.Pick(ctx,
+				"📋 自选股/币列表为空\n💡 添加示例：watch add NVDA 600519 00700 btc",
+				"📋 Watchlist is empty\n💡 Example: watch add NVDA 600519 00700 btc",
+			)), nil
 		}
 		queries, ok := parseMarketQuery(strings.Join(list, " "))
 		if !ok {
-			return nil, model.ErrBadInput("已保存的自选列表包含无效代码，请用 /xwatch clear 重置")
+			return nil, model.ErrBadInput(i18n.Pick(ctx,
+				"已保存的自选列表包含无效代码，请用 watch clear 重置",
+				"Saved watchlist contains invalid symbols; reset with watch clear",
+			))
 		}
 		quotes, err := fetchMarketQuotes(ctx, d, queries, true)
 		if err != nil {
 			return nil, err
 		}
+		loc := i18n.FromContext(ctx)
 		blocks := make([]string, len(quotes))
 		for i, q := range quotes {
-			blocks[i] = formatMarketQuote(q)
+			blocks[i] = formatMarketQuoteLocale(loc, q)
 		}
 		return textResp(strings.Join(blocks, "\n\n")), nil
 
@@ -81,20 +89,27 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		if len(list) == 0 {
-			return textResp("自选列表为空"), nil
+			return textResp(i18n.Pick(ctx, "📋 自选列表为空", "📋 Watchlist is empty")), nil
 		}
-		return textResp("📋 当前自选 (" + strconv.Itoa(len(list)) + "): " + strings.Join(list, " ")), nil
+		return textResp(i18n.PickF(ctx,
+			"📋 当前自选 (%d)：%s",
+			"📋 Watchlist (%d): %s",
+			len(list), strings.Join(list, " "),
+		)), nil
 
 	case "clear":
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
-		return textResp("已清空自选列表"), nil
+		return textResp(i18n.Pick(ctx, "🧹 已清空自选列表", "🧹 Watchlist cleared")), nil
 
 	case "add":
 		tokens := normalizeWatchInputs(tail)
 		if len(tokens) == 0 {
-			return nil, usageError("/xwatch add <标的代码...>", "/xwatch add NVDA 600519 btc")
+			return nil, usageErrorCtx(ctx,
+				"watch add <标的代码...>", "watch add NVDA 600519 btc",
+				"watch add <tickers...>", "watch add NVDA btc",
+			)
 		}
 		var updatedList []string
 		if err := store.UpdateTyped(ctx, d.KV, typedList, 0, func(list []string, _ bool) ([]string, store.ScalarOp, error) {
@@ -109,7 +124,11 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 					continue
 				}
 				if len(list) >= maxWatchTickers {
-					return nil, store.OpKeep, model.ErrBadInput(fmt.Sprintf("自选列表已达上限（最多 %d 个）", maxWatchTickers))
+					return nil, store.OpKeep, model.ErrBadInput(i18n.PickF(ctx,
+						"自选列表已达上限（最多 %d 个）",
+						"Watchlist reached max capacity (%d items)",
+						maxWatchTickers,
+					))
 				}
 				seen[upper] = struct{}{}
 				list = append(list, tok)
@@ -123,12 +142,15 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		}); err != nil {
 			return nil, err
 		}
-		return textResp("✅ 已更新自选: " + strings.Join(updatedList, " ")), nil
+		return textResp(i18n.Pick(ctx, "✅ 已更新自选：", "✅ Watchlist updated: ") + strings.Join(updatedList, " ")), nil
 
 	case "rm", "del", "remove":
 		tokens := normalizeWatchInputs(tail)
 		if len(tokens) == 0 {
-			return nil, usageError("/xwatch rm <标的代码...>", "/xwatch rm btc")
+			return nil, usageErrorCtx(ctx,
+				"watch rm <标的代码...>", "watch rm btc",
+				"watch rm <tickers...>", "watch rm btc",
+			)
 		}
 		drop := make(map[string]struct{}, len(tokens))
 		for _, tok := range tokens {
@@ -157,12 +179,15 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		if len(keptList) == 0 {
-			return textResp("已清空自选列表"), nil
+			return textResp(i18n.Pick(ctx, "🧹 已清空自选列表", "🧹 Watchlist cleared")), nil
 		}
-		return textResp("✅ 当前自选: " + strings.Join(keptList, " ")), nil
+		return textResp(i18n.Pick(ctx, "✅ 当前自选：", "✅ Watchlist: ") + strings.Join(keptList, " ")), nil
 
 	default:
-		return nil, usageError("/xwatch [add|rm|list|clear] [代码...]", "/xwatch add NVDA · /xwatch list")
+		return nil, usageErrorCtx(ctx,
+			"watch [add|rm|list|clear] [代码...]", "watch add NVDA · watch list",
+			"watch [add|rm|list|clear] [tickers...]", "watch add NVDA · watch list",
+		)
 	}
 }
 
@@ -196,7 +221,7 @@ type groupPoll struct {
 
 func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	key := store.VoteKey(groupScope(inv))
 	trimmed := strings.TrimSpace(rest)
@@ -246,7 +271,10 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			}
 		}
 		if topic == "" || len(options) < 2 || len(options) > 8 {
-			return nil, usageError("/xvote <主题> | <选项1> | <选项2>（支持 2~8 个选项）", "/xvote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳")
+			return nil, usageErrorCtx(ctx,
+				"vote <主题> | <选项1> | <选项2>（支持 2~8 个选项）", "vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳",
+				"vote <topic> | <option1> | <option2> (2-8 options)", "vote Dinner | Ramen | Tacos | Pizza",
+			)
 		}
 		pollID, idErr := model.UUIDv7()
 		if idErr != nil {
@@ -273,7 +301,10 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	default:
 		choice, err := strconv.Atoi(trimmed)
 		if err != nil {
-			return nil, usageError("/xvote <编号> 或 /xvote <主题> | <选项1> | <选项2>", "/xvote 1 · /xvote 今晚吃啥 | 火锅 | 烧烤")
+			return nil, usageErrorCtx(ctx,
+				"vote <编号> 或 vote <主题> | <选项1> | <选项2>", "vote 1 · vote 今晚吃啥 | 火锅 | 烧烤",
+				"vote <index> or vote <topic> | <option1> | <option2>", "vote 1 · vote Dinner | Ramen | Tacos",
+			)
 		}
 		poll, ok, err := loadPoll(ctx, d.KV, key)
 		if err != nil {
@@ -424,12 +455,14 @@ func formatPollResult(ctx context.Context, poll groupPoll, closed bool) string {
 		if total > 0 {
 			pct = float64(c) / float64(total) * 100
 		}
-		filled := min(int(pct/10+0.5), 10)
-		bar := strings.Repeat("█", filled) + strings.Repeat("░", 10-filled)
+		bar := ui.Bar(pct/100, 8)
 		lines = append(lines, i18n.PickF(ctx, "%d. %s\n   [%s] %d票 (%.0f%%)", "%d. %s\n   [%s] %d votes (%.0f%%)", i+1, opt, bar, c, pct))
 	}
 	if !closed {
-		lines = append(lines, "发送 `/xvote <序号>` 投票/改票，`/xvote close` 结束")
+		lines = append(lines, i18n.Pick(ctx,
+			"\n💡 发送 vote <序号> 投票 · vote close 结束",
+			"\n💡 Send vote <N> to vote · vote close to end",
+		))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -446,7 +479,7 @@ type groupQuote struct {
 
 func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	key := store.QuoteKey(groupScope(inv))
 	sub, tail := splitArg(rest)
@@ -456,7 +489,10 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	case "add":
 		text := firstNonEmptyArg(tail, inv.Ref)
 		if text == "" {
-			return nil, usageError("/xquote add <语录文本>（或回复一条消息发 /xquote add）", "/xquote add 先跑通测试再重构")
+			return nil, usageErrorCtx(ctx,
+				"quote add <语录文本>（或回复一条消息发 quote add）", "quote add 先跑通测试再重构",
+				"quote add <text> (or reply to a message with quote add)", "quote add Ship early",
+			)
 		}
 		seq, err := d.KV.HIncrBy(ctx, key, "_seq", 1)
 		if err != nil {
@@ -489,21 +525,28 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			}
 			_, _ = d.KV.HDel(ctx, key, oldIDs...)
 		}
-		return textResp(fmt.Sprintf("💬 已收录语录 #%d: %s", id, modelTruncateSingleLine(text, 80))), nil
+		return textResp(i18n.PickF(ctx,
+			"💬 已收录语录 #%d：%s",
+			"💬 Saved quote #%d: %s",
+			id, modelTruncateSingleLine(text, 80),
+		)), nil
 
 	case "rm", "del", "remove":
 		idStr := strings.TrimPrefix(strings.TrimSpace(tail), "#")
 		if _, err := strconv.Atoi(idStr); err != nil || idStr == "" {
-			return nil, usageError("/xquote rm <语录编号>", "/xquote rm 3")
+			return nil, usageErrorCtx(ctx,
+				"quote rm <语录编号>", "quote rm 3",
+				"quote rm <quote id>", "quote rm 3",
+			)
 		}
 		n, err := d.KV.HDel(ctx, key, idStr)
 		if err != nil {
 			return nil, err
 		}
 		if n == 0 {
-			return nil, model.ErrMissing("未找到语录 #" + idStr)
+			return nil, model.ErrMissing(i18n.Pick(ctx, "未找到语录 #", "Quote not found: #") + idStr)
 		}
-		return textResp("🗑️ 已删除语录 #" + idStr), nil
+		return textResp(i18n.Pick(ctx, "🗑️ 已删除语录 #", "🗑️ Deleted quote #") + idStr), nil
 	}
 
 	quotes, err := loadGroupQuotes(ctx, d.KV, key)
@@ -511,7 +554,10 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return nil, err
 	}
 	if len(quotes) == 0 {
-		return nil, model.ErrMissing("暂无语录，回复消息发送 `/xquote add` 即可收录")
+		return nil, model.ErrMissing(i18n.Pick(ctx,
+			"暂无语录，回复消息发送 quote add 即可收录",
+			"No quotes saved yet; reply to a message with quote add to save one",
+		))
 	}
 
 	if subLower == "list" || subLower == "ls" {
@@ -520,7 +566,7 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		for _, q := range slices.Backward(quotes[start:]) {
 			lines = append(lines, formatSingleQuote(q))
 		}
-		return textResp(strings.Join(lines, "\n─────\n")), nil
+		return textResp(strings.Join(lines, "\n"+ui.Divider+"\n")), nil
 	}
 
 	if kw := strings.TrimSpace(rest); kw != "" {
@@ -535,9 +581,9 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			}
 		}
 		if len(matched) == 0 {
-			return nil, model.ErrMissing("未找到包含该关键词的语录: " + kw)
+			return nil, model.ErrMissing(i18n.Pick(ctx, "未找到包含该关键词的语录：", "No quotes matching: ") + kw)
 		}
-		return textResp(strings.Join(matched, "\n─────\n")), nil
+		return textResp(strings.Join(matched, "\n"+ui.Divider+"\n")), nil
 	}
 
 	picked := quotes[rand.IntN(len(quotes))] //nolint:gosec // Non-cryptographic random quote pick

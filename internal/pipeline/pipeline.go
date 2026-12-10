@@ -169,6 +169,9 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 	)
 
 	if p.limiter != nil && !p.limiter.Allow(req.QQ) {
+		if loc, ok := peekRawHeaderLocale(req.Msg); ok {
+			ctx = i18n.WithLocale(ctx, loc)
+		}
 		err = model.ErrDenied(i18n.T(ctx, i18n.KeyRateLimited))
 		slog.WarnContext(ctx, "request rate limited", "qq", req.QQ, "group", req.Group, "err", err)
 		span.SetAttributes(attribute.String("rachibot.outcome", "rate_limited"))
@@ -203,7 +206,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	span := trace.SpanFromContext(ctx)
 	inv, err := dsl.Parse(req)
 	if err != nil {
-		return nil, "error", "", err
+		loc := p.resolveLocaleForRawRequest(ctx, req)
+		return nil, "error", "", localizeParseError(loc, err)
 	}
 	loc, err := p.resolveLocale(ctx, inv)
 	if err != nil {
@@ -289,7 +293,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if err != nil {
 		return nil, "error", "", err
 	}
-	target, err := provider.ParseTarget(name)
+	target, err := provider.ParseTargetLocale(name, loc)
 	if err != nil {
 		return nil, "error", "", err
 	}
@@ -347,7 +351,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 	enrichedText := extractTextParts(delta.Parts)
 
-	call, err := buildProviderCall(target, instructions, allMessages, imageOpts, enrichedText, msg, ref)
+	call, err := buildProviderCall(loc, target, instructions, allMessages, imageOpts, enrichedText, msg, ref)
 	if err != nil {
 		return nil, "error", target.Backend(), err
 	}
@@ -537,8 +541,9 @@ func (p *Pipeline) resolveEvalMode(
 	}
 
 	opponents := make([]ProviderCall, 0, len(versusTargets))
+	loc := i18n.FromContext(ctx)
 	for _, t := range versusTargets {
-		call, callErr := buildProviderCall(t, instructions, allMessages, nil, enrichedText, rawMsg, rawRef)
+		call, callErr := buildProviderCall(loc, t, instructions, allMessages, nil, enrichedText, rawMsg, rawRef)
 		if callErr != nil {
 			return nil, callErr
 		}
@@ -568,13 +573,87 @@ func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider
 		return nil, model.ErrBadInput(i18n.Pick(ctx, "模型配置为空，请检查 set 别名设置", "Empty model configuration; check your set alias settings"))
 	}
 	if strings.Contains(cleaned, "/") {
-		return provider.ParseTarget(cleaned)
+		return provider.ParseTargetLocale(cleaned, i18n.FromContext(ctx))
 	}
 	resolved, _, err := p.resolveChain(ctx, []string{cleaned})
 	if err != nil {
 		return nil, err
 	}
-	return provider.ParseTarget(resolved)
+	return provider.ParseTargetLocale(resolved, i18n.FromContext(ctx))
+}
+
+func localizeParseError(loc i18n.Locale, err error) error {
+	if pe, ok := errors.AsType[*dsl.ParseError](err); ok {
+		switch pe.Code {
+		case dsl.ErrContextFormat:
+			return model.ErrBadInput(i18n.ByLocaleKey(loc, i18n.KeyDSLContextFormat))
+		case dsl.ErrContextRange:
+			return model.ErrBadInput(i18n.ByLocaleKey(loc, i18n.KeyDSLContextRange))
+		}
+	}
+	return err
+}
+
+func peekRawHeaderLocale(msg string) (i18n.Locale, bool) {
+	if msg == "" {
+		return "", false
+	}
+	head := msg
+	if idx := strings.IndexAny(head, " \t\r\n"); idx >= 0 {
+		head = head[:idx]
+	}
+	if head == "" || (head[0] != '/' && head[0] != '#' && head[0] != '>' && head[0] != '<') {
+		return "", false
+	}
+	hashIdx := strings.IndexByte(head, '#')
+	if hashIdx < 0 {
+		return "", false
+	}
+	tagsPart := head[hashIdx+1:]
+	if ltIdx := strings.IndexAny(tagsPart, "<>"); ltIdx >= 0 {
+		tagsPart = tagsPart[:ltIdx]
+	}
+	var resolved i18n.Locale
+	var found bool
+	for seg := range strings.SplitSeq(tagsPart, "#") {
+		switch seg {
+		case "zh":
+			resolved, found = i18n.Zh, true
+		case "en":
+			resolved, found = i18n.En, true
+		default:
+			if k, v, ok := strings.Cut(seg, ":"); ok && k == "lang" {
+				if loc, parsed := i18n.ParseLocale(v); parsed {
+					resolved, found = loc, true
+				}
+			}
+		}
+	}
+	return resolved, found
+}
+
+func (p *Pipeline) resolveLocaleForRawRequest(ctx context.Context, req model.Request) i18n.Locale {
+	if loc, ok := peekRawHeaderLocale(req.Msg); ok {
+		return loc
+	}
+	if p.kv == nil {
+		return i18n.Zh
+	}
+	rawPref, found, err := p.kv.HGet(ctx, store.PrefKey(req.QQ, req.Group), "lang")
+	if err == nil && found {
+		if loc, ok := i18n.ParseLocale(rawPref); ok {
+			return loc
+		}
+	}
+	if req.Group != "" {
+		rawPref, found, err = p.kv.HGet(ctx, store.PrefGlobalKey(req.QQ), "lang")
+		if err == nil && found {
+			if loc, ok := i18n.ParseLocale(rawPref); ok {
+				return loc
+			}
+		}
+	}
+	return i18n.Zh
 }
 
 func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Target, rawSpecs []string) ([]provider.Target, error) {

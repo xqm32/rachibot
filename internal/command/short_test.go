@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -550,11 +551,17 @@ func TestFetchLinksParameterizedPDFContentType(t *testing.T) {
 }
 
 func TestUsageErrorFormat(t *testing.T) {
-	err := usageError("/xset <键名> <内容>", "/xset /g gemini/gemini-2.5-pro", "支持回复消息")
-	if !strings.Contains(err.Error(), "💡 用法：/xset <键名> <内容>") ||
-		!strings.Contains(err.Error(), "支持回复消息") ||
-		!strings.Contains(err.Error(), "示例：/xset /g gemini/gemini-2.5-pro") {
-		t.Fatalf("unexpected usageError output:\n%s", err.Error())
+	errZh := usageErrorLocale(i18n.Zh, "set <键名> <内容>", "set /g gemini/gemini-2.5-pro", "支持回复消息")
+	if !strings.Contains(errZh.Error(), "💡 用法：set <键名> <内容>") ||
+		!strings.Contains(errZh.Error(), "支持回复消息") ||
+		!strings.Contains(errZh.Error(), "示例：set /g gemini/gemini-2.5-pro") {
+		t.Fatalf("unexpected usageErrorLocale(zh) output:\n%s", errZh.Error())
+	}
+	errEn := usageErrorLocale(i18n.En, "set <key> <value>", "set /g gemini/gemini-2.5-pro", "Reply is supported")
+	if !strings.Contains(errEn.Error(), "💡 Usage: set <key> <value>") ||
+		!strings.Contains(errEn.Error(), "Reply is supported") ||
+		!strings.Contains(errEn.Error(), "Example: set /g gemini/gemini-2.5-pro") {
+		t.Fatalf("unexpected usageErrorLocale(en) output:\n%s", errEn.Error())
 	}
 }
 

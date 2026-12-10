@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestParseLocaleAndContext(t *testing.T) {
@@ -69,17 +70,16 @@ func TestCatalogCompleteness(t *testing.T) {
 	allKeys := []Key{
 		KeyRateLimited,
 		KeyTimeoutUnavailable,
+		KeyDSLContextFormat,
+		KeyDSLContextRange,
 		KeyClearEmpty,
 		KeyClearDone,
 		KeyContextEmpty,
-		KeyContextHeader,
 		KeyVersusJudgeTitle,
-		KeyVersusUsageHeader,
 		KeyTodoBtnRefresh,
 		KeyVoteBtnClose,
 		KeyTelegramCardChoose,
 		KeyTelegramFileTooBig,
-		KeyTelegramReplyTooBig,
 	}
 	if len(allKeys) != len(catalog) {
 		t.Fatalf("allKeys has %d entries, catalog has %d", len(allKeys), len(catalog))
@@ -91,6 +91,11 @@ func TestCatalogCompleteness(t *testing.T) {
 		}
 		if strings.TrimSpace(e.zh) == "" || strings.TrimSpace(e.en) == "" {
 			t.Fatalf("empty text in catalog[%q]: %+v", k, e)
+		}
+		for _, r := range e.en {
+			if unicode.Is(unicode.Han, r) {
+				t.Fatalf("catalog[%q].en contains Han rune %q: %q", k, r, e.en)
+			}
 		}
 		zhVerbs := extractFormatVerbs(e.zh)
 		enVerbs := extractFormatVerbs(e.en)

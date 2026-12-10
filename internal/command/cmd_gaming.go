@@ -116,7 +116,10 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		lines = append(lines, ann)
 	}
 	for _, r := range results {
-		lines = append(lines, "===== "+r.label+" =====")
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "🎮 【"+r.label+"】")
 		for _, room := range r.rooms {
 			sides := make([]string, len(room.Players))
 			for j, p := range room.Players {
@@ -266,7 +269,7 @@ func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response,
 		return nil, err
 	}
 	if len(pulls) == 0 {
-		return nil, model.ErrMissing("暂无匹配的 Pull Request")
+		return nil, model.ErrMissing(i18n.Pick(ctx, "暂无匹配的 Pull Request", "No matching Pull Requests found"))
 	}
 	return textResp(pulls[0].Title + "\n" + pulls[0].HTMLURL), nil
 }

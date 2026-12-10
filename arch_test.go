@@ -3,6 +3,7 @@ package rachibot_test
 import (
 	"encoding/json"
 	"go/ast"
+	"go/constant"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -14,8 +15,10 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 const moduleInternalPrefix = "github.com/xqm32/rachibot/internal/"
@@ -50,6 +53,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 		"internal/i18n": {
 			name:      "i18n must remain pure stdlib leaf package",
 			forbidden: []string{moduleInternalPrefix, "regexp"},
+		},
+		"internal/ui": {
+			name:      "ui must remain pure proportional presentation module (stdlib + i18n only)",
+			forbidden: []string{"net/http", "regexp"},
 		},
 		"internal/cards": {
 			name: "cards adapter must not depend on config, store, memos, command, pipeline, server, telegram, or provider",
@@ -148,6 +155,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 				continue
 			}
 			if dir == "internal/config" && impPath == moduleInternalPrefix+"netguard" {
+				continue
+			}
+			if dir == "internal/ui" && strings.HasPrefix(impPath, moduleInternalPrefix) && impPath != moduleInternalPrefix+"i18n" {
+				t.Errorf("%s imports %q: %s", p, impPath, r.name)
 				continue
 			}
 			for _, forbid := range r.forbidden {
@@ -438,4 +449,355 @@ func canonicalNamedKey(t types.Type) (typeKey, bool) {
 		pkg:  named.Obj().Pkg().Path(),
 		name: named.Obj().Name(),
 	}, true
+}
+
+func TestI18nInvariants(t *testing.T) {
+	type listedPkg struct {
+		ImportPath string   `json:"ImportPath"`
+		Dir        string   `json:"Dir"`
+		Export     string   `json:"Export"`
+		GoFiles    []string `json:"GoFiles"`
+	}
+
+	out, err := exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json", "./internal/...").Output()
+	if err != nil {
+		t.Fatalf("go list -export -deps ./internal/...: %v", err)
+	}
+
+	exportFiles := make(map[string]string)
+	var internalPkgs []listedPkg
+	dec := json.NewDecoder(strings.NewReader(string(out)))
+	for dec.More() {
+		var lp listedPkg
+		if err := dec.Decode(&lp); err != nil {
+			t.Fatalf("decode go list output: %v", err)
+		}
+		if lp.Export != "" {
+			exportFiles[lp.ImportPath] = lp.Export
+		}
+		if strings.HasPrefix(lp.ImportPath, moduleInternalPrefix) && len(lp.GoFiles) > 0 {
+			internalPkgs = append(internalPkgs, lp)
+		}
+	}
+
+	fset := token.NewFileSet()
+	gcImporter := importer.ForCompiler(fset, "gc", func(importPath string) (io.ReadCloser, error) {
+		expPath, ok := exportFiles[importPath]
+		if !ok || expPath == "" {
+			return nil, fs.ErrNotExist
+		}
+		return os.Open(expPath)
+	})
+
+	i18nPkgPath := moduleInternalPrefix + "i18n"
+	modelPkgPath := moduleInternalPrefix + "model"
+	dslPkgPath := moduleInternalPrefix + "dsl"
+
+	domainErrorFuncs := map[string]int{
+		"ErrBadInput":            0,
+		"ErrMissing":             0,
+		"ErrDenied":              0,
+		"ErrUnprocessableEntity": 0,
+		"ErrServiceUnavailable":  0,
+		"ErrTooManyRequests":     0,
+		"WrapDomainError":        1,
+	}
+
+	checkedI18nCalls := 0
+	for _, lp := range internalPkgs {
+		astFiles := make([]*ast.File, 0, len(lp.GoFiles))
+		for _, gf := range lp.GoFiles {
+			full := filepath.Join(lp.Dir, gf)
+			f, err := parser.ParseFile(fset, full, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", full, err)
+			}
+			astFiles = append(astFiles, f)
+		}
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Uses:  make(map[*ast.Ident]types.Object),
+		}
+		conf := types.Config{Importer: gcImporter}
+		if _, err := conf.Check(lp.ImportPath, fset, astFiles, info); err != nil {
+			t.Fatalf("type-check %s: %v", lp.ImportPath, err)
+		}
+
+		for _, f := range astFiles {
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				fn := calledFuncObj(info, call.Fun)
+				if fn == nil || fn.Pkg() == nil {
+					return true
+				}
+				pkgPath := fn.Pkg().Path()
+				name := fn.Name()
+				pos := fset.Position(call.Pos())
+
+				if pkgPath == i18nPkgPath {
+					switch name {
+					case "Pick", "ByLocale":
+						if len(call.Args) >= 3 {
+							checkedI18nCalls++
+							if zh, ok := constString(info, call.Args[1]); ok && strings.TrimSpace(zh) == "" {
+								t.Errorf("%s:%d empty zh string in i18n.%s", pos.Filename, pos.Line, name)
+							}
+							if en, ok := constString(info, call.Args[2]); ok {
+								if strings.TrimSpace(en) == "" {
+									t.Errorf("%s:%d empty en string in i18n.%s", pos.Filename, pos.Line, name)
+								}
+								if containsHanRune(en) {
+									t.Errorf("%s:%d en string in i18n.%s contains Han rune: %q", pos.Filename, pos.Line, name, en)
+								}
+							}
+						}
+					case "PickF", "ByLocaleF":
+						if len(call.Args) >= 3 {
+							checkedI18nCalls++
+							zhFmt, okZh := constString(info, call.Args[1])
+							enFmt, okEn := constString(info, call.Args[2])
+							if okEn && containsHanRune(enFmt) {
+								t.Errorf("%s:%d enFmt in i18n.%s contains Han rune: %q", pos.Filename, pos.Line, name, enFmt)
+							}
+							if okZh && okEn {
+								if strings.TrimSpace(zhFmt) == "" || strings.TrimSpace(enFmt) == "" {
+									t.Errorf("%s:%d empty format string in i18n.%s", pos.Filename, pos.Line, name)
+									return true
+								}
+								zhSlots, zhMax, zhErr := parsePrintfSlots(zhFmt)
+								enSlots, enMax, enErr := parsePrintfSlots(enFmt)
+								if zhErr != nil {
+									t.Errorf("%s:%d invalid zh printf format in i18n.%s: %v", pos.Filename, pos.Line, name, zhErr)
+									return true
+								}
+								if enErr != nil {
+									t.Errorf("%s:%d invalid en printf format in i18n.%s: %v", pos.Filename, pos.Line, name, enErr)
+									return true
+								}
+								if !mapsEqualSlots(zhSlots, enSlots) {
+									t.Errorf("%s:%d printf verb mismatch in i18n.%s: zh=%v en=%v", pos.Filename, pos.Line, name, zhSlots, enSlots)
+								}
+								if !call.Ellipsis.IsValid() {
+									passedArgs := len(call.Args) - 3
+									if zhMax != passedArgs || enMax != passedArgs {
+										t.Errorf("%s:%d printf arg count mismatch in i18n.%s: passed=%d zh_needs=%d en_needs=%d",
+											pos.Filename, pos.Line, name, passedArgs, zhMax, enMax)
+									}
+								}
+							}
+						}
+					}
+					return true
+				}
+
+				// Also check fmt.Sprintf(i18n.ByLocale/Pick(...), args...) and fmt.Fprintf(w, i18n.ByLocale/Pick(...), args...).
+				if pkgPath == "fmt" && (name == "Sprintf" || name == "Fprintf") {
+					fmtIdx := 0
+					if name == "Fprintf" {
+						fmtIdx = 1
+					}
+					if len(call.Args) > fmtIdx {
+						if fmtCall, ok := call.Args[fmtIdx].(*ast.CallExpr); ok {
+							innerFn := calledFuncObj(info, fmtCall.Fun)
+							if innerFn != nil && innerFn.Pkg() != nil && innerFn.Pkg().Path() == i18nPkgPath &&
+								(innerFn.Name() == "Pick" || innerFn.Name() == "ByLocale") && len(fmtCall.Args) >= 3 {
+								zhFmt, okZh := constString(info, fmtCall.Args[1])
+								enFmt, okEn := constString(info, fmtCall.Args[2])
+								if okZh && okEn {
+									checkedI18nCalls++
+									zhSlots, zhMax, zhErr := parsePrintfSlots(zhFmt)
+									enSlots, enMax, enErr := parsePrintfSlots(enFmt)
+									switch {
+									case zhErr != nil:
+										t.Errorf("%s:%d invalid zh printf format in fmt.%s(i18n.%s): %v", pos.Filename, pos.Line, name, innerFn.Name(), zhErr)
+									case enErr != nil:
+										t.Errorf("%s:%d invalid en printf format in fmt.%s(i18n.%s): %v", pos.Filename, pos.Line, name, innerFn.Name(), enErr)
+									default:
+										if !mapsEqualSlots(zhSlots, enSlots) {
+											t.Errorf("%s:%d printf verb mismatch in fmt.%s(i18n.%s): zh=%v en=%v", pos.Filename, pos.Line, name, innerFn.Name(), zhSlots, enSlots)
+										}
+										if !call.Ellipsis.IsValid() {
+											passedArgs := len(call.Args) - (fmtIdx + 1)
+											if zhMax != passedArgs || enMax != passedArgs {
+												t.Errorf("%s:%d printf arg count mismatch in fmt.%s(i18n.%s): passed=%d zh_needs=%d en_needs=%d",
+													pos.Filename, pos.Line, name, innerFn.Name(), passedArgs, zhMax, enMax)
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					return true
+				}
+
+				// Exclude dsl.ParseError fallback Error() and domain tests; require all production domain errors to be localized.
+				if pkgPath == modelPkgPath && lp.ImportPath != dslPkgPath {
+					if msgIdx, isErrCtor := domainErrorFuncs[name]; isErrCtor && len(call.Args) > msgIdx {
+						if msg, ok := constString(info, call.Args[msgIdx]); ok && containsHanRune(msg) {
+							t.Errorf("%s:%d unlocalized Han rune in model.%s(%q) (route via i18n)", pos.Filename, pos.Line, name, msg)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	if checkedI18nCalls == 0 {
+		t.Fatal("expected TestI18nInvariants to inspect at least one i18n call")
+	}
+}
+
+func calledFuncObj(info *types.Info, fun ast.Expr) *types.Func {
+	switch e := fun.(type) {
+	case *ast.Ident:
+		fn, _ := info.Uses[e].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		fn, _ := info.Uses[e.Sel].(*types.Func)
+		return fn
+	}
+	return nil
+}
+
+func constString(info *types.Info, expr ast.Expr) (string, bool) {
+	tv, ok := info.Types[expr]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
+		return "", false
+	}
+	return constant.StringVal(tv.Value), true
+}
+
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePrintfSlots(format string) (slots map[int]string, maxSlot int, err error) {
+	slots = make(map[int]string)
+	nextArg := 1
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			continue
+		}
+		if i+1 < len(format) && format[i+1] == '%' {
+			i++
+			continue
+		}
+		j := i + 1
+		// Skip flags
+		for j < len(format) && strings.ContainsRune("+-# 0", rune(format[j])) {
+			j++
+		}
+		// Optional explicit argument index [N]
+		explicitSlot := 0
+		if nextSlot, nextIdx, ok := parseArgIndex(format, j); ok {
+			explicitSlot = nextSlot
+			j = nextIdx
+		}
+		// Width (* or digits)
+		if j < len(format) && format[j] == '*' {
+			wSlot := nextArg
+			nextArg++
+			slots[wSlot] = "width:*"
+			if wSlot > maxSlot {
+				maxSlot = wSlot
+			}
+			j++
+		} else {
+			for j < len(format) && format[j] >= '0' && format[j] <= '9' {
+				j++
+			}
+		}
+		// Precision
+		if j < len(format) && format[j] == '.' {
+			j++
+			if pSlot, pIdx, ok := parseArgIndex(format, j); ok {
+				j = pIdx
+				if j < len(format) && format[j] == '*' {
+					slots[pSlot] = "prec:*"
+					if pSlot > maxSlot {
+						maxSlot = pSlot
+					}
+					nextArg = pSlot + 1
+					j++
+				}
+			} else if j < len(format) && format[j] == '*' {
+				pSlot := nextArg
+				nextArg++
+				slots[pSlot] = "prec:*"
+				if pSlot > maxSlot {
+					maxSlot = pSlot
+				}
+				j++
+			} else {
+				for j < len(format) && format[j] >= '0' && format[j] <= '9' {
+					j++
+				}
+			}
+		}
+		if explicitSlot == 0 {
+			if nextSlot, nextIdx, ok := parseArgIndex(format, j); ok {
+				explicitSlot = nextSlot
+				j = nextIdx
+			}
+		}
+		if j >= len(format) {
+			return nil, 0, fs.ErrInvalid
+		}
+		verb := string(format[j])
+		slot := explicitSlot
+		if slot == 0 {
+			slot = nextArg
+			nextArg++
+		} else {
+			nextArg = slot + 1
+		}
+		if prev, exists := slots[slot]; exists && prev != verb {
+			// Same arg used twice with different verbs: preserve canonical join
+			slots[slot] = prev + "," + verb
+		} else {
+			slots[slot] = verb
+		}
+		if slot > maxSlot {
+			maxSlot = slot
+		}
+		i = j
+	}
+	return slots, maxSlot, nil
+}
+
+func parseArgIndex(s string, idx int) (slot int, next int, ok bool) {
+	if idx >= len(s) || s[idx] != '[' {
+		return 0, idx, false
+	}
+	end := strings.IndexByte(s[idx:], ']')
+	if end <= 1 {
+		return 0, idx, false
+	}
+	n, err := strconv.Atoi(s[idx+1 : idx+end])
+	if err != nil || n <= 0 {
+		return 0, idx, false
+	}
+	return n, idx + end + 1, true
+}
+
+func mapsEqualSlots(a, b map[int]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }

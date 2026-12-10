@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -242,13 +243,21 @@ func normalizeTodoDue(raw string) string {
 
 // Add appends a new pending item to the board with a monotonic ID.
 func (b *TodoBoard) Add(title string, prio TodoPriority, due string, tags []string, by string, now time.Time) (TodoItem, error) {
+	return b.AddLocale(i18n.Zh, title, prio, due, tags, by, now)
+}
+
+// AddLocale appends a new pending item with error messages formatted in loc.
+func (b *TodoBoard) AddLocale(loc i18n.Locale, title string, prio TodoPriority, due string, tags []string, by string, now time.Time) (TodoItem, error) {
 	b.normalize()
 	cleaned := normalizeTodoTitle(title)
 	if cleaned == "" {
-		return TodoItem{}, model.ErrBadInput("待办内容不能为空")
+		return TodoItem{}, model.ErrBadInput(i18n.ByLocale(loc, "待办内容不能为空", "Todo title cannot be empty"))
 	}
 	if len(b.items) >= maxTodoItems {
-		return TodoItem{}, model.ErrBadInput(fmt.Sprintf("待办列表已达上限（最多 %d 条），请先清理已完成条目：/xtodo clear", maxTodoItems))
+		return TodoItem{}, model.ErrBadInput(fmt.Sprintf(
+			i18n.ByLocale(loc, "待办列表已达上限（最多 %d 条），请先清理已完成条目：todo clear", "Todo list is full (max %d items); run todo clear first"),
+			maxTodoItems,
+		))
 	}
 	item := TodoItem{
 		ID:        b.nextID,
@@ -385,12 +394,12 @@ func parseTodoPriority(raw string) (TodoPriority, bool) {
 	}
 }
 
-func parseTodoIDs(raw string) ([]int, error) {
+func parseTodoIDsLocale(loc i18n.Locale, raw string) ([]int, error) {
 	fields := strings.FieldsFunc(raw, func(r rune) bool {
 		return unicode.IsSpace(r) || r == ',' || r == '，' || r == '、'
 	})
 	if len(fields) == 0 {
-		return nil, model.ErrBadInput("请提供待办编号")
+		return nil, model.ErrBadInput(i18n.ByLocale(loc, "请提供待办编号", "Please specify todo ID(s)"))
 	}
 	seen := make(map[int]struct{}, len(fields))
 	ids := make([]int, 0, len(fields))
@@ -398,7 +407,10 @@ func parseTodoIDs(raw string) ([]int, error) {
 		cleaned := strings.TrimPrefix(strings.TrimSpace(f), "#")
 		id, err := strconv.Atoi(cleaned)
 		if err != nil || id <= 0 {
-			return nil, model.ErrBadInput(fmt.Sprintf("无效的待办编号：%s（需为正整数，如 1 或 1 2）", f))
+			return nil, model.ErrBadInput(fmt.Sprintf(
+				i18n.ByLocale(loc, "无效的待办编号：%s（需为正整数，如 1 或 1 2）", "Invalid todo ID: %s (expected positive integer, e.g. 1 or 1 2)"),
+				f,
+			))
 		}
 		if _, dup := seen[id]; dup {
 			continue
@@ -435,7 +447,7 @@ func todoPriorityBadge(p TodoPriority) string {
 	}
 }
 
-func todoDueBadge(due string, done bool, now time.Time) string {
+func todoDueBadge(loc i18n.Locale, due string, done bool, now time.Time) string {
 	if due == "" {
 		return ""
 	}
@@ -449,12 +461,12 @@ func todoDueBadge(due string, done bool, now time.Time) string {
 		}
 	}
 	if overdue {
-		return "📅 " + due + " ⚠️已逾期"
+		return "📅 " + due + i18n.ByLocale(loc, " ⚠️已逾期", " ⚠️Overdue")
 	}
 	return "📅 " + due
 }
 
-func formatTodoItemLine(it TodoItem, now time.Time) string {
+func formatTodoItemLineLocale(loc i18n.Locale, it TodoItem, now time.Time) string {
 	status := "⬜"
 	if it.Done {
 		status = "✅"
@@ -467,7 +479,7 @@ func formatTodoItemLine(it TodoItem, now time.Time) string {
 	}
 	b.WriteString(it.Title)
 	var meta []string
-	if dueStr := todoDueBadge(it.Due, it.Done, now); dueStr != "" {
+	if dueStr := todoDueBadge(loc, it.Due, it.Done, now); dueStr != "" {
 		meta = append(meta, dueStr)
 	}
 	for _, tag := range it.Tags {
@@ -512,13 +524,20 @@ func sortTodoItems(items []TodoItem, pendingFirst bool) []TodoItem {
 }
 
 func formatTodoBoard(board TodoBoard, filter string, groupMode bool, now time.Time) string {
+	return formatTodoBoardLocale(i18n.Zh, board, filter, groupMode, now)
+}
+
+func formatTodoBoardLocale(loc i18n.Locale, board TodoBoard, filter string, groupMode bool, now time.Time) string {
 	pendingCount, doneCount := board.Counts()
-	title := "📋 待办清单"
+	title := i18n.ByLocale(loc, "📋 待办清单", "📋 Todo List")
 	if groupMode {
-		title = "📋 群待办清单"
+		title = i18n.ByLocale(loc, "📋 群待办清单", "📋 Group Todo List")
 	}
 	if len(board.items) == 0 {
-		return title + "（空）\n添加示例：/xtodo add 买牛奶 · /xtodo ai 帮我把周报和交水电费加进待办"
+		return title + i18n.ByLocale(loc,
+			"（空）\n💡 添加示例：todo add 买牛奶 · todo ai 帮我加周报和交水电费",
+			" (empty)\n💡 Example: todo add buy milk · todo ai plan this week",
+		)
 	}
 
 	var filtered []TodoItem
@@ -542,17 +561,29 @@ func formatTodoBoard(board TodoBoard, filter string, groupMode bool, now time.Ti
 	if len(filtered) == 0 {
 		switch filter {
 		case "done":
-			return fmt.Sprintf("%s（暂无已完成条目，当前 %d 条未完成）\n查看未完成：/xtodo", title, pendingCount)
+			return fmt.Sprintf(i18n.ByLocale(loc,
+				"%s（暂无已完成条目，当前 %d 条未完成）\n💡 查看未完成：todo",
+				"%s (no completed items; %d pending)\n💡 View pending: todo",
+			), title, pendingCount)
 		default:
-			return fmt.Sprintf("%s（全部 %d 条已完成 🎉）\n查看全部：/xtodo all · 清理已完成：/xtodo clear", title, doneCount)
+			return fmt.Sprintf(i18n.ByLocale(loc,
+				"%s（全部 %d 条已完成 🎉）\n💡 查看全部：todo all · 清理已完成：todo clear",
+				"%s (all %d completed 🎉)\n💡 View all: todo all · Clear done: todo clear",
+			), title, doneCount)
 		}
 	}
 
-	lines := []string{fmt.Sprintf("%s（%d 未完成 / %d 已完成）", title, pendingCount, doneCount)}
+	lines := []string{fmt.Sprintf(i18n.ByLocale(loc,
+		"%s（%d 未完成 / %d 已完成）",
+		"%s (%d pending / %d done)",
+	), title, pendingCount, doneCount)}
 	for _, it := range filtered {
-		lines = append(lines, formatTodoItemLine(it, now))
+		lines = append(lines, formatTodoItemLineLocale(loc, it, now))
 	}
-	lines = append(lines, "💡 常用：/xtodo done <编号> · /xtodo ai <指令> · /xtodo plan · /xtodo model")
+	lines = append(lines, i18n.ByLocale(loc,
+		"\n💡 常用：todo done <编号> · todo ai <指令> · todo plan",
+		"\n💡 Quick: todo done <id> · todo ai <prompt> · todo plan",
+	))
 	return strings.Join(lines, "\n")
 }
 
@@ -599,7 +630,33 @@ func formatTodoBoardForPrompt(board TodoBoard, groupMode bool, now time.Time) st
 	return b.String()
 }
 
-func todoAgentSystemPrompt(extractMode, splitMode bool) string {
+func todoAgentSystemPrompt(loc i18n.Locale, extractMode, splitMode bool) string {
+	if loc == i18n.En {
+		var extra string
+		switch {
+		case extractMode:
+			extra = "\nSpecial requirement: extract concrete actionable todo items from the text, chat log, or image provided, deduplicate them, and add them with add actions."
+		case splitMode:
+			extra = "\nSpecial requirement: break the specified parent todo down into 3-6 concrete, independent subtasks added via add actions without deleting the parent unless explicitly asked."
+		}
+		return `You are a smart Todo List assistant. You MUST output only one valid JSON object (no prose outside optional Markdown fences) with this exact schema:
+{
+  "reply": "concise English confirmation for the user",
+  "actions": [
+    {"op": "add", "title": "task title", "priority": "high|med|low|", "due": "YYYY-MM-DD or YYYY-MM-DD HH:MM", "tags": ["tag"]},
+    {"op": "done", "id": 1},
+    {"op": "undone", "id": 1},
+    {"op": "edit", "id": 1, "title": "new title", "priority": "high|med|low|", "due": "YYYY-MM-DD", "tags": ["tag"]},
+    {"op": "remove", "id": 1},
+    {"op": "clear_done"}
+  ]
+}
+Rules:
+1. Reference real IDs from <todo-list> when calling done/undone/edit/remove; never invent IDs.
+2. Resolve relative dates ("today", "tomorrow", "next Monday") against <current-time> into YYYY-MM-DD (or YYYY-MM-DD HH:MM).
+3. If the user is only asking a question or no changes are needed, set actions to [] and answer in reply.
+4. For edit actions, only include fields that change; pass "" to clear due.` + extra
+	}
 	var extra string
 	switch {
 	case extractMode:
@@ -626,14 +683,23 @@ func todoAgentSystemPrompt(extractMode, splitMode bool) string {
 4. edit 动作中只传需要修改的字段；若要清空 due，传 ""。` + extra
 }
 
-func todoAdvisorySystemPrompt(mode string) string {
+func todoAdvisorySystemPrompt(loc i18n.Locale, mode string) string {
 	switch mode {
 	case "plan":
-		return "你是高效的时间管理与任务规划助手。请结合 <current-time> 与 <todo-list> 中的未完成事项，按紧急重要度、截止时间与依赖关系排出今日/近期执行顺序，给出每一步的简短行动建议，语言简洁清晰（中文）。"
+		return i18n.ByLocale(loc,
+			"你是高效的时间管理与任务规划助手。请结合 <current-time> 与 <todo-list> 中的未完成事项，按紧急重要度、截止时间与依赖关系排出今日/近期执行顺序，给出每一步的简短行动建议，使用简洁分点列表（不要输出 Markdown 表格），语言简洁清晰（中文）。",
+			"You are an efficient task-planning assistant. Using <current-time> and pending items in <todo-list>, prioritize today's/upcoming execution order by urgency, deadlines, and dependencies with brief next-step advice using clean bullet points (no Markdown tables) in English.",
+		)
 	case "review":
-		return "你是效率复盘教练。请结合 <current-time> 与 <todo-list> 中的已完成与未完成待办，总结当前推进亮点、识别逾期/堆积瓶颈，并给出 2~3 条可落地的下一步建议（中文）。"
+		return i18n.ByLocale(loc,
+			"你是效率复盘教练。请结合 <current-time> 与 <todo-list> 中的已完成与未完成待办，总结当前推进亮点、识别逾期/堆积瓶颈，并给出 2~3 条可落地的下一步建议，使用简洁分点列表（中文）。",
+			"You are a productivity coach. Review completed and pending items in <todo-list> against <current-time>, highlight progress, flag overdue bottlenecks, and give 2-3 concrete next steps using clean bullet points in English.",
+		)
 	default:
-		return "你是用户的智能待办清单助手。请严格基于 <current-time> 与 <todo-list> 中的真实任务条目，用简洁清晰的中文回答用户的问题。"
+		return i18n.ByLocale(loc,
+			"你是用户的智能待办清单助手。请严格基于 <current-time> 与 <todo-list> 中的真实任务条目，用简洁清晰的中文分点回答用户的问题。",
+			"You are a smart Todo List assistant. Answer concisely in English using clean bullet points based strictly on <current-time> and real items in <todo-list>.",
+		)
 	}
 }
 
@@ -781,7 +847,7 @@ func parseTodoWireAction(act todoAIWireAction) (TodoAction, string) {
 		if op == "" {
 			return nil, ""
 		}
-		return nil, fmt.Sprintf("忽略未知动作：%s", op)
+		return nil, fmt.Sprintf("ignored unknown action: %s", op)
 	}
 }
 
@@ -815,11 +881,11 @@ func parseTodoAIResponse(raw string) (todoAIResponse, bool) {
 	}, true
 }
 
-func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now time.Time) (logs, warnings []string, changed bool) {
+func applyTodoActionsLocale(loc i18n.Locale, board *TodoBoard, actions []TodoAction, actor string, now time.Time) (logs, warnings []string, changed bool) {
 	for _, rawAct := range actions {
 		switch act := rawAct.(type) {
 		case AddTodoAction:
-			it, err := board.Add(act.Title, act.Priority, act.Due, act.Tags, actor, now)
+			it, err := board.AddLocale(loc, act.Title, act.Priority, act.Due, act.Tags, actor, now)
 			if err != nil {
 				warnings = append(warnings, model.UserErrorMessage(err))
 				continue
@@ -831,9 +897,9 @@ func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now 
 			it, ok := board.SetDone(act.ID, act.Done, now)
 			if !ok {
 				if act.Done {
-					warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过完成操作", act.ID))
+					warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过完成操作", "Todo #%d not found; skipped done"), act.ID))
 				} else {
-					warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过恢复未完成操作", act.ID))
+					warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过恢复未完成操作", "Todo #%d not found; skipped reopen"), act.ID))
 				}
 				continue
 			}
@@ -847,7 +913,7 @@ func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now 
 		case EditTodoAction:
 			it, ok := board.Edit(act.ID, act.Title, act.Priority, act.Due, act.Tags)
 			if !ok {
-				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过编辑操作", act.ID))
+				warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过编辑操作", "Todo #%d not found; skipped edit"), act.ID))
 				continue
 			}
 			changed = true
@@ -856,7 +922,7 @@ func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now 
 		case RemoveTodoAction:
 			it, ok := board.Remove(act.ID)
 			if !ok {
-				warnings = append(warnings, fmt.Sprintf("待办 #%d 不存在，跳过删除操作", act.ID))
+				warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过删除操作", "Todo #%d not found; skipped remove"), act.ID))
 				continue
 			}
 			changed = true
@@ -866,7 +932,7 @@ func applyTodoActions(board *TodoBoard, actions []TodoAction, actor string, now 
 			n := board.ClearDone()
 			if n > 0 {
 				changed = true
-				logs = append(logs, fmt.Sprintf("🧹 清理了 %d 条已完成待办", n))
+				logs = append(logs, fmt.Sprintf(i18n.ByLocale(loc, "🧹 清理了 %d 条已完成待办", "🧹 Cleared %d completed todos"), n))
 			}
 		}
 	}

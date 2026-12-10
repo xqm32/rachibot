@@ -1,6 +1,7 @@
 package dsl
 
 import (
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
@@ -426,6 +427,15 @@ func TestParseAttachmentAndContextDirective(t *testing.T) {
 	}
 	if _, err := Parse(model.Request{Msg: "/g<43> hi"}); err == nil {
 		t.Fatal("expected ContextLength > 42 to fail Parse")
+	} else if !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	} else if pe, ok := errors.AsType[*ParseError](err); !ok || pe.Code != ErrContextRange {
+		t.Fatalf("expected ErrContextRange, got %v", err)
+	}
+	if _, err := Parse(model.Request{Msg: "/g<abc> hi"}); err == nil {
+		t.Fatal("expected non-digit ContextLength to fail Parse")
+	} else if pe, ok := errors.AsType[*ParseError](err); !ok || pe.Code != ErrContextFormat {
+		t.Fatalf("expected ErrContextFormat, got %v", err)
 	}
 }
 

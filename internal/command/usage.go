@@ -1,33 +1,28 @@
 package command
 
 import (
+	"context"
 	"strings"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
-func usageError(syntax, example string, notes ...string) error {
-	var b strings.Builder
-	b.WriteString("💡 用法：")
-	b.WriteString(syntax)
-	for _, note := range notes {
-		if note != "" {
-			b.WriteByte('\n')
-			b.WriteString(note)
-		}
-	}
-	if example != "" {
-		b.WriteString("\n示例：")
-		b.WriteString(example)
-	}
-	return model.ErrBadInput(b.String())
+func usageErrorLocale(loc i18n.Locale, syntax, example string, notes ...string) error {
+	return model.ErrBadInput(ui.Usage(loc, syntax, example, notes...))
 }
 
-func mustNonEmptyArg(rest, ref, syntax, example string) (string, error) {
+func usageErrorCtx(ctx context.Context, syntaxZh, exampleZh, syntaxEn, exampleEn string) error {
+	loc := i18n.FromContext(ctx)
+	return usageErrorLocale(loc, i18n.ByLocale(loc, syntaxZh, syntaxEn), i18n.ByLocale(loc, exampleZh, exampleEn))
+}
+
+func mustNonEmptyArgCtx(ctx context.Context, rest, ref, syntaxZh, exampleZh, syntaxEn, exampleEn string) (string, error) {
 	if v := firstNonEmptyArg(rest, ref); v != "" {
 		return v, nil
 	}
-	return "", usageError(syntax, example)
+	return "", usageErrorCtx(ctx, syntaxZh, exampleZh, syntaxEn, exampleEn)
 }
 
 func firstNonEmptyArg(rest, ref string) string {

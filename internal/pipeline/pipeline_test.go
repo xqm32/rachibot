@@ -1151,7 +1151,7 @@ func TestPipelineVersusArenaWithJudge(t *testing.T) {
 		"Answer from anthropic/claude-sonnet-4",
 		"🅲 bad/fail",
 		"❌ contender down",
-		"⚖️ 裁判 judge/referee",
+		"⚖️ 【评审结论 · judge/referee】",
 		"Gemini 胜出",
 	} {
 		if !strings.Contains(out, want) {
@@ -1318,7 +1318,7 @@ func TestPipelineTodoAIAndDefaultModel(t *testing.T) {
 	})
 
 	// 1. Before setting a default model, `todo ai` asks user to configure one.
-	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 明天交季度总结"}); err == nil || !strings.Contains(err.Error(), "/xset /todo") {
+	if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 明天交季度总结"}); err == nil || !strings.Contains(err.Error(), "set /todo") {
 		t.Fatalf("expected unconfigured todo model error, got %v", err)
 	}
 
@@ -1694,7 +1694,7 @@ func TestPipelineLocaleAndLang(t *testing.T) {
 	if err != nil {
 		t.Fatalf("#en help text error: %v", err)
 	}
-	if got := model.ResponseText(respEnTag); !strings.Contains(got, "# rachibot Quick Guide") {
+	if got := model.ResponseText(respEnTag); !strings.Contains(got, "rachibot Quick Guide") {
 		t.Fatalf("expected English guide via #en, got %q", got[:min(len(got), 80)])
 	}
 

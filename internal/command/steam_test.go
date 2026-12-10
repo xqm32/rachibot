@@ -61,7 +61,7 @@ func TestSteamCommandByNameWithMockAPI(t *testing.T) {
 		t.Fatalf("RunShortCircuit(steam) = (%v, %v, %v)", r, ok, err)
 	}
 	text := model.ResponseText(r)
-	for _, want := range []string{"黑神话：悟空 (AppID: 2358720)", "¥ 214.40 (-20%, 原价 ¥ 268.00)", "好评如潮 (96.0% / 1.0m 评)", "在线 85.4k"} {
+	for _, want := range []string{"黑神话：悟空 (AppID: 2358720)", "¥ 214.40 (-20%, 原价 ¥ 268.00)", "好评如潮 (96.0% · 100.0万 评)", "在线 8.5万"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in steam card:\n%s", want, text)
 		}

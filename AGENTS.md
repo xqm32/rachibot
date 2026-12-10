@@ -25,6 +25,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 - `internal/netguard` — Pure stdlib SSRF guard & safe public DNS/IP dial control (`SafePublicHost`, `SafePublicDialContext`).
 - `internal/i18n` — Pure stdlib compile-time-verified bilingual localization (`zh` default + `en`, no auto-sniffing).
+- `internal/ui` — Pure stdlib + `i18n` proportional-font, QQ/Telegram multi-surface presentation primitives (`Divider`, `Section`, `Title`, `KV`, `Meta`, `Bar`, `CompactCount`, `CompactMetric`, `Usage`, `Card`).
 - `internal/config` — Environment variable loading and tuned HTTP client factories (`NewHTTPClient`, SSRF-safe `NewSafePublicHTTPClient`).
 - `internal/bg` — Bounded background worker `Pool` (64-slot bulkhead, lifecycle context, OTel span linking, panic recovery, graceful `Drain`), congestion-only AIMD `AdaptiveLimiter`, `RetryBudget`, TTL idempotency `Deduper`, and per-user `RateLimiter`.
 - `internal/cards` — Genius Invokation TCG card fuzzy-matching & image rendering adapter decoupled from Telegram.
@@ -39,7 +40,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 - `internal/server` — `net/http` router, readiness probe (`/readyz`), idempotent webhooks (`bg.Deduper`), and HTTP `DomainError` mapping.
 - `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing & runtime/request metrics.
 - `internal/app` — Shared composition root (`app.New`, `App.Drain`, `App.Close`) for `cmd/server` and `cmd/bot`.
-- `arch_test.go` — Architectural & sealed Sum Type exhaustiveness fitness tests enforcing Clean/Hexagonal import boundaries and exhaustive switches across `internal/*`.
+- `arch_test.go` — Architectural, sealed Sum Type exhaustiveness, and AST/types-verified `i18n` invariant tests (`TestArchitecturalBoundaries`, `TestSealedSumTypeExhaustiveness`, `TestI18nInvariants`).
 
 ### Design & Performance Principles
 

@@ -508,9 +508,10 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 			welcome := strings.Join([]string{
 				"👋 欢迎使用 rachibot！",
 				"• 对话 / 模型：/x/g 你好 或 /x/<provider/model> 提问（私聊可直接发消息，支持图片、PDF 与回复上下文）",
-				"• 智能待办与投票：/xtodo、/xtodo add <内容>、/xtodo ai <指令>、/xvote <主题> | <选项1> | <选项2>",
-				"• 资讯与工具：/xnews（科技热点）、/xmatch（电竞赛程）、/x$<代码>（行情）、/x天气 <城市>、/xlang [zh|en]",
-				"• 游戏与卡牌：/xhoyo（米哈游日历）、/7s <卡牌>、/card <card>",
+				"• 待办与投票：/xtodo · /xtodo add <内容> · /xtodo ai <指令> · /xvote <主题> | <选项1> | <选项2>",
+				"• 资讯与工具：/xnews（科技热点）· /xmatch（电竞赛程）· /x$<代码>（行情）· /x天气 <城市>",
+				"• 游戏与卡牌：/xhoyo（米哈游日历）· /7s <卡牌> · /card <card>",
+				"• 语言 / English：/xlang en | /xlang zh（单次英文可用 /x#en）",
 				"• 完整帮助：发送 /help 生成视觉速查图（/help text 看完整文档）",
 			}, "\n")
 			if sendErr := b.sendMessage(bgCtx, cmd.Target, welcome); sendErr != nil {

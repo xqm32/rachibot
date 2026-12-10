@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/xqm32/rachibot/internal/i18n"
 )
 
 const (
@@ -442,7 +444,26 @@ func extractMarketTokens(msg string, limit int) []quoteQuery {
 	return out
 }
 
+var enQuoteDisplayNames = map[string]string{
+	"000001.SS": "SSE Composite",
+	"399001.SZ": "SZSE Component",
+	"399006.SZ": "ChiNext",
+	"000300.SS": "CSI 300",
+	"^IXIC":     "NASDAQ Composite",
+	"^GSPC":     "S&P 500",
+	"^DJI":      "Dow Jones",
+	"^HSI":      "Hang Seng",
+	"^HSTECH":   "Hang Seng TECH",
+	"GC=F":      "Gold Futures",
+	"SI=F":      "Silver Futures",
+	"CL=F":      "WTI Crude",
+}
+
 func formatMarketQuote(q marketQuote) string {
+	return formatMarketQuoteLocale(i18n.Zh, q)
+}
+
+func formatMarketQuoteLocale(loc i18n.Locale, q marketQuote) string {
 	trend := "➖"
 	if q.Change > 0 {
 		trend = "📈"
@@ -450,6 +471,11 @@ func formatMarketQuote(q marketQuote) string {
 		trend = "📉"
 	}
 	name := q.Name
+	if loc == i18n.En {
+		if enName, ok := enQuoteDisplayNames[q.Symbol]; ok {
+			name = enName
+		}
+	}
 	if name == "" || strings.EqualFold(name, q.Symbol) {
 		name = q.Symbol
 	} else {
@@ -458,29 +484,29 @@ func formatMarketQuote(q marketQuote) string {
 
 	priceDigits := pricePrecision(q.Price)
 	line1 := fmt.Sprintf("%s %s", trend, name)
-	line2 := fmt.Sprintf("💵 %s %s  %+.2f (%+.2f%%)",
+	line2 := fmt.Sprintf("💵 %s %s · %+.2f (%+.2f%%)",
 		formatFloatTrim(q.Price, priceDigits), q.Currency, q.Change, q.ChangePct)
 
 	var details []string
 	if q.High > 0 && q.Low > 0 {
-		details = append(details, fmt.Sprintf("高 %s / 低 %s",
+		details = append(details, fmt.Sprintf(i18n.ByLocale(loc, "高 %s / 低 %s", "H %s / L %s"),
 			formatFloatTrim(q.High, priceDigits), formatFloatTrim(q.Low, priceDigits)))
 	}
 	if q.PostPrice != nil && *q.PostPrice > 0 {
 		base := q.Price
 		if base > 0 {
 			pct := (*q.PostPrice - base) / base * 100
-			details = append(details, fmt.Sprintf("盘后 %s (%+.2f%%)", formatFloatTrim(*q.PostPrice, priceDigits), pct))
+			details = append(details, fmt.Sprintf(i18n.ByLocale(loc, "盘后 %s (%+.2f%%)", "After %s (%+.2f%%)"), formatFloatTrim(*q.PostPrice, priceDigits), pct))
 		}
 	} else if q.PrePrice != nil && *q.PrePrice > 0 {
 		base := q.Price
 		if base > 0 {
 			pct := (*q.PrePrice - base) / base * 100
-			details = append(details, fmt.Sprintf("盘前 %s (%+.2f%%)", formatFloatTrim(*q.PrePrice, priceDigits), pct))
+			details = append(details, fmt.Sprintf(i18n.ByLocale(loc, "盘前 %s (%+.2f%%)", "Pre %s (%+.2f%%)"), formatFloatTrim(*q.PrePrice, priceDigits), pct))
 		}
 	}
 	if len(details) > 0 {
-		return line1 + "\n" + line2 + "\n📊 " + strings.Join(details, " | ")
+		return line1 + "\n" + line2 + "\n📊 " + strings.Join(details, " · ")
 	}
 	return line1 + "\n" + line2
 }

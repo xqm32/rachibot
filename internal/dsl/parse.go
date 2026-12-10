@@ -271,15 +271,38 @@ type Invocation struct {
 	Escaped    bool
 }
 
+// ParseErrorCode classifies typed DSL syntax errors without embedding localized strings.
+type ParseErrorCode uint8
+
+// Typed DSL parse error codes.
+const (
+	ErrContextFormat ParseErrorCode = iota + 1
+	ErrContextRange
+)
+
+// ParseError is a typed DSL parse failure implementing errors.Is(..., model.ErrInvalidInput).
+type ParseError struct {
+	Code ParseErrorCode
+}
+
+// Error returns the default Chinese diagnostic message for standalone callers and tests.
+func (e *ParseError) Error() string {
+	switch e.Code {
+	case ErrContextFormat:
+		return "上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下"
+	case ErrContextRange:
+		return "上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下"
+	default:
+		return "命令格式有误"
+	}
+}
+
+// Unwrap aligns ParseError with model.ErrInvalidInput at transport boundaries.
+func (e *ParseError) Unwrap() error {
+	return model.ErrInvalidInput
+}
+
 // Parse parses req into a typed Invocation.
-//
-// Everything before the first whitespace rune is treated as a single DSL header
-// (when starting with '/', '#', '>', or '<...>') of the form:
-//
-//	[/<route>][#<tag>[:<val>]...][> | <N>]
-//
-// Everything after the first whitespace rune (with leading whitespace trimmed)
-// is preserved verbatim as Msg.
 func Parse(req model.Request) (Invocation, error) {
 	inv := Invocation{
 		QQ:         req.QQ,
@@ -307,10 +330,10 @@ func Parse(req model.Request) (Invocation, error) {
 			numStr := head[ltIdx+1 : len(head)-1]
 			n, ok := parseNonNegDigits(numStr)
 			if !ok {
-				return Invocation{}, model.ErrBadInput("上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下")
+				return Invocation{}, &ParseError{Code: ErrContextFormat}
 			}
 			if n > MaxContextLength {
-				return Invocation{}, model.ErrBadInput("上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下")
+				return Invocation{}, &ParseError{Code: ErrContextRange}
 			}
 			inv.Context = ContextWithLength(n)
 			head = head[:ltIdx]
@@ -321,7 +344,7 @@ func Parse(req model.Request) (Invocation, error) {
 	}
 
 	if strings.ContainsAny(head, "<>") {
-		return Invocation{}, model.ErrBadInput("上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下")
+		return Invocation{}, &ParseError{Code: ErrContextFormat}
 	}
 
 	if head != "" {

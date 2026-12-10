@@ -90,14 +90,14 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 	now := d.now()
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "" {
-		clocks, err := formatWorldClock("", now)
+		clocks, err := formatWorldClockLocale(i18n.FromContext(ctx), "", now)
 		if err != nil {
 			return nil, err
 		}
 		return textResp(clocks + "\n" + fmt.Sprintf("⏱️ %d s | %d ms", now.Unix(), now.UnixMilli())), nil
 	}
 	if isDateTimeOrTimestamp(trimmed) {
-		out, err := formatTimestampQuery(trimmed, now)
+		out, err := formatTimestampQueryLocale(i18n.FromContext(ctx), trimmed, now)
 		if err != nil {
 			return nil, err
 		}
@@ -105,7 +105,7 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 	}
 	key := strings.ToLower(strings.ReplaceAll(trimmed, " ", ""))
 	if _, known := cityTimezones[key]; known {
-		out, err := formatWorldClock(trimmed, now)
+		out, err := formatWorldClockLocale(i18n.FromContext(ctx), trimmed, now)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +113,7 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 	}
 	if !strings.ContainsFunc(trimmed, unicode.IsSpace) {
 		if _, err := time.LoadLocation(trimmed); err == nil {
-			out, fmtErr := formatWorldClock(trimmed, now)
+			out, fmtErr := formatWorldClockLocale(i18n.FromContext(ctx), trimmed, now)
 			if fmtErr != nil {
 				return nil, fmtErr
 			}
@@ -150,8 +150,8 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 	return textResp(fmt.Sprintf("🕒 %s (%s)\n%s", place, locInfo.Timezone, now.In(tz).Format("2006-01-02 15:04:05 Mon MST (Z07:00)"))), nil
 }
 
-func handleRoll(_ context.Context, _ *Deps, _ dsl.Invocation, expr string) (model.Response, error) {
-	out, err := parseAndRollDice(expr, nil)
+func handleRoll(ctx context.Context, _ *Deps, _ dsl.Invocation, expr string) (model.Response, error) {
+	out, err := parseAndRollDiceLocale(i18n.FromContext(ctx), expr, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func handlePick(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	if len(candidates) == 0 && inv.Ref != "" {
 		candidates = splitPickCandidates(inv.Ref)
 	}
-	out, err := pickItems(candidates, nil)
+	out, err := pickItemsLocale(i18n.FromContext(ctx), candidates, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +194,10 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 		city = strings.TrimSpace(inv.Ref)
 	}
 	if city == "" {
-		return nil, usageError("weather <city> / 天气 <城市名>", "weather Shanghai")
+		return nil, usageErrorCtx(ctx,
+			"weather <城市名> 或 天气 <城市名>", "天气 上海",
+			"weather <city>", "weather Tokyo",
+		)
 	}
 
 	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=%s&format=json", openMeteoGeoURL, url.QueryEscape(city), i18n.FromContext(ctx).String())
@@ -245,7 +248,7 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 		return nil, err
 	}
 
-	return textResp(formatWeatherReport(weatherForecast{
+	return textResp(formatWeatherReportLocale(i18n.FromContext(ctx), weatherForecast{
 		Place:           place,
 		TempC:           fc.Current.Temp,
 		ApparentC:       fc.Current.Apparent,
@@ -260,6 +263,6 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 	})), nil
 }
 
-func handleJRRP(_ context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	return textResp(computeJRRP(inv.QQ, d.now())), nil
+func handleJRRP(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	return textResp(computeJRRPLocale(i18n.FromContext(ctx), inv.QQ, d.now())), nil
 }

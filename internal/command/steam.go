@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/xqm32/rachibot/internal/i18n"
 )
 
 type steamGameCard struct {
@@ -44,16 +46,16 @@ func parseSteamQuery(arg string) (appID int, term string, ok bool) {
 	return 0, s, true
 }
 
-func formatSteamCard(c steamGameCard) string {
+func formatSteamCardLocale(loc i18n.Locale, c steamGameCard) string {
 	lines := []string{
 		fmt.Sprintf("🎮 %s (AppID: %d)", c.Name, c.AppID),
 	}
 
 	switch {
 	case c.IsFree:
-		lines = append(lines, "💰 免费游玩")
+		lines = append(lines, i18n.ByLocale(loc, "💰 免费游玩", "💰 Free to Play"))
 	case c.DiscountPct > 0 && c.FinalFormatted != "":
-		lines = append(lines, fmt.Sprintf("💰 %s (-%d%%, 原价 %s)", c.FinalFormatted, c.DiscountPct, c.InitialFormatted))
+		lines = append(lines, fmt.Sprintf(i18n.ByLocale(loc, "💰 %s (-%d%%, 原价 %s)", "💰 %s (-%d%%, was %s)"), c.FinalFormatted, c.DiscountPct, c.InitialFormatted))
 	case c.FinalFormatted != "":
 		lines = append(lines, "💰 "+c.FinalFormatted)
 	case c.InitialFormatted != "":
@@ -63,15 +65,15 @@ func formatSteamCard(c steamGameCard) string {
 	var stats []string
 	if c.ReviewDesc != "" && c.TotalReviews > 0 {
 		pct := float64(c.TotalPositive) / float64(c.TotalReviews) * 100
-		stats = append(stats, fmt.Sprintf("👍 %s (%.1f%% / %s 评)", c.ReviewDesc, pct, formatCompactCount(c.TotalReviews)))
+		stats = append(stats, fmt.Sprintf(i18n.ByLocale(loc, "👍 %s (%.1f%% · %s 评)", "👍 %s (%.1f%% · %s reviews)"), c.ReviewDesc, pct, formatCompactCountLocale(loc, c.TotalReviews)))
 	} else if c.ReviewDesc != "" {
 		stats = append(stats, "👍 "+c.ReviewDesc)
 	}
 	if c.CurrentPlayers > 0 {
-		stats = append(stats, fmt.Sprintf("👥 在线 %s", formatCompactCount(c.CurrentPlayers)))
+		stats = append(stats, fmt.Sprintf(i18n.ByLocale(loc, "👥 在线 %s", "👥 %s online"), formatCompactCountLocale(loc, c.CurrentPlayers)))
 	}
 	if len(stats) > 0 {
-		lines = append(lines, strings.Join(stats, " | "))
+		lines = append(lines, strings.Join(stats, " · "))
 	}
 
 	lines = append(lines, fmt.Sprintf("🔗 https://store.steampowered.com/app/%d/", c.AppID))

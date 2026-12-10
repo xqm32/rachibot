@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 	"golang.org/x/sync/errgroup"
@@ -17,11 +18,14 @@ import (
 
 func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d.LogsS3 == nil {
-		return nil, model.ErrServiceUnavailable("未配置日志对象存储（Logs S3）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置日志对象存储（Logs S3）", "Logs S3 storage is not configured"))
 	}
 	env, _ := splitArg(rest)
 	if env == "" {
-		return nil, usageError("/xlogs <环境名>（可选 #all / #when:<日期>）", "/xlogs prod")
+		return nil, usageErrorCtx(ctx,
+			"logs <环境名>（可选 #all / #when:<日期>）", "logs prod",
+			"logs <env> (optional #all / #when:<date>)", "logs prod",
+		)
 	}
 
 	now := d.now().UTC()
@@ -54,7 +58,11 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		}
 	}
 	if len(allLogs) == 0 {
-		return nil, model.ErrMissing(fmt.Sprintf("未找到环境 %s 近两日的对局日志", env))
+		return nil, model.ErrMissing(i18n.PickF(ctx,
+			"未找到环境 %s 近两日的对局日志",
+			"No logs found for environment %s in the past 2 days",
+			env,
+		))
 	}
 	slices.SortFunc(allLogs, func(a, b store.ObjectInfo) int {
 		return b.LastModified.Compare(a.LastModified)
@@ -114,26 +122,33 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 
 func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	if d.LogsS3 == nil {
-		return nil, model.ErrServiceUnavailable("未配置日志对象存储（Logs S3）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置日志对象存储（Logs S3）", "Logs S3 storage is not configured"))
 	}
 	rawIdx, _ := splitArg(rest)
 	idx, err := strconv.Atoi(rawIdx)
 	if err != nil {
-		return nil, usageError("/xlog <序号>（需先用 /xlogs <环境名> 获取列表）", "/xlog 1")
+		return nil, usageErrorCtx(ctx,
+			"log <序号>（需先用 logs <环境名> 获取列表）", "log 1",
+			"log <index> (run logs <env> first)", "log 1",
+		)
 	}
 	raw, ok, err := d.KV.Get(ctx, store.LogsKey(inv.Group))
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing("当前没有缓存的日志列表，请先发 /xlogs <环境名>")
+		return nil, model.ErrMissing(i18n.Pick(ctx, "当前没有缓存的日志列表，请先发 logs <环境名>", "No cached log list; run logs <env> first"))
 	}
 	var keys []string
 	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
 		return nil, err
 	}
 	if idx < 1 || idx > len(keys) {
-		return nil, model.ErrMissing(fmt.Sprintf("日志序号 %d 超出范围（可选 1~%d）", idx, len(keys)))
+		return nil, model.ErrMissing(i18n.PickF(ctx,
+			"日志序号 %d 超出范围（可选 1~%d）",
+			"Log index %d out of range (1-%d)",
+			idx, len(keys),
+		))
 	}
 	presigned, err := d.LogsS3.PresignGet(ctx, keys[idx-1], time.Hour)
 	if err != nil {

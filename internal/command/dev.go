@@ -6,7 +6,9 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
 type githubRepoCard struct {
@@ -94,20 +96,15 @@ func formatGitHubRepoCard(r githubRepoCard) string {
 	if r.License != "" {
 		stats = append(stats, "📄 "+r.License)
 	}
-	lines = append(lines, strings.Join(stats, " | "))
+	lines = append(lines, ui.Meta(stats...))
 
-	var meta []string
-	if r.LatestRelease != "" {
-		meta = append(meta, "🏷️ "+r.LatestRelease)
-	}
-	if r.OpenIssues > 0 {
-		meta = append(meta, fmt.Sprintf("🐛 %d issues", r.OpenIssues))
-	}
-	if len(r.UpdatedAt) >= 10 {
-		meta = append(meta, "🕒 "+r.UpdatedAt[:10])
-	}
-	if len(meta) > 0 {
-		lines = append(lines, strings.Join(meta, " | "))
+	meta := ui.Meta(
+		maybePrefix("🏷️ ", r.LatestRelease),
+		maybeIssueCount(r.OpenIssues),
+		maybeDatePrefix("🕒 ", r.UpdatedAt),
+	)
+	if meta != "" {
+		lines = append(lines, meta)
 	}
 	if r.HTMLURL != "" {
 		lines = append(lines, r.HTMLURL)
@@ -115,15 +112,33 @@ func formatGitHubRepoCard(r githubRepoCard) string {
 	return strings.Join(lines, "\n")
 }
 
-func formatCompactCount(n int) string {
-	switch {
-	case n >= 1_000_000:
-		return fmt.Sprintf("%.1fm", float64(n)/1_000_000)
-	case n >= 1_000:
-		return fmt.Sprintf("%.1fk", float64(n)/1_000)
-	default:
-		return fmt.Sprintf("%d", n)
+func maybePrefix(prefix, val string) string {
+	if val == "" {
+		return ""
 	}
+	return prefix + val
+}
+
+func maybeIssueCount(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("🐛 %d issues", n)
+}
+
+func maybeDatePrefix(prefix, ts string) string {
+	if len(ts) < 10 {
+		return ""
+	}
+	return prefix + ts[:10]
+}
+
+func formatCompactCount(n int) string {
+	return ui.CompactMetric(n)
+}
+
+func formatCompactCountLocale(loc i18n.Locale, n int) string {
+	return ui.CompactCount(loc, n)
 }
 
 func parseArxivID(arg string) (string, bool) {
@@ -186,7 +201,7 @@ func isLegacyArxivID(s string) bool {
 	return len(base) == 7 && isASCIIAlnumDigitsOnly(base)
 }
 
-func decodeArxivAtom(xmlData []byte, fallbackID string) (arxivPaper, error) {
+func decodeArxivAtomLocale(loc i18n.Locale, xmlData []byte, fallbackID string) (arxivPaper, error) {
 	var feed struct {
 		Entries []struct {
 			ID        string `xml:"id"`
@@ -210,13 +225,13 @@ func decodeArxivAtom(xmlData []byte, fallbackID string) (arxivPaper, error) {
 		return arxivPaper{}, err
 	}
 	if len(feed.Entries) == 0 {
-		return arxivPaper{}, model.ErrMissing("未找到该 arXiv 论文")
+		return arxivPaper{}, model.ErrMissing(i18n.ByLocale(loc, "未找到该 arXiv 论文", "arXiv paper not found"))
 	}
 	e := feed.Entries[0]
 	title := collapseWhitespace(e.Title)
 	summary := collapseWhitespace(e.Summary)
 	if title == "" {
-		return arxivPaper{}, model.ErrMissing("未找到 arXiv 论文：" + fallbackID)
+		return arxivPaper{}, model.ErrMissing(i18n.ByLocale(loc, "未找到 arXiv 论文：", "arXiv paper not found: ") + fallbackID)
 	}
 
 	authors := make([]string, 0, len(e.Authors))

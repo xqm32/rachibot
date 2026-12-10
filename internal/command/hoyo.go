@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -176,16 +177,26 @@ var hoyoNoiseKeywords = []string{
 	"设备推荐清单",
 }
 
-func hoyoUsageError() error {
-	return usageError(
-		"/xhoyo [游戏] [分类] [天数]",
-		"/xhoyo bp · /xhoyo 原神 卡池 · /xhoyo sr zzz 7d",
-		"游戏：ys/原神、sr/星铁、zzz/绝区零、hyg/星布谷地、bh3/崩坏3（默认全选）",
-		"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（发 /x#all hoyo 可看常驻公告）",
+func hoyoUsageError(loc i18n.Locale) error {
+	return usageErrorLocale(loc,
+		i18n.ByLocale(loc, "hoyo [游戏] [分类] [天数]", "hoyo [game] [category] [days]"),
+		i18n.ByLocale(loc, "hoyo bp · hoyo 原神 卡池 · hoyo sr zzz 7d", "hoyo bp · hoyo ys banner · hoyo sr zzz 7d"),
+		i18n.ByLocale(loc,
+			"游戏：ys/原神、sr/星铁、zzz/绝区零、hyg/星布谷地、bh3/崩坏3（默认全选）",
+			"Games: ys (Genshin), sr (Star Rail), zzz, hyg (Petit Planet), bh3 (default all)",
+		),
+		i18n.ByLocale(loc,
+			"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（加 #all 可看常驻公告）",
+			"Category: bp, banner, ver, event (add #all for permanent notices)",
+		),
 	)
 }
 
 func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
+	return parseHoyoQueryLocale(i18n.Zh, rest, inv)
+}
+
+func parseHoyoQueryLocale(loc i18n.Locale, rest string, inv dsl.Invocation) (hoyoQuery, error) {
 	q := hoyoQuery{
 		IncludeAll: inv.Tags.Has("all"),
 	}
@@ -197,7 +208,7 @@ func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 	if rawDays, ok := inv.Tags.First("days"); ok {
 		days, err := strconv.Atoi(strings.TrimSpace(rawDays))
 		if err != nil || days < 1 || days > 365 {
-			return hoyoQuery{}, hoyoUsageError()
+			return hoyoQuery{}, hoyoUsageError(loc)
 		}
 		q.MaxDays = days
 	}
@@ -223,7 +234,7 @@ func parseHoyoQuery(rest string, inv dsl.Invocation) (hoyoQuery, error) {
 			q.MaxDays = days
 			continue
 		}
-		return hoyoQuery{}, hoyoUsageError()
+		return hoyoQuery{}, hoyoUsageError(loc)
 	}
 
 	if len(q.Games) == 0 {
@@ -428,9 +439,13 @@ func filterHoyoEvents(events []hoyoEvent, q hoyoQuery, now time.Time) []hoyoEven
 	return out
 }
 
-func formatHoyoCountdown(ev hoyoEvent, now time.Time) string {
+func formatHoyoCountdownLocale(loc i18n.Locale, ev hoyoEvent, now time.Time) string {
 	if ev.StartTime.After(now) {
-		return fmt.Sprintf("🔜 %s后开始 · %s开始", formatCompactDuration(ev.StartTime.Sub(now)), ev.StartTime.In(shanghaiLoc).Format("01-02 15:04"))
+		return fmt.Sprintf(
+			i18n.ByLocale(loc, "🔜 %s后开始 · %s开始", "🔜 Starts in %s · %s"),
+			formatCompactDurationLocale(loc, ev.StartTime.Sub(now)),
+			ev.StartTime.In(shanghaiLoc).Format("01-02 15:04"),
+		)
 	}
 	rem := ev.EndTime.Sub(now)
 	badge := "🟢"
@@ -440,12 +455,17 @@ func formatHoyoCountdown(ev hoyoEvent, now time.Time) string {
 	case rem <= 7*24*time.Hour:
 		badge = "🟡"
 	}
-	return fmt.Sprintf("%s 剩%s · %s截止", badge, formatCompactDuration(rem), ev.EndTime.In(shanghaiLoc).Format("01-02 15:04"))
+	return fmt.Sprintf(
+		i18n.ByLocale(loc, "%s 剩%s · %s截止", "%s %s left · ends %s"),
+		badge,
+		formatCompactDurationLocale(loc, rem),
+		ev.EndTime.In(shanghaiLoc).Format("01-02 15:04"),
+	)
 }
 
-func formatCompactDuration(d time.Duration) string {
+func formatCompactDurationLocale(loc i18n.Locale, d time.Duration) string {
 	if d < time.Minute {
-		return "<1分"
+		return i18n.ByLocale(loc, "<1分", "<1m")
 	}
 	totalMin := int(d / time.Minute)
 	days := totalMin / (24 * 60)
@@ -453,19 +473,19 @@ func formatCompactDuration(d time.Duration) string {
 	mins := totalMin % 60
 	switch {
 	case days > 7:
-		return fmt.Sprintf("%d天", days)
+		return fmt.Sprintf(i18n.ByLocale(loc, "%d天", "%dd"), days)
 	case days > 0:
 		if hours > 0 {
-			return fmt.Sprintf("%d天%d小时", days, hours)
+			return fmt.Sprintf(i18n.ByLocale(loc, "%d天%d小时", "%dd%dh"), days, hours)
 		}
-		return fmt.Sprintf("%d天", days)
+		return fmt.Sprintf(i18n.ByLocale(loc, "%d天", "%dd"), days)
 	case hours > 0:
 		if mins > 0 {
-			return fmt.Sprintf("%d小时%d分", hours, mins)
+			return fmt.Sprintf(i18n.ByLocale(loc, "%d小时%d分", "%dh%dm"), hours, mins)
 		}
-		return fmt.Sprintf("%d小时", hours)
+		return fmt.Sprintf(i18n.ByLocale(loc, "%d小时", "%dh"), hours)
 	default:
-		return fmt.Sprintf("%d分", mins)
+		return fmt.Sprintf(i18n.ByLocale(loc, "%d分", "%dm"), mins)
 	}
 }
 
@@ -502,10 +522,10 @@ func selectOverviewEvents(events []hoyoEvent, limit int) []hoyoEvent {
 	return out
 }
 
-func formatHoyoCalendar(byGame map[hoyoGameID][]hoyoEvent, q hoyoQuery, now time.Time, failed []hoyoGameID) string {
+func formatHoyoCalendarLocale(loc i18n.Locale, byGame map[hoyoGameID][]hoyoEvent, q hoyoQuery, now time.Time, failed []hoyoGameID) string {
 	localNow := now.In(shanghaiLoc)
 	var b strings.Builder
-	fmt.Fprintf(&b, "📅 米哈游游戏日历 (%s)", localNow.Format("01-02 15:04"))
+	fmt.Fprintf(&b, i18n.ByLocale(loc, "📅 米哈游游戏日历 (%s)", "📅 HoYoverse Calendar (%s)"), localNow.Format("01-02 15:04"))
 
 	isOverview := len(q.Games) > 1 && q.Category == hoyoCatAll && !q.IncludeAll
 	perGameLimit := 25
@@ -525,14 +545,15 @@ func formatHoyoCalendar(byGame map[hoyoGameID][]hoyoEvent, q hoyoQuery, now time
 
 	for _, gid := range q.Games {
 		sp := specMap[gid]
+		gameName := i18n.ByLocale(loc, sp.Name, sp.NameEn)
 		events := byGame[gid]
-		fmt.Fprintf(&b, "\n\n%s 【%s】", sp.Emoji, sp.Name)
+		fmt.Fprintf(&b, "\n\n%s 【%s】", sp.Emoji, gameName)
 		if failedSet[gid] {
-			b.WriteString("\n  ⚠️ 公告拉取失败")
+			b.WriteString(i18n.ByLocale(loc, "\n  ⚠️ 公告拉取失败", "\n  ⚠️ Failed to fetch announcements"))
 			continue
 		}
 		if len(events) == 0 {
-			b.WriteString("\n  暂无符合条件的近期日程")
+			b.WriteString(i18n.ByLocale(loc, "\n  暂无符合条件的近期日程", "\n  No matching upcoming events"))
 			continue
 		}
 
@@ -545,10 +566,13 @@ func formatHoyoCalendar(byGame map[hoyoGameID][]hoyoEvent, q hoyoQuery, now time
 
 		for _, ev := range shown {
 			title := model.TruncateRunes(ev.Title, 44)
-			fmt.Fprintf(&b, "\n%s %s\n   %s", hoyoCatIcon(ev.Category), title, formatHoyoCountdown(ev, now))
+			fmt.Fprintf(&b, "\n%s %s\n   %s", hoyoCatIcon(ev.Category), title, formatHoyoCountdownLocale(loc, ev, now))
 		}
 		if len(events) > len(shown) {
-			fmt.Fprintf(&b, "\n   ... 另有 %d 项（可发 /x#all hoyo 或 /xhoyo <游戏> 查看）", len(events)-len(shown))
+			fmt.Fprintf(&b, i18n.ByLocale(loc,
+				"\n   ... 另有 %d 项（可发 #all hoyo 或 hoyo <游戏> 查看）",
+				"\n   ... and %d more (use #all hoyo or hoyo <game>)",
+			), len(events)-len(shown))
 		}
 	}
 

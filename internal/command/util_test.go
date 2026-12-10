@@ -33,7 +33,7 @@ func TestTimeAndWorldClock(t *testing.T) {
 	// bare time shows world clocks + unix timestamp
 	inv, _ := dsl.Parse(model.Request{Msg: "time"})
 	r, ok, err := RunShortCircuit(t.Context(), d, inv)
-	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "上海:") || !strings.Contains(model.ResponseText(r), "⏱️") {
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "上海 ·") || !strings.Contains(model.ResponseText(r), "⏱️") {
 		t.Fatalf("time bare = (%q, %v, %v)", model.ResponseText(r), ok, err)
 	}
 

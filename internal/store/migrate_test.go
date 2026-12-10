@@ -9,6 +9,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/xqm32/rachibot/internal/i18n"
 )
 
 type memMigrateKV struct {
@@ -354,14 +357,14 @@ func TestMigrateReportUnmatchedAndCollisionsKeyOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DryRun failed: %v", err)
 	}
-	if !slices.Equal(rep.Unmatched, []string{"context:orphan", "usage:u1:g1:total"}) {
-		t.Fatalf("Unmatched = %v, want [context:orphan usage:u1:g1:total]", rep.Unmatched)
+	if !slices.Equal(rep.Unmatched, []string{"usage:u1:g1:total"}) {
+		t.Fatalf("Unmatched = %v, want [usage:u1:g1:total]", rep.Unmatched)
 	}
 	if len(rep.Collisions) != 3 {
 		t.Fatalf("expected 3 collisions (without vote:g1), got %v", rep.Collisions)
 	}
 	formatted := rep.Format()
-	for _, want := range []string{"context:orphan", "usage:u1:g1:total", "rb:v2:alias:default", "rb:v2:alias:g", "rb:v2:audit:alias:g", "未匹配旧键（2，不会清理）", "重名冲突键（3，映射到同一 v2 键）"} {
+	for _, want := range []string{"usage:u1:g1:total", "rb:v2:alias:default", "rb:v2:alias:g", "rb:v2:audit:alias:g", "未匹配旧键（1，不会清理）", "重名冲突键（3，映射到同一 v2 键）"} {
 		if !strings.Contains(formatted, want) {
 			t.Fatalf("Format() missing %q in:\n%s", want, formatted)
 		}
@@ -378,7 +381,75 @@ func TestMigrateReportUnmatchedAndCollisionsKeyOnly(t *testing.T) {
 	if _, ok := kv.kv["usage:u1:g1:total"]; !ok {
 		t.Fatal("unmatched usage key must never be deleted by cleanup")
 	}
-	if _, ok := kv.lists["context:orphan"]; !ok {
-		t.Fatal("unmatched context key must never be deleted by cleanup")
+	if _, ok := kv.lists["context:orphan"]; ok {
+		t.Fatal("single-segment context:<qq> should now migrate cleanly and be cleaned up")
+	}
+	if items, _ := kv.LRange(t.Context(), ContextKey("orphan", ""), 0, -1); !slices.Equal(items, []string{"SECRET_ORPHAN_VAL"}) {
+		t.Fatalf("ContextKey(orphan) = %v", items)
+	}
+}
+
+func TestMigrateDMusageCanonicalPriorityHistoryMergeAndI18n(t *testing.T) {
+	kv := newMemMigrateKV()
+	kv.kv["usage:dm_user:last"] = `{"total_tokens":42}`
+	kv.kv["key:/default"] = "dup/default"
+	kv.kv["key://"] = "dup/slash"
+	kv.kv["key:/"] = "winner/root"
+	kv.lists["key://:history"] = []string{
+		`{"value":"older","updatedAt":"2026-01-01T00:00:00Z"}`,
+	}
+	kv.lists["key:/:history"] = []string{
+		`{"value":"newer","updatedAt":"2026-02-01T00:00:00Z"}`,
+	}
+	kv.kv["usage:u1:g1:total"] = "SECRET_STILL_UNMATCHED"
+
+	ctxEn := i18n.WithLocale(t.Context(), i18n.En)
+
+	// 1. Live migration: key:/ must win over key:// and key:/default, usage:dm_user:last must migrate,
+	// and both key://:history and key:/:history entries must merge chronologically into rb:v2:audit:alias:default.
+	rep, err := MigrateV1ToV2(ctxEn, kv, MigrateOptions{})
+	if err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if len(rep.Unmatched) != 1 || rep.Unmatched[0] != "usage:u1:g1:total" {
+		t.Fatalf("Unmatched = %v, want [usage:u1:g1:total]", rep.Unmatched)
+	}
+	if last, ok, _ := kv.HGet(ctxEn, UsageKey("dm_user", ""), "last"); !ok || last != `{"total_tokens":42}` {
+		t.Fatalf("UsageKey(dm_user) last = (%q, %v)", last, ok)
+	}
+	if rootVal, ok, _ := kv.Get(ctxEn, AliasKey("")); !ok || rootVal != "winner/root" {
+		t.Fatalf("canonical key:/ should win over key:// and key:/default, got (%q, %v)", rootVal, ok)
+	}
+	hist, err := kv.LRange(ctxEn, AuditKey("alias", "default"), 0, -1)
+	if err != nil || len(hist) != 2 || !strings.Contains(hist[0], "older") || !strings.Contains(hist[1], "newer") {
+		t.Fatalf("expected lossless sorted audit history merge, got (%v, %v)", hist, err)
+	}
+
+	// Verify English MigrateReport contains zero Han characters and zero secret values.
+	enOut := rep.FormatLocale(i18n.En)
+	for _, r := range enOut {
+		if unicode.Is(unicode.Han, r) {
+			t.Fatalf("FormatLocale(En) contains Han rune %q in:\n%s", r, enOut)
+		}
+	}
+	if strings.Contains(enOut, "SECRET_STILL_UNMATCHED") || strings.Contains(enOut, "winner/root") {
+		t.Fatalf("FormatLocale leaked values:\n%s", enOut)
+	}
+
+	// Re-running migration must be 100% idempotent even for merged history lists.
+	rep2, err := MigrateV1ToV2(ctxEn, kv, MigrateOptions{})
+	if err != nil || rep2.Migrated != 0 {
+		t.Fatalf("2nd Migrate expected Migrated=0, got %+v (%v)", rep2, err)
+	}
+
+	// Alias resolution error in English contains zero Han characters.
+	if _, _, aErr := ResolveAliasChain(ctxEn, kv, []string{"missing_alias"}, 42); aErr == nil {
+		t.Fatal("expected missing alias error")
+	} else {
+		for _, r := range aErr.Error() {
+			if unicode.Is(unicode.Han, r) {
+				t.Fatalf("ResolveAliasChain(En) error contains Han rune %q: %s", r, aErr.Error())
+			}
+		}
 	}
 }

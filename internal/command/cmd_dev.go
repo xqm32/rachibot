@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/ui"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -56,7 +58,10 @@ func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 	}
 	owner, repo, ok := parseGitHubRepo(arg)
 	if !ok {
-		return nil, usageError("/xgh <owner/repo>（或仓库 URL）", "/xgh golang/go")
+		return nil, usageErrorCtx(ctx,
+			"gh <owner/repo>（或仓库 URL）", "gh golang/go",
+			"gh <owner/repo> (or repo URL)", "gh golang/go",
+		)
 	}
 
 	headers := githubHeaders(d)
@@ -131,7 +136,7 @@ func fetchArxivPaper(ctx context.Context, d *Deps, id string) (arxivPaper, error
 	if err != nil {
 		return arxivPaper{}, err
 	}
-	return decodeArxivAtom(xmlData, id)
+	return decodeArxivAtomLocale(i18n.FromContext(ctx), xmlData, id)
 }
 
 func fetchV2EXHot(ctx context.Context, d *Deps) ([]v2exTopic, error) {
@@ -192,7 +197,7 @@ func fetchHNTop(ctx context.Context, d *Deps, limit int) (string, error) {
 		idx++
 	}
 	if len(lines) == 0 {
-		return "暂无 Hacker News 热门内容", nil
+		return i18n.Pick(ctx, "📭 暂无 Hacker News 热门内容", "📭 No trending Hacker News stories right now"), nil
 	}
 	return strings.Join(lines, "\n"), nil
 }
@@ -210,14 +215,11 @@ func fetchGitHubTrending(ctx context.Context, d *Deps, limit int) (string, error
 		return "", err
 	}
 	if len(payload.Items) == 0 {
-		return "暂无 GitHub 热门新项目", nil
+		return i18n.Pick(ctx, "📭 暂无 GitHub 热门新项目", "📭 No trending GitHub repositories right now"), nil
 	}
 	lines := make([]string, 0, len(payload.Items))
 	for i, it := range payload.Items {
-		meta := fmt.Sprintf("⭐ %s", formatCompactCount(it.StargazersCount))
-		if it.Language != "" {
-			meta += " · " + it.Language
-		}
+		meta := ui.Meta("⭐ "+ui.CompactMetric(it.StargazersCount), it.Language)
 		block := fmt.Sprintf("%d. %s (%s)", i+1, it.FullName, meta)
 		if it.Description != "" {
 			block += "\n   " + model.TruncateRunes(it.Description, 120)

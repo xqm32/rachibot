@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"golang.org/x/sync/errgroup"
 )
@@ -24,9 +25,19 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	if strings.TrimSpace(rest) == "" {
 		rest = strings.TrimSpace(inv.Ref)
 	}
+	loc := i18n.FromContext(ctx)
+	steamLang := "schinese"
+	steamCC := "CN"
+	if loc == i18n.En {
+		steamLang = "english"
+		steamCC = "US"
+	}
 	appID, term, ok := parseSteamQuery(rest)
 	if !ok {
-		return nil, usageError("/xsteam <游戏名|AppID|商店链接>", "/xsteam 艾尔登法环")
+		return nil, usageErrorCtx(ctx,
+			"steam <游戏名|AppID|商店链接>", "steam 艾尔登法环",
+			"steam <game|AppID|store URL>", "steam Elden Ring",
+		)
 	}
 
 	headers := map[string]string{
@@ -35,7 +46,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	}
 
 	if appID == 0 {
-		searchURL := fmt.Sprintf("%s?term=%s&l=schinese&cc=CN", steamStoreSearchURL, url.QueryEscape(term))
+		searchURL := fmt.Sprintf("%s?term=%s&l=%s&cc=%s", steamStoreSearchURL, url.QueryEscape(term), steamLang, steamCC)
 		searchResp, err := fetchJSON[struct {
 			Items []struct {
 				ID int `json:"id"`
@@ -45,7 +56,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			return nil, err
 		}
 		if len(searchResp.Items) == 0 || searchResp.Items[0].ID <= 0 {
-			return nil, model.ErrMissing("未找到 Steam 游戏：" + term)
+			return nil, model.ErrMissing(i18n.Pick(ctx, "未找到 Steam 游戏：", "Steam game not found: ") + term)
 		}
 		appID = searchResp.Items[0].ID
 	}
@@ -63,7 +74,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(3)
 	g.Go(func() error {
-		detailURL := fmt.Sprintf("%s?appids=%s&cc=CN&l=schinese", steamAppDetailsURL, idStr)
+		detailURL := fmt.Sprintf("%s?appids=%s&cc=%s&l=%s", steamAppDetailsURL, idStr, steamCC, steamLang)
 		type appDetailEntry struct {
 			Success bool `json:"success"`
 			Data    struct {
@@ -83,7 +94,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		}
 		entry, ok := rawMap[idStr]
 		if !ok || !entry.Success || entry.Data.Name == "" {
-			return model.ErrMissing("未找到 Steam 应用（AppID：" + idStr + "）")
+			return model.ErrMissing(i18n.ByLocaleF(loc, "未找到 Steam 应用（AppID：%s）", "Steam app not found (AppID: %s)", idStr))
 		}
 		name = entry.Data.Name
 		isFree = entry.Data.IsFree
@@ -129,7 +140,7 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	return textResp(formatSteamCard(steamGameCard{
+	return textResp(formatSteamCardLocale(loc, steamGameCard{
 		AppID:            appID,
 		Name:             name,
 		IsFree:           isFree,
