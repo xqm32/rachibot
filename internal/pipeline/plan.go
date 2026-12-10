@@ -180,7 +180,6 @@ type ResolvedAIPlan struct {
 	RawRef       string
 	WantMemo     bool
 	SkipContext  bool
-	FallbackText string
 	PostProcess  command.PostProcessor
 }
 
@@ -202,7 +201,6 @@ func (p ResolvedAIPlan) withSingleSubCall(
 	sub.RawMsg = rawMsg
 	sub.RawRef = rawRef
 	sub.SkipContext = false
-	sub.FallbackText = ""
 	sub.PostProcess = nil
 	return sub, nil
 }
@@ -378,12 +376,7 @@ func formatContextSummary(msgs []model.Message) string {
 	return strings.Join(lines, "\n")
 }
 
-func isGeminiImageCall(call ProviderCall) bool {
-	gc, ok := call.(GeminiCall)
-	return ok && provider.IsGeminiImageModel(gc.TargetVal.Model)
-}
-
-func extractImageOptions(target provider.Target, tags *dsl.TagSet, defaults command.ImageHint) (*provider.ImageOptions, []string) {
+func extractImageOptions(target provider.Target, tags *dsl.TagSet) (*provider.ImageOptions, []string) {
 	gt, ok := target.(provider.GeminiTarget)
 	if !ok || !provider.IsGeminiImageModel(gt.Model) {
 		return nil, nil
@@ -418,13 +411,6 @@ func extractImageOptions(target provider.Target, tags *dsl.TagSet, defaults comm
 			}
 		}
 	}
-	opts = opts.Merge(provider.ImageOptions{
-		AspectRatio: defaults.AspectRatio,
-		ImageSize:   defaults.ImageSize,
-		Background:  defaults.Background,
-		Task:        defaults.Task,
-		Search:      defaults.Search,
-	})
 	if opts.IsZero() {
 		return nil, consumed
 	}
@@ -446,15 +432,14 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 var reservedInstructionTags = []string{"", "memo", "context", "pipe", "debate", "vs", "rounds"}
 
 // planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
-// by combining request tags and enricher extra tags and subtracting reserved/consumed tags.
-func planInstructionTags(tags *dsl.TagSet, extraTags, consumedTags []string) (activeTags []string, keys []store.ScalarKey) {
-	extraSet := dsl.TagSetFromBare(extraTags...)
+// by subtracting reserved and enricher-consumed tags from the effective tag set.
+func planInstructionTags(tags *dsl.TagSet, consumedTags []string) (activeTags []string, keys []store.ScalarKey) {
 	omit := make([]string, 0, len(reservedInstructionTags)+len(consumedTags))
 	omit = append(omit, reservedInstructionTags...)
 	omit = append(omit, consumedTags...)
 
-	merged := tags.Merge(extraSet).Without(omit...)
-	for _, tag := range merged.BareKeys() {
+	filtered := tags.Without(omit...)
+	for _, tag := range filtered.BareKeys() {
 		activeTags = append(activeTags, tag)
 		keys = append(keys, store.TagKey(tag))
 	}

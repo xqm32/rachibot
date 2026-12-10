@@ -179,18 +179,7 @@ func parseBotCommand(upd Update) (botCommand, bool) {
 			return startCommand{Target: target}, true
 		case cmd == "help":
 			forwarded := "help"
-			if strings.HasPrefix(tail, "#") {
-				tagHead := tail
-				after := ""
-				if idx := strings.IndexFunc(tail, unicode.IsSpace); idx >= 0 {
-					tagHead = tail[:idx]
-					after = strings.TrimLeftFunc(tail[idx:], unicode.IsSpace)
-				}
-				forwarded = tagHead + " help"
-				if after != "" {
-					forwarded += " " + after
-				}
-			} else if tail != "" {
+			if tail != "" {
 				forwarded += " " + tail
 			}
 			return buildXCommand(msg, target, forwarded), true

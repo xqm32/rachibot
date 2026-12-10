@@ -264,15 +264,11 @@ func (p *fakeOpenCode) Generate(_ context.Context, req provider.OpenCodeRequest)
 }
 
 type fakeS3 struct {
-	mu     sync.Mutex
-	saved  map[string]string
-	putErr error
+	mu    sync.Mutex
+	saved map[string]string
 }
 
 func (s *fakeS3) Put(_ context.Context, key string, data []byte, contentType string) error {
-	if s.putErr != nil {
-		return s.putErr
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.saved == nil {
@@ -1310,46 +1306,17 @@ func TestPipelineHelpImageAndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("graceful text fallbacks on Gemini error, S3 error, and empty images", func(t *testing.T) {
-		cases := []struct {
-			name string
-			s3   ObjectStore
-			gem  *fakeGemini
-		}{
-			{
-				name: "gemini error",
-				s3:   &fakeS3{},
-				gem:  &fakeGemini{err: errors.New("quota exceeded")},
-			},
-			{
-				name: "s3 put error",
-				s3:   &fakeS3{putErr: errors.New("s3 down")},
-				gem:  &fakeGemini{images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png")}}},
-			},
-			{
-				name: "empty images from image model",
-				s3:   &fakeS3{},
-				gem:  &fakeGemini{reply: "sorry, no image"},
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				kv := newFakeKV()
-				p := New(Options{
-					Deps:   &command.Deps{KV: kv},
-					KV:     kv,
-					MainS3: tc.s3,
-					Gemini: tc.gem,
-				})
-				resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
-				if err != nil {
-					t.Fatalf("expected fallback instead of error, got %v", err)
-				}
-				txt := model.ResponseText(resp)
-				if !strings.Contains(txt, "已切换为文字版") || !strings.Contains(txt, "rachibot Command & Syntax Reference") {
-					t.Fatalf("unexpected fallback text: %q", txt)
-				}
-			})
+	t.Run("gemini error propagates honestly without silent swallowing", func(t *testing.T) {
+		kv := newFakeKV()
+		p := New(Options{
+			Deps:   &command.Deps{KV: kv},
+			KV:     kv,
+			MainS3: &fakeS3{},
+			Gemini: &fakeGemini{err: errors.New("quota exceeded")},
+		})
+		_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
+		if err == nil || !strings.Contains(err.Error(), "quota exceeded") {
+			t.Fatalf("expected honest quota exceeded error, got %v", err)
 		}
 	})
 
@@ -1366,7 +1333,7 @@ func TestPipelineHelpImageAndFallbacks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Handle(%q) error: %v", msg, err)
 			}
-			if txt := model.ResponseText(resp); !strings.Contains(txt, "rachibot Command & Syntax Reference") {
+			if txt := model.ResponseText(resp); !strings.Contains(txt, "rachibot 命令速查") {
 				t.Fatalf("Handle(%q) missing reference markdown: %q", msg, txt)
 			}
 		}

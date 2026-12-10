@@ -12,24 +12,22 @@ import (
 // DefaultHelpImageModel is the default Gemini Nano Banana 3 image model used for generating visual help cards.
 const DefaultHelpImageModel = "gemini/gemini-nano-banana-3"
 
+var defaultHelpImageTags = dsl.NewTagSetBuilder().
+	AddLabel("ratio", "3:4").
+	AddLabel("size", "2K").
+	Build()
+
 const (
-	helpImageFallbackPrefix = "⚠️ 帮助图生成暂时不可用，已切换为文字版（随时可发 /help text 查看文字版）：\n\n"
-
 	helpImageSystemPrompt = `你是一名擅长技术文档信息图表与高可读性 Bento Grid（便当盒网格）排版的资深视觉设计师。
-你的任务是将 rachibot 的命令与语法速查文档，渲染成一张**文字极度清晰锐利、层次分明、在手机屏幕上不用放大也能一眼看清**的高清中文 + 等宽代码速查海报。
-
-请严格遵守以下可读性与视觉设计规范：
-1. 版面与网格：默认采用 3:4 竖版双栏 Bento Grid 卡片布局（若用户指定了其他画幅则顺应用户画幅）；画布为干净柔和的浅灰白 (#F8FAFC)，每个功能模块使用纯白 (#FFFFFF) 圆角卡片包裹，搭配清晰细边框与高对比度彩色标题栏（如靛蓝、翠绿、琥珀、青色、玫瑰红、蓝灰）。
-2. 字体与绝对可读性（最高优先级）：
-   - 所有中文标题与说明使用极高对比度的深石板黑 (#0F172A) 无衬线字体，命令语法与示例使用清晰的等宽圆角徽章/胶囊标签（monospace pill）。
-   - 保持充足的行距、字距与留白，严禁将所有细碎文本强行堆成密密麻麻的小字墙，严禁文字重叠、裁切、模糊或出现错别字/乱码。
-   - **宁可提炼核心高频命令并写得大而清晰，也不要为了塞进所有细枝末节而把字缩小到看不清。**
-   - 所有命令前缀与符号（如 / 、# 、> 、<N> 、$ 、@ ）必须严格按原文精确拼写，绝不可擅自篡改。`
+请将附带的 <help_reference> 文档渲染成一张**文字极度清晰锐利、层次分明、手机端不用放大即可一眼看清**的高清中文 + 等宽代码速查海报：
+1. 版面结构：采用 2 栏 Bento Grid 卡片网格，严格按 <help_reference> 的六大板块分卡排版，顶部配醒目标题「rachibot 命令速查卡」与单 Header 语法副标题，底部配模式切换提示。
+2. 配色与质感：浅灰白画布 (#F8FAFC)、纯白圆角卡片 (#FFFFFF) 与柔和边框、深石板黑主文字 (#0F172A)、每张卡片使用鲜明高对比度色标标题栏（靛蓝/翠绿/琥珀/青色/玫瑰/蓝灰），所有命令与语法标签用等宽胶囊（monospace pill）高亮。
+3. 绝对可读性：保证充足字号、行距与留白，**宁可提炼高频命令并保证字迹大而清晰，也绝不要堆砌密密麻麻的小字墙或导致字符粘连、模糊、错字**；命令前缀与符号（/ # > <N> $ @）必须严格与原文一致。`
 
 	helpTextSystemPrompt = `你是 rachibot 的交互式帮助助手。请严格依据附带的 <reference> 文档，用清晰、简洁、准确的中文回答用户关于 rachibot 命令、DSL 语法或功能用法的问题，并给出可直接复制使用的命令示例；若文档中未提及某功能，请如实说明。`
 )
 
-func parseHelpArgs(inv dsl.Invocation, rest string) (wantText bool, forceRaw bool, focus string) {
+func parseHelpArgs(inv dsl.Invocation, rest string) (wantText, forceRaw, wantImage bool, focus string) {
 	if inv.Tags != nil {
 		if inv.Tags.Has("raw") {
 			forceRaw = true
@@ -38,21 +36,24 @@ func parseHelpArgs(inv dsl.Invocation, rest string) (wantText bool, forceRaw boo
 		if inv.Tags.Has("text") {
 			wantText = true
 		}
+		if inv.Tags.Has("image") {
+			wantImage = true
+		}
 	}
 
 	trimmed := strings.TrimSpace(rest)
 	if trimmed == "" {
-		return wantText, forceRaw, ""
+		return wantText, forceRaw, wantImage, ""
 	}
 
 	first, tail := splitFirstWord(trimmed)
 	switch strings.ToLower(first) {
-	case "raw", "#raw":
-		return true, true, strings.TrimSpace(tail)
-	case "text", "#text", "txt", "-t", "文字", "文本":
-		return true, forceRaw, strings.TrimSpace(tail)
+	case "raw":
+		return true, true, wantImage, strings.TrimSpace(tail)
+	case "text":
+		return true, forceRaw, wantImage, strings.TrimSpace(tail)
 	default:
-		return wantText, forceRaw, trimmed
+		return wantText, forceRaw, wantImage, trimmed
 	}
 }
 
@@ -64,40 +65,36 @@ func splitFirstWord(s string) (first, rest string) {
 	return s[:idx], s[idx:]
 }
 
-func isHelpImageModelSpec(spec string) bool {
-	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(spec), "/"))
-	return strings.HasPrefix(s, "gemini/") && (strings.Contains(s, "nano-banana") || strings.Contains(s, "-image"))
-}
-
-func buildHelpImageUserPrompt(focus string) string {
+func buildHelpImagePrompt(focus string) string {
 	var b strings.Builder
-	b.WriteString(`请根据下方 <reference> 中的准确命令与语法，设计并生成一张高分辨率的「rachibot 命令速查卡」视觉海报。
-
-版面结构规划：
-- 顶部横幅：大字主标题「rachibot 命令速查卡」，副标题「单Header语法：/<模型或别名>#<标签><上下文> 消息内容（Telegram 入口加 /x，如 /x/g 你好）」。
-- 主体双栏 Bento 6 大模块卡片（每条命令用清晰等宽胶囊标出语法 + 简短中文说明）：
-  1. 【核心 DSL 语法】/<route> 模型路由（gemini/ · opencode/ · agent/ · jev/）、#<tag> 提示词/#k:v 参数、# 转义命令、> 与 <N> 多轮上下文（0~42，默认7）。
-  2. 【AI 对话与多模型竞技】/set /get /usage /credits、#vs:<别名> 多模型PK、#debate:<别名> 辩论（#rounds:1..3）、#pipe:<别名> 接力（配 #judge:）、#links 抓网页、ask 回复、memo。
-  3. 【智能待办与群工具】todo/td（add/done/edit/prio/due、ai/extract/plan/review/model，#global/#p1..#p3）、watch/w 盯盘、vote 投票、quote 语录。
-  4. 【行情与日常查询】$<ticker> 美/A/港/币价（如 $NVDA $600519 $00700 $btc）、fx 汇率换算（100 usd / 5000 jpy to cny）、weather/天气、ts/time、roll/pick、jrrp。
-  5. 【游戏与 ACG】hoyo/mhy 米哈游日历（ys/sr/zzz/hyg/bh3 + bp/banner/ver）、/7s /card 七圣召唤卡牌、decks/牌组、free 喜加一、steam、bgm、bv、wiki。
-  6. 【极客与效率工具】gh、arxiv（#card/#pdf）、tldr、compile、pkg、tls/cert、calc、cidr、cron、jwt、b64e/b64d、hash、uuid、lol/lolm/csm/valm。
-- 底部小栏：提示「文字完整版：/help text · /help raw | 自定义画幅：#ratio:16:9 #size:4K」。`)
-
+	b.WriteString("请根据以下 <help_reference> 文档生成「rachibot 命令速查卡」信息图。")
 	if focus != "" {
-		b.WriteString("\n\n<user_focus>\n用户额外指定了重点主题或视觉风格偏好：「")
+		b.WriteString("\n\n<user_focus>\n用户指定主题或风格偏好：「")
 		b.WriteString(focus)
-		b.WriteString("」。请优先围绕该主题或视觉风格呈现版面，同时保持全部文字大而锐利、清晰易读。\n</user_focus>")
+		b.WriteString("」。请优先突出相关命令或呈现该风格，同时确保全部中英文及命令符号大而锐利、清晰易读。\n</user_focus>")
 	}
-
-	b.WriteString("\n\n<reference>\n")
+	b.WriteString("\n\n<help_reference>\n")
 	b.WriteString(helpMarkdown)
-	b.WriteString("\n</reference>")
+	b.WriteString("\n</help_reference>")
 	return b.String()
 }
 
+func getOptionalKV(ctx context.Context, kv store.KVStore, key store.ScalarKey) (string, error) {
+	if kv == nil {
+		return "", nil
+	}
+	val, ok, err := kv.Get(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", nil
+	}
+	return val, nil
+}
+
 func enrichHelp(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichOutcome, error) {
-	wantText, forceRaw, focus := parseHelpArgs(inv, rest)
+	wantText, forceRaw, wantImage, focus := parseHelpArgs(inv, rest)
 
 	if (wantText && focus == "" && inv.Name == "") || (forceRaw && focus == "") {
 		return ShortCircuitOutcome{Response: textResp(helpMarkdown)}, nil
@@ -108,77 +105,50 @@ func enrichHelp(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		kv = d.KV
 	}
 
-	useImage := !wantText
-	if useImage && inv.Name != "" {
-		resolved := inv.Name
-		if !strings.Contains(resolved, "/") && kv != nil {
-			if name, _, err := store.ResolveAliasChain(ctx, kv, []string{inv.Name}, dsl.MaxContextLength); err == nil {
-				resolved = name
-			}
-		}
-		useImage = isHelpImageModelSpec(resolved)
-	}
-
-	if !useImage {
+	// Text Q&A mode when text was explicitly requested or the user routed to an explicit model without #image.
+	if wantText || (inv.Name != "" && !wantImage) {
 		var route string
 		if inv.Name == "" {
-			if kv == nil {
-				return ShortCircuitOutcome{Response: textResp(helpMarkdown)}, nil
-			}
-			val, ok, err := kv.Get(ctx, store.AliasKey("help"))
-			if err != nil {
-				return nil, err
-			}
-			if !ok || strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(val), "/")) == "" {
-				return ShortCircuitOutcome{Response: textResp(helpMarkdown)}, nil
-			}
 			route = "help"
 		}
-
 		textInstruction := helpTextSystemPrompt
-		if kv != nil {
-			val, ok, err := kv.Get(ctx, store.TagKey("help"))
-			if err != nil {
-				return nil, err
-			}
-			if ok && strings.TrimSpace(val) != "" {
-				textInstruction = val
-			}
+		if custom, err := getOptionalKV(ctx, kv, store.TagKey("help")); err != nil {
+			return nil, err
+		} else if strings.TrimSpace(custom) != "" {
+			textInstruction = custom
 		}
-
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:        &focus,
 			RouteOverride:      route,
 			ConsumedTags:       []string{"text", "raw"},
 			InlineInstructions: []string{textInstruction},
 			Parts:              []model.Part{model.TextPart{Text: "<reference>\n" + helpMarkdown + "\n</reference>"}},
-			FallbackText:       helpMarkdown,
 			SkipContext:        true,
 		}}, nil
 	}
 
+	// Visual cheat-sheet mode (bare help by default, or explicit /model#image help).
 	var route string
+	instructions := []string{helpImageSystemPrompt}
 	if inv.Name == "" {
 		route = DefaultHelpImageModel
 		if kv != nil {
-			val, ok, err := kv.Get(ctx, store.AliasKey("help-image"))
+			vals, found, err := kv.MGet(ctx, store.AliasKey("help-image"), store.TagKey("help-image"))
 			if err != nil {
 				return nil, err
 			}
-			if ok && strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(val), "/")) != "" {
+			if found[0] && strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(vals[0]), "/")) != "" {
 				route = "help-image"
 			}
+			if found[1] && strings.TrimSpace(vals[1]) != "" {
+				instructions = append(instructions, vals[1])
+			}
 		}
-	}
-
-	instructions := []string{helpImageSystemPrompt}
-	if kv != nil {
-		val, ok, err := kv.Get(ctx, store.TagKey("help-image"))
-		if err != nil {
+	} else {
+		if custom, err := getOptionalKV(ctx, kv, store.TagKey("help-image")); err != nil {
 			return nil, err
-		}
-		if ok && strings.TrimSpace(val) != "" {
-			instructions = append(instructions, val)
+		} else if strings.TrimSpace(custom) != "" {
+			instructions = append(instructions, custom)
 		}
 	}
 
@@ -186,10 +156,10 @@ func enrichHelp(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	return ContinueOutcome{Delta: PromptDelta{
 		MsgOverride:        &empty,
 		RouteOverride:      route,
+		ExtraTags:          defaultHelpImageTags,
+		ConsumedTags:       []string{"image"},
 		InlineInstructions: instructions,
-		Parts:              []model.Part{model.TextPart{Text: buildHelpImageUserPrompt(focus)}},
-		DefaultImageOpts:   ImageHint{AspectRatio: "3:4", ImageSize: "2K"},
-		FallbackText:       helpImageFallbackPrefix + helpMarkdown,
+		Parts:              []model.Part{model.TextPart{Text: buildHelpImagePrompt(focus)}},
 		SkipContext:        true,
 	}}, nil
 }

@@ -261,7 +261,11 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if err != nil {
 		return nil, "error", "", err
 	}
-	imageOpts, imgConsumed := extractImageOptions(target, inv.Tags, delta.DefaultImageOpts)
+	effectiveTags := inv.Tags
+	if delta.ExtraTags != nil {
+		effectiveTags = inv.Tags.Merge(delta.ExtraTags)
+	}
+	imageOpts, imgConsumed := extractImageOptions(target, effectiveTags)
 
 	if !inv.Escaped && (inv.Tags.HasBare("name") || msg == "name") {
 		return textResp(name), "builtin", target.Backend(), nil
@@ -280,7 +284,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	}
 
 	consumed := append(slices.Clone(delta.ConsumedTags), imgConsumed...)
-	instructions, err := p.loadInstructions(ctx, inv.Tags, delta.ExtraTags, consumed)
+	instructions, err := p.loadInstructions(ctx, effectiveTags, consumed)
 	if err != nil {
 		return nil, "error", target.Backend(), err
 	}
@@ -330,7 +334,6 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		RawRef:       ref,
 		WantMemo:     inv.Tags.Has("memo"),
 		SkipContext:  skipCtx,
-		FallbackText: delta.FallbackText,
 		PostProcess:  delta.PostProcess,
 	}
 	resp, outcome, err := p.evalAIPlan(ctx, plan)
@@ -547,7 +550,6 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 func (p *Pipeline) loadInstructions(
 	ctx context.Context,
 	tags *dsl.TagSet,
-	extraTags []string,
 	consumedTags []string,
 ) (instructions []string, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.load_instructions")
@@ -556,7 +558,7 @@ func (p *Pipeline) loadInstructions(
 		telemetry.EndSpan(span, err)
 	}()
 
-	activeTags, keys := planInstructionTags(tags, extraTags, consumedTags)
+	activeTags, keys := planInstructionTags(tags, consumedTags)
 	if len(keys) == 0 {
 		return nil, nil
 	}

@@ -72,8 +72,6 @@ func TestParseBotCommand(t *testing.T) {
 		{"/help", "help"},
 		{"/help todo", "help todo"},
 		{"/help text", "help text"},
-		{"/help #text", "#text help"},
-		{"/help #ratio:16:9#size:4K 极简风", "#ratio:16:9#size:4K help 极简风"},
 	} {
 		cmd, ok := parseBotCommand(Update{Message: &Message{Chat: Chat{ID: 10}, Text: tc.raw}})
 		if !ok || cmd.(xCommand).Req.Msg != tc.want {

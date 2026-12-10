@@ -73,75 +73,44 @@ func ComposePostProcessors(first, second PostProcessor) PostProcessor {
 	return composedPostProcessor{steps: slices.Clip(steps)}
 }
 
-// ImageHint carries optional default image generation parameters from Stage 2 enrichers.
-// It forms an associative left-biased First monoid for strings and logical OR for Search.
-type ImageHint struct {
-	AspectRatio string
-	ImageSize   string
-	Background  string
-	Task        string
-	Search      bool
-}
-
-// IsZero reports whether all ImageHint fields equal the identity element.
-func (h ImageHint) IsZero() bool {
-	return h.AspectRatio == "" && h.ImageSize == "" && h.Background == "" && h.Task == "" && !h.Search
-}
-
-// Merge combines two ImageHint values using a left-biased First monoid for strings and logical OR for Search.
-func (h ImageHint) Merge(other ImageHint) ImageHint {
-	if h.AspectRatio == "" {
-		h.AspectRatio = other.AspectRatio
-	}
-	if h.ImageSize == "" {
-		h.ImageSize = other.ImageSize
-	}
-	if h.Background == "" {
-		h.Background = other.Background
-	}
-	if h.Task == "" {
-		h.Task = other.Task
-	}
-	h.Search = h.Search || other.Search
-	return h
-}
-
 // PromptDelta captures immutable prompt enrichments and deltas produced by Stage 2
 // without mutating the parsed dsl.Invocation in place. It forms an associative Monoid under Merge.
 type PromptDelta struct {
 	Parts              []model.Part
-	ExtraTags          []string
+	ExtraTags          *dsl.TagSet
 	InlineInstructions []string
 	ConsumedTags       []string
 	RouteOverride      string
 	MsgOverride        *string
 	PostProcess        PostProcessor
-	DefaultImageOpts   ImageHint
-	FallbackText       string
 	SkipContext        bool
 }
 
 // Merge combines two PromptDelta values associatively (identity = zero PromptDelta{}):
-// Parts/ExtraTags/InlineInstructions/ConsumedTags concatenate, RouteOverride and FallbackText
-// are left-biased First, MsgOverride is right-biased Last, DefaultImageOpts merges monoidally,
+// Parts/InlineInstructions/ConsumedTags concatenate, ExtraTags merges as a TagSet monoid,
+// RouteOverride is left-biased First, MsgOverride is right-biased Last,
 // SkipContext combines with logical OR, and PostProcess composes losslessly via ComposePostProcessors.
 func (d PromptDelta) Merge(other PromptDelta) PromptDelta {
+	var extraTags *dsl.TagSet
+	switch {
+	case d.ExtraTags == nil:
+		extraTags = other.ExtraTags
+	case other.ExtraTags == nil:
+		extraTags = d.ExtraTags
+	default:
+		extraTags = d.ExtraTags.Merge(other.ExtraTags)
+	}
 	out := PromptDelta{
 		Parts:              concatCloned(d.Parts, other.Parts),
-		ExtraTags:          concatCloned(d.ExtraTags, other.ExtraTags),
+		ExtraTags:          extraTags,
 		InlineInstructions: concatCloned(d.InlineInstructions, other.InlineInstructions),
 		ConsumedTags:       concatCloned(d.ConsumedTags, other.ConsumedTags),
 		RouteOverride:      d.RouteOverride,
 		PostProcess:        ComposePostProcessors(d.PostProcess, other.PostProcess),
-		DefaultImageOpts:   d.DefaultImageOpts.Merge(other.DefaultImageOpts),
-		FallbackText:       d.FallbackText,
 		SkipContext:        d.SkipContext || other.SkipContext,
 	}
 	if out.RouteOverride == "" {
 		out.RouteOverride = other.RouteOverride
-	}
-	if out.FallbackText == "" {
-		out.FallbackText = other.FallbackText
 	}
 	if other.MsgOverride != nil {
 		v := *other.MsgOverride
@@ -282,7 +251,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		empty := ""
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &empty,
-			ExtraTags:   []string{"lol"},
+			ExtraTags:   dsl.TagSetFromBare("lol"),
 			Parts:       p,
 		}}, nil
 	}
@@ -294,7 +263,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		}
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &rest,
-			ExtraTags:   []string{"hacker-news"},
+			ExtraTags:   dsl.TagSetFromBare("hacker-news"),
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}}, nil
 	}
@@ -307,7 +276,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		empty := ""
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &empty,
-			ExtraTags:   []string{"github-trending"},
+			ExtraTags:   dsl.TagSetFromBare("github-trending"),
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}}, nil
 	}
@@ -335,7 +304,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		}
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:  &tail,
-			ExtraTags:    []string{"xkcd"},
+			ExtraTags:    dsl.TagSetFromBare("xkcd"),
 			ConsumedTags: []string{"random"},
 			Parts:        p,
 		}}, nil
@@ -358,7 +327,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		empty := ""
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride: &empty,
-			ExtraTags:   []string{"ask"},
+			ExtraTags:   dsl.TagSetFromBare("ask"),
 			Parts:       []model.Part{model.TextPart{Text: text}},
 		}}, nil
 	}

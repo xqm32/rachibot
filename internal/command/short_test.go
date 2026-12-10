@@ -380,7 +380,7 @@ func TestPromptDeltaMonoidLaws(t *testing.T) {
 	pp3 := fakePostProcessor{tag: "3"}
 	a := PromptDelta{
 		Parts:         []model.Part{model.TextPart{Text: "p1"}},
-		ExtraTags:     []string{"t1"},
+		ExtraTags:     dsl.TagSetFromBare("t1"),
 		ConsumedTags:  []string{"c1"},
 		RouteOverride: "r1",
 		MsgOverride:   &msgA,
@@ -388,7 +388,7 @@ func TestPromptDeltaMonoidLaws(t *testing.T) {
 	}
 	b := PromptDelta{
 		Parts:         []model.Part{model.TextPart{Text: "p2"}},
-		ExtraTags:     []string{"t2"},
+		ExtraTags:     dsl.TagSetFromBare("t2"),
 		RouteOverride: "r2",
 		MsgOverride:   &msgB,
 		PostProcess:   pp2,

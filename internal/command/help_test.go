@@ -2,6 +2,7 @@ package command
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,51 +11,31 @@ import (
 	"github.com/xqm32/rachibot/internal/store"
 )
 
-func TestPromptDeltaAndImageHintMonoidLaws(t *testing.T) {
-	h1 := ImageHint{AspectRatio: "3:4"}
-	h2 := ImageHint{ImageSize: "2K", AspectRatio: "16:9", Search: true}
-	h3 := ImageHint{Background: "transparent", Task: "svg"}
-	zeroH := ImageHint{}
-
-	if got := zeroH.Merge(h1); !reflect.DeepEqual(got, h1) {
-		t.Fatalf("left identity failed: %+v != %+v", got, h1)
-	}
-	if got := h1.Merge(zeroH); !reflect.DeepEqual(got, h1) {
-		t.Fatalf("right identity failed: %+v != %+v", got, h1)
-	}
-	if lhs, rhs := h1.Merge(h2).Merge(h3), h1.Merge(h2.Merge(h3)); !reflect.DeepEqual(lhs, rhs) {
-		t.Fatalf("ImageHint associativity failed: %+v != %+v", lhs, rhs)
-	}
-
+func TestPromptDeltaExtraTagsAndSkipContextMonoid(t *testing.T) {
 	s1, s2, s3 := "one", "two", "three"
 	d1 := PromptDelta{
 		Parts:              []model.Part{model.TextPart{Text: "p1"}},
-		ExtraTags:          []string{"t1"},
+		ExtraTags:          dsl.TagSetFromBare("t1"),
 		InlineInstructions: []string{"i1"},
 		ConsumedTags:       []string{"c1"},
 		RouteOverride:      "r1",
 		MsgOverride:        &s1,
-		DefaultImageOpts:   h1,
-		FallbackText:       "fb1",
 		SkipContext:        false,
 	}
 	d2 := PromptDelta{
 		Parts:              []model.Part{model.TextPart{Text: "p2"}},
-		ExtraTags:          []string{"t2"},
+		ExtraTags:          defaultHelpImageTags,
 		InlineInstructions: []string{"i2"},
 		ConsumedTags:       []string{"c2"},
 		RouteOverride:      "r2",
 		MsgOverride:        &s2,
-		DefaultImageOpts:   h2,
-		FallbackText:       "fb2",
 		SkipContext:        true,
 	}
 	d3 := PromptDelta{
-		Parts:            []model.Part{model.TextPart{Text: "p3"}},
-		MsgOverride:      &s3,
-		DefaultImageOpts: h3,
+		Parts:       []model.Part{model.TextPart{Text: "p3"}},
+		MsgOverride: &s3,
 	}
-	zeroD := PromptDelta{}
+	var zeroD PromptDelta
 
 	if got := zeroD.Merge(d1); !reflect.DeepEqual(got, d1) {
 		t.Fatalf("PromptDelta left identity failed: %+v != %+v", got, d1)
@@ -88,14 +69,14 @@ func TestEnrichHelpModes(t *testing.T) {
 		if cont.Delta.RouteOverride != DefaultHelpImageModel {
 			t.Fatalf("RouteOverride = %q, want %q", cont.Delta.RouteOverride, DefaultHelpImageModel)
 		}
-		if cont.Delta.DefaultImageOpts != (ImageHint{AspectRatio: "3:4", ImageSize: "2K"}) {
-			t.Fatalf("DefaultImageOpts = %+v, want 3:4 / 2K", cont.Delta.DefaultImageOpts)
+		if ratio, ok := cont.Delta.ExtraTags.First("ratio"); !ok || ratio != "3:4" {
+			t.Fatalf("ExtraTags ratio = (%q, %v), want 3:4", ratio, ok)
+		}
+		if size, ok := cont.Delta.ExtraTags.First("size"); !ok || size != "2K" {
+			t.Fatalf("ExtraTags size = (%q, %v), want 2K", size, ok)
 		}
 		if !cont.Delta.SkipContext {
 			t.Fatal("expected SkipContext=true")
-		}
-		if !strings.Contains(cont.Delta.FallbackText, "rachibot Command & Syntax Reference") {
-			t.Fatalf("unexpected FallbackText: %q", cont.Delta.FallbackText)
 		}
 		if cont.Delta.MsgOverride == nil || *cont.Delta.MsgOverride != "" {
 			t.Fatalf("MsgOverride = %v, want empty string pointer", cont.Delta.MsgOverride)
@@ -105,8 +86,8 @@ func TestEnrichHelpModes(t *testing.T) {
 				len(cont.Delta.InlineInstructions), len(cont.Delta.Parts))
 		}
 		tp, ok := cont.Delta.Parts[0].(model.TextPart)
-		if !ok || !strings.Contains(tp.Text, "rachibot 命令速查卡") {
-			t.Fatalf("unexpected prompt part: %#v", cont.Delta.Parts[0])
+		if !ok || !strings.Contains(tp.Text, helpMarkdown) {
+			t.Fatalf("expected helpMarkdown inside prompt part, got %#v", cont.Delta.Parts[0])
 		}
 	})
 
@@ -128,7 +109,7 @@ func TestEnrichHelpModes(t *testing.T) {
 		}
 	})
 
-	t.Run("help-image alias and tag overrides in Redis", func(t *testing.T) {
+	t.Run("help-image alias and tag overrides in Redis via MGet", func(t *testing.T) {
 		kv := newMemKV()
 		_ = kv.Set(ctx, store.AliasKey("help-image"), "gemini/nano-banana-pro-preview")
 		_ = kv.Set(ctx, store.TagKey("help-image"), "Extra Dark Mode Hint")
@@ -155,7 +136,7 @@ func TestEnrichHelpModes(t *testing.T) {
 		_ = kv.Set(ctx, store.AliasKey("help"), "openai/gpt-5")
 		d := &Deps{KV: kv}
 
-		for _, msg := range []string{"help text", "help raw", "help #text", "help #raw", "help 文字", "#text help", "#raw help"} {
+		for _, msg := range []string{"help text", "help raw", "#text help", "#raw help"} {
 			inv, err := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: msg})
 			if err != nil {
 				t.Fatalf("dsl.Parse(%q) error: %v", msg, err)
@@ -174,7 +155,7 @@ func TestEnrichHelpModes(t *testing.T) {
 		}
 	})
 
-	t.Run("text question routes through help alias when configured", func(t *testing.T) {
+	t.Run("text question routes through help alias", func(t *testing.T) {
 		kv := newMemKV()
 		_ = kv.Set(ctx, store.AliasKey("help"), "openai/gpt-5")
 		d := &Deps{KV: kv}
@@ -205,29 +186,10 @@ func TestEnrichHelpModes(t *testing.T) {
 		}
 	})
 
-	t.Run("text question without help alias short-circuits to helpMarkdown", func(t *testing.T) {
-		d := &Deps{KV: newMemKV()}
-		inv, err := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "help text todo怎么用"})
-		if err != nil {
-			t.Fatalf("dsl.Parse error: %v", err)
-		}
-		out, err := RunEnrichers(ctx, d, inv)
-		if err != nil {
-			t.Fatalf("RunEnrichers error: %v", err)
-		}
-		sc, ok := out.(ShortCircuitOutcome)
-		if !ok || model.ResponseText(sc.Response) != helpMarkdown {
-			t.Fatalf("expected ShortCircuitOutcome(helpMarkdown), got %#v", out)
-		}
-	})
-
-	t.Run("explicit text vs image model overrides", func(t *testing.T) {
+	t.Run("explicit model defaults to text Q&A unless #image is requested", func(t *testing.T) {
 		kv := newMemKV()
-		_ = kv.Set(ctx, store.AliasKey("g"), "openai/gpt-5")
-		_ = kv.Set(ctx, store.AliasKey("nb"), "gemini/gemini-nano-banana-3")
 		d := &Deps{KV: kv}
 
-		// Explicit text model -> Q&A text mode without RouteOverride or Redis #help tag.
 		invText, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "/g help todo怎么用"})
 		outText, err := RunEnrichers(ctx, d, invText)
 		if err != nil {
@@ -237,25 +199,27 @@ func TestEnrichHelpModes(t *testing.T) {
 		if contText.Delta.RouteOverride != "" {
 			t.Fatalf("explicit /g should keep RouteOverride empty, got %q", contText.Delta.RouteOverride)
 		}
-		if !contText.Delta.DefaultImageOpts.IsZero() {
-			t.Fatalf("explicit text model should not set DefaultImageOpts: %+v", contText.Delta.DefaultImageOpts)
+		if contText.Delta.ExtraTags != nil {
+			t.Fatalf("explicit /g should not attach ExtraTags: %+v", contText.Delta.ExtraTags)
 		}
 		if contText.Delta.MsgOverride == nil || *contText.Delta.MsgOverride != "todo怎么用" {
 			t.Fatalf("MsgOverride = %v, want todo怎么用", contText.Delta.MsgOverride)
 		}
 
-		// Explicit image model -> image mode preserving explicit route.
-		invImg, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "/nb help"})
+		invImg, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "/nb#image help"})
 		outImg, err := RunEnrichers(ctx, d, invImg)
 		if err != nil {
-			t.Fatalf("RunEnrichers(/nb help) error: %v", err)
+			t.Fatalf("RunEnrichers(/nb#image help) error: %v", err)
 		}
 		contImg := outImg.(ContinueOutcome)
 		if contImg.Delta.RouteOverride != "" {
-			t.Fatalf("explicit /nb should keep RouteOverride empty, got %q", contImg.Delta.RouteOverride)
+			t.Fatalf("explicit /nb#image should keep RouteOverride empty, got %q", contImg.Delta.RouteOverride)
 		}
-		if contImg.Delta.DefaultImageOpts != (ImageHint{AspectRatio: "3:4", ImageSize: "2K"}) {
-			t.Fatalf("expected default 3:4 / 2K on explicit image model, got %+v", contImg.Delta.DefaultImageOpts)
+		if ratio, ok := contImg.Delta.ExtraTags.First("ratio"); !ok || ratio != "3:4" {
+			t.Fatalf("expected default 3:4 on explicit #image, got %q (%v)", ratio, ok)
+		}
+		if !slices.Contains(contImg.Delta.ConsumedTags, "image") {
+			t.Fatalf("expected ConsumedTags to contain image, got %v", contImg.Delta.ConsumedTags)
 		}
 	})
 }
