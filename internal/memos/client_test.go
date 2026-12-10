@@ -76,3 +76,69 @@ func TestMemosDoJSONRejectsOversizedResponse(t *testing.T) {
 		t.Fatalf("oversized GetContent err = %v, want ErrUnavailable size-limit error", err)
 	}
 }
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestMemosValidationConfiguredAndErrors(t *testing.T) {
+	// Unconfigured client consistently returns ErrNotConfigured across all methods.
+	var nilClient *Client
+	if nilClient.Configured() {
+		t.Fatal("nil client must not report Configured()")
+	}
+	emptyClient := NewClient("", "", nil)
+	if _, err := emptyClient.Create(t.Context(), "x"); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("Create unconfigured = %v, want ErrNotConfigured", err)
+	}
+	if err := emptyClient.PatchContent(t.Context(), "memos/1", "x"); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("PatchContent unconfigured = %v, want ErrNotConfigured", err)
+	}
+	if _, err := emptyClient.GetContent(t.Context(), "memos/1"); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("GetContent unconfigured = %v, want ErrNotConfigured", err)
+	}
+	if err := emptyClient.CreateComment(t.Context(), "memos/1", "x"); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("CreateComment unconfigured = %v, want ErrNotConfigured", err)
+	}
+
+	// Name validation rejects traversal, queries, fragments, extra slashes.
+	c := NewClient("https://memos.example", "tok", http.DefaultClient)
+	for _, bad := range []string{"", "123", "/memos/123", "memos/", "memos/..", "memos/a..b", "memos/1/2", "memos/1?x=1", "memos/1#frag", "users/1"} {
+		if err := c.PatchContent(t.Context(), bad, "hi"); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("PatchContent(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+		if _, err := c.GetContent(t.Context(), bad); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("GetContent(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+		if err := c.CreateComment(t.Context(), bad, "hi"); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("CreateComment(%q) = %v, want ErrInvalidInput", bad, err)
+		}
+	}
+
+	// Create rejects empty out.Name.
+	emptyNameSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"name":""}`))
+	}))
+	defer emptyNameSrv.Close()
+	cEmptyName := NewClient(emptyNameSrv.URL, "tok", emptyNameSrv.Client())
+	if _, err := cEmptyName.Create(t.Context(), "hi"); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("Create empty name err = %v, want ErrUnavailable", err)
+	}
+
+	// Transport errors map to ErrUnavailable while preserving context.Canceled.
+	cErr := NewClient("https://memos.example", "tok", &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})})
+	if _, err := cErr.GetContent(t.Context(), "memos/1"); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("transport err = %v, want ErrUnavailable", err)
+	}
+
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cCancel := NewClient("https://memos.example", "tok", &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, r.Context().Err()
+	})})
+	if _, err := cCancel.GetContent(cctx, "memos/1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel err = %v, want context.Canceled", err)
+	}
+}

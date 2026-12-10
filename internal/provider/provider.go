@@ -4,6 +4,9 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,9 +17,17 @@ import (
 	"github.com/xqm32/rachibot/internal/netguard"
 )
 
-var defaultProviderHTTPClient = sync.OnceValue(func() *http.Client {
-	return &http.Client{Timeout: 10 * time.Minute}
-})
+// DefaultMaxMediaBytes is the default per-request/per-media byte cap (25 MiB).
+const DefaultMaxMediaBytes int64 = 25 << 20
+
+var (
+	defaultProviderHTTPClient = sync.OnceValue(func() *http.Client {
+		return &http.Client{Timeout: 10 * time.Minute}
+	})
+	defaultMediaHTTPClient = sync.OnceValue(func() *http.Client {
+		return netguard.NewSafePublicHTTPClient(20 * time.Second)
+	})
+)
 
 // ClassifyDownloadError maps transport and URL errors from untrusted attachment/image
 // downloads into DomainErrors while preserving context cancellation and deadlines.
@@ -46,6 +57,91 @@ func ClassifyDownloadError(err error, invalidMsg, unavailableMsg string) error {
 // DefaultHTTPClient returns a shared bounded HTTP client for provider adapters constructed without an explicit client.
 func DefaultHTTPClient() *http.Client {
 	return defaultProviderHTTPClient()
+}
+
+// FetchMedia loads a media payload from an RFC 2397 data URL or HTTP(S) URL using client
+// (defaulting to an SSRF-safe public HTTP client when nil), enforcing maxBytes and normalizing MIME type.
+func FetchMedia(ctx context.Context, client *http.Client, rawURL, fallbackMIME string, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxMediaBytes
+	}
+	if len(rawURL) >= 5 && strings.EqualFold(rawURL[:5], "data:") {
+		limit := int(min(maxBytes, math.MaxInt))
+		data, declaredMIME, err := model.DecodeDataURL(rawURL, limit)
+		if err != nil {
+			msg := i18n.Pick(ctx, "媒体数据格式无效", "Invalid media data URL")
+			if strings.Contains(err.Error(), "exceeds") {
+				msg = i18n.Pick(ctx, "媒体体积超过限制", "Media exceeds size limit")
+			}
+			return nil, "", model.WrapDomainError(model.ErrInvalidInput, msg, err)
+		}
+		return data, ResolveMIMEType(declaredMIME, fallbackMIME, data), nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, "", model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "媒体链接无效", "Media URL is invalid"), err)
+	}
+	if client == nil {
+		client = defaultMediaHTTPClient()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", ClassifyDownloadError(
+			err,
+			i18n.Pick(ctx, "媒体链接无效或被安全策略拦截", "Media URL is invalid or blocked"),
+			i18n.Pick(ctx, "下载媒体失败", "Failed to download media"),
+		)
+	}
+	defer func() {
+		model.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
+		cause := fmt.Errorf("download %s: status %d", rawURL, resp.StatusCode)
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
+			return nil, "", model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "媒体链接无效或已过期", "Media URL is invalid or expired"), cause)
+		}
+		return nil, "", model.WrapDomainError(model.ErrUnavailable, i18n.Pick(ctx, "下载媒体失败", "Failed to download media"), cause)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, "", model.ErrBadInput(i18n.Pick(ctx, "媒体体积超过限制", "Media exceeds size limit"))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, "", ClassifyDownloadError(
+			err,
+			i18n.Pick(ctx, "媒体链接无效或被安全策略拦截", "Media URL is invalid or blocked"),
+			i18n.Pick(ctx, "读取媒体数据失败", "Failed to read media response"),
+		)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", model.ErrBadInput(i18n.Pick(ctx, "媒体体积超过限制", "Media exceeds size limit"))
+	}
+	return data, ResolveMIMEType(resp.Header.Get("Content-Type"), fallbackMIME, data), nil
+}
+
+// ResolveMIMEType selects a normalized MIME type from headerCT, fallback, or content sniffing.
+func ResolveMIMEType(headerCT, fallback string, data []byte) string {
+	if ct := model.NormalizeMIME(headerCT); isUsableMIME(ct, fallback) {
+		return ct
+	}
+	if strings.Contains(fallback, "/") {
+		if fb := model.NormalizeMIME(fallback); isUsableMIME(fb, fallback) {
+			return fb
+		}
+	}
+	return model.NormalizeMIME(http.DetectContentType(data))
+}
+
+func isUsableMIME(ct, fallback string) bool {
+	if ct == "" || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(fallback), "image") && !strings.HasPrefix(ct, "image/") {
+		return false
+	}
+	return true
 }
 
 // Target is a sealed Sum Type representing a parsed AI backend routing target.
@@ -155,6 +251,12 @@ func ParseTargetLocale(raw string, loc i18n.Locale) (Target, error) {
 			"Invalid model target; check your set alias settings",
 		))
 	}
+	if strings.HasSuffix(cleaned, "/") || strings.Contains(cleaned, "//") {
+		return nil, model.ErrBadInput(i18n.ByLocale(loc,
+			"模型路径格式无效：",
+			"Invalid model path format: ",
+		) + cleaned)
+	}
 	switch {
 	case strings.HasPrefix(cleaned, "gemini/"):
 		m, v := splitVariant(strings.TrimPrefix(cleaned, "gemini/"))
@@ -175,15 +277,17 @@ func ParseTargetLocale(raw string, loc i18n.Locale) (Target, error) {
 				t.Provider = rest
 			}
 		} else {
-			parts := strings.SplitN(rest, "/", 4)
-			if len(parts) >= 1 {
+			parts := strings.Split(rest, "/")
+			switch {
+			case len(parts) == 1:
 				t.Provider = parts[0]
-			}
-			if len(parts) >= 2 {
-				t.Model = parts[1]
-			}
-			if len(parts) >= 3 {
-				t.Variant = parts[2]
+			case len(parts) == 2:
+				t.Provider, t.Model = parts[0], parts[1]
+			case len(parts) == 3 && isKnownReasoningVariant(parts[2]):
+				t.Provider, t.Model, t.Variant = parts[0], parts[1], parts[2]
+			default:
+				t.Provider = parts[0]
+				t.Model = strings.Join(parts[1:], "/")
 			}
 		}
 		if strings.TrimSpace(t.Provider) == "" || strings.TrimSpace(t.Model) == "" {
@@ -212,12 +316,6 @@ func ParseTargetLocale(raw string, loc i18n.Locale) (Target, error) {
 		}
 		return JevTarget{Raw: cleaned, Model: m}, nil
 	default:
-		if strings.HasSuffix(cleaned, "/") || strings.Contains(cleaned, "//") {
-			return nil, model.ErrBadInput(i18n.ByLocale(loc,
-				"模型路径格式无效：",
-				"Invalid model path format: ",
-			) + cleaned)
-		}
 		m, p, v := splitModelProviderVariant(cleaned)
 		if strings.TrimSpace(m) == "" {
 			return nil, model.ErrBadInput(i18n.ByLocale(loc,
@@ -226,6 +324,15 @@ func ParseTargetLocale(raw string, loc i18n.Locale) (Target, error) {
 			))
 		}
 		return OpenRouterTarget{Raw: cleaned, Model: m, Provider: p, Variant: v}, nil
+	}
+}
+
+func isKnownReasoningVariant(s string) bool {
+	switch s {
+	case "minimal", "low", "medium", "high", "xhigh", "none", "max":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -290,11 +397,86 @@ type OpenCodeRequest struct {
 	RawRef string
 }
 
+// Usage holds normalized token consumption and optional credit cost returned by AI providers.
+type Usage struct {
+	InputTokens     int64
+	OutputTokens    int64
+	ReasoningTokens int64
+	TotalTokens     int64
+	Cost            *float64
+}
+
+// IsZero reports whether all Usage fields are zero/unset.
+func (u Usage) IsZero() bool {
+	return u.InputTokens == 0 && u.OutputTokens == 0 && u.ReasoningTokens == 0 && u.TotalTokens == 0 && u.Cost == nil
+}
+
+// Add returns the component-wise sum of u and other without sharing Cost pointers.
+func (u Usage) Add(other Usage) Usage {
+	if u.IsZero() {
+		return other.clone()
+	}
+	if other.IsZero() {
+		return u.clone()
+	}
+	out := Usage{
+		InputTokens:     u.InputTokens + other.InputTokens,
+		OutputTokens:    u.OutputTokens + other.OutputTokens,
+		ReasoningTokens: u.ReasoningTokens + other.ReasoningTokens,
+		TotalTokens:     u.effectiveTotal() + other.effectiveTotal(),
+	}
+	if u.Cost != nil || other.Cost != nil {
+		var c float64
+		if u.Cost != nil {
+			c += *u.Cost
+		}
+		if other.Cost != nil {
+			c += *other.Cost
+		}
+		out.Cost = &c
+	}
+	return out
+}
+
+func (u Usage) clone() Usage {
+	if u.Cost != nil {
+		c := *u.Cost
+		u.Cost = &c
+	}
+	return u
+}
+
+func (u Usage) effectiveTotal() int64 {
+	if u.TotalTokens > 0 {
+		return u.TotalTokens
+	}
+	return u.InputTokens + u.OutputTokens
+}
+
+// ToMap converts Usage into a Redis-compatible map preserving historical rb:v2:usage: `last` JSON keys.
+func (u Usage) ToMap() map[string]any {
+	if u.IsZero() {
+		return map[string]any{}
+	}
+	m := map[string]any{
+		"prompt_tokens":     u.InputTokens,
+		"completion_tokens": u.OutputTokens,
+		"total_tokens":      u.effectiveTotal(),
+	}
+	if u.ReasoningTokens > 0 {
+		m["reasoning_tokens"] = u.ReasoningTokens
+	}
+	if u.Cost != nil {
+		m["cost"] = *u.Cost
+	}
+	return m
+}
+
 // GenerateResult holds the normalized output returned by an AI provider adapter.
 type GenerateResult struct {
 	Text     string
 	Images   []model.ImageFile
-	Usage    map[string]any
+	Usage    Usage
 	ModelID  string
 	Messages []model.Message
 }

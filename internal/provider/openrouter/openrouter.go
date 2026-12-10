@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -30,7 +29,7 @@ import (
 
 var openrouterTracer = otel.Tracer("rachibot/provider/openrouter")
 
-const maxImageDownloadBytes = 25 << 20 // 25 MiB
+const maxImageDownloadBytes = provider.DefaultMaxMediaBytes // 25 MiB
 
 // Provider implements provider.Provider and provider.Decider using the official OpenRouter Go SDK.
 type Provider struct {
@@ -151,46 +150,63 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenRouterRequest)
 		return provider.GenerateResult{}, normalizeError(err)
 	}
 	if resp == nil || resp.ChatResult == nil {
-		return provider.GenerateResult{}, errors.New("empty openrouter response")
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("empty openrouter response")
 	}
 
 	result := resp.ChatResult
-	var text string
-	var images []model.ImageFile
-	if len(result.Choices) > 0 {
-		if result.Choices[0].FinishReason != nil && *result.Choices[0].FinishReason != "" {
-			span.SetAttributes(attribute.StringSlice("gen_ai.response.finish_reasons", []string{string(*result.Choices[0].FinishReason)}))
-		}
-		msg := result.Choices[0].Message
-		text = extractAssistantText(msg.Content)
-		if text == "" {
-			if refusal, ok := msg.Refusal.Get(); ok && refusal != nil {
-				text = *refusal
-			}
-		}
-		for _, img := range msg.Images {
-			imgFile, err := p.resolveImageURL(ctx, img.ImageURL.URL)
-			if err != nil {
-				return provider.GenerateResult{}, err
-			}
-			images = append(images, imgFile)
-		}
+	if len(result.Choices) == 0 {
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("openrouter returned no choices")
 	}
 
-	usage := map[string]any{}
-	if result.Usage != nil {
-		usage["prompt_tokens"] = result.Usage.PromptTokens
-		usage["completion_tokens"] = result.Usage.CompletionTokens
-		usage["total_tokens"] = result.Usage.TotalTokens
-		span.SetAttributes(
-			attribute.Int64("gen_ai.usage.input_tokens", result.Usage.PromptTokens),
-			attribute.Int64("gen_ai.usage.output_tokens", result.Usage.CompletionTokens),
-			attribute.Int64("gen_ai.usage.total_tokens", result.Usage.TotalTokens),
-		)
-		if cost, ok := result.Usage.Cost.Get(); ok && cost != nil {
-			usage["cost"] = *cost
-			span.SetAttributes(attribute.Float64("openrouter.cost", *cost))
+	choice := result.Choices[0]
+	if choice.FinishReason != nil && *choice.FinishReason != "" {
+		span.SetAttributes(attribute.StringSlice("gen_ai.response.finish_reasons", []string{string(*choice.FinishReason)}))
+	}
+	msg := choice.Message
+	text := extractAssistantText(msg.Content)
+	if text == "" {
+		if refusal, ok := msg.Refusal.Get(); ok && refusal != nil {
+			text = *refusal
 		}
+	}
+	var images []model.ImageFile
+	remainingBytes := maxImageDownloadBytes
+	for _, img := range msg.Images {
+		if remainingBytes <= 0 {
+			return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "生成图片总大小超过 25 MiB 限制", "Total generated image size exceeds 25 MiB limit"))
+		}
+		imgFile, err := p.resolveImageURLWithLimit(ctx, img.ImageURL.URL, remainingBytes)
+		if err != nil {
+			return provider.GenerateResult{}, err
+		}
+		remainingBytes -= int64(len(imgFile.Data))
+		images = append(images, imgFile)
+	}
+	if text == "" && len(images) == 0 {
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("openrouter returned empty output")
+	}
+
+	var usage provider.Usage
+	if result.Usage != nil {
+		usage.InputTokens = result.Usage.PromptTokens
+		usage.OutputTokens = result.Usage.CompletionTokens
+		usage.TotalTokens = result.Usage.TotalTokens
+		if details, ok := result.Usage.CompletionTokensDetails.Get(); ok && details != nil {
+			if rt, ok := details.ReasoningTokens.Get(); ok && rt != nil {
+				usage.ReasoningTokens = *rt
+			}
+		}
+		if cost, ok := result.Usage.Cost.Get(); ok && cost != nil {
+			c := *cost
+			usage.Cost = &c
+			span.SetAttributes(attribute.Float64("openrouter.cost", c))
+		}
+		span.SetAttributes(
+			attribute.Int64("gen_ai.usage.input_tokens", usage.InputTokens),
+			attribute.Int64("gen_ai.usage.output_tokens", usage.OutputTokens),
+			attribute.Int64("gen_ai.usage.reasoning_tokens", usage.ReasoningTokens),
+			attribute.Int64("gen_ai.usage.total_tokens", usage.TotalTokens),
+		)
 	}
 	if result.Model != "" {
 		span.SetAttributes(attribute.String("gen_ai.response.model", result.Model))
@@ -237,7 +253,7 @@ func (p *Provider) Decide(ctx context.Context, target provider.JevTarget, state,
 	}
 	qJSON, err := json.Marshal(rawQuestions)
 	if err != nil {
-		return provider.GenerateResult{}, err
+		return provider.GenerateResult{}, model.WrapDomainError(model.ErrInvalidInput, fmt.Sprintf("invalid questions yaml: %v", err), err)
 	}
 	var questions map[string]components.Questions
 	if err := json.Unmarshal(qJSON, &questions); err != nil {
@@ -259,7 +275,7 @@ func (p *Provider) Decide(ctx context.Context, target provider.JevTarget, state,
 		return provider.GenerateResult{}, normalizeError(err)
 	}
 	if resp == nil {
-		return provider.GenerateResult{}, errors.New("empty decisions response")
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("empty decisions response")
 	}
 
 	ansJSON, err := json.Marshal(resp.Answers)
@@ -280,10 +296,24 @@ func (p *Provider) Decide(ctx context.Context, target provider.JevTarget, state,
 		return provider.GenerateResult{}, err
 	}
 
-	usageJSON, _ := json.Marshal(resp.Usage)
-	usage := map[string]any{}
-	if len(usageJSON) > 0 {
-		_ = json.Unmarshal(usageJSON, &usage)
+	var costCopy *float64
+	if resp.Usage.Cost != nil {
+		c := *resp.Usage.Cost
+		costCopy = &c
+		span.SetAttributes(attribute.Float64("openrouter.cost", c))
+	}
+	usage := provider.Usage{
+		InputTokens:  resp.Usage.InputTokens,
+		OutputTokens: resp.Usage.OutputTokens,
+		TotalTokens:  resp.Usage.InputTokens + resp.Usage.OutputTokens,
+		Cost:         costCopy,
+	}
+	if !usage.IsZero() {
+		span.SetAttributes(
+			attribute.Int64("gen_ai.usage.input_tokens", usage.InputTokens),
+			attribute.Int64("gen_ai.usage.output_tokens", usage.OutputTokens),
+			attribute.Int64("gen_ai.usage.total_tokens", usage.TotalTokens),
+		)
 	}
 
 	if resp.Model != "" {
@@ -344,7 +374,7 @@ func (p *Provider) GetCredits(ctx context.Context) (totalCredits, totalUsage flo
 		return 0, 0, normalizeError(err)
 	}
 	if res == nil {
-		return 0, 0, errors.New("empty credits response")
+		return 0, 0, model.ErrServiceUnavailable("empty credits response")
 	}
 	return res.Data.TotalCredits, res.Data.TotalUsage, nil
 }
@@ -460,7 +490,11 @@ func extractAssistantText(opt optionalnullable.OptionalNullable[components.ChatA
 	return sb.String()
 }
 
-func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.ImageFile, err error) {
+func (p *Provider) resolveImageURL(ctx context.Context, raw string) (model.ImageFile, error) {
+	return p.resolveImageURLWithLimit(ctx, raw, maxImageDownloadBytes)
+}
+
+func (p *Provider) resolveImageURLWithLimit(ctx context.Context, raw string, maxBytes int64) (img model.ImageFile, err error) {
 	source := "http"
 	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
 		source = "data_url"
@@ -478,55 +512,13 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 		telemetry.EndSpan(span, err)
 	}()
 
-	if source == "data_url" {
-		data, declaredMIME, err := model.DecodeDataURL(raw, maxImageDownloadBytes)
-		if err != nil {
-			return model.ImageFile{}, err
-		}
-		mediaType := model.NormalizeMIME(declaredMIME)
-		if mediaType == "" {
-			mediaType = "image/png"
-		}
-		return model.ImageFile{MediaType: mediaType, Data: data}, nil
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
-	if err != nil {
-		return model.ImageFile{}, model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "生成图片链接无效", "Generated image URL is invalid"), err)
-	}
 	client := p.downloadClient
 	if client == nil {
 		client = p.httpClient
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return model.ImageFile{}, provider.ClassifyDownloadError(
-			err,
-			i18n.Pick(ctx, "生成图片链接无效或被安全策略拦截", "Generated image URL is invalid or blocked"),
-			i18n.Pick(ctx, "拉取生成图片失败", "Failed to fetch generated image"),
-		)
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		cause := fmt.Errorf("fetch image %s: status %d", raw, resp.StatusCode)
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-			return model.ImageFile{}, model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "生成图片链接无效或已过期", "Generated image URL is invalid or expired"), cause)
-		}
-		return model.ImageFile{}, model.WrapDomainError(model.ErrUnavailable, i18n.Pick(ctx, "拉取生成图片失败", "Failed to fetch generated image"), cause)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageDownloadBytes+1))
+	data, mediaType, err := provider.FetchMedia(ctx, client, raw, "image", maxBytes)
 	if err != nil {
 		return model.ImageFile{}, err
-	}
-	if int64(len(data)) > maxImageDownloadBytes {
-		return model.ImageFile{}, model.ErrBadInput(i18n.Pick(ctx, "生成图片体积超过 25 MiB 限制", "Generated image exceeds 25 MiB limit"))
-	}
-	mediaType := "image/png"
-	if ct := model.NormalizeMIME(resp.Header.Get("Content-Type")); ct != "" {
-		mediaType = ct
 	}
 	return model.ImageFile{MediaType: mediaType, Data: data}, nil
 }
@@ -534,6 +526,12 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 func normalizeError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if de, ok := errors.AsType[*model.DomainError](err); ok && de != nil {
+		return err
 	}
 	if apiErr, ok := errors.AsType[*sdkerrors.APIError](err); ok {
 		msg := model.ExtractErrorMessage(apiErr.Body)
@@ -548,8 +546,8 @@ func normalizeError(err error) error {
 		return model.WrapDomainError(model.DomainKindForStatus(apiErr.StatusCode), msg, err)
 	}
 	msg := model.ExtractErrorMessage(err.Error())
-	if msg != err.Error() {
-		return model.WrapDomainError(model.ErrUnavailable, msg, err)
+	if msg == "" {
+		msg = "openrouter request failed"
 	}
-	return err
+	return model.WrapDomainError(model.ErrUnavailable, msg, err)
 }

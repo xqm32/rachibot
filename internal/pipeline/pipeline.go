@@ -28,9 +28,11 @@ import (
 var defaultTracer = otel.Tracer("rachibot/pipeline")
 
 const (
-	defaultRaceTimeout = 90 * time.Second
-	defaultBGTimeout   = 10 * time.Minute
-	defaultMaxBGJobs   = 64
+	defaultRaceTimeout        = 90 * time.Second
+	defaultBGTimeout          = 10 * time.Minute
+	defaultMaxBGJobs          = 64
+	defaultLimiterMaxInFlight = 16
+	defaultLimiterMaxWait     = 5 * time.Second
 )
 
 // ObjectStore defines the object storage operations required for generated images.
@@ -49,20 +51,22 @@ type MemoStore interface {
 
 // Options configures a Pipeline.
 type Options struct {
-	BaseContext     context.Context
-	Deps            *command.Deps
-	KV              store.KVStore
-	MainS3          ObjectStore
-	Memos           MemoStore
-	Gemini          provider.GeminiProvider
-	OpenRouter      provider.OpenRouterProvider
-	Decider         provider.Decider
-	OpenCode        provider.OpenCodeProvider
-	Tracer          trace.Tracer
-	RaceTimeout     time.Duration
-	BGTimeout       time.Duration
-	MaxBGJobs       int
-	RateLimitPerMin int
+	BaseContext        context.Context
+	Deps               *command.Deps
+	KV                 store.KVStore
+	MainS3             ObjectStore
+	Memos              MemoStore
+	Gemini             provider.GeminiProvider
+	OpenRouter         provider.OpenRouterProvider
+	Decider            provider.Decider
+	OpenCode           provider.OpenCodeProvider
+	Tracer             trace.Tracer
+	RaceTimeout        time.Duration
+	BGTimeout          time.Duration
+	MaxBGJobs          int
+	RateLimitPerMin    int
+	LimiterMaxInFlight int
+	LimiterMaxWait     time.Duration
 }
 
 type upstreamPool uint8
@@ -114,6 +118,14 @@ func New(opts Options) *Pipeline {
 	if maxBG <= 0 {
 		maxBG = defaultMaxBGJobs
 	}
+	maxInFlight := opts.LimiterMaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = defaultLimiterMaxInFlight
+	}
+	maxWait := opts.LimiterMaxWait
+	if maxWait <= 0 {
+		maxWait = defaultLimiterMaxWait
+	}
 	return &Pipeline{
 		baseCtx:     baseCtx,
 		deps:        opts.Deps,
@@ -129,9 +141,9 @@ func New(opts Options) *Pipeline {
 		pool:        bg.New(baseCtx, maxBG, bgTimeout),
 		limiter:     bg.NewRateLimiter(opts.RateLimitPerMin),
 		poolLimiters: [3]*bg.Limiter{
-			poolGemini:     bg.NewLimiter(0, 0),
-			poolOpenRouter: bg.NewLimiter(0, 0),
-			poolOpenCode:   bg.NewLimiter(0, 0),
+			poolGemini:     bg.NewLimiter(maxInFlight, maxWait),
+			poolOpenRouter: bg.NewLimiter(maxInFlight, maxWait),
+			poolOpenCode:   bg.NewLimiter(maxInFlight, maxWait),
 		},
 	}
 }
@@ -180,9 +192,12 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 	out, outcomeLabel, providerName, err = p.handle(ctx, req)
 	if err != nil {
 		outcomeLabel = "error"
-		if isClientError(err) {
+		switch {
+		case errors.Is(err, context.Canceled):
+			slog.DebugContext(ctx, "request canceled", "qq", req.QQ, "group", req.Group, "err", err)
+		case isClientError(err):
 			slog.WarnContext(ctx, "request failed", "qq", req.QQ, "group", req.Group, "err", err)
-		} else {
+		default:
 			slog.ErrorContext(ctx, "request failed", "qq", req.QQ, "group", req.Group, "err", err)
 		}
 	}
@@ -199,16 +214,41 @@ func isClientError(err error) bool {
 }
 
 func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Response, string, string, error) {
+	ctx, inv, prefs, err := p.parseInvocationWithLocale(ctx, req)
+	if err != nil {
+		return nil, "error", "", err
+	}
+
+	chainStart, tagRoute, resp, outcome, handled, err := p.resolveRouteOrBuiltin(ctx, inv, prefs)
+	if err != nil || handled {
+		return resp, outcome, "", err
+	}
+
+	delta, resp, outcome, handled, err := p.applyEnrichers(ctx, inv, prefs, tagRoute)
+	if err != nil || handled {
+		return resp, outcome, "", err
+	}
+
+	plan, resp, outcome, backend, handled, err := p.planAIRequest(ctx, inv, prefs, chainStart, delta)
+	if err != nil || handled {
+		return resp, outcome, backend, err
+	}
+
+	resp, outcome, err = p.evalAIPlan(ctx, plan)
+	return resp, outcome, plan.Target.Backend(), err
+}
+
+func (p *Pipeline) parseInvocationWithLocale(ctx context.Context, req model.Request) (context.Context, dsl.Invocation, *prefLoader, error) {
 	span := trace.SpanFromContext(ctx)
 	inv, err := dsl.Parse(req)
 	if err != nil {
 		loc := p.resolveLocaleForRawRequest(ctx, req)
-		return nil, "error", "", localizeParseError(loc, err)
+		return ctx, dsl.Invocation{}, nil, localizeParseError(loc, err)
 	}
 	prefs := &prefLoader{kv: p.kv, qq: inv.QQ, group: inv.Group}
 	loc, err := resolveLocale(ctx, inv, prefs)
 	if err != nil {
-		return nil, "error", "", err
+		return ctx, dsl.Invocation{}, nil, err
 	}
 	ctx = i18n.WithLocale(ctx, loc)
 	span.SetAttributes(
@@ -220,13 +260,20 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		attribute.Bool("rachibot.context_enabled", inv.Context.Enabled()),
 		attribute.Bool("rachibot.escaped", inv.Escaped),
 	)
+	return ctx, inv, prefs, nil
+}
 
-	chainStart := slices.Clone(inv.Chain)
-	var tagRoute string
+func (p *Pipeline) resolveRouteOrBuiltin(
+	ctx context.Context,
+	inv dsl.Invocation,
+	prefs *prefLoader,
+) (chainStart []string, tagRoute string, resp model.Response, outcome string, handled bool, err error) {
+	span := trace.SpanFromContext(ctx)
+	chainStart = slices.Clone(inv.Chain)
 	if inv.Name == "" {
 		tagRoute, err = p.findTagRoute(ctx, inv.Tags)
 		if err != nil {
-			return nil, "error", "", err
+			return nil, "", nil, "error", true, err
 		}
 		if tagRoute != "" {
 			chainStart = []string{tagRoute}
@@ -235,46 +282,73 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	}
 
 	if inv.Name == "" && tagRoute == "" {
-		if resp, handled, err := command.RunShortCircuit(ctx, p.deps, inv); err != nil || handled {
-			return resp, "short_circuit", "", err
+		if resp, ok, scErr := command.RunShortCircuit(ctx, p.deps, inv); scErr != nil || ok {
+			return nil, "", resp, "short_circuit", true, scErr
 		}
 	}
 
 	if !inv.Escaped && tagRoute == "" && inv.Name == "" {
 		switch inv.Msg {
 		case "clear":
-			n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
-			if err != nil {
-				return nil, "error", "", err
+			if p.kv == nil {
+				return nil, "", nil, "error", true, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+			}
+			n, delErr := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
+			if delErr != nil {
+				return nil, "", nil, "error", true, delErr
 			}
 			if n == 0 {
-				return textResp(i18n.T(ctx, i18n.KeyClearEmpty)), "builtin", "", nil
+				return nil, "", textResp(i18n.T(ctx, i18n.KeyClearEmpty)), "builtin", true, nil
 			}
-			return textResp(i18n.T(ctx, i18n.KeyClearDone)), "builtin", "", nil
+			return nil, "", textResp(i18n.T(ctx, i18n.KeyClearDone)), "builtin", true, nil
 		case "context":
-			return p.inspectContext(ctx, inv, prefs)
+			cResp, cOut, cErr := p.inspectContext(ctx, inv, prefs)
+			return nil, "", cResp, cOut, true, cErr
 		}
 	}
 
+	return chainStart, tagRoute, nil, "", false, nil
+}
+
+func (p *Pipeline) applyEnrichers(
+	ctx context.Context,
+	inv dsl.Invocation,
+	prefs *prefLoader,
+	tagRoute string,
+) (delta command.PromptDelta, resp model.Response, outcome string, handled bool, err error) {
 	enrichOutcome, err := command.RunEnrichers(ctx, p.deps, inv)
 	if err != nil {
-		return nil, "error", "", err
+		return command.PromptDelta{}, nil, "error", true, err
 	}
-	var delta command.PromptDelta
 	switch o := enrichOutcome.(type) {
 	case command.ShortCircuitOutcome:
-		return o.Response, "enricher_short", "", nil
+		return command.PromptDelta{}, o.Response, "enricher_short", true, nil
 	case command.ContinueOutcome:
 		delta = o.Delta
 	}
 
 	if !inv.Escaped && tagRoute == "" && inv.Msg == "" && inv.Ref == "" && inv.Attachment == nil && inv.Context.Enabled() &&
 		len(delta.Parts) == 0 && delta.MsgOverride == nil && delta.RouteOverride == "" {
-		return p.inspectContext(ctx, inv, prefs)
+		cResp, cOut, cErr := p.inspectContext(ctx, inv, prefs)
+		return command.PromptDelta{}, cResp, cOut, true, cErr
 	}
+	return delta, nil, "", false, nil
+}
 
+func (p *Pipeline) planAIRequest(
+	ctx context.Context,
+	inv dsl.Invocation,
+	prefs *prefLoader,
+	chainStart []string,
+	delta command.PromptDelta,
+) (plan ResolvedAIPlan, resp model.Response, outcome, backend string, handled bool, err error) {
+	loc := i18n.FromContext(ctx)
 	if delta.RouteOverride != "" {
-		chainStart = append(chainStart, delta.RouteOverride)
+		if len(chainStart) == 1 && chainStart[0] == "" {
+			chainStart = []string{delta.RouteOverride}
+		} else {
+			chainStart = append(chainStart, delta.RouteOverride)
+		}
 	}
 	msg := inv.Msg
 	if delta.MsgOverride != nil {
@@ -283,12 +357,13 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 
 	name, chain, err := p.resolveChain(ctx, chainStart)
 	if err != nil {
-		return nil, "error", "", err
+		return ResolvedAIPlan{}, nil, "error", "", true, err
 	}
 	target, err := provider.ParseTargetLocale(name, loc)
 	if err != nil {
-		return nil, "error", "", err
+		return ResolvedAIPlan{}, nil, "error", "", true, err
 	}
+	backend = target.Backend()
 	effectiveTags := inv.Tags
 	if delta.ExtraTags != nil {
 		effectiveTags = inv.Tags.Merge(delta.ExtraTags)
@@ -296,10 +371,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	imageOpts, imgConsumed := extractImageOptions(target, effectiveTags)
 
 	if !inv.Escaped && (inv.Tags.HasBare("name") || msg == "name") {
-		return textResp(name), "builtin", target.Backend(), nil
+		return ResolvedAIPlan{}, textResp(name), "builtin", backend, true, nil
 	}
 	if !inv.Escaped && (inv.Tags.HasBare("chain") || msg == "chain") {
-		return textResp(store.FormatAliasChain(chain)), "builtin", target.Backend(), nil
+		return ResolvedAIPlan{}, textResp(store.FormatAliasChain(chain)), "builtin", backend, true, nil
 	}
 
 	skipCtx := delta.SkipContext && !inv.Context.Enabled() && !inv.Tags.Has("context")
@@ -309,14 +384,14 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if !skipCtx {
 		convContext, explicitLen, hasExplicitLen, err = p.loadContext(ctx, inv, prefs, false)
 		if err != nil {
-			return nil, "error", target.Backend(), err
+			return ResolvedAIPlan{}, nil, "error", backend, true, err
 		}
 	}
 
 	consumed := append(slices.Clone(delta.ConsumedTags), imgConsumed...)
 	instructions, err := p.loadInstructions(ctx, effectiveTags, consumed)
 	if err != nil {
-		return nil, "error", target.Backend(), err
+		return ResolvedAIPlan{}, nil, "error", backend, true, err
 	}
 	if len(delta.InlineInstructions) > 0 {
 		combined := make([]string, 0, len(delta.InlineInstructions)+len(instructions))
@@ -326,10 +401,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	}
 
 	ref := inv.Ref
-	if ref != "" {
-		prefix, ok, err := p.kv.Get(ctx, store.Key("$prefix"))
-		if err != nil {
-			slog.WarnContext(ctx, "load $prefix failed", "err", err)
+	if ref != "" && p.kv != nil {
+		prefix, ok, getErr := p.kv.Get(ctx, store.Key("$prefix"))
+		if getErr != nil {
+			slog.WarnContext(ctx, "load $prefix failed", "err", getErr)
 		} else if ok && prefix != "" && strings.HasPrefix(ref, prefix) {
 			ref = strings.TrimSpace(strings.TrimPrefix(ref, prefix))
 		}
@@ -337,88 +412,85 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 
 	userParts := buildUserParts(inv, delta.Parts, msg, ref)
 	if len(userParts) == 0 {
-		return textResp(store.FormatAliasChain(chain)), "builtin", target.Backend(), nil
+		return ResolvedAIPlan{}, textResp(store.FormatAliasChain(chain)), "builtin", backend, true, nil
 	}
 	turnMessages := []model.Message{{Role: model.RoleUser, Parts: userParts}}
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
 	enrichedText := extractTextParts(delta.Parts)
 
-	call, err := buildProviderCall(loc, target, instructions, allMessages, imageOpts, enrichedText, msg, ref)
+	jevRuleYAML, err := validateTarget(loc, target, instructions)
 	if err != nil {
-		return nil, "error", target.Backend(), err
+		return ResolvedAIPlan{}, nil, "error", backend, true, err
 	}
 
-	mode, err := p.resolveEvalMode(ctx, target, inv.Tags, instructions, allMessages, enrichedText, msg, ref)
+	versusTargets, judgeTarget, err := p.resolveVersus(ctx, target, effectiveTags, instructions)
 	if err != nil {
-		return nil, "error", target.Backend(), err
+		return ResolvedAIPlan{}, nil, "error", backend, true, err
+	}
+	if len(versusTargets) > 0 && delta.PostProcess != nil {
+		return ResolvedAIPlan{}, nil, "error", backend, true, model.ErrBadInput(i18n.ByLocale(loc,
+			"该命令不支持与 #vs 多模型对比模式同时使用",
+			"This command cannot be combined with #vs versus comparison mode",
+		))
 	}
 
-	if !skipCtx && hasExplicitLen {
-		if _, saveErr := p.kv.HSet(ctx, store.PrefKey(inv.QQ, inv.Group), "length", strconv.Itoa(explicitLen)); saveErr != nil {
-			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "group", inv.Group, "err", saveErr)
-		}
-	}
-
-	plan := ResolvedAIPlan{
-		QQ:            inv.QQ,
-		Group:         inv.Group,
-		Call:          call,
-		Mode:          mode,
-		Instructions:  instructions,
-		AllMessages:   allMessages,
-		TurnMessages:  turnMessages,
-		RawMsg:        msg,
-		RawRef:        ref,
-		JudgeQuestion: buildJudgeQuestion(enrichedText, ref, msg),
-		WantMemo:      inv.Tags.Has("memo"),
-		SkipContext:   skipCtx,
-		PostProcess:   delta.PostProcess,
-	}
-	resp, outcome, err := p.evalAIPlan(ctx, plan)
-	return resp, outcome, call.Backend(), err
+	return ResolvedAIPlan{
+		QQ:             inv.QQ,
+		Group:          inv.Group,
+		Target:         target,
+		ImageOpts:      imageOpts,
+		JevRuleYAML:    jevRuleYAML,
+		Versus:         versusTargets,
+		Judge:          judgeTarget,
+		EffectiveTags:  effectiveTags,
+		Instructions:   instructions,
+		AllMessages:    allMessages,
+		TurnMessages:   turnMessages,
+		EnrichedText:   enrichedText,
+		RawMsg:         msg,
+		RawRef:         ref,
+		JudgeQuestion:  buildJudgeQuestion(enrichedText, ref, msg),
+		WantMemo:       inv.Tags.Has("memo"),
+		SkipContext:    skipCtx,
+		ExplicitLen:    explicitLen,
+		HasExplicitLen: hasExplicitLen,
+		PostProcess:    delta.PostProcess,
+	}, nil, "", backend, false, nil
 }
 
-func (p *Pipeline) resolveEvalMode(
+func (p *Pipeline) resolveVersus(
 	ctx context.Context,
 	primary provider.Target,
 	tags *dsl.TagSet,
 	instructions []string,
-	allMessages []model.Message,
-	enrichedText, rawMsg, rawRef string,
-) (evalMode, error) {
+) ([]provider.Target, provider.Target, error) {
 	versusTargets, err := p.resolveVersusTargets(ctx, primary, tags.Values("vs"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(versusTargets) == 0 {
-		return singleMode{}, nil
+		return nil, nil, nil
 	}
 
-	opponents := make([]ProviderCall, 0, len(versusTargets))
 	loc := i18n.FromContext(ctx)
 	for _, t := range versusTargets {
-		call, callErr := buildProviderCall(loc, t, instructions, allMessages, nil, enrichedText, rawMsg, rawRef)
-		if callErr != nil {
-			return nil, callErr
+		if _, err := validateTarget(loc, t, instructions); err != nil {
+			return nil, nil, err
 		}
-		opponents = append(opponents, call)
 	}
 
 	var judgeTarget provider.Target
 	if rawJudge, ok := tags.First("judge"); ok && strings.TrimSpace(rawJudge) != "" {
 		jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
 		if jErr != nil {
-			return nil, jErr
+			return nil, nil, jErr
 		}
 		if _, isJev := jt.(provider.JevTarget); isJev {
-			return nil, model.ErrBadInput(i18n.Pick(ctx, "裁判模型不支持决策模型（jev）", "Judge model cannot be a decision model (jev)"))
+			return nil, nil, model.ErrBadInput(i18n.Pick(ctx, "裁判模型不支持决策模型（jev）", "Judge model cannot be a decision model (jev)"))
 		}
 		judgeTarget = jt
 	}
-	return versusMode{
-		Opponents: opponents,
-		Judge:     judgeTarget,
-	}, nil
+	return versusTargets, judgeTarget, nil
 }
 
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
@@ -467,47 +539,41 @@ func peekRawHeaderLocale(msg string) (i18n.Locale, bool) {
 	if ltIdx := strings.IndexAny(tagsPart, "<>"); ltIdx >= 0 {
 		tagsPart = tagsPart[:ltIdx]
 	}
-	var resolved i18n.Locale
-	var found bool
+	var tagLoc, langLoc i18n.Locale
+	var hasTagLoc, hasLangLoc bool
 	for seg := range strings.SplitSeq(tagsPart, "#") {
 		switch seg {
 		case "zh":
-			resolved, found = i18n.Zh, true
+			tagLoc, hasTagLoc = i18n.Zh, true
 		case "en":
-			resolved, found = i18n.En, true
+			tagLoc, hasTagLoc = i18n.En, true
 		default:
 			if k, v, ok := strings.Cut(seg, ":"); ok && k == "lang" {
 				if loc, parsed := i18n.ParseLocale(v); parsed {
-					resolved, found = loc, true
+					langLoc, hasLangLoc = loc, true
 				}
 			}
 		}
 	}
-	return resolved, found
+	if hasTagLoc {
+		return tagLoc, true
+	}
+	if hasLangLoc {
+		return langLoc, true
+	}
+	return "", false
 }
 
 func (p *Pipeline) resolveLocaleForRawRequest(ctx context.Context, req model.Request) i18n.Locale {
 	if loc, ok := peekRawHeaderLocale(req.Msg); ok {
 		return loc
 	}
-	if p.kv == nil {
+	prefs := &prefLoader{kv: p.kv, qq: req.QQ, group: req.Group}
+	loc, err := resolveLocaleFromPrefs(ctx, prefs)
+	if err != nil {
 		return i18n.Zh
 	}
-	rawPref, found, err := p.kv.HGet(ctx, store.PrefKey(req.QQ, req.Group), "lang")
-	if err == nil && found {
-		if loc, ok := i18n.ParseLocale(rawPref); ok {
-			return loc
-		}
-	}
-	if req.Group != "" {
-		rawPref, found, err = p.kv.HGet(ctx, store.PrefGlobalKey(req.QQ), "lang")
-		if err == nil && found {
-			if loc, ok := i18n.ParseLocale(rawPref); ok {
-				return loc
-			}
-		}
-	}
-	return i18n.Zh
+	return loc
 }
 
 func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Target, rawSpecs []string) ([]provider.Target, error) {
@@ -587,6 +653,10 @@ func resolveLocale(ctx context.Context, inv dsl.Invocation, prefs *prefLoader) (
 			return loc, nil
 		}
 	}
+	return resolveLocaleFromPrefs(ctx, prefs)
+}
+
+func resolveLocaleFromPrefs(ctx context.Context, prefs *prefLoader) (i18n.Locale, error) {
 	rawPref, err := prefs.get(ctx, "lang")
 	if err != nil {
 		return i18n.Zh, err
@@ -598,6 +668,9 @@ func resolveLocale(ctx context.Context, inv dsl.Invocation, prefs *prefLoader) (
 }
 
 func (p *Pipeline) findTagRoute(ctx context.Context, tags *dsl.TagSet) (string, error) {
+	if p.kv == nil {
+		return "", nil
+	}
 	var candidateTags []string
 	var keys []store.ScalarKey
 	for _, tag := range tags.BareKeys() {
@@ -631,6 +704,9 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 		)
 		telemetry.EndSpan(span, err)
 	}()
+	if p.kv == nil && len(start) > 0 && !strings.Contains(strings.TrimPrefix(strings.TrimSpace(start[len(start)-1]), "/"), "/") {
+		return "", nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	}
 	return store.ResolveAliasChain(ctx, p.kv, start, maxContextLength)
 }
 
@@ -659,10 +735,16 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, prefs *p
 		explicitLen = n
 		hasExplicitLen = true
 	} else if v, ok := inv.Tags.First("context"); ok {
-		length, hasExplicitLen = parseContextLength(v, defaultContext)
-		if hasExplicitLen {
-			explicitLen = length
+		parsed, convErr := strconv.Atoi(strings.TrimSpace(v))
+		if convErr != nil {
+			return nil, 0, false, model.ErrBadInput(i18n.T(ctx, i18n.KeyDSLContextFormat))
 		}
+		if parsed < 0 || parsed > maxContextLength {
+			return nil, 0, false, model.ErrBadInput(i18n.T(ctx, i18n.KeyDSLContextRange))
+		}
+		length = parsed
+		explicitLen = parsed
+		hasExplicitLen = true
 	} else {
 		featLen, err := prefs.get(ctx, "length")
 		if err != nil {
@@ -671,7 +753,7 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, prefs *p
 		length, _ = parseContextLength(featLen, defaultContext)
 	}
 
-	if length <= 0 {
+	if length <= 0 || p.kv == nil {
 		return out, explicitLen, hasExplicitLen, nil
 	}
 
@@ -705,6 +787,9 @@ func (p *Pipeline) loadInstructions(
 	if len(keys) == 0 {
 		return nil, nil
 	}
+	if p.kv == nil {
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	}
 
 	vals, found, err := p.kv.MGet(ctx, keys...)
 	if err != nil {
@@ -720,18 +805,18 @@ func (p *Pipeline) loadInstructions(
 	return instructions, nil
 }
 
-func (p *Pipeline) inspectContext(ctx context.Context, inv dsl.Invocation, prefs *prefLoader) (model.Response, string, string, error) {
+func (p *Pipeline) inspectContext(ctx context.Context, inv dsl.Invocation, prefs *prefLoader) (model.Response, string, error) {
 	convContext, _, _, err := p.loadContext(ctx, inv, prefs, true)
 	if err != nil {
-		return nil, "error", "", err
+		return nil, "error", err
 	}
 	if inv.Tags.Has("raw") {
-		return model.JSONResponse{Value: convContext}, "builtin", "", nil
+		return model.JSONResponse{Value: convContext}, "builtin", nil
 	}
 	if len(convContext) == 0 {
-		return textResp(i18n.T(ctx, i18n.KeyContextEmpty)), "builtin", "", nil
+		return textResp(i18n.T(ctx, i18n.KeyContextEmpty)), "builtin", nil
 	}
-	return textResp(formatContextSummary(convContext)), "builtin", "", nil
+	return textResp(formatContextSummary(convContext)), "builtin", nil
 }
 
 func textResp(s string) model.Response {

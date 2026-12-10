@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestGenerate(t *testing.T) {
@@ -83,6 +87,108 @@ func TestGenerate(t *testing.T) {
 		t.Fatalf("expected 4 HTTP calls, got %d: %v", len(steps), steps)
 	}
 }
+
+func TestOpenCodeEmptyPasswordWaitAbortTransportErrAndSingleSpan(t *testing.T) {
+	t.Run("omits Authorization header when serverPassword is empty and emits only opencode.generate span", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		prevTP := otel.GetTracerProvider()
+		otel.SetTracerProvider(tp)
+		defer func() {
+			otel.SetTracerProvider(prevTP)
+			_ = tp.Shutdown(context.Background())
+		}()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "" {
+				t.Fatalf("expected no Authorization header when password empty, got %q", got)
+			}
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+				_, _ = w.Write([]byte(`{"id":"ses_noauth"}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_noauth/prompt":
+				_, _ = w.Write([]byte(`{}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/experimental/session/ses_noauth/wait":
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_noauth/message":
+				_, _ = w.Write([]byte(`{"data":[{"type":"assistant","content":[{"type":"text","text":"done"}]}]}`))
+			default:
+				t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		p := NewProvider(srv.URL, "", srv.Client())
+		res, err := p.Generate(t.Context(), provider.OpenCodeRequest{
+			Target: provider.OpenCodeTarget{Provider: "openai", Model: "gpt-5"},
+			RawMsg: "hi",
+		})
+		if err != nil || res.Text != "done" {
+			t.Fatalf("Generate = (%+v, %v)", res, err)
+		}
+		spans := exp.GetSpans()
+		if len(spans) != 1 || spans[0].Name != "opencode.generate" {
+			t.Fatalf("expected single opencode.generate span, got %d (%+v)", len(spans), spans)
+		}
+	})
+
+	t.Run("aborts session when ctx canceled during wait", func(t *testing.T) {
+		var aborted atomic.Bool
+		waitStarted := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+				_, _ = w.Write([]byte(`{"id":"ses_cancel"}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_cancel/prompt":
+				_, _ = w.Write([]byte(`{}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/experimental/session/ses_cancel/wait":
+				close(waitStarted)
+				<-r.Context().Done()
+			case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_cancel/abort":
+				aborted.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			<-waitStarted
+			cancel()
+		}()
+
+		p := NewProvider(srv.URL, "pw", srv.Client())
+		_, err := p.Generate(ctx, provider.OpenCodeRequest{
+			Target: provider.OpenCodeTarget{Provider: "openai", Model: "gpt-5"},
+			RawMsg: "hi",
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if !aborted.Load() {
+			t.Fatal("expected best-effort POST /api/session/{id}/abort on wait cancellation")
+		}
+	})
+
+	t.Run("maps transport errors to ErrUnavailable", func(t *testing.T) {
+		p := NewProvider("http://127.0.0.1:1", "", &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial tcp: connection refused")
+		})})
+		_, err := p.Generate(t.Context(), provider.OpenCodeRequest{
+			Target: provider.OpenCodeTarget{Provider: "openai", Model: "gpt-5"},
+			RawMsg: "hi",
+		})
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("transport err = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestOpenCodeDoJSONRejectsOversizedResponse(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

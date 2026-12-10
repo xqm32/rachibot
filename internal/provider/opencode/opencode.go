@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
@@ -39,10 +41,14 @@ func NewProvider(baseURL, serverPassword string, httpClient *http.Client) *Provi
 	if httpClient == nil {
 		httpClient = provider.DefaultHTTPClient()
 	}
-	creds := base64.StdEncoding.EncodeToString([]byte("opencode:" + serverPassword))
+	var authHeader string
+	if serverPassword != "" {
+		creds := base64.StdEncoding.EncodeToString([]byte("opencode:" + serverPassword))
+		authHeader = "Basic " + creds
+	}
 	return &Provider{
 		baseURL:    strings.TrimRight(baseURL, "/"),
-		authHeader: "Basic " + creds,
+		authHeader: authHeader,
 		httpClient: httpClient,
 	}
 }
@@ -97,7 +103,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (
 		return provider.GenerateResult{}, model.ErrBadInput("no model specified")
 	}
 
-	ctx, span := opencodeTracer.Start(ctx, "gen_ai.session opencode",
+	ctx, span := opencodeTracer.Start(ctx, "opencode.generate",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			attribute.String("gen_ai.provider.name", "opencode"),
@@ -109,8 +115,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (
 	defer func() { telemetry.EndSpan(span, err) }()
 
 	var sessResp sessionResponse
-	sessCtx, sessSpan := opencodeTracer.Start(ctx, "opencode.session.create", trace.WithSpanKind(trace.SpanKindClient))
-	err = p.doJSON(sessCtx, http.MethodPost, "/api/session", createSessionRequest{
+	err = p.doJSON(ctx, http.MethodPost, "/api/session", createSessionRequest{
 		Agent: "piovium",
 		Model: sessionModel{
 			ProviderID: req.Target.Provider,
@@ -118,7 +123,6 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (
 			Variant:    req.Target.Variant,
 		},
 	}, &sessResp)
-	telemetry.EndSpan(sessSpan, err)
 	if err != nil {
 		return provider.GenerateResult{}, err
 	}
@@ -137,26 +141,25 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (
 	}
 
 	escapedID := url.PathEscape(sessionID)
-	promptCtx, promptSpan := opencodeTracer.Start(ctx, "opencode.session.prompt", trace.WithSpanKind(trace.SpanKindClient))
-	err = p.doJSON(promptCtx, http.MethodPost, "/api/session/"+escapedID+"/prompt", promptRequest{
+	err = p.doJSON(ctx, http.MethodPost, "/api/session/"+escapedID+"/prompt", promptRequest{
 		Text: promptText,
 	}, nil)
-	telemetry.EndSpan(promptSpan, err)
 	if err != nil {
 		return provider.GenerateResult{}, err
 	}
 
-	waitCtx, waitSpan := opencodeTracer.Start(ctx, "opencode.session.wait", trace.WithSpanKind(trace.SpanKindClient))
-	err = p.doJSON(waitCtx, http.MethodPost, "/api/experimental/session/"+escapedID+"/wait", nil, nil)
-	telemetry.EndSpan(waitSpan, err)
+	err = p.doJSON(ctx, http.MethodPost, "/api/experimental/session/"+escapedID+"/wait", nil, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = p.doJSON(abortCtx, http.MethodPost, "/api/session/"+escapedID+"/abort", nil, nil)
+			cancel()
+		}
 		return provider.GenerateResult{}, err
 	}
 
 	var listResp messageListResponse
-	msgCtx, msgSpan := opencodeTracer.Start(ctx, "opencode.message.list", trace.WithSpanKind(trace.SpanKindClient))
-	err = p.doJSON(msgCtx, http.MethodGet, "/api/session/"+escapedID+"/message?type=assistant&order=desc&limit=1", nil, &listResp)
-	telemetry.EndSpan(msgSpan, err)
+	err = p.doJSON(ctx, http.MethodGet, "/api/session/"+escapedID+"/message?type=assistant&order=desc&limit=1", nil, &listResp)
 	if err != nil {
 		return provider.GenerateResult{}, err
 	}
@@ -183,10 +186,10 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (
 	if req.Target.Variant != "" {
 		modelID += "$" + req.Target.Variant
 	}
+	span.SetAttributes(attribute.String("gen_ai.response.model", modelID))
 
 	return provider.GenerateResult{
 		Text:    strings.Join(texts, "\n\n"),
-		Usage:   map[string]any{},
 		ModelID: modelID,
 	}, nil
 }
@@ -206,13 +209,15 @@ func (p *Provider) doJSON(ctx context.Context, method, path string, reqBody any,
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", p.authHeader)
+	if p.authHeader != "" {
+		req.Header.Set("Authorization", p.authHeader)
+	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return err
+		return mapTransportError(err)
 	}
 	defer func() {
 		model.DrainBody(resp.Body)
@@ -220,7 +225,7 @@ func (p *Provider) doJSON(ctx context.Context, method, path string, reqBody any,
 	}()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenCodeResponseBytes+1))
 	if err != nil {
-		return err
+		return mapTransportError(err)
 	}
 	if int64(len(respBytes)) > maxOpenCodeResponseBytes {
 		return model.ErrServiceUnavailable(fmt.Sprintf("opencode response exceeds %d bytes limit", maxOpenCodeResponseBytes))
@@ -237,7 +242,23 @@ func (p *Provider) doJSON(ctx context.Context, method, path string, reqBody any,
 		return model.WrapDomainError(model.DomainKindForStatus(resp.StatusCode), msg, cause)
 	}
 	if out != nil && len(respBytes) > 0 {
-		return json.Unmarshal(respBytes, out)
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return model.WrapDomainError(model.ErrUnavailable, "invalid opencode response", err)
+		}
 	}
 	return nil
+}
+
+func mapTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	msg := model.ExtractErrorMessage(err.Error())
+	if msg == "" {
+		msg = "opencode request failed"
+	}
+	return model.WrapDomainError(model.ErrUnavailable, msg, err)
 }

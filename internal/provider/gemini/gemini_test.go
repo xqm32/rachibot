@@ -40,23 +40,23 @@ func TestParseThinkingLevel(t *testing.T) {
 }
 
 func TestResolveMIMEType(t *testing.T) {
-	if got := resolveMIMEType("image/webp; charset=utf-8", "image", []byte("ignored")); got != "image/webp" {
+	if got := provider.ResolveMIMEType("image/webp; charset=utf-8", "image", []byte("ignored")); got != "image/webp" {
 		t.Fatalf("got %q, want image/webp", got)
 	}
-	if got := resolveMIMEType("application/octet-stream", "application/pdf", []byte("ignored")); got != "application/pdf" {
+	if got := provider.ResolveMIMEType("application/octet-stream", "application/pdf", []byte("ignored")); got != "application/pdf" {
 		t.Fatalf("got %q, want application/pdf", got)
 	}
 	pngHeader := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
-	if got := resolveMIMEType("", "image", pngHeader); got != "image/png" {
+	if got := provider.ResolveMIMEType("", "image", pngHeader); got != "image/png" {
 		t.Fatalf("got %q, want image/png", got)
 	}
-	if got := resolveMIMEType("image/jpg", "image", []byte("ignored")); got != "image/jpeg" {
+	if got := provider.ResolveMIMEType("image/jpg", "image", []byte("ignored")); got != "image/jpeg" {
 		t.Fatalf("got %q, want image/jpeg", got)
 	}
-	if got := resolveMIMEType("binary/octet-stream", "image", pngHeader); got != "image/png" {
+	if got := provider.ResolveMIMEType("binary/octet-stream", "image", pngHeader); got != "image/png" {
 		t.Fatalf("got %q, want image/png", got)
 	}
-	if got := resolveMIMEType("text/plain", "image", pngHeader); got != "image/png" {
+	if got := provider.ResolveMIMEType("text/plain", "image", pngHeader); got != "image/png" {
 		t.Fatalf("got %q, want image/png", got)
 	}
 }
@@ -154,7 +154,10 @@ func FuzzDecodeDataURL(f *testing.F) {
 		f.Add(s, "image/png")
 	}
 	f.Fuzz(func(_ *testing.T, raw, fallbackMIME string) {
-		_, _, _ = decodeDataURL(raw, fallbackMIME)
+		if !strings.HasPrefix(strings.ToLower(raw), "data:") {
+			return
+		}
+		_, _, _ = provider.FetchMedia(context.Background(), nil, raw, fallbackMIME, maxDownloadBytes)
 	})
 }
 
@@ -412,7 +415,7 @@ func TestDownloadURLTransportErrorClassification(t *testing.T) {
 		p := NewProvider("k", &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			return nil, r.Context().Err()
 		})})
-		_, _, err := p.downloadURL(cctx, "https://example.com/a.png", "image/png")
+		_, _, err := p.loadFile(cctx, "https://example.com/a.png", "image/png", maxDownloadBytes)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
@@ -422,11 +425,11 @@ func TestDownloadURLTransportErrorClassification(t *testing.T) {
 		p := NewProvider("k", &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			return nil, netguard.ErrSSRFBlocked
 		})})
-		_, _, err := p.downloadURL(ctx, "https://127.0.0.1/secret", "image/png")
+		_, _, err := p.loadFile(ctx, "https://127.0.0.1/secret", "image/png", maxDownloadBytes)
 		if !errors.Is(err, model.ErrInvalidInput) {
 			t.Fatalf("SSRF err = %v, want ErrInvalidInput", err)
 		}
-		_, _, badURLErr := p.downloadURL(ctx, "://bad-url", "image/png")
+		_, _, badURLErr := p.loadFile(ctx, "://bad-url", "image/png", maxDownloadBytes)
 		if !errors.Is(badURLErr, model.ErrInvalidInput) {
 			t.Fatalf("bad URL err = %v, want ErrInvalidInput", badURLErr)
 		}
@@ -436,9 +439,109 @@ func TestDownloadURLTransportErrorClassification(t *testing.T) {
 		p := NewProvider("k", &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			return nil, errors.New("connection refused")
 		})})
-		_, _, err := p.downloadURL(ctx, "https://example.com/a.png", "image/png")
+		_, _, err := p.loadFile(ctx, "https://example.com/a.png", "image/png", maxDownloadBytes)
 		if !errors.Is(err, model.ErrUnavailable) {
 			t.Fatalf("transport err = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+func TestGeminiAggregateMediaCapAndResponseGuards(t *testing.T) {
+	t.Run("enforces aggregate 25 MiB cap across multiple attachments", func(t *testing.T) {
+		p := NewProvider("k", nil)
+		chunk := make([]byte, 15<<20)
+		_, err := p.buildContents(t.Context(), []model.Message{
+			{
+				Role: model.RoleUser,
+				Parts: []model.Part{
+					model.InlineFilePart{MediaType: "image/png", Data: chunk},
+					model.InlineFilePart{MediaType: "image/png", Data: chunk},
+				},
+			},
+		})
+		if !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("aggregate cap err = %v, want ErrInvalidInput", err)
+		}
+	})
+
+	t.Run("no candidates without BlockReason returns ErrUnavailable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[]}`))
+		}))
+		defer srv.Close()
+
+		httpClient := srv.Client()
+		orig := httpClient.Transport
+		httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			clone.URL.Scheme = "http"
+			clone.URL.Host = srv.Listener.Addr().String()
+			return orig.RoundTrip(clone)
+		})
+
+		p := NewProvider("k", httpClient)
+		_, err := p.Generate(t.Context(), provider.GeminiRequest{
+			Target:   provider.GeminiTarget{Model: "gemini-2.5-flash"},
+			Messages: []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "hi"}}}},
+		})
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("empty candidates err = %v, want ErrUnavailable", err)
+		}
+	})
+
+	t.Run("safety FinishReason maps to ErrUnprocessable and UsageMetadata populates Usage", func(t *testing.T) {
+		var mode string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if mode == "safety" {
+				_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"SAFETY"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"modelVersion":"gemini-2.5-flash",
+				"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"ok"}]}}],
+				"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"thoughtsTokenCount":3,"totalTokenCount":21}
+			}`))
+		}))
+		defer srv.Close()
+
+		httpClient := srv.Client()
+		orig := httpClient.Transport
+		httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			clone.URL.Scheme = "http"
+			clone.URL.Host = srv.Listener.Addr().String()
+			return orig.RoundTrip(clone)
+		})
+
+		p := NewProvider("k", httpClient)
+		mode = "safety"
+		_, err := p.Generate(t.Context(), provider.GeminiRequest{
+			Target:   provider.GeminiTarget{Model: "gemini-2.5-flash"},
+			Messages: []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "hi"}}}},
+		})
+		if !errors.Is(err, model.ErrUnprocessable) {
+			t.Fatalf("safety err = %v, want ErrUnprocessable", err)
+		}
+
+		mode = "ok"
+		res, err := p.Generate(t.Context(), provider.GeminiRequest{
+			Target:   provider.GeminiTarget{Model: "gemini-2.5-flash"},
+			Messages: []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Generate ok error: %v", err)
+		}
+		if res.Usage.InputTokens != 11 || res.Usage.OutputTokens != 7 || res.Usage.ReasoningTokens != 3 || res.Usage.TotalTokens != 21 {
+			t.Fatalf("unexpected Usage: %+v", res.Usage)
+		}
+	})
+
+	t.Run("transport error normalizes to ErrUnavailable", func(t *testing.T) {
+		err := normalizeGeminiError(errors.New("dial tcp: connection refused"))
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("normalizeGeminiError = %v, want ErrUnavailable", err)
 		}
 	})
 }

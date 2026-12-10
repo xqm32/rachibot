@@ -12,6 +12,10 @@ import (
 	"github.com/OpenRouterTeam/go-sdk/models/sdkerrors"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/netguard"
+	"github.com/xqm32/rachibot/internal/provider"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestToSDKMessage(t *testing.T) {
@@ -194,4 +198,98 @@ func TestResolveImageURLTransportErrorClassification(t *testing.T) {
 	if _, err := pDown.resolveImageURL(ctx, "https://example.com/img.png"); !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("transport err = %v, want ErrUnavailable", err)
 	}
+}
+
+func TestOpenRouterGenerateEdgeCasesReasoningSpanAndDecideYAML(t *testing.T) {
+	t.Run("empty choices and raw network errors return ErrUnavailable", func(t *testing.T) {
+		if err := normalizeError(errors.New("dial tcp: reset")); !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("normalizeError = %v, want ErrUnavailable", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","model":"openai/gpt-5","created":1,"object":"chat.completion","choices":[]}`))
+		}))
+		defer srv.Close()
+
+		hc := srv.Client()
+		orig := hc.Transport
+		hc.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+			clone := r.Clone(r.Context())
+			clone.URL.Scheme = "http"
+			clone.URL.Host = srv.Listener.Addr().String()
+			return orig.RoundTrip(clone)
+		})
+		p := NewProvider("test-key", hc)
+		_, err := p.Generate(t.Context(), provider.OpenRouterRequest{
+			Target:   provider.OpenRouterTarget{Model: "openai/gpt-5"},
+			Messages: []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "hi"}}}},
+		})
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("empty choices err = %v, want ErrUnavailable", err)
+		}
+	})
+
+	t.Run("records reasoning_tokens on span and Usage", func(t *testing.T) {
+		exp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+		prevTP := otel.GetTracerProvider()
+		otel.SetTracerProvider(tp)
+		defer func() {
+			otel.SetTracerProvider(prevTP)
+			_ = tp.Shutdown(context.Background())
+		}()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"c2",
+				"model":"openai/o3",
+				"created":1,
+				"object":"chat.completion",
+				"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"42"}}],
+				"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"cost":0.05,"completion_tokens_details":{"reasoning_tokens":12}}
+			}`))
+		}))
+		defer srv.Close()
+
+		hc := srv.Client()
+		orig := hc.Transport
+		hc.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+			clone := r.Clone(r.Context())
+			clone.URL.Scheme = "http"
+			clone.URL.Host = srv.Listener.Addr().String()
+			return orig.RoundTrip(clone)
+		})
+		p := NewProvider("test-key", hc)
+		res, err := p.Generate(t.Context(), provider.OpenRouterRequest{
+			Target:   provider.OpenRouterTarget{Model: "openai/o3"},
+			Messages: []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Generate error: %v", err)
+		}
+		if res.Usage.ReasoningTokens != 12 || res.Usage.Cost == nil || *res.Usage.Cost != 0.05 {
+			t.Fatalf("unexpected Usage: %+v", res.Usage)
+		}
+		var foundReasoning bool
+		for _, sp := range exp.GetSpans() {
+			for _, attr := range sp.Attributes {
+				if attr.Key == "gen_ai.usage.reasoning_tokens" && attr.Value.AsInt64() == 12 {
+					foundReasoning = true
+				}
+			}
+		}
+		if !foundReasoning {
+			t.Fatal("missing gen_ai.usage.reasoning_tokens=12 attribute on OpenRouter span")
+		}
+	})
+
+	t.Run("Decide wraps non-string YAML map key marshal error as ErrInvalidInput", func(t *testing.T) {
+		p := NewProvider("test-key", nil)
+		_, err := p.Decide(t.Context(), provider.JevTarget{Model: "openai/gpt-5"}, "state", "[1, 2]: {type: bool}\n", "u1")
+		if !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("Decide non-string YAML key err = %v, want ErrInvalidInput", err)
+		}
+	})
 }

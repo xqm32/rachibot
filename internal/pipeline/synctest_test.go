@@ -282,11 +282,8 @@ func TestGeneratePanicReleasesLimiter(t *testing.T) {
 
 	lim := p.poolLimiters[poolGemini]
 	plan := ResolvedAIPlan{
-		QQ: "u1",
-		Call: GeminiCall{
-			TargetVal: provider.GeminiTarget{Raw: "gemini/gemini-2.5-flash", Model: "gemini-2.5-flash"},
-		},
-		Mode: singleMode{},
+		QQ:     "u1",
+		Target: provider.GeminiTarget{Raw: "gemini/gemini-2.5-flash", Model: "gemini-2.5-flash"},
 	}
 	func() {
 		defer func() {

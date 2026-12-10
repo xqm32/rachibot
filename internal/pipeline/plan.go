@@ -27,191 +27,54 @@ var roleEmoji = map[model.Role]string{
 	model.RoleTool:      "🔧",
 }
 
-// ProviderCall is a sealed Sum Type representing a provider-specific lowered generation call.
-// Mutually exclusive fields (Image options on Gemini, RuleYAML on Jev, RawMsg/RawRef on OpenCode)
-// are only representable on their corresponding concrete variants.
-type ProviderCall interface {
-	isProviderCall()
-	Backend() string
-	ModelID() string
-	RawSpec() string
-	Target() provider.Target
+// ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
+type ResolvedAIPlan struct {
+	QQ             string
+	Group          string
+	Target         provider.Target
+	ImageOpts      *provider.ImageOptions
+	JevRuleYAML    string
+	Versus         []provider.Target
+	Judge          provider.Target
+	EffectiveTags  *dsl.TagSet
+	Instructions   []string
+	AllMessages    []model.Message
+	TurnMessages   []model.Message
+	EnrichedText   string
+	RawMsg         string
+	RawRef         string
+	JudgeQuestion  string
+	WantMemo       bool
+	SkipContext    bool
+	ExplicitLen    int
+	HasExplicitLen bool
+	PostProcess    command.PostProcessor
 }
 
-// GeminiCall carries a validated Google Gemini request payload.
-type GeminiCall struct {
-	TargetVal    provider.GeminiTarget
-	Instructions []string
-	Messages     []model.Message
-	Image        *provider.ImageOptions
-}
-
-func (GeminiCall) isProviderCall() {}
-
-// Backend returns the backend identifier.
-func (c GeminiCall) Backend() string { return c.TargetVal.Backend() }
-
-// ModelID returns the resolved model identifier.
-func (c GeminiCall) ModelID() string { return c.TargetVal.ModelID() }
-
-// RawSpec returns the normalized target specification.
-func (c GeminiCall) RawSpec() string { return c.TargetVal.RawSpec() }
-
-// Target returns the underlying provider.Target.
-func (c GeminiCall) Target() provider.Target { return c.TargetVal }
-
-// OpenRouterCall carries a validated OpenRouter chat/agent request payload.
-type OpenRouterCall struct {
-	TargetVal    provider.OpenRouterTarget
-	Instructions []string
-	Messages     []model.Message
-}
-
-func (OpenRouterCall) isProviderCall() {}
-
-// Backend returns the backend identifier.
-func (c OpenRouterCall) Backend() string { return c.TargetVal.Backend() }
-
-// ModelID returns the resolved model identifier.
-func (c OpenRouterCall) ModelID() string { return c.TargetVal.ModelID() }
-
-// RawSpec returns the normalized target specification.
-func (c OpenRouterCall) RawSpec() string { return c.TargetVal.RawSpec() }
-
-// Target returns the underlying provider.Target.
-func (c OpenRouterCall) Target() provider.Target { return c.TargetVal }
-
-// OpenCodeCall carries a validated OpenCode v2 request payload.
-type OpenCodeCall struct {
-	TargetVal provider.OpenCodeTarget
-	RawMsg    string
-	RawRef    string
-}
-
-func (OpenCodeCall) isProviderCall() {}
-
-// Backend returns the backend identifier.
-func (c OpenCodeCall) Backend() string { return c.TargetVal.Backend() }
-
-// ModelID returns the resolved model identifier.
-func (c OpenCodeCall) ModelID() string { return c.TargetVal.ModelID() }
-
-// RawSpec returns the normalized target specification.
-func (c OpenCodeCall) RawSpec() string { return c.TargetVal.RawSpec() }
-
-// Target returns the underlying provider.Target.
-func (c OpenCodeCall) Target() provider.Target { return c.TargetVal }
-
-// JevCall carries a validated Alpha Decisions evaluation request with a non-empty YAML rule.
-type JevCall struct {
-	TargetVal provider.JevTarget
-	State     string
-	RuleYAML  string
-}
-
-func (JevCall) isProviderCall() {}
-
-// Backend returns the backend identifier.
-func (c JevCall) Backend() string { return c.TargetVal.Backend() }
-
-// ModelID returns the resolved model identifier.
-func (c JevCall) ModelID() string { return c.TargetVal.ModelID() }
-
-// RawSpec returns the normalized target specification.
-func (c JevCall) RawSpec() string { return c.TargetVal.RawSpec() }
-
-// Target returns the underlying provider.Target.
-func (c JevCall) Target() provider.Target { return c.TargetVal }
-
-func buildProviderCall(
-	loc i18n.Locale,
-	target provider.Target,
-	instructions []string,
-	messages []model.Message,
-	imageOpts *provider.ImageOptions,
-	enrichedText, rawMsg, rawRef string,
-) (ProviderCall, error) {
+func validateTarget(loc i18n.Locale, target provider.Target, instructions []string) (string, error) {
 	switch t := target.(type) {
 	case nil:
-		return nil, model.ErrBadInput(i18n.ByLocale(loc, "不支持的模型目标格式", "Unsupported model target format"))
-	case provider.GeminiTarget:
-		return GeminiCall{
-			TargetVal:    t,
-			Instructions: instructions,
-			Messages:     messages,
-			Image:        imageOpts,
-		}, nil
-	case provider.OpenCodeTarget:
-		return OpenCodeCall{
-			TargetVal: t,
-			RawMsg:    joinNonEmpty(enrichedText, rawMsg),
-			RawRef:    rawRef,
-		}, nil
+		return "", model.ErrBadInput(i18n.ByLocale(loc, "不支持的模型目标格式", "Unsupported model target format"))
+	case provider.GeminiTarget, provider.OpenRouterTarget, provider.OpenCodeTarget:
+		_ = t
+		return "", nil
 	case provider.JevTarget:
 		if len(instructions) == 0 || strings.TrimSpace(instructions[0]) == "" {
-			return nil, model.ErrBadInput(i18n.ByLocale(loc,
+			return "", model.ErrBadInput(i18n.ByLocale(loc,
 				"该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容",
 				"This decision model requires a #tag pointing to a YAML rule\nExample: /x/jev/openai/gpt-5#judge content",
 			))
 		}
-		return JevCall{
-			TargetVal: t,
-			State:     buildJevState(enrichedText, rawRef, rawMsg),
-			RuleYAML:  instructions[0],
-		}, nil
-	case provider.OpenRouterTarget:
-		return OpenRouterCall{
-			TargetVal:    t,
-			Instructions: instructions,
-			Messages:     messages,
-		}, nil
+		return instructions[0], nil
 	}
-	return nil, model.ErrBadInput(i18n.ByLocale(loc, "不支持的模型目标格式", "Unsupported model target format"))
+	return "", model.ErrBadInput(i18n.ByLocale(loc, "不支持的模型目标格式", "Unsupported model target format"))
 }
-
-// ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
-type ResolvedAIPlan struct {
-	QQ            string
-	Group         string
-	Call          ProviderCall
-	Mode          evalMode
-	Instructions  []string
-	AllMessages   []model.Message
-	TurnMessages  []model.Message
-	RawMsg        string
-	RawRef        string
-	JudgeQuestion string
-	WantMemo      bool
-	SkipContext   bool
-	PostProcess   command.PostProcessor
-}
-
-func (p ResolvedAIPlan) withSingleCall(call ProviderCall) ResolvedAIPlan {
-	sub := p
-	sub.Call = call
-	sub.Mode = singleMode{}
-	sub.SkipContext = false
-	sub.PostProcess = nil
-	return sub
-}
-
-type evalMode interface{ isEvalMode() }
-
-type singleMode struct{}
-
-func (singleMode) isEvalMode() {}
-
-type versusMode struct {
-	Opponents []ProviderCall
-	Judge     provider.Target
-}
-
-func (versusMode) isEvalMode() {}
 
 type versusEntry struct {
 	Label   string
 	Text    string
-	Usage   map[string]any
+	Images  []model.ImageFile
+	Usage   provider.Usage
 	Latency time.Duration
 	Err     error
 }
@@ -232,6 +95,8 @@ func formatVersusResult(loc i18n.Locale, entries []versusEntry, judgeLabel, judg
 		body := strings.TrimSpace(e.Text)
 		if e.Err != nil {
 			body = "❌ " + model.UserErrorMessage(e.Err)
+		} else if body == "" && len(e.Images) > 0 {
+			body = fmt.Sprintf(i18n.ByLocale(loc, "[生成 %d 张图片]", "[generated %d image(s)]"), len(e.Images))
 		}
 		blocks = append(blocks, hdr+"\n"+body)
 	}
@@ -245,65 +110,15 @@ func formatVersusResult(loc i18n.Locale, entries []versusEntry, judgeLabel, judg
 	return strings.Join(blocks, "\n\n"+ui.Divider+"\n\n")
 }
 
-func aggregateVersusUsage(entries []versusEntry, judgeUsage map[string]any) map[string]any {
-	var totalIn, totalOut, totalReason int64
+func aggregateVersusUsage(entries []versusEntry, judgeUsage provider.Usage) provider.Usage {
+	var total provider.Usage
 	for _, e := range entries {
 		if e.Err != nil {
 			continue
 		}
-		inTok, outTok, reasonTok := extractGenAITokens(e.Usage)
-		totalIn += inTok
-		totalOut += outTok
-		totalReason += reasonTok
+		total = total.Add(e.Usage)
 	}
-	if len(judgeUsage) > 0 {
-		inTok, outTok, reasonTok := extractGenAITokens(judgeUsage)
-		totalIn += inTok
-		totalOut += outTok
-		totalReason += reasonTok
-	}
-	if totalIn+totalOut+totalReason == 0 {
-		return nil
-	}
-	usage := map[string]any{
-		"prompt_tokens":     totalIn,
-		"completion_tokens": totalOut,
-		"total_tokens":      totalIn + totalOut,
-	}
-	if totalReason > 0 {
-		usage["thoughtsTokenCount"] = totalReason
-	}
-	return usage
-}
-
-func extractGenAITokens(usage map[string]any) (inputTokens, outputTokens, reasoningTokens int64) {
-	if len(usage) == 0 {
-		return 0, 0, 0
-	}
-	inputTokens = firstUsageInt64(usage, "promptTokenCount", "prompt_tokens")
-	outputTokens = firstUsageInt64(usage, "candidatesTokenCount", "completion_tokens")
-	reasoningTokens = firstUsageInt64(usage, "thoughtsTokenCount")
-	return inputTokens, outputTokens, reasoningTokens
-}
-
-func firstUsageInt64(usage map[string]any, keys ...string) int64 {
-	for _, k := range keys {
-		raw, ok := usage[k]
-		if !ok || raw == nil {
-			continue
-		}
-		switch v := raw.(type) {
-		case int:
-			return int64(v)
-		case int32:
-			return int64(v)
-		case int64:
-			return v
-		case float64:
-			return int64(v)
-		}
-	}
-	return 0
+	return total.Add(judgeUsage)
 }
 
 func extractTextParts(parts []model.Part) string {
@@ -437,7 +252,7 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 	return parsed, true
 }
 
-var reservedInstructionTags = []string{"", "memo", "context", "vs", "zh", "en"}
+var reservedInstructionTags = []string{"", "memo", "context", "vs", "zh", "en", "raw"}
 
 // planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
 // by subtracting reserved and enricher-consumed tags from the effective tag set.
@@ -471,6 +286,37 @@ func buildUserParts(inv dsl.Invocation, enrichedParts []model.Part, msg, ref str
 		})
 	}
 	return userParts
+}
+
+func nonEmptyMessages(msgs []model.Message) []model.Message {
+	var out []model.Message
+	for _, m := range msgs {
+		hasContent := false
+		for _, pt := range m.Parts {
+			switch v := pt.(type) {
+			case nil:
+			case model.TextPart:
+				if strings.TrimSpace(v.Text) != "" {
+					hasContent = true
+				}
+			case model.FilePart:
+				if v.URL != "" {
+					hasContent = true
+				}
+			case model.InlineFilePart:
+				if len(v.Data) > 0 {
+					hasContent = true
+				}
+			}
+			if hasContent {
+				break
+			}
+		}
+		if hasContent {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func sanitizeHistoryMessages(msgs []model.Message) []model.Message {

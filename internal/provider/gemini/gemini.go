@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,7 +21,7 @@ import (
 
 var geminiTracer = otel.Tracer("rachibot/provider/gemini")
 
-const maxDownloadBytes = 25 << 20 // 25 MiB
+const maxDownloadBytes = provider.DefaultMaxMediaBytes // 25 MiB
 
 // Provider implements provider.Provider using the official google.golang.org/genai SDK.
 type Provider struct {
@@ -65,7 +64,7 @@ func (p *Provider) WithDownloadHTTPClient(c *http.Client) *Provider {
 	return p
 }
 
-func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
+func (p *Provider) getClient() (*genai.Client, error) {
 	if p.apiKey == "" {
 		return nil, model.ErrServiceUnavailable("GOOGLE_GENERATIVE_AI_API_KEY is not set")
 	}
@@ -80,9 +79,9 @@ func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
 		HTTPClient:  p.httpClient,
 		HTTPOptions: genai.HTTPOptions{APIVersion: p.apiVersion},
 	}
-	client, err := genai.NewClient(ctx, clientCfg)
+	client, err := genai.NewClient(context.Background(), clientCfg)
 	if err != nil {
-		return nil, fmt.Errorf("create gemini client: %w", err)
+		return nil, model.WrapDomainError(model.ErrUnavailable, "failed to initialize gemini client", err)
 	}
 	p.client = client
 	return p.client, nil
@@ -104,7 +103,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
 
-	client, err := p.getClient(ctx)
+	client, err := p.getClient()
 	if err != nil {
 		return provider.GenerateResult{}, err
 	}
@@ -120,32 +119,41 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 	if err != nil {
 		return provider.GenerateResult{}, normalizeGeminiError(err)
 	}
+	if resp == nil {
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("gemini returned empty response")
+	}
 
-	if len(resp.Candidates) == 0 && resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
-		return provider.GenerateResult{}, model.ErrBadInput(fmt.Sprintf("gemini prompt blocked: %s", resp.PromptFeedback.BlockReason))
+	if len(resp.Candidates) == 0 {
+		if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != "" {
+			return provider.GenerateResult{}, model.ErrBadInput(fmt.Sprintf("gemini prompt blocked: %s", resp.PromptFeedback.BlockReason))
+		}
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("gemini returned no candidates")
 	}
 
 	text, images := extractCandidateOutput(resp, provider.IsGeminiImageModel(req.Target.Model))
 
-	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" {
+	if resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" {
 		span.SetAttributes(attribute.StringSlice("gen_ai.response.finish_reasons", []string{string(resp.Candidates[0].FinishReason)}))
 	}
-	if text == "" && len(images) == 0 && len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
-		if fr := resp.Candidates[0].FinishReason; fr != "" && fr != genai.FinishReasonStop {
-			return provider.GenerateResult{}, fmt.Errorf("gemini generation stopped: %s", fr)
+	if text == "" && len(images) == 0 {
+		if resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" && resp.Candidates[0].FinishReason != genai.FinishReasonStop {
+			return provider.GenerateResult{}, classifyGeminiFinishReason(resp.Candidates[0].FinishReason)
 		}
+		return provider.GenerateResult{}, model.ErrServiceUnavailable("gemini returned empty output")
 	}
-	usage := map[string]any{}
+	var usage provider.Usage
 	if resp.UsageMetadata != nil {
-		usage["promptTokenCount"] = resp.UsageMetadata.PromptTokenCount
-		usage["candidatesTokenCount"] = resp.UsageMetadata.CandidatesTokenCount
-		usage["thoughtsTokenCount"] = resp.UsageMetadata.ThoughtsTokenCount
-		usage["totalTokenCount"] = resp.UsageMetadata.TotalTokenCount
+		usage = provider.Usage{
+			InputTokens:     int64(resp.UsageMetadata.PromptTokenCount),
+			OutputTokens:    int64(resp.UsageMetadata.CandidatesTokenCount),
+			ReasoningTokens: int64(resp.UsageMetadata.ThoughtsTokenCount),
+			TotalTokens:     int64(resp.UsageMetadata.TotalTokenCount),
+		}
 		span.SetAttributes(
-			attribute.Int64("gen_ai.usage.input_tokens", int64(resp.UsageMetadata.PromptTokenCount)),
-			attribute.Int64("gen_ai.usage.output_tokens", int64(resp.UsageMetadata.CandidatesTokenCount)),
-			attribute.Int64("gen_ai.usage.reasoning_tokens", int64(resp.UsageMetadata.ThoughtsTokenCount)),
-			attribute.Int64("gen_ai.usage.total_tokens", int64(resp.UsageMetadata.TotalTokenCount)),
+			attribute.Int64("gen_ai.usage.input_tokens", usage.InputTokens),
+			attribute.Int64("gen_ai.usage.output_tokens", usage.OutputTokens),
+			attribute.Int64("gen_ai.usage.reasoning_tokens", usage.ReasoningTokens),
+			attribute.Int64("gen_ai.usage.total_tokens", usage.TotalTokens),
 		)
 	}
 
@@ -207,6 +215,7 @@ func extractCandidateOutput(resp *genai.GenerateContentResponse, isImageModel bo
 
 func (p *Provider) buildContents(ctx context.Context, msgs []model.Message) ([]*genai.Content, error) {
 	contents := make([]*genai.Content, 0, len(msgs))
+	remainingBytes := maxDownloadBytes
 	for _, m := range msgs {
 		role := "user"
 		if m.Role == model.RoleAssistant {
@@ -223,16 +232,24 @@ func (p *Provider) buildContents(ctx context.Context, msgs []model.Message) ([]*
 				if pt.URL == "" {
 					continue
 				}
-				data, mimeType, err := p.loadFile(ctx, pt.URL, pt.MediaType)
+				if remainingBytes <= 0 {
+					return nil, model.ErrBadInput(i18n.Pick(ctx, "请求媒体总大小超过 25 MiB 限制", "Total request media size exceeds 25 MiB limit"))
+				}
+				data, mimeType, err := p.loadFile(ctx, pt.URL, pt.MediaType, remainingBytes)
 				if err != nil {
 					return nil, err
 				}
+				remainingBytes -= int64(len(data))
 				parts = append(parts, genai.NewPartFromBytes(data, mimeType))
 			case model.InlineFilePart:
 				if len(pt.Data) == 0 {
 					continue
 				}
-				mimeType := resolveMIMEType("", pt.MediaType, pt.Data)
+				if int64(len(pt.Data)) > remainingBytes {
+					return nil, model.ErrBadInput(i18n.Pick(ctx, "请求媒体总大小超过 25 MiB 限制", "Total request media size exceeds 25 MiB limit"))
+				}
+				remainingBytes -= int64(len(pt.Data))
+				mimeType := provider.ResolveMIMEType("", pt.MediaType, pt.Data)
 				parts = append(parts, genai.NewPartFromBytes(pt.Data, mimeType))
 			}
 		}
@@ -246,7 +263,7 @@ func (p *Provider) buildContents(ctx context.Context, msgs []model.Message) ([]*
 	return contents, nil
 }
 
-func (p *Provider) loadFile(ctx context.Context, targetURL, fallbackMIME string) (data []byte, mimeType string, err error) {
+func (p *Provider) loadFile(ctx context.Context, targetURL, fallbackMIME string, maxBytes int64) (data []byte, mimeType string, err error) {
 	source := "http"
 	if len(targetURL) >= 5 && strings.EqualFold(targetURL[:5], "data:") {
 		source = "data_url"
@@ -264,80 +281,11 @@ func (p *Provider) loadFile(ctx context.Context, targetURL, fallbackMIME string)
 		telemetry.EndSpan(span, err)
 	}()
 
-	if source == "data_url" {
-		return decodeDataURL(targetURL, fallbackMIME)
-	}
-	return p.downloadURL(ctx, targetURL, fallbackMIME)
-}
-
-func decodeDataURL(rawURL, fallbackMIME string) ([]byte, string, error) {
-	data, declaredMIME, err := model.DecodeDataURL(rawURL, maxDownloadBytes)
-	if err != nil {
-		return nil, "", err
-	}
-	return data, resolveMIMEType(declaredMIME, fallbackMIME, data), nil
-}
-
-func (p *Provider) downloadURL(ctx context.Context, targetURL, fallbackMIME string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, "", model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "附件链接无效", "Attachment URL is invalid"), err)
-	}
 	client := p.downloadClient
 	if client == nil {
 		client = p.httpClient
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", provider.ClassifyDownloadError(
-			err,
-			i18n.Pick(ctx, "附件链接无效或被安全策略拦截", "Attachment URL is invalid or blocked"),
-			i18n.Pick(ctx, "下载附件失败", "Failed to download attachment"),
-		)
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		cause := fmt.Errorf("download %s: status %d", targetURL, resp.StatusCode)
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
-			return nil, "", model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "附件链接无效或已过期", "Attachment URL is invalid or expired"), cause)
-		}
-		return nil, "", model.WrapDomainError(model.ErrUnavailable, i18n.Pick(ctx, "下载附件失败", "Failed to download attachment"), cause)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if int64(len(data)) > maxDownloadBytes {
-		return nil, "", model.ErrBadInput(i18n.Pick(ctx, "附件体积超过 25 MiB 限制", "Attachment exceeds 25 MiB limit"))
-	}
-
-	mimeType := resolveMIMEType(resp.Header.Get("Content-Type"), fallbackMIME, data)
-	return data, mimeType, nil
-}
-
-func resolveMIMEType(headerCT, fallback string, data []byte) string {
-	if ct := model.NormalizeMIME(headerCT); isUsableMIME(ct, fallback) {
-		return ct
-	}
-	if strings.Contains(fallback, "/") {
-		if fb := model.NormalizeMIME(fallback); isUsableMIME(fb, fallback) {
-			return fb
-		}
-	}
-	return model.NormalizeMIME(http.DetectContentType(data))
-}
-
-func isUsableMIME(ct, fallback string) bool {
-	if ct == "" || ct == "application/octet-stream" || ct == "binary/octet-stream" {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(fallback), "image") && !strings.HasPrefix(ct, "image/") {
-		return false
-	}
-	return true
+	return provider.FetchMedia(ctx, client, targetURL, fallbackMIME, maxBytes)
 }
 
 func parseThinkingLevel(variant string) (genai.ThinkingLevel, bool) {
@@ -466,9 +414,33 @@ func parseImageTask(raw string) genai.ImageTask {
 	}
 }
 
+func classifyGeminiFinishReason(fr genai.FinishReason) error {
+	msg := fmt.Sprintf("gemini generation stopped: %s", fr)
+	switch fr {
+	case genai.FinishReasonSafety,
+		genai.FinishReasonRecitation,
+		genai.FinishReasonLanguage,
+		genai.FinishReasonBlocklist,
+		genai.FinishReasonProhibitedContent,
+		genai.FinishReasonSPII,
+		genai.FinishReasonImageSafety,
+		genai.FinishReasonImageProhibitedContent,
+		genai.FinishReasonImageRecitation:
+		return model.ErrUnprocessableEntity(msg)
+	default:
+		return model.ErrServiceUnavailable(msg)
+	}
+}
+
 func normalizeGeminiError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if de, ok := errors.AsType[*model.DomainError](err); ok && de != nil {
+		return err
 	}
 	var code int
 	var msg, status string
@@ -490,8 +462,9 @@ func normalizeGeminiError(err error) error {
 		}
 		return model.WrapDomainError(model.DomainKindForStatus(code), clean, err)
 	}
-	if clean := model.ExtractErrorMessage(err.Error()); clean != err.Error() {
-		return model.WrapDomainError(model.ErrUnavailable, clean, err)
+	clean := model.ExtractErrorMessage(err.Error())
+	if clean == "" {
+		clean = "gemini request failed"
 	}
-	return err
+	return model.WrapDomainError(model.ErrUnavailable, clean, err)
 }

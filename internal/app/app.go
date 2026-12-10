@@ -27,7 +27,6 @@ import (
 type App struct {
 	Cfg          config.Config
 	KV           *store.RedisStore
-	HTTPClient   *http.Client
 	httpClients  []*http.Client
 	Memos        *memos.Client
 	Pipeline     *pipeline.Pipeline
@@ -38,7 +37,7 @@ type App struct {
 	shutdownOTel func(context.Context) error
 }
 
-func newCore(ctx context.Context, serviceName string) (*App, error) {
+func newCore(ctx context.Context, serviceName string, requireBot bool) (*App, error) {
 	cfg := config.Load()
 
 	shutdownOTel, err := telemetry.SetupOTel(ctx, serviceName)
@@ -61,7 +60,6 @@ func newCore(ctx context.Context, serviceName string) (*App, error) {
 
 	aiHTTPClient := config.NewHTTPClientWithTransport(10*time.Minute, sharedTransport)
 	apiHTTPClient := config.NewHTTPClientWithTransport(30*time.Second, sharedTransport)
-	tgHTTPClient := config.NewHTTPClientWithTransport(60*time.Second, sharedTransport)
 
 	mainS3 := store.NewS3StoreWithHTTPClient(cfg.S3, apiHTTPClient)
 	logsS3 := store.NewS3StoreWithHTTPClient(cfg.LogsS3, apiHTTPClient)
@@ -106,19 +104,24 @@ func newCore(ctx context.Context, serviceName string) (*App, error) {
 		RateLimitPerMin: cfg.RateLimitPerMin,
 	})
 
-	cardRenderer := cards.NewRenderer(cfg.FuzzyMatchURL, cfg.CER, apiHTTPClient).
-		WithDownloadHTTPClient(publicHTTPClient)
-	bot := telegram.NewBot(telegram.Config{
-		BotToken:    cfg.BotToken,
-		Cards:       cardRenderer,
-		BaseContext: bgCtx,
-	}, pipe, tgHTTPClient)
+	httpClients := []*http.Client{aiHTTPClient, publicHTTPClient}
+	var bot *telegram.Bot
+	if requireBot || cfg.BotToken != "" {
+		tgHTTPClient := config.NewHTTPClientWithTransport(60*time.Second, sharedTransport)
+		httpClients = append(httpClients, tgHTTPClient)
+		cardRenderer := cards.NewRenderer(cfg.FuzzyMatchURL, cfg.CER, apiHTTPClient).
+			WithDownloadHTTPClient(publicHTTPClient)
+		bot = telegram.NewBot(telegram.Config{
+			BotToken:    cfg.BotToken,
+			Cards:       cardRenderer,
+			BaseContext: bgCtx,
+		}, pipe, tgHTTPClient)
+	}
 
 	return &App{
 		Cfg:          cfg,
 		KV:           kv,
-		HTTPClient:   aiHTTPClient,
-		httpClients:  []*http.Client{aiHTTPClient, publicHTTPClient},
+		httpClients:  httpClients,
 		Memos:        memosClient,
 		Pipeline:     pipe,
 		Bot:          bot,
@@ -130,7 +133,7 @@ func newCore(ctx context.Context, serviceName string) (*App, error) {
 
 // NewServer constructs the full HTTP server runtime (including Telegram & Memos webhook handling).
 func NewServer(ctx context.Context) (*App, error) {
-	a, err := newCore(ctx, "rachibot-server")
+	a, err := newCore(ctx, "rachibot-server", false)
 	if err != nil {
 		return nil, err
 	}
@@ -150,12 +153,16 @@ func NewServer(ctx context.Context) (*App, error) {
 
 // NewBot constructs the Telegram long-polling worker runtime without allocating an HTTP webhook server.
 func NewBot(ctx context.Context) (*App, error) {
-	return newCore(ctx, "rachibot-bot")
+	return newCore(ctx, "rachibot-bot", true)
 }
 
 // Drain stops admitting new work and drains worker pools in topological DAG order:
 // first upstream edge pools (Server / Bot), then downstream Pipeline pool, sharing one grace deadline.
 func (a *App) Drain(grace time.Duration) {
+	a.drainUntil(grace, time.Now().Add(grace))
+}
+
+func (a *App) drainUntil(grace time.Duration, deadline time.Time) {
 	if a.Server != nil {
 		a.Server.Close()
 	}
@@ -167,21 +174,28 @@ func (a *App) Drain(grace time.Duration) {
 		if a.Pipeline != nil {
 			a.Pipeline.Close()
 		}
-		a.cancelBG()
+		if a.cancelBG != nil {
+			a.cancelBG()
+		}
 		return
 	}
 
-	deadline := time.Now().Add(grace)
-	edgeCompleted := waitGroupDeadline(func() {
-		var edgeWG sync.WaitGroup
-		if a.Server != nil {
-			edgeWG.Go(a.Server.Wait)
-		}
-		if a.Bot != nil {
-			edgeWG.Go(a.Bot.Wait)
-		}
-		edgeWG.Wait()
-	}, deadline)
+	var edgeDone chan struct{}
+	if a.Server != nil || a.Bot != nil {
+		edgeDone = make(chan struct{})
+		go func() {
+			var edgeWG sync.WaitGroup
+			if a.Server != nil {
+				edgeWG.Go(a.Server.Wait)
+			}
+			if a.Bot != nil {
+				edgeWG.Go(a.Bot.Wait)
+			}
+			edgeWG.Wait()
+			close(edgeDone)
+		}()
+	}
+	edgeCompleted := waitDoneDeadline(edgeDone, deadline)
 
 	// Close downstream Pipeline only after upstream edge tasks have entered or completed,
 	// avoiding bg.ErrPoolClosed on in-flight Telegram/Memos webhook tasks.
@@ -189,44 +203,53 @@ func (a *App) Drain(grace time.Duration) {
 		a.Pipeline.Close()
 	}
 
-	pipeCompleted := false
-	if edgeCompleted {
-		pipeCompleted = waitGroupDeadline(func() {
-			if a.Pipeline != nil {
-				a.Pipeline.Wait()
-			}
-		}, deadline)
+	var pipeDone chan struct{}
+	pipeCompleted := a.Pipeline == nil
+	if a.Pipeline != nil && edgeCompleted {
+		pipeDone = make(chan struct{})
+		go func() {
+			a.Pipeline.Wait()
+			close(pipeDone)
+		}()
+		waitDeadline := deadline
+		if time.Until(waitDeadline) <= 0 {
+			// Check whether Pipeline is already idle when edgeCompleted landed right at deadline.
+			waitDeadline = time.Now().Add(time.Millisecond)
+		}
+		pipeCompleted = waitDoneDeadline(pipeDone, waitDeadline)
 	}
 
 	if !edgeCompleted || !pipeCompleted {
 		slog.Warn("drain timeout exceeded; canceling remaining background tasks", "grace", grace.String())
-		a.cancelBG()
-		_ = waitGroupDeadline(func() {
-			var allWG sync.WaitGroup
-			if a.Server != nil {
-				allWG.Go(a.Server.Wait)
-			}
-			if a.Bot != nil {
-				allWG.Go(a.Bot.Wait)
-			}
-			if a.Pipeline != nil {
-				allWG.Go(a.Pipeline.Wait)
-			}
-			allWG.Wait()
-		}, time.Now().Add(2*time.Second))
+		if a.cancelBG != nil {
+			a.cancelBG()
+		}
+		if a.Pipeline != nil && pipeDone == nil {
+			pipeDone = make(chan struct{})
+			go func() {
+				a.Pipeline.Wait()
+				close(pipeDone)
+			}()
+		}
+		postDeadline := time.Now().Add(2 * time.Second)
+		_ = waitDoneDeadline(edgeDone, postDeadline)
+		_ = waitDoneDeadline(pipeDone, postDeadline)
 	}
 }
 
-func waitGroupDeadline(waitFn func(), deadline time.Time) bool {
+func waitDoneDeadline(done <-chan struct{}, deadline time.Time) bool {
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	default:
+	}
 	rem := time.Until(deadline)
 	if rem <= 0 {
 		return false
 	}
-	done := make(chan struct{})
-	go func() {
-		waitFn()
-		close(done)
-	}()
 	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {

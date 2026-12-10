@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/command"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
@@ -312,14 +313,16 @@ func (p *fakeGemini) Generate(ctx context.Context, req provider.GeminiRequest) (
 			return provider.GenerateResult{}, ctx.Err()
 		}
 	}
+	var outMsgs []model.Message
+	if p.reply != "" {
+		outMsgs = []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}}}
+	}
 	return provider.GenerateResult{
-		Text:    p.reply,
-		Images:  p.images,
-		ModelID: "gemini:" + req.Target.Model,
-		Usage:   map[string]any{"total": 42},
-		Messages: []model.Message{
-			{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}},
-		},
+		Text:     p.reply,
+		Images:   p.images,
+		ModelID:  "gemini:" + req.Target.Model,
+		Usage:    provider.Usage{TotalTokens: 42},
+		Messages: outMsgs,
 	}, nil
 }
 
@@ -341,7 +344,7 @@ func (p *fakeOpenRouter) Generate(ctx context.Context, req provider.OpenRouterRe
 	return provider.GenerateResult{
 		Text:    p.reply,
 		ModelID: "openrouter:" + req.Target.Model,
-		Usage:   map[string]any{"total": 42},
+		Usage:   provider.Usage{TotalTokens: 42},
 		Messages: []model.Message{
 			{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}},
 		},
@@ -358,7 +361,7 @@ func (p *fakeOpenCode) Generate(_ context.Context, req provider.OpenCodeRequest)
 	return provider.GenerateResult{
 		Text:    p.reply,
 		ModelID: "opencode:" + req.Target.Model,
-		Usage:   map[string]any{"total": 42},
+		Usage:   provider.Usage{TotalTokens: 42},
 		Messages: []model.Message{
 			{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: p.reply}}},
 		},
@@ -404,7 +407,7 @@ func (d *fakeDecider) Decide(_ context.Context, target provider.JevTarget, state
 	return provider.GenerateResult{
 		Text:    "ok: true\n",
 		ModelID: target.Model,
-		Usage:   map[string]any{"decisions": 1},
+		Usage:   provider.Usage{InputTokens: 1},
 	}, nil
 }
 
@@ -1138,12 +1141,12 @@ func (a *arenaOpenRouter) Generate(_ context.Context, req provider.OpenRouterReq
 		a.mu.Unlock()
 		return provider.GenerateResult{
 			Text:  "Gemini 胜出，覆盖更完整。",
-			Usage: map[string]any{"prompt_tokens": 30, "completion_tokens": 12},
+			Usage: provider.Usage{InputTokens: 30, OutputTokens: 12},
 		}, nil
 	}
 	return provider.GenerateResult{
 		Text:  "Answer from " + req.Target.Model,
-		Usage: map[string]any{"prompt_tokens": 20, "completion_tokens": 15},
+		Usage: provider.Usage{InputTokens: 20, OutputTokens: 15},
 	}, nil
 }
 
@@ -1152,7 +1155,7 @@ type arenaGemini struct{}
 func (arenaGemini) Generate(_ context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
 	return provider.GenerateResult{
 		Text:  "Gemini answer via " + req.Target.Model,
-		Usage: map[string]any{"promptTokenCount": 10, "candidatesTokenCount": 8, "thoughtsTokenCount": 5},
+		Usage: provider.Usage{InputTokens: 10, OutputTokens: 8, ReasoningTokens: 5},
 	}, nil
 }
 
@@ -1721,4 +1724,283 @@ func TestPrefLoaderCoalescingAndRecordUsageSingleCall(t *testing.T) {
 	if got := kv.recordUsageCalls.Load() - beforeUsage; got != 1 {
 		t.Fatalf("RecordUsage calls during Handle = %d, want 1", got)
 	}
+}
+
+func TestPipelineNilKVGuardsAndRawTagAndLocalePrecedence(t *testing.T) {
+	p := New(Options{
+		OpenRouter: &fakeOpenRouter{reply: "or-no-kv"},
+	})
+	defer func() {
+		p.Close()
+		p.Wait()
+	}()
+
+	// Direct provider/model works without KV.
+	resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5#raw hello", Ref: "ref"})
+	if err != nil || model.ResponseText(resp) != "or-no-kv" {
+		t.Fatalf("direct model without KV = (%+v, %v)", resp, err)
+	}
+
+	// Context inspect returns empty without KV, clear returns ErrUnavailable.
+	if resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: ">"}); err != nil || !strings.Contains(model.ResponseText(resp), "暂无对话记忆") {
+		t.Fatalf("context without KV = (%+v, %v)", resp, err)
+	}
+	if _, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "clear"}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("clear without KV = %v, want ErrUnavailable", err)
+	}
+	if _, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/g hi"}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("alias without KV = %v, want ErrUnavailable", err)
+	}
+	if _, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5#inst hi"}); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("instruction tag without KV = %v, want ErrUnavailable", err)
+	}
+
+	// peekRawHeaderLocale gives #zh/#en precedence over #lang:*.
+	if loc, ok := peekRawHeaderLocale("#zh#lang:en hello"); !ok || loc != i18n.Zh {
+		t.Fatalf("peekRawHeaderLocale(#zh#lang:en) = (%v, %v), want (zh, true)", loc, ok)
+	}
+	if loc, ok := peekRawHeaderLocale("#en#lang:zh hello"); !ok || loc != i18n.En {
+		t.Fatalf("peekRawHeaderLocale(#en#lang:zh) = (%v, %v), want (en, true)", loc, ok)
+	}
+}
+
+func TestPipelineContextTagValidationDeferredPersistAndChainStart(t *testing.T) {
+	ctx := t.Context()
+	kv := newFakeKV()
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.AliasKey("judge"), "jev/openai/gpt-5")
+	_ = kv.Set(ctx, store.AliasKey("todo"), "/g")
+
+	gem := &fakeGemini{reply: "ok"}
+	p := New(Options{
+		Deps:   &command.Deps{KV: kv},
+		KV:     kv,
+		Gemini: gem,
+	})
+	defer func() {
+		p.Close()
+		p.Wait()
+	}()
+
+	// Invalid/out-of-range #context:<N> returns ErrInvalidInput instead of defaulting to 7.
+	for _, msg := range []string{"/g#context:abc hi", "/g#context:43 hi", "/g#context:-1 hi"} {
+		if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: msg}); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("Handle(%q) = %v, want ErrInvalidInput", msg, err)
+		}
+	}
+
+	// Plan validation failure (missing jev YAML rule) must NOT persist PrefKey length.
+	if _, err := p.Handle(ctx, model.Request{QQ: "u9", Group: "g9", Msg: "/judge#context:10 hi"}); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("expected jev rule error, got %v", err)
+	}
+	if _, found, _ := kv.HGet(ctx, store.PrefKey("u9", "g9"), "length"); found {
+		t.Fatal("failed jev plan persisted PrefKey length")
+	}
+
+	// chainStart with inv.Name=="" and delta.RouteOverride!="" has no spurious "" prefix.
+	ctx2, inv, prefs, err := p.parseInvocationWithLocale(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "todo ai 买牛奶"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainStart, tagRoute, _, _, handled, err := p.resolveRouteOrBuiltin(ctx2, inv, prefs)
+	if err != nil || handled {
+		t.Fatalf("resolveRouteOrBuiltin = (%v, %v)", handled, err)
+	}
+	delta, _, _, handled, err := p.applyEnrichers(ctx2, inv, prefs, tagRoute)
+	if err != nil || handled || delta.RouteOverride != "todo" {
+		t.Fatalf("applyEnrichers = (%+v, %v, %v)", delta, handled, err)
+	}
+	if delta.RouteOverride != "" && len(chainStart) == 1 && chainStart[0] == "" {
+		chainStart = []string{delta.RouteOverride}
+	}
+	_, chain, err := p.resolveChain(ctx2, chainStart)
+	if err != nil {
+		t.Fatalf("resolveChain err = %v", err)
+	}
+	if want := []string{"todo", "g", "gemini/gemini-2.5-flash"}; !slices.Equal(chain, want) {
+		t.Fatalf("chain = %v, want %v", chain, want)
+	}
+}
+
+func TestPipelineLimiterOptionsAndVersusImagesAndEvalInvariants(t *testing.T) {
+	ctx := t.Context()
+	kv := newFakeKV()
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.AliasKey("img"), "gemini/gemini-nano-banana-3")
+	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
+
+	t.Run("LimiterMaxInFlight and LimiterMaxWait shed excess concurrency", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		gem := &blockingOnceGemini{started: started, release: release}
+		p := New(Options{
+			Deps:               &command.Deps{KV: kv},
+			KV:                 kv,
+			Gemini:             gem,
+			LimiterMaxInFlight: 1,
+			LimiterMaxWait:     10 * time.Millisecond,
+		})
+		defer func() {
+			p.Close()
+			p.Wait()
+		}()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g first"})
+			errCh <- e
+		}()
+		<-started
+
+		_, err := p.Handle(ctx, model.Request{QQ: "u2", Group: "g1", Msg: "/g second"})
+		close(release)
+		if firstErr := <-errCh; firstErr != nil {
+			t.Fatalf("first call err = %v", firstErr)
+		}
+		if !errors.Is(err, model.ErrRateLimited) {
+			t.Fatalf("saturated limiter err = %v, want ErrRateLimited", err)
+		}
+	})
+
+	t.Run("versus forwards opponent ImageOpts, collects Images, and rejects PostProcess", func(t *testing.T) {
+		s3 := &fakeS3{}
+		gem := &fakeGemini{
+			reply:  "",
+			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("img-bytes")}},
+		}
+		or := &fakeOpenRouter{reply: "or-text"}
+		p := New(Options{
+			Deps:       &command.Deps{KV: kv},
+			KV:         kv,
+			MainS3:     s3,
+			Gemini:     gem,
+			OpenRouter: or,
+		})
+		defer func() {
+			p.Close()
+			p.Wait()
+		}()
+
+		// Versus + PostProcess (todo ai) returns ErrInvalidInput upfront.
+		if _, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/c#vs:g todo ai 整理任务"}); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("versus + PostProcess err = %v, want ErrInvalidInput", err)
+		}
+
+		// Versus with Gemini image opponent forwards ImageOpts and surfaces ImagesResponse.
+		resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/c#vs:img#ratio:16:9#size:2K draw"})
+		if err != nil {
+			t.Fatalf("versus with image opponent err = %v", err)
+		}
+		imgResp, ok := resp.(model.ImagesResponse)
+		if !ok || len(imgResp.URLs) != 1 || !strings.Contains(imgResp.Text, "[生成 1 张图片]") {
+			t.Fatalf("versus ImagesResponse = %#v", resp)
+		}
+		if gem.lastReq.Image == nil || gem.lastReq.Image.AspectRatio != "16:9" || gem.lastReq.Image.ImageSize != "2K" {
+			t.Fatalf("opponent ImageOpts not forwarded: %+v", gem.lastReq.Image)
+		}
+	})
+
+	t.Run("S3 failure skips usage/context, image-only skips orphan turn, #memo prepends ImagesResponse.Text", func(t *testing.T) {
+		localKV := newFakeKV()
+		_ = localKV.Set(ctx, store.AliasKey("img"), "gemini/gemini-nano-banana-3")
+
+		// S3 failure -> no RecordUsage and no ContextKey saved.
+		pFailS3 := New(Options{
+			Deps:   &command.Deps{KV: localKV},
+			KV:     localKV,
+			Gemini: &fakeGemini{reply: "", images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png")}}},
+		})
+		defer func() {
+			pFailS3.Close()
+			pFailS3.Wait()
+		}()
+		if _, err := pFailS3.Handle(ctx, model.Request{QQ: "u1", Group: "g-s3", Msg: "/img<5> draw"}); !errors.Is(err, store.ErrS3NotConfigured) {
+			t.Fatalf("expected ErrS3NotConfigured, got %v", err)
+		}
+		if localKV.recordUsageCalls.Load() != 0 {
+			t.Fatal("RecordUsage ran despite S3 upload failure")
+		}
+		if turns, _ := localKV.LRange(ctx, store.ContextKey("u1", "g-s3"), 0, -1); len(turns) != 0 {
+			t.Fatalf("context saved despite S3 upload failure: %v", turns)
+		}
+
+		// Successful image-only reply with #memo -> no orphan user-only turn saved, #memo link prepended to ImagesResponse.Text.
+		s3 := &fakeS3{}
+		memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"memos/imgmemo"}`))
+		}))
+		defer memosSrv.Close()
+
+		pOK := New(Options{
+			Deps:   &command.Deps{KV: localKV},
+			KV:     localKV,
+			MainS3: s3,
+			Memos:  memos.NewClient(memosSrv.URL, "tok", memosSrv.Client()),
+			Gemini: &fakeGemini{reply: "", images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png")}}},
+		})
+		defer func() {
+			pOK.Close()
+			pOK.Wait()
+		}()
+		resp, err := pOK.Handle(ctx, model.Request{QQ: "u1", Group: "g-imgonly", Msg: "/img#memo<5> draw"})
+		if err != nil {
+			t.Fatalf("Handle image-only #memo err = %v", err)
+		}
+		imgResp, ok := resp.(model.ImagesResponse)
+		if !ok || !strings.HasPrefix(imgResp.Text, "📝 "+memosSrv.URL+"/memos/imgmemo") {
+			t.Fatalf("expected #memo prefix in ImagesResponse.Text, got %#v", resp)
+		}
+		if turns, _ := localKV.LRange(ctx, store.ContextKey("u1", "g-imgonly"), 0, -1); len(turns) != 0 {
+			t.Fatalf("expected no orphan user-only turn on image-only reply, got %v", turns)
+		}
+	})
+
+	t.Run("aborted handoff before postProcessCore commits no side effects", func(t *testing.T) {
+		localKV := newFakeKV()
+		s3 := &fakeS3{}
+		p := New(Options{
+			Deps:   &command.Deps{KV: localKV},
+			KV:     localKV,
+			MainS3: s3,
+			Gemini: &fakeGemini{reply: "ok", images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png")}}},
+		})
+		defer func() {
+			p.Close()
+			p.Wait()
+		}()
+
+		genCtx, cancelGen := context.WithCancel(ctx)
+		cancelGen()
+		h := newRaceHandoff()
+		h.abortGeneration()
+
+		_, _, err := p.respond(genCtx, ctx, h, ResolvedAIPlan{
+			QQ:           "u1",
+			Group:        "g-abort",
+			Target:       provider.GeminiTarget{Raw: "gemini/gemini-2.5-flash", Model: "gemini-2.5-flash"},
+			TurnMessages: []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "hi"}}}},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("aborted respond err = %v, want context.Canceled", err)
+		}
+		if localKV.recordUsageCalls.Load() != 0 {
+			t.Fatal("aborted handoff committed RecordUsage")
+		}
+		if len(s3.saved) != 0 {
+			t.Fatal("aborted handoff uploaded S3 objects")
+		}
+	})
+}
+
+type blockingOnceGemini struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingOnceGemini) Generate(_ context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return provider.GenerateResult{Text: "ok", ModelID: req.Target.Model}, nil
 }

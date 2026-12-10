@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,7 +50,7 @@ func (c *Client) BaseURL() string {
 
 // Configured reports whether Memos integration is configured.
 func (c *Client) Configured() bool {
-	return c.baseURL != ""
+	return c != nil && c.baseURL != ""
 }
 
 // MemoURL builds the full web URL for a memo resource name (e.g. "memos/abc").
@@ -84,11 +85,16 @@ func (c *Client) Create(ctx context.Context, content string) (name string, err e
 		telemetry.EndSpan(span, err)
 	}()
 	var out memoResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/api/memos", memoPayload{
+	err = c.doJSON(ctx, http.MethodPost, "/api/memos", memoPayload{
 		State:      "NORMAL",
 		Content:    content,
 		Visibility: "PUBLIC",
-	}, &out); err != nil {
+	}, &out)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out.Name) == "" {
+		err = model.ErrServiceUnavailable("memos create returned empty memo name")
 		return "", err
 	}
 	return out.Name, nil
@@ -96,15 +102,19 @@ func (c *Client) Create(ctx context.Context, content string) (name string, err e
 
 // PatchContent updates the content of an existing memo.
 func (c *Client) PatchContent(ctx context.Context, name, content string) error {
-	if !c.Configured() || name == "" {
-		return nil
+	if !c.Configured() {
+		return ErrNotConfigured
+	}
+	cleanName, err := validateMemoName(name)
+	if err != nil {
+		return err
 	}
 	ctx, span := memosTracer.Start(ctx, "memos.patch",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.String("memos.name", name)),
+		trace.WithAttributes(attribute.String("memos.name", cleanName)),
 	)
-	path := "/api/" + strings.TrimLeft(name, "/") + "?updateMask=content"
-	err := c.doJSON(ctx, http.MethodPatch, path, memoPayload{Content: content}, nil)
+	path := "/api/" + cleanName + "?updateMask=content"
+	err = c.doJSON(ctx, http.MethodPatch, path, memoPayload{Content: content}, nil)
 	telemetry.EndSpan(span, err)
 	return err
 }
@@ -114,13 +124,17 @@ func (c *Client) GetContent(ctx context.Context, name string) (string, error) {
 	if !c.Configured() {
 		return "", ErrNotConfigured
 	}
+	cleanName, err := validateMemoName(name)
+	if err != nil {
+		return "", err
+	}
 	ctx, span := memosTracer.Start(ctx, "memos.get",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.String("memos.name", name)),
+		trace.WithAttributes(attribute.String("memos.name", cleanName)),
 	)
-	path := "/api/" + strings.TrimLeft(name, "/")
+	path := "/api/" + cleanName
 	var out memoResponse
-	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	err = c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	telemetry.EndSpan(span, err)
 	if err != nil {
 		return "", err
@@ -130,21 +144,35 @@ func (c *Client) GetContent(ctx context.Context, name string) (string, error) {
 
 // CreateComment posts a public comment onto an existing memo.
 func (c *Client) CreateComment(ctx context.Context, name, content string) error {
-	if !c.Configured() || name == "" {
-		return nil
+	if !c.Configured() {
+		return ErrNotConfigured
+	}
+	cleanName, err := validateMemoName(name)
+	if err != nil {
+		return err
 	}
 	ctx, span := memosTracer.Start(ctx, "memos.create_comment",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.String("memos.name", name)),
+		trace.WithAttributes(attribute.String("memos.name", cleanName)),
 	)
-	path := "/api/" + strings.TrimLeft(name, "/") + "/comments"
-	err := c.doJSON(ctx, http.MethodPost, path, memoPayload{
+	path := "/api/" + cleanName + "/comments"
+	err = c.doJSON(ctx, http.MethodPost, path, memoPayload{
 		State:      "NORMAL",
 		Content:    content,
 		Visibility: "PUBLIC",
 	}, nil)
 	telemetry.EndSpan(span, err)
 	return err
+}
+
+func validateMemoName(name string) (string, error) {
+	rest, ok := strings.CutPrefix(name, "memos/")
+	if !ok || rest == "" || rest == "." || rest == ".." ||
+		strings.Contains(rest, "..") ||
+		strings.ContainsAny(rest, "/\\?# \t\r\n") {
+		return "", model.ErrBadInput(fmt.Sprintf("invalid memo name %q", name))
+	}
+	return "memos/" + rest, nil
 }
 
 const maxMemosResponseBytes = 10 << 20 // 10 MiB
@@ -170,7 +198,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, o
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return mapTransportError(err)
 	}
 	defer func() {
 		model.DrainBody(resp.Body)
@@ -178,7 +206,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, o
 	}()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxMemosResponseBytes+1))
 	if err != nil {
-		return err
+		return mapTransportError(err)
 	}
 	if int64(len(respBytes)) > maxMemosResponseBytes {
 		return model.ErrServiceUnavailable(fmt.Sprintf("memos response exceeds %d bytes limit", maxMemosResponseBytes))
@@ -195,7 +223,23 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, o
 		return model.WrapDomainError(model.DomainKindForStatus(resp.StatusCode), msg, cause)
 	}
 	if out != nil && len(respBytes) > 0 {
-		return json.Unmarshal(respBytes, out)
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return model.WrapDomainError(model.ErrUnavailable, "invalid memos response", err)
+		}
 	}
 	return nil
+}
+
+func mapTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	msg := model.ExtractErrorMessage(err.Error())
+	if msg == "" {
+		msg = "memos request failed"
+	}
+	return model.WrapDomainError(model.ErrUnavailable, msg, err)
 }
