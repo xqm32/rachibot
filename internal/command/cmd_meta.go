@@ -43,12 +43,32 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 }
 
 func parseMemoRefPath(rawRef, baseURL string) (string, bool) {
-	link, err := url.Parse(strings.TrimSpace(rawRef))
 	memosBase, baseErr := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || baseErr != nil || link.Hostname() == "" || link.Hostname() != memosBase.Hostname() || !strings.HasPrefix(link.Path, "/memos/") {
+	if baseErr != nil || memosBase.Hostname() == "" {
 		return "", false
 	}
-	return strings.TrimLeft(link.Path, "/"), true
+	if name, ok := matchMemoURL(strings.TrimSpace(rawRef), memosBase.Hostname()); ok {
+		return name, true
+	}
+	for _, candidate := range dsl.ExtractURLs(rawRef, "") {
+		if name, ok := matchMemoURL(candidate, memosBase.Hostname()); ok {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func matchMemoURL(rawURL, memosHost string) (string, bool) {
+	link, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || link.Hostname() == "" || !strings.EqualFold(link.Hostname(), memosHost) {
+		return "", false
+	}
+	trimmed := strings.Trim(link.Path, "/")
+	rest, ok := strings.CutPrefix(trimmed, "memos/")
+	if !ok || rest == "" || rest == "." || rest == ".." || strings.Contains(rest, "/") {
+		return "", false
+	}
+	return "memos/" + rest, true
 }
 
 func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter string) (model.Response, error) {
@@ -232,6 +252,20 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.
 		return nil, err
 	}
 	return textResp(bal), nil
+}
+
+func handleMemoPoll(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	if d == nil || d.Memos == nil || !d.Memos.Configured() {
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Memos 服务", "Memos service is not configured"))
+	}
+	name, ok := parseMemoRefPath(inv.Ref, d.Memos.BaseURL())
+	if !ok {
+		return nil, usageErrorCtx(ctx,
+			"回复一条 Memos 链接发送 /xm（或 /x#now m 立即拉取）", "/xm",
+			"Reply to a Memos link with /xm (or /x#now m to fetch immediately)", "/xm",
+		)
+	}
+	return pollMemoURL(ctx, d, inv, name)
 }
 
 func pollMemoURL(ctx context.Context, d *Deps, inv dsl.Invocation, name string) (model.Response, error) {

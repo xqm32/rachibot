@@ -311,8 +311,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 		switch filepath.ToSlash(p) {
 		case "internal/command/calc.go",
 			"internal/command/dev.go",
+			"internal/command/geek.go",
 			"internal/command/lol.go",
 			"internal/command/market.go",
+			"internal/command/ops.go",
 			"internal/command/todo.go",
 			"internal/command/util.go",
 			"internal/pipeline/plan.go",

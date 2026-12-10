@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -438,6 +439,7 @@ func TestMemoArgPriorityOverRef(t *testing.T) {
 type stubMemoClient struct {
 	baseURL  string
 	onCreate func(string)
+	onGet    func(string) (string, error)
 }
 
 func (s stubMemoClient) BaseURL() string            { return s.baseURL }
@@ -449,7 +451,70 @@ func (s stubMemoClient) Create(_ context.Context, content string) (string, error
 	}
 	return "memos/1", nil
 }
-func (s stubMemoClient) GetContent(context.Context, string) (string, error) { return "", nil }
+func (s stubMemoClient) GetContent(_ context.Context, name string) (string, error) {
+	if s.onGet != nil {
+		return s.onGet(name)
+	}
+	return "", nil
+}
+
+func TestMemoPollCommand(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("unconfigured or nil Memos returns ErrUnavailable", func(t *testing.T) {
+		inv, _ := dsl.Parse(model.Request{Msg: "m", Ref: "https://memos.example.com/memos/123"})
+		if _, handled, err := RunShortCircuit(ctx, &Deps{KV: newMemKV()}, inv); !handled || !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("nil Memos = (handled=%v, err=%v), want ErrUnavailable", handled, err)
+		}
+	})
+
+	t.Run("missing or invalid Memos Ref returns ErrInvalidInput", func(t *testing.T) {
+		d := &Deps{
+			KV:    newMemKV(),
+			Memos: stubMemoClient{baseURL: "https://memos.example.com"},
+		}
+		for _, ref := range []string{"", "https://other.example.com/memos/123", "https://memos.example.com/notes/1"} {
+			inv, _ := dsl.Parse(model.Request{Msg: "m", Ref: ref})
+			if _, handled, err := RunShortCircuit(ctx, d, inv); !handled || !errors.Is(err, model.ErrInvalidInput) {
+				t.Fatalf("ref=%q = (handled=%v, err=%v), want ErrInvalidInput", ref, handled, err)
+			}
+		}
+	})
+
+	t.Run("m polls Memos content and #now m returns pending immediately", func(t *testing.T) {
+		var gotName string
+		d := &Deps{
+			KV: newMemKV(),
+			Memos: stubMemoClient{
+				baseURL: "https://memos.example.com",
+				onGet: func(name string) (string, error) {
+					gotName = name
+					return "final answer", nil
+				},
+			},
+		}
+		inv, _ := dsl.Parse(model.Request{Msg: "m", Ref: "https://memos.example.com/memos/abc123"})
+		resp, handled, err := RunShortCircuit(ctx, d, inv)
+		if err != nil || !handled || gotName != "memos/abc123" || model.ResponseText(resp) != "final answer" {
+			t.Fatalf("m = (resp=%q, handled=%v, err=%v, name=%q)", model.ResponseText(resp), handled, err, gotName)
+		}
+
+		dNow := &Deps{
+			KV: newMemKV(),
+			Memos: stubMemoClient{
+				baseURL: "https://memos.example.com",
+				onGet: func(string) (string, error) {
+					return "少女祈祷中...", nil
+				},
+			},
+		}
+		nowInv, _ := dsl.Parse(model.Request{Msg: "#now m", Ref: "https://memos.example.com/memos/abc123"})
+		resp, handled, err = RunShortCircuit(ctx, dNow, nowInv)
+		if err != nil || !handled || model.ResponseText(resp) != "少女祈祷中..." {
+			t.Fatalf("#now m = (resp=%q, handled=%v, err=%v)", model.ResponseText(resp), handled, err)
+		}
+	})
+}
 
 func TestClockInjection(t *testing.T) {
 	kv := newMemKV()
@@ -824,6 +889,203 @@ func TestCuratedCommandRegressions(t *testing.T) {
 	})
 }
 
+func TestRestoredLegacyAliasesAndCommands(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("http_cat 3-digit codes", func(t *testing.T) {
+		inv, _ := dsl.Parse(model.Request{Msg: "404"})
+		resp, handled, err := RunShortCircuit(ctx, &Deps{}, inv)
+		if err != nil || !handled || model.ResponseText(resp) != "https://http.cat/404.jpg" {
+			t.Fatalf("404 = (resp=%q, handled=%v, err=%v)", model.ResponseText(resp), handled, err)
+		}
+	})
+
+	t.Run("short aliases r, d, w", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rooms":
+				_, _ = w.Write([]byte(`[{"id":7,"players":[{"name":"Alice"}]}]`))
+			case "/decks":
+				_, _ = w.Write([]byte(`{"retcode":0,"data":{"list":[{"title":"雷神双火","nickname":"N","tags":["激化"],"card_code":"CODE1"}]}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		origDecks := decksAPIURL
+		decksAPIURL = srv.URL + "/decks"
+		defer func() { decksAPIURL = origDecks }()
+
+		kv := newMemKV()
+		_ = kv.Set(ctx, store.Key("$urls"), "S1: "+srv.URL+"/rooms")
+		d := &Deps{KV: kv, HTTPClient: srv.Client(), PublicHTTPClient: srv.Client()}
+
+		invR, _ := dsl.Parse(model.Request{Msg: "r"})
+		respR, handled, err := RunShortCircuit(ctx, d, invR)
+		if err != nil || !handled || !strings.Contains(model.ResponseText(respR), "Alice") {
+			t.Fatalf("r = (resp=%q, handled=%v, err=%v)", model.ResponseText(respR), handled, err)
+		}
+
+		invD, _ := dsl.Parse(model.Request{Msg: "d"})
+		respD, handled, err := RunShortCircuit(ctx, d, invD)
+		if err != nil || !handled || !strings.Contains(model.ResponseText(respD), "CODE1") {
+			t.Fatalf("d = (resp=%q, handled=%v, err=%v)", model.ResponseText(respD), handled, err)
+		}
+
+		invW, _ := dsl.Parse(model.Request{QQ: "u1", Msg: "w list"})
+		respW, handled, err := RunShortCircuit(ctx, d, invW)
+		if err != nil || !handled || model.ResponseText(respW) == "" {
+			t.Fatalf("w list = (resp=%q, handled=%v, err=%v)", model.ResponseText(respW), handled, err)
+		}
+	})
+
+	t.Run("jwt, tldr, and dev CLI short commands", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/common/tar.md", "/linux/ip.md":
+				_, _ = w.Write([]byte("# manual\n> Archiving utility.\n"))
+			case "/common/fail500.md":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		origTLDR := tldrPagesBaseURL
+		tldrPagesBaseURL = srv.URL
+		defer func() { tldrPagesBaseURL = origTLDR }()
+
+		fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		d := &Deps{
+			KV:         newMemKV(),
+			HTTPClient: srv.Client(),
+			Clock:      func() time.Time { return fixedNow },
+		}
+
+		for _, msg := range []string{"tldr tar", "tldr linux/ip", "tldr linux ip"} {
+			invTLDR, _ := dsl.Parse(model.Request{Msg: msg})
+			respTLDR, handled, err := RunShortCircuit(ctx, d, invTLDR)
+			if err != nil || !handled || !strings.Contains(model.ResponseText(respTLDR), "Archiving utility") {
+				t.Fatalf("%q = (resp=%q, handled=%v, err=%v)", msg, model.ResponseText(respTLDR), handled, err)
+			}
+		}
+
+		// Non-404 error must fail immediately without falling through to linux/osx.
+		inv500, _ := dsl.Parse(model.Request{Msg: "tldr fail500"})
+		if _, _, err := RunShortCircuit(ctx, d, inv500); err == nil || errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("expected non-404 tldr error, got %v", err)
+		}
+
+		// JWT: preserves large integer precision (no 1e+18 float formatting) and omits empty ().
+		// Header: {"alg":"HS256"} (eyJhbGciOiJIUzI1NiJ9) / empty header: {} (e30)
+		// Payload: {"sub":"u1","big":9007199254740993,"exp":1780358400} -> eyJzdWIiOiJ1MSIsImJpZyI6OTAwNzE5OTI1NDc0MDk5MywiZXhwIjoxNzgwMzU4NDAwfQ
+		invJWT, _ := dsl.Parse(model.Request{Msg: "jwt Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSIsImJpZyI6OTAwNzE5OTI1NDc0MDk5MywiZXhwIjoxNzgwMzU4NDAwfQ.sig"})
+		respJWT, handled, err := RunShortCircuit(ctx, d, invJWT)
+		jwtOut := model.ResponseText(respJWT)
+		if err != nil || !handled || !strings.Contains(jwtOut, "alg=HS256") || !strings.Contains(jwtOut, "9007199254740993") {
+			t.Fatalf("jwt = (resp=%q, handled=%v, err=%v)", jwtOut, handled, err)
+		}
+
+		invEmptyMetaJWT, _ := dsl.Parse(model.Request{Msg: "jwt e30.eyJhIjoxfQ.sig"})
+		respEmptyMeta, _, err := RunShortCircuit(ctx, d, invEmptyMetaJWT)
+		if err != nil || strings.Contains(model.ResponseText(respEmptyMeta), "()") {
+			t.Fatalf("empty JWT meta unexpected: (%q, %v)", model.ResponseText(respEmptyMeta), err)
+		}
+
+		invBigJWT, _ := dsl.Parse(model.Request{Msg: "jwt " + strings.Repeat("a", maxJWTInputBytes+1)})
+		if _, _, err := RunShortCircuit(ctx, d, invBigJWT); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("oversized JWT err = %v, want ErrInvalidInput", err)
+		}
+
+		for _, tc := range []struct {
+			msg  string
+			want string
+		}{
+			{"cidr 192.168.1.0/24", "254 usable"},
+			{"cron @daily", "0 0 * * *"},
+			{"b64e hi", "aGk="},
+			{"b64d aGk=", "hi"},
+			{"#crc32 hash abc", "352441c2"},
+			{"uuid v4 2", "-"},
+		} {
+			inv, _ := dsl.Parse(model.Request{Msg: tc.msg})
+			resp, handled, err := RunShortCircuit(ctx, d, inv)
+			if err != nil || !handled || !strings.Contains(model.ResponseText(resp), tc.want) {
+				t.Fatalf("%q = (resp=%q, handled=%v, err=%v), want %q", tc.msg, model.ResponseText(resp), handled, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("lolm/csm/valm and lol enricher", func(t *testing.T) {
+		var seenGIDs []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/x/esports/matchs/list") {
+				seenGIDs = append(seenGIDs, r.URL.Query().Get("gid"))
+				_, _ = w.Write([]byte(`{"code":0,"data":{"list":[]}}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		origEsports := esportsMatchesAPIURL
+		esportsMatchesAPIURL = srv.URL + "/x/esports/matchs/list"
+		defer func() { esportsMatchesAPIURL = origEsports }()
+
+		d := &Deps{KV: newMemKV(), HTTPClient: srv.Client()}
+		for _, msg := range []string{"lolm", "csm", "valm"} {
+			inv, _ := dsl.Parse(model.Request{Msg: msg})
+			resp, handled, err := RunShortCircuit(ctx, d, inv)
+			if err != nil || !handled || model.ResponseText(resp) == "" {
+				t.Fatalf("%q = (resp=%q, handled=%v, err=%v)", msg, model.ResponseText(resp), handled, err)
+			}
+		}
+		if strings.Join(seenGIDs, ",") != "2,7,48" {
+			t.Fatalf("esports GIDs = %v, want [2 7 48]", seenGIDs)
+		}
+
+		// Bare lol enricher requires valid query; confirm lol prefix dispatches to enrichLOL without hitting network.
+		invLOL, _ := dsl.Parse(model.Request{Msg: "/g lol BLG 2026-99-99"})
+		if _, err := RunEnrichers(ctx, d, invLOL); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("lol invalid date err = %v, want ErrInvalidInput", err)
+		}
+
+		mockClient := &http.Client{
+			Transport: rtFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Host, "lpl.qq.com") {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`var GameList={"msg":{"sGameList":{}}};`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				return nil, errors.New("unexpected live request: " + req.URL.String())
+			}),
+		}
+		dMock := &Deps{KV: newMemKV(), HTTPClient: mockClient}
+		invLOLOK, _ := dsl.Parse(model.Request{Msg: "/g lol all 2026-05-01"})
+		out, err := RunEnrichers(ctx, dMock, invLOLOK)
+		if err != nil {
+			t.Fatalf("lol enricher err: %v", err)
+		}
+		if sc, ok := out.(ShortCircuitOutcome); !ok || !strings.Contains(model.ResponseText(sc.Response), "暂无 LOL 赛程") {
+			t.Fatalf("lol enricher = %#v, want empty schedule short-circuit", out)
+		}
+	})
+
+	t.Run("parseMemoRefPath extracts URL from formatted message", func(t *testing.T) {
+		name, ok := parseMemoRefPath("📝 https://memos.example.com/memos/abc123\n\n已生成结果", "https://memos.example.com")
+		if !ok || name != "memos/abc123" {
+			t.Fatalf("parseMemoRefPath formatted = (%q, %v), want (memos/abc123, true)", name, ok)
+		}
+		if _, ok := parseMemoRefPath("https://memos.example.com/memos/a/b", "https://memos.example.com"); ok {
+			t.Fatal("expected multi-segment /memos/a/b to be rejected")
+		}
+	})
+}
+
 type fakeOpenRouterMeta struct {
 	models []model.CatalogEntry
 }
@@ -856,3 +1118,7 @@ func (f *fakeLogsS3) Put(_ context.Context, _ string, _ []byte, _ string) error 
 func (f *fakeLogsS3) PresignGet(_ context.Context, key string, _ time.Duration) (string, error) {
 	return "https://s3.example/" + key, nil
 }
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ var (
 	githubAPIBaseURL = "https://api.github.com"
 	githubSearchURL  = "https://api.github.com/search/repositories"
 	arxivAPIBaseURL  = "https://export.arxiv.org/api/query"
+	tldrPagesBaseURL = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages"
 	v2exHotURL       = "https://www.v2ex.com/api/topics/hot.json"
 	hnTopStoriesURL  = "https://hacker-news.firebaseio.com/v0/topstories.json"
 	hnItemURLFmt     = "https://hacker-news.firebaseio.com/v0/item/%d.json"
@@ -230,4 +232,29 @@ func fetchGitHubTrending(ctx context.Context, d *Deps, limit int) (string, error
 		lines = append(lines, block)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func handleTLDR(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (model.Response, error) {
+	platform, cmd, ok := parseTLDRCommand(rest)
+	if !ok {
+		return nil, usageErrorCtx(ctx,
+			"/x tldr [linux|osx|common] <命令名>", "/x tldr tar",
+			"/x tldr [linux|osx|common] <command>", "/x tldr tar",
+		)
+	}
+	platforms := []string{"common", "linux", "osx"}
+	if platform != "" {
+		platforms = []string{platform}
+	}
+	for _, p := range platforms {
+		u := fmt.Sprintf("%s/%s/%s.md", strings.TrimRight(tldrPagesBaseURL, "/"), url.PathEscape(p), url.PathEscape(cmd))
+		body, err := fetchBytes(ctx, d.http(), u, map[string]string{"User-Agent": "rachibot"})
+		if err == nil {
+			return textResp(strings.TrimSpace(string(body))), nil
+		}
+		if ctx.Err() != nil || !errors.Is(err, model.ErrNotFound) {
+			return nil, err
+		}
+	}
+	return nil, model.ErrMissing(i18n.Pick(ctx, "未找到命令手册：", "Command manual not found: ") + cmd)
 }

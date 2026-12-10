@@ -46,18 +46,20 @@
 • /x todo ai / plan / split / extract / review / ask — AI 规划、拆解、提取、复盘与问答（可用 /x set /todo 配专用模型，未设回退 /）
 • /x vote <主题> | <选项1> | <选项2> — 发起投票；发 /x vote <序号> 投票，/x vote close 结束
 • /x quote — 群语录库：/x quote / /x quote random 随机一条 · /x quote add <文本>（或回复消息）· /x quote list / rm <编号>
-• /x memo <内容> — 创建 Memos 笔记，或回复 Memos 链接追踪后台进度
+• /x memo <内容> · /xm — 创建 Memos 笔记；回复 Memos 链接发 /xm（或 /x#now m 立即拉取）追踪后台进度
 
 【三、行情、资讯、网络与日常工具】
 • /x$代码 — 查美股/港股/A股或主流加密货币行情（例：/x$NVDA $00700 $600519 $btc，每次最多 12 个）
-• /x watch [add|rm|list|clear] — 个人自选看盘
+• /x watch [add|rm|list|clear]（或 /xw）— 个人自选看盘
 • /x <金额> <币种> [to <目标>] — 实时汇率换算（例：/x 100 usd to jpy）
 • /x 天气 <城市> / /x weather <city> — 实时天气、体感与未来 3 天预报
 • /x time [城市|时区|时间戳|RFC3339] — 世界时钟、当地时区与时间戳互转
 • /x ip <IP> / /x resolve <域名|URL> — 查 IP 归属地（/x#z ip <IP> 用国内库）与 DNS 解析（/x#raw resolve <域名> 看 JSON）
 • /x news [v2ex|hn|gh] [提示词] — 热门榜单；附提示词并带 /模型 可由 AI 提炼看点（例：/x news hn、/x/g news v2ex 关注 AI）
 • /x gh <owner/repo> — GitHub 仓库星标、语言、协议与最近更新
-• /x calc <表达式> — 数学表达式计算（例：/x calc (2^10 + 15) / 3）
+• /x calc <表达式> · /x cidr <网段> · /x cron <表达式> — 数学计算、子网划分与 Cron 未来 5 次触发
+• /x jwt / /x b64e / /x b64d / /x hash / /x uuid — JWT 解码、Base64 编解码、摘要（#sha256/#sha512/#crc32）与 UUID（v4/v7）
+• /x tls <域名> / /x pkg <npm|pypi|crate|go> <包> / /x tldr <命令> / /x 404 — TLS 证书、包版本、命令速查与 HTTP 猫图
 • /x pick / /x roll / /x jrrp — 随机抽签（/x pick 火锅 烧烤）、掷骰子（/x roll 2d20）、今日人品
 • /x ping / /x echo <内容> — 连通性测试（返回 pong）与原文回显（支持 /x#ref echo、/x#image echo）
 • /x tags / /x labels / /x snapshot — 调试查看当前消息解析出的标签键名、标签键值与请求快照 JSON
@@ -65,9 +67,9 @@
 【四、游戏、二次元与开发配置】
 • /x hoyo / /x mhy / /x 米游日历 — 原神/星铁/绝区零等近期活动倒计时
 • /7s [卡牌] / /card [card] — 原神七圣召唤卡牌模糊搜索与高清卡图
-• /x decks / /x 牌组 · /x rooms · /x guyu（或 /x gy）— 七圣召唤推荐牌组码 · 查看预设在线房间 · 谷雨项目最新 PR
+• /x decks（/xd、/x 牌组）· /x rooms（/xr）· /x guyu（/x gy）— 七圣召唤推荐牌组码 · 预设在线房间 · 谷雨最新 PR
 • /x free / /x 喜加一 · /x steam <游戏|AppID> · /x bgm <关键词> — Epic 本周免费、Steam 实时折扣与玩家数、Bangumi 条目搜索
-• /x match [lol|cs|val] [日期|队名] — 赛程查询；带 /模型 + 队名（如 /x/g match BLG）触发 LOL AI 战报复盘
+• /x match [lol|cs|val] [日期|队名]（或 lolm/csm/valm）— 赛程查询；带 /模型 + 队名（/x/g match BLG 或 /x/g lol BLG）触发 LOL AI 战报复盘
 • /x set / /x get / /x get history — 读写别名（/x set /g ...）、提示词标签（/x set #tag ...）与历史版本
 • /x list models / /x usage / /x credits / /x ly（或 /x yy、/x 💰💰）— 查看可用模型（/x#price list models、/x#gemini list models）、Token 统计与余额
 • /x logs <环境名> / /x log <序号> — 查看近两日对局日志列表（如 /x#all logs <环境名>、/x#when:<日期> logs <环境名>）并获取下载链接

@@ -1,9 +1,12 @@
 package command
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -433,4 +436,103 @@ func computeJRRPLocale(loc i18n.Locale, userID string, now time.Time) string {
 		fmt.Sprintf(i18n.ByLocale(loc, "🍀 今日人品 (%s): %d/100 · %s", "🍀 Daily Luck (%s): %d/100 · %s"), dateStr, score, tier),
 		fmt.Sprintf(i18n.ByLocale(loc, "✅ 宜：%s · ❌ 忌：%s", "✅ Do: %s · ❌ Avoid: %s"), actions[goodIdx], actions[badIdx]),
 	}, "\n")
+}
+
+func decodeBase64URLSegment(seg string) ([]byte, error) {
+	if b, err := base64.RawURLEncoding.DecodeString(seg); err == nil {
+		return b, nil
+	}
+	return base64.URLEncoding.DecodeString(seg)
+}
+
+const maxJWTInputBytes = 64 << 10
+
+func decodeJWTInspectionLocale(loc i18n.Locale, raw string, now time.Time) (string, error) {
+	tok := strings.TrimSpace(raw)
+	if len(tok) > 7 && strings.EqualFold(tok[:7], "Bearer ") {
+		tok = strings.TrimSpace(tok[7:])
+	}
+	if len(tok) > maxJWTInputBytes {
+		return "", model.ErrBadInput(i18n.ByLocale(loc,
+			"JWT 长度超过 64 KiB 上限",
+			"JWT exceeds 64 KiB limit",
+		))
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return "", model.ErrBadInput(i18n.ByLocale(loc,
+			"JWT 格式有误，应为 header.payload.signature 三段式",
+			"Invalid JWT format; expected header.payload.signature",
+		))
+	}
+
+	hdrBytes, err := decodeBase64URLSegment(parts[0])
+	if err != nil {
+		return "", model.ErrBadInput(i18n.ByLocale(loc, "JWT Header Base64 解码失败", "Failed to decode JWT header Base64"))
+	}
+	payBytes, err := decodeBase64URLSegment(parts[1])
+	if err != nil {
+		return "", model.ErrBadInput(i18n.ByLocale(loc, "JWT Payload Base64 解码失败", "Failed to decode JWT payload Base64"))
+	}
+
+	var hdr map[string]any
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return "", model.ErrBadInput(i18n.ByLocale(loc, "JWT Header 不是合法 JSON", "JWT header is not valid JSON"))
+	}
+	var payload map[string]any
+	dec := json.NewDecoder(bytes.NewReader(payBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil || payload == nil {
+		return "", model.ErrBadInput(i18n.ByLocale(loc, "JWT Payload 不是合法 JSON", "JWT payload is not valid JSON"))
+	}
+
+	var lines []string
+	var meta []string
+	if alg, ok := hdr["alg"].(string); ok && alg != "" {
+		meta = append(meta, "alg="+alg)
+	}
+	if typ, ok := hdr["typ"].(string); ok && typ != "" {
+		meta = append(meta, "typ="+typ)
+	}
+	if iss, ok := payload["iss"].(string); ok && iss != "" {
+		meta = append(meta, "iss="+iss)
+	}
+	if sub, ok := payload["sub"].(string); ok && sub != "" {
+		meta = append(meta, "sub="+sub)
+	}
+	if len(meta) > 0 {
+		lines = append(lines, "🔐 JWT ("+strings.Join(meta, ", ")+")")
+	} else {
+		lines = append(lines, "🔐 JWT")
+	}
+
+	if expRaw, exists := payload["exp"]; exists {
+		var expSec int64
+		var hasExp bool
+		switch v := expRaw.(type) {
+		case json.Number:
+			if n, convErr := v.Int64(); convErr == nil {
+				expSec, hasExp = n, true
+			} else if f, floatErr := v.Float64(); floatErr == nil {
+				expSec, hasExp = int64(f), true
+			}
+		case float64:
+			expSec, hasExp = int64(v), true
+		}
+		if hasExp {
+			expAt := time.Unix(expSec, 0)
+			rel := formatRelativeTime(loc, now.Sub(expAt))
+			status := i18n.ByLocaleF(loc, "✅ 有效 (%s)", "✅ Valid (%s)", rel)
+			if !expAt.After(now) {
+				status = i18n.ByLocaleF(loc, "⚠️ 已过期 (%s)", "⚠️ Expired (%s)", rel)
+			}
+			lines = append(lines, fmt.Sprintf("⏱️ exp: %s · %s", expAt.In(shanghaiLoc).Format("2006-01-02 15:04:05 MST"), status))
+		}
+	}
+
+	prettyPayload, err := json.MarshalIndent(payload, "", "  ")
+	if err == nil {
+		lines = append(lines, model.TruncateRunes(string(prettyPayload), 2048))
+	}
+	return strings.Join(lines, "\n"), nil
 }

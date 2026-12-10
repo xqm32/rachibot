@@ -164,6 +164,62 @@ func TestParseBotCommand(t *testing.T) {
 	if !ok || cmd.(xCommand).Req.Group != "-100" || cmd.(xCommand).Req.Msg != "xkcd 303" {
 		t.Fatalf("unexpected group /xxkcd parse: (%v, %#v)", ok, cmd)
 	}
+	// /xm compact command forwards "m" with ReplyToMessage preserved for Memos polling.
+	cmd, ok = parseBotCommand(Update{
+		Message: &Message{
+			From:           &User{ID: 9},
+			Chat:           Chat{ID: -100, Type: "group"},
+			Text:           "/xm",
+			ReplyToMessage: &Message{Text: "https://memos.example.com/memos/abc123"},
+		},
+	})
+	if !ok || cmd.(xCommand).Req.Msg != "m" || cmd.(xCommand).Req.Ref != "https://memos.example.com/memos/abc123" {
+		t.Fatalf("unexpected group /xm parse: (%v, %#v)", ok, cmd)
+	}
+	cmd, ok = parseBotCommand(Update{
+		Message: &Message{
+			From:           &User{ID: 9},
+			Chat:           Chat{ID: -100, Type: "group"},
+			Text:           "/x#now m",
+			ReplyToMessage: &Message{Text: "https://memos.example.com/memos/abc123"},
+		},
+	})
+	if !ok || cmd.(xCommand).Req.Msg != "#now m" || cmd.(xCommand).Req.Ref != "https://memos.example.com/memos/abc123" {
+		t.Fatalf("unexpected group /x#now m parse: (%v, %#v)", ok, cmd)
+	}
+	for _, tc := range []struct {
+		text string
+		want string
+	}{
+		{"/xr", "r"},
+		{"/xd", "d"},
+		{"/xw list", "w list"},
+		{"/xjwt tok", "jwt tok"},
+		{"/xtldr tar", "tldr tar"},
+		{"/xtls example.com", "tls example.com"},
+		{"/xpkg npm zod", "pkg npm zod"},
+		{"/xcidr 10.0.0.0/24", "cidr 10.0.0.0/24"},
+		{"/xcron @daily", "cron @daily"},
+		{"/xb64e hi", "b64e hi"},
+		{"/xb64d aGk=", "b64d aGk="},
+		{"/xhash abc", "hash abc"},
+		{"/xuuid v7", "uuid v7"},
+		{"/xlolm", "lolm"},
+		{"/xcsm", "csm"},
+		{"/xvalm", "valm"},
+		{"/xlol BLG", "lol BLG"},
+	} {
+		parsed, ok := parseBotCommand(Update{
+			Message: &Message{
+				From: &User{ID: 9},
+				Chat: Chat{ID: -100, Type: "group"},
+				Text: tc.text,
+			},
+		})
+		if !ok || parsed.(xCommand).Req.Msg != tc.want {
+			t.Fatalf("parseBotCommand(%q) = (%v, %#v), want %q", tc.text, ok, parsed, tc.want)
+		}
+	}
 	for _, removed := range []string{"/xmigrate dry", "/xlist"} {
 		if _, ok := parseBotCommand(Update{
 			Message: &Message{Chat: Chat{ID: -100, Type: "group"}, Text: removed},

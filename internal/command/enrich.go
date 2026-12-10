@@ -236,6 +236,10 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		span.SetAttributes(attribute.String("rachibot.enricher", "match"))
 		return enrichMatch(ctx, d, inv, rest)
 	}
+	if rest, ok := matchWord(msg, "lol"); ok {
+		span.SetAttributes(attribute.String("rachibot.enricher", "lol"))
+		return enrichLOLOutcome(ctx, d, inv, rest)
+	}
 	if rest, ok := matchWord(msg, "news"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "news"))
 		return enrichNews(ctx, d, inv, rest)
@@ -425,23 +429,7 @@ func enrichMatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	}
 
 	if useLOLDetail {
-		parts, sr, err := enrichLOL(ctx, d, inv, gameRest)
-		if err != nil {
-			return nil, err
-		}
-		if sr != nil {
-			return ShortCircuitOutcome{Response: sr}, nil
-		}
-		empty := ""
-		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride:  &empty,
-			ConsumedTags: []string{"gaming", "last", "news", "detail", "grade"},
-			InlineInstructions: []string{i18n.Pick(ctx,
-				"你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘，使用清晰分点列表，不要输出 Markdown 表格。",
-				"You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance using clean bullet points without Markdown tables.",
-			)},
-			Parts: parts,
-		}}, nil
+		return enrichLOLOutcome(ctx, d, inv, gameRest)
 	}
 
 	resp, err := handleEsportsMatches(ctx, d, inv, esportsQuery{game: game, rest: gameRest})
@@ -449,6 +437,38 @@ func enrichMatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return nil, err
 	}
 	return ShortCircuitOutcome{Response: resp}, nil
+}
+
+func enrichLOLOutcome(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichOutcome, error) {
+	parts, sr, err := enrichLOL(ctx, d, inv, rest)
+	if err != nil {
+		return nil, err
+	}
+	if sr != nil {
+		return ShortCircuitOutcome{Response: sr}, nil
+	}
+	empty := ""
+	delta := PromptDelta{
+		MsgOverride:  &empty,
+		ConsumedTags: []string{"gaming", "last", "news", "detail", "grade"},
+		Parts:        parts,
+	}
+	var kv store.KVStore
+	if d != nil {
+		kv = d.KV
+	}
+	if custom, err := getOptionalKV(ctx, kv, store.TagKey("lol")); err != nil {
+		return nil, err
+	} else if strings.TrimSpace(custom) != "" {
+		delta.ExtraTags = dsl.TagSetFromBare("lol")
+	} else {
+		delta.InlineInstructions = []string{i18n.Pick(ctx,
+			"你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘，使用清晰分点列表，不要输出 Markdown 表格。",
+			"You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance using clean bullet points without Markdown tables.",
+		)}
+		delta.ConsumedTags = append(delta.ConsumedTags, "lol")
+	}
+	return ContinueOutcome{Delta: delta}, nil
 }
 
 func enrichLinks(ctx context.Context, d *Deps, inv dsl.Invocation, msg string) (EnrichOutcome, error) {

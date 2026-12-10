@@ -75,6 +75,47 @@ func parseGitHubRepo(arg string) (owner, repo string, ok bool) {
 	return owner, repo, true
 }
 
+var tldrPlatforms = map[string]struct{}{
+	"common":  {},
+	"linux":   {},
+	"osx":     {},
+	"windows": {},
+	"android": {},
+	"sunos":   {},
+	"freebsd": {},
+	"openbsd": {},
+	"netbsd":  {},
+}
+
+func parseTLDRCommand(arg string) (platform, cmd string, ok bool) {
+	s := strings.ToLower(strings.TrimSpace(arg))
+	if s == "" {
+		return "", "", false
+	}
+	if strings.Contains(s, "/") {
+		p, c, hasSlash := strings.Cut(s, "/")
+		if !hasSlash || strings.Contains(c, "/") || !isSafeSlug(p) || !isSafeSlug(c) {
+			return "", "", false
+		}
+		return p, c, true
+	}
+	fields := strings.Fields(s)
+	if len(fields) >= 2 {
+		if _, known := tldrPlatforms[fields[0]]; known {
+			slug := strings.Join(fields[1:], "-")
+			if !isSafeSlug(slug) {
+				return "", "", false
+			}
+			return fields[0], slug, true
+		}
+	}
+	slug := strings.Join(fields, "-")
+	if !isSafeSlug(slug) {
+		return "", "", false
+	}
+	return "", slug, true
+}
+
 func isSafeSlug(s string) bool {
 	if s == "" || s == "." || s == ".." {
 		return false

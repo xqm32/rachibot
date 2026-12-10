@@ -17,7 +17,11 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-var esportsGID = map[string]string{"lol": "2", "cs": "7", "val": "48"}
+var (
+	esportsGID           = map[string]string{"lol": "2", "cs": "7", "val": "48"}
+	esportsMatchesAPIURL = "https://api.bilibili.com/x/esports/matchs/list"
+	decksAPIURL          = "https://api-takumi.mihoyo.com/event/cardsquare/index"
+)
 
 type esportsQuery struct {
 	game string
@@ -168,7 +172,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 		))
 	}
 	gid := esportsGID[eq.game]
-	u, err := url.Parse("https://api.bilibili.com/x/esports/matchs/list")
+	u, err := url.Parse(esportsMatchesAPIURL)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +265,7 @@ func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response
 				CardCode string   `json:"card_code"`
 			} `json:"list"`
 		} `json:"data"`
-	}](ctx, d.http(), http.MethodPost, "https://api-takumi.mihoyo.com/event/cardsquare/index", nil, nil, maxShortRespBytes)
+	}](ctx, d.http(), http.MethodPost, decksAPIURL, nil, nil, maxShortRespBytes)
 	if err != nil {
 		return nil, err
 	}

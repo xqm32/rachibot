@@ -256,3 +256,18 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 func handleJRRP(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
 	return textResp(computeJRRPLocale(i18n.FromContext(ctx), inv.QQ, d.now())), nil
 }
+
+func handleJWT(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	tok := firstNonEmptyArg(rest, inv.Ref)
+	if tok == "" {
+		return nil, usageErrorCtx(ctx,
+			"/x jwt <Token>（或回复 Token 发送 /x jwt）", "/x jwt eyJhbGciOi...",
+			"/x jwt <Token> (or reply to a Token)", "/x jwt eyJhbGciOi...",
+		)
+	}
+	out, err := decodeJWTInspectionLocale(i18n.FromContext(ctx), tok, d.now())
+	if err != nil {
+		return nil, err
+	}
+	return textResp(out), nil
+}

@@ -140,6 +140,13 @@ func parseSetCmd(_ dsl.Invocation, rest string) (string, bool) {
 	return rest, true
 }
 
+func isThreeDigits(s string) bool {
+	return len(s) == 3 &&
+		s[0] >= '0' && s[0] <= '9' &&
+		s[1] >= '0' && s[1] <= '9' &&
+		s[2] >= '0' && s[2] <= '9'
+}
+
 func exactCommand(name string, fn func(context.Context, *Deps, dsl.Invocation) (model.Response, error), keys ...string) ShortCommand {
 	return ShortCommand{
 		Name:      name,
@@ -160,6 +167,12 @@ func wordsCommand(name string, fn func(context.Context, *Deps, dsl.Invocation, s
 			return r, true, err
 		},
 	}
+}
+
+func esportsShortcut(prefix, game string) ShortCommand {
+	return wordsCommand(prefix, func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+		return handleEsportsMatches(ctx, d, inv, esportsQuery{game: game, rest: rest})
+	}, prefix)
 }
 
 func parsedWordsCommand[T any](
@@ -219,6 +232,7 @@ var (
 		wordsCommand("logs", handleLogs, "logs"),
 		wordsCommand("log", handleLog, "log"),
 		wordsCommand("memo", handleMemo, "memo"),
+		exactCommand("memo_poll", handleMemoPoll, "m"),
 		wordsCommand("echo", handleEcho, "echo"),
 
 		exactCommand("ping", func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
@@ -232,10 +246,21 @@ var (
 			return handleToggleFeature(ctx, d, inv, rest, false)
 		}, "disable"),
 		exactCommand("features", handleFeatures, "features"),
-		exactCommand("rooms", handleRooms, "rooms"),
+		exactCommand("rooms", handleRooms, "rooms", "r"),
 		exactCommand("guyu", handleGuyu, "guyu", "gy"),
+		fallbackCommand("http_cat", false, func(inv dsl.Invocation) (string, bool) {
+			if isThreeDigits(inv.Msg) {
+				return inv.Msg, true
+			}
+			return "", false
+		}, func(_ context.Context, _ *Deps, _ dsl.Invocation, code string) (model.Response, error) {
+			return textResp("https://http.cat/" + code + ".jpg"), nil
+		}),
 		wordsCommand("list_models", handleListModels, "list models"),
-		exactCommand("decks", handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks"),
+		esportsShortcut("lolm", "lol"),
+		esportsShortcut("csm", "cs"),
+		esportsShortcut("valm", "val"),
+		exactCommand("decks", handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks", "d"),
 		exactCommand("usage", handleUsage, "usage"),
 		exactCommand("credits", handleCredits, "credits"),
 		exactCommand("aliyun_balance", handleAliyunBalance, "💰💰", "ly", "yy"),
@@ -254,14 +279,24 @@ var (
 		wordsCommand("github_repo", handleGitHubRepo, "gh"),
 		wordsCommand("steam", handleSteam, "steam"),
 		exactCommand("jrrp", handleJRRP, "jrrp", "今日人品"),
-		wordsCommand("watchlist", handleWatch, "watch"),
+		wordsCommand("jwt", handleJWT, "jwt"),
+		wordsCommand("tldr", handleTLDR, "tldr"),
+		wordsCommand("watchlist", handleWatch, "watch", "w"),
 		parsedWordsCommand("todo", parseTodoShortCmd, handleTodoShort, "todo", "td", "待办"),
 		wordsCommand("vote", handleVote, "vote"),
 		wordsCommand("quote", handleQuote, "quote"),
 		exactCommand("epic_free", handleEpicFree, "free", "喜加一"),
 		wordsCommand("hoyo_calendar", handleHoyoCalendar, "hoyo", "mhy", "米哈游日历", "米游日历"),
 		wordsCommand("bangumi", handleBangumi, "bgm"),
+		wordsCommand("tls_cert", handleTLS, "tls", "cert"),
+		wordsCommand("package_info", handlePkg, "pkg"),
 		wordsCommand("calc", handleCalc, "calc"),
+		wordsCommand("cidr", handleCIDR, "cidr", "subnet"),
+		wordsCommand("cron", handleCron, "cron"),
+		wordsCommand("base64_encode", handleB64Encode, "b64e"),
+		wordsCommand("base64_decode", handleB64Decode, "b64d"),
+		wordsCommand("hash", handleHash, "hash"),
+		wordsCommand("uuid", handleUUID, "uuid"),
 		parsedWordsCommand("ip", parseIPCmd, handleIP, "ip"),
 		parsedWordsCommand("resolve", parseResolveCmd, handleResolve, "resolve"),
 	}
