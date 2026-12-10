@@ -20,6 +20,7 @@ func TestPromptDeltaExtraTagsAndSkipContextMonoid(t *testing.T) {
 		ConsumedTags:       []string{"c1"},
 		RouteOverride:      "r1",
 		MsgOverride:        &s1,
+		ImageCache:         ImageCachePolicy{Namespace: "help"},
 		SkipContext:        false,
 	}
 	d2 := PromptDelta{
@@ -29,6 +30,7 @@ func TestPromptDeltaExtraTagsAndSkipContextMonoid(t *testing.T) {
 		ConsumedTags:       []string{"c2"},
 		RouteOverride:      "r2",
 		MsgOverride:        &s2,
+		ImageCache:         ImageCachePolicy{Namespace: "other", Refresh: true},
 		SkipContext:        true,
 	}
 	d3 := PromptDelta{
@@ -78,6 +80,9 @@ func TestEnrichHelpModes(t *testing.T) {
 		if !cont.Delta.SkipContext {
 			t.Fatal("expected SkipContext=true")
 		}
+		if cont.Delta.ImageCache != (ImageCachePolicy{Namespace: "help", Refresh: false}) {
+			t.Fatalf("ImageCache = %+v, want {Namespace: help, Refresh: false}", cont.Delta.ImageCache)
+		}
 		if cont.Delta.MsgOverride == nil || *cont.Delta.MsgOverride != "" {
 			t.Fatalf("MsgOverride = %v, want empty string pointer", cont.Delta.MsgOverride)
 		}
@@ -106,6 +111,34 @@ func TestEnrichHelpModes(t *testing.T) {
 		tp := cont.Delta.Parts[0].(model.TextPart)
 		if !strings.Contains(tp.Text, "<user_focus>") || !strings.Contains(tp.Text, "todo和赛博朋克风格") {
 			t.Fatalf("expected user focus in visual prompt, got %q", tp.Text)
+		}
+		if cont.Delta.ImageCache != (ImageCachePolicy{}) {
+			t.Fatalf("custom focus help must not enable caching, got %+v", cont.Delta.ImageCache)
+		}
+	})
+
+	t.Run("fresh and refresh modes set ImageCache.Refresh and consume tags", func(t *testing.T) {
+		kv := newMemKV()
+		d := &Deps{KV: kv}
+		for _, msg := range []string{"help fresh", "help refresh", "#fresh help", "#refresh help"} {
+			inv, err := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: msg})
+			if err != nil {
+				t.Fatalf("dsl.Parse(%q) error: %v", msg, err)
+			}
+			out, err := RunEnrichers(ctx, d, inv)
+			if err != nil {
+				t.Fatalf("RunEnrichers(%q) error: %v", msg, err)
+			}
+			cont, ok := out.(ContinueOutcome)
+			if !ok {
+				t.Fatalf("msg=%q expected ContinueOutcome, got %#v", msg, out)
+			}
+			if cont.Delta.ImageCache != (ImageCachePolicy{Namespace: "help", Refresh: true}) {
+				t.Fatalf("msg=%q ImageCache = %+v, want {Namespace: help, Refresh: true}", msg, cont.Delta.ImageCache)
+			}
+			if !slices.Contains(cont.Delta.ConsumedTags, "fresh") || !slices.Contains(cont.Delta.ConsumedTags, "refresh") {
+				t.Fatalf("msg=%q ConsumedTags missing fresh/refresh: %v", msg, cont.Delta.ConsumedTags)
+			}
 		}
 	})
 

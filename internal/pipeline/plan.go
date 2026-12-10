@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -169,18 +171,20 @@ func buildProviderCall(
 
 // ResolvedAIPlan is the immutable, lowered IR passed from the planning pass to evaluation.
 type ResolvedAIPlan struct {
-	QQ           string
-	Group        string
-	Call         ProviderCall
-	Mode         evalMode
-	Instructions []string
-	AllMessages  []model.Message
-	TurnMessages []model.Message
-	RawMsg       string
-	RawRef       string
-	WantMemo     bool
-	SkipContext  bool
-	PostProcess  command.PostProcessor
+	QQ                string
+	Group             string
+	Call              ProviderCall
+	Mode              evalMode
+	Instructions      []string
+	AllMessages       []model.Message
+	TurnMessages      []model.Message
+	RawMsg            string
+	RawRef            string
+	WantMemo          bool
+	SkipContext       bool
+	ImageCacheKey     string
+	ImageCacheRefresh bool
+	PostProcess       command.PostProcessor
 }
 
 func (p ResolvedAIPlan) withSingleSubCall(
@@ -201,6 +205,8 @@ func (p ResolvedAIPlan) withSingleSubCall(
 	sub.RawMsg = rawMsg
 	sub.RawRef = rawRef
 	sub.SkipContext = false
+	sub.ImageCacheKey = ""
+	sub.ImageCacheRefresh = false
 	sub.PostProcess = nil
 	return sub, nil
 }
@@ -488,4 +494,67 @@ func sanitizeHistoryMessages(msgs []model.Message) []model.Message {
 		sanitized[i] = model.Message{Role: m.Role, Parts: parts}
 	}
 	return sanitized
+}
+
+func computeImageCacheKey(namespace string, call ProviderCall) string {
+	if namespace == "" {
+		return ""
+	}
+	gc, ok := call.(GeminiCall)
+	if !ok || !provider.IsGeminiImageModel(gc.TargetVal.Model) {
+		return ""
+	}
+	h := sha256.New()
+	writeField := func(s string) {
+		_, _ = fmt.Fprintf(h, "%d:%s\n", len(s), s)
+	}
+	writeField("v1")
+	writeField(namespace)
+	writeField(gc.TargetVal.Raw)
+	writeField(gc.TargetVal.Model)
+	writeField(gc.TargetVal.Variant)
+	if gc.Image != nil {
+		writeField("img:1")
+		writeField(gc.Image.AspectRatio)
+		writeField(gc.Image.ImageSize)
+		writeField(gc.Image.Background)
+		writeField(gc.Image.Task)
+		if gc.Image.Search {
+			writeField("search:1")
+		} else {
+			writeField("search:0")
+		}
+	} else {
+		writeField("img:0")
+	}
+	_, _ = fmt.Fprintf(h, "inst:%d\n", len(gc.Instructions))
+	for _, inst := range gc.Instructions {
+		writeField(inst)
+	}
+	_, _ = fmt.Fprintf(h, "msgs:%d\n", len(gc.Messages))
+	for _, m := range gc.Messages {
+		writeField(string(m.Role))
+		_, _ = fmt.Fprintf(h, "parts:%d\n", len(m.Parts))
+		for _, pt := range m.Parts {
+			switch p := pt.(type) {
+			case nil:
+				writeField("nil")
+			case model.TextPart:
+				writeField("text")
+				writeField(p.Text)
+			case model.FilePart:
+				writeField("file")
+				writeField(p.MediaType)
+				writeField(p.URL)
+			case model.InlineFilePart:
+				writeField("inline")
+				writeField(p.MediaType)
+				_, _ = fmt.Fprintf(h, "%d:", len(p.Data))
+				_, _ = h.Write(p.Data)
+				_, _ = h.Write([]byte{'\n'})
+			}
+		}
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("cache/%s/%s", namespace, hex.EncodeToString(sum[:16]))
 }

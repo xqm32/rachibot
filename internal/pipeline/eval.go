@@ -579,12 +579,15 @@ func (p *Pipeline) postProcess(
 	if len(res.Images) > 0 && p.mainS3 != nil {
 		urls := make([]string, 0, len(res.Images))
 		for _, img := range res.Images {
-			ext := imageExt(img.MediaType)
-			id, err := model.UUIDv7()
-			if err != nil {
-				return nil, err
+			key := plan.ImageCacheKey
+			if key == "" || len(res.Images) != 1 {
+				ext := imageExt(img.MediaType)
+				id, err := model.UUIDv7()
+				if err != nil {
+					return nil, err
+				}
+				key = id + "." + ext
 			}
-			key := id + "." + ext
 			if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
 				return nil, err
 			}

@@ -73,6 +73,22 @@ func ComposePostProcessors(first, second PostProcessor) PostProcessor {
 	return composedPostProcessor{steps: slices.Clip(steps)}
 }
 
+// ImageCachePolicy configures optional content-addressed S3 caching for generated images.
+// An empty Namespace disables caching (monoid identity); Namespace is left-biased First and Refresh is logical OR.
+type ImageCachePolicy struct {
+	Namespace string
+	Refresh   bool
+}
+
+// Merge combines two ImageCachePolicy values associatively.
+func (p ImageCachePolicy) Merge(other ImageCachePolicy) ImageCachePolicy {
+	if p.Namespace == "" {
+		p.Namespace = other.Namespace
+	}
+	p.Refresh = p.Refresh || other.Refresh
+	return p
+}
+
 // PromptDelta captures immutable prompt enrichments and deltas produced by Stage 2
 // without mutating the parsed dsl.Invocation in place. It forms an associative Monoid under Merge.
 type PromptDelta struct {
@@ -83,13 +99,15 @@ type PromptDelta struct {
 	RouteOverride      string
 	MsgOverride        *string
 	PostProcess        PostProcessor
+	ImageCache         ImageCachePolicy
 	SkipContext        bool
 }
 
 // Merge combines two PromptDelta values associatively (identity = zero PromptDelta{}):
 // Parts/InlineInstructions/ConsumedTags concatenate, ExtraTags merges as a TagSet monoid,
 // RouteOverride is left-biased First, MsgOverride is right-biased Last,
-// SkipContext combines with logical OR, and PostProcess composes losslessly via ComposePostProcessors.
+// ImageCache merges monoidally, SkipContext combines with logical OR, and PostProcess
+// composes losslessly via ComposePostProcessors.
 func (d PromptDelta) Merge(other PromptDelta) PromptDelta {
 	var extraTags *dsl.TagSet
 	switch {
@@ -107,6 +125,7 @@ func (d PromptDelta) Merge(other PromptDelta) PromptDelta {
 		ConsumedTags:       concatCloned(d.ConsumedTags, other.ConsumedTags),
 		RouteOverride:      d.RouteOverride,
 		PostProcess:        ComposePostProcessors(d.PostProcess, other.PostProcess),
+		ImageCache:         d.ImageCache.Merge(other.ImageCache),
 		SkipContext:        d.SkipContext || other.SkipContext,
 	}
 	if out.RouteOverride == "" {

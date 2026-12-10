@@ -64,6 +64,7 @@ type KVStore interface {
 // ObjectStore defines the object storage operations needed by rachibot.
 type ObjectStore interface {
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
+	Exists(ctx context.Context, key string) (bool, error)
 	GetJSON(ctx context.Context, key string, dst any) error
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 	PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error)
