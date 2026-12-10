@@ -74,7 +74,7 @@ func (b TodoBoard) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// UnmarshalJSON decodes TodoBoard from JSON and enforces its monotonic ID invariant.
+// UnmarshalJSON decodes TodoBoard from JSON and enforces its monotonic ID and item invariants.
 func (b *TodoBoard) UnmarshalJSON(data []byte) error {
 	var wire todoBoardWire
 	if err := json.Unmarshal(data, &wire); err != nil {
@@ -82,6 +82,7 @@ func (b *TodoBoard) UnmarshalJSON(data []byte) error {
 	}
 	b.nextID = wire.NextID
 	b.items = wire.Items
+	b.repairLoadedItems()
 	b.normalize()
 	return nil
 }
@@ -186,6 +187,34 @@ type todoAIResponse struct {
 	Warnings []string
 }
 
+func (b *TodoBoard) repairLoadedItems() {
+	if len(b.items) == 0 {
+		return
+	}
+	seen := make(map[int]struct{}, len(b.items))
+	repaired := make([]TodoItem, 0, len(b.items))
+	for _, it := range b.items {
+		if it.ID <= 0 {
+			continue
+		}
+		if _, dup := seen[it.ID]; dup {
+			continue
+		}
+		seen[it.ID] = struct{}{}
+		if it.Done && it.DoneAt == nil {
+			ts := it.CreatedAt.UTC()
+			if ts.IsZero() {
+				ts = time.Unix(0, 0).UTC()
+			}
+			it.DoneAt = &ts
+		} else if !it.Done && it.DoneAt != nil {
+			it.DoneAt = nil
+		}
+		repaired = append(repaired, it)
+	}
+	b.items = repaired
+}
+
 func (b *TodoBoard) normalize() {
 	maxID := 0
 	for _, it := range b.items {
@@ -283,11 +312,21 @@ func (b *TodoBoard) Find(id int) (TodoItem, bool) {
 	return TodoItem{}, false
 }
 
-// SetDone updates the completion state of the item matching id.
+// SetDone updates the completion state of the item matching id idempotently,
+// preserving existing DoneAt when the item is already in the target state.
 func (b *TodoBoard) SetDone(id int, done bool, now time.Time) (TodoItem, bool) {
 	for i := range b.items {
 		if b.items[i].ID != id {
 			continue
+		}
+		if b.items[i].Done == done {
+			if done && b.items[i].DoneAt == nil {
+				ts := now.UTC()
+				b.items[i].DoneAt = &ts
+			} else if !done {
+				b.items[i].DoneAt = nil
+			}
+			return b.items[i], true
 		}
 		b.items[i].Done = done
 		if done {
@@ -894,13 +933,17 @@ func applyTodoActionsLocale(loc i18n.Locale, board *TodoBoard, actions []TodoAct
 			logs = append(logs, fmt.Sprintf("➕ #%d %s", it.ID, it.Title))
 
 		case SetTodoDoneAction:
-			it, ok := board.SetDone(act.ID, act.Done, now)
-			if !ok {
+			prev, found := board.Find(act.ID)
+			if !found {
 				if act.Done {
 					warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过完成操作", "Todo #%d not found; skipped done"), act.ID))
 				} else {
 					warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过恢复未完成操作", "Todo #%d not found; skipped reopen"), act.ID))
 				}
+				continue
+			}
+			it, _ := board.SetDone(act.ID, act.Done, now)
+			if prev.Done == it.Done && (prev.DoneAt != nil) == (it.DoneAt != nil) {
 				continue
 			}
 			changed = true
@@ -911,9 +954,13 @@ func applyTodoActionsLocale(loc i18n.Locale, board *TodoBoard, actions []TodoAct
 			logs = append(logs, fmt.Sprintf("%s #%d %s", icon, it.ID, it.Title))
 
 		case EditTodoAction:
-			it, ok := board.Edit(act.ID, act.Title, act.Priority, act.Due, act.Tags)
-			if !ok {
+			prev, found := board.Find(act.ID)
+			if !found {
 				warnings = append(warnings, fmt.Sprintf(i18n.ByLocale(loc, "待办 #%d 不存在，跳过编辑操作", "Todo #%d not found; skipped edit"), act.ID))
+				continue
+			}
+			it, _ := board.Edit(act.ID, act.Title, act.Priority, act.Due, act.Tags)
+			if todoItemsContentEqual(prev, it) {
 				continue
 			}
 			changed = true
@@ -937,4 +984,11 @@ func applyTodoActionsLocale(loc i18n.Locale, board *TodoBoard, actions []TodoAct
 		}
 	}
 	return logs, warnings, changed
+}
+
+func todoItemsContentEqual(a, b TodoItem) bool {
+	return a.Title == b.Title &&
+		a.Priority == b.Priority &&
+		a.Due == b.Due &&
+		slices.Equal(a.Tags, b.Tags)
 }

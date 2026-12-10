@@ -8,9 +8,15 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
 )
+
+var defaultCommandHTTPClient = sync.OnceValue(func() *http.Client {
+	return &http.Client{Timeout: 30 * time.Second}
+})
 
 type upstreamHTTPError struct {
 	status int
@@ -46,7 +52,7 @@ func newUpstreamHTTPError(status int, targetURL string, rawBody []byte) error {
 
 func doRequest(ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string) (*http.Response, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultCommandHTTPClient()
 	}
 	var bodyReader io.Reader
 	if reqBody != nil {

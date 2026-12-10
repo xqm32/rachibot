@@ -117,7 +117,11 @@ func (s *Server) Handler() http.Handler {
 	if s.botToken != "" && s.bot != nil {
 		mux.HandleFunc("POST /"+s.botToken, s.handleTelegramWebhook)
 	}
-	return otelhttp.NewHandler(mux, "rachibot.http",
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	})
+	return otelhttp.NewHandler(handler, "rachibot.http",
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/readyz") {
 				return false
@@ -231,9 +235,14 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	ctx, span := serverTracer.Start(r.Context(), "telegram.webhook", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var upd telegram.Update
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes)).Decode(&upd); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&upd); err != nil {
 		slog.WarnContext(ctx, "invalid telegram webhook update", "err", err)
+		if isMaxBytesError(err) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid telegram update", http.StatusBadRequest)
 		return
 	}
@@ -252,6 +261,7 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var payload struct {
 		Creator string `json:"creator"`
 		Memo    struct {
@@ -260,8 +270,12 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		} `json:"memo"`
 		ActivityType string `json:"activityType"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes)).Decode(&payload); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		slog.WarnContext(r.Context(), "invalid memos webhook payload", "err", err)
+		if isMaxBytesError(err) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid memos webhook", http.StatusBadRequest)
 		return
 	}

@@ -420,7 +420,7 @@ func TestMigrateDMusageCanonicalPriorityHistoryMergeAndI18n(t *testing.T) {
 	if rootVal, ok, _ := kv.Get(ctxEn, AliasKey("")); !ok || rootVal != "winner/root" {
 		t.Fatalf("canonical key:/ should win over key:// and key:/default, got (%q, %v)", rootVal, ok)
 	}
-	hist, err := kv.LRange(ctxEn, AuditKey("alias", "default"), 0, -1)
+	hist, err := kv.LRange(ctxEn, AuditKey(KindAlias, "default"), 0, -1)
 	if err != nil || len(hist) != 2 || !strings.Contains(hist[0], "older") || !strings.Contains(hist[1], "newer") {
 		t.Fatalf("expected lossless sorted audit history merge, got (%v, %v)", hist, err)
 	}

@@ -71,6 +71,13 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 				return "", err
 			}
 			return sb.String(), nil
+		case html.SelfClosingTagToken:
+			if len(stack) == 0 {
+				_, hasAttr := z.TagName()
+				if hasAttr && hasAttrValue(z, "id", id) {
+					return "", nil
+				}
+			}
 		case html.StartTagToken:
 			tagName, hasAttr := z.TagName()
 			name := string(tagName)
@@ -111,9 +118,8 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 				continue
 			}
 			tagName, _ := z.TagName()
-			name := string(tagName)
 			for idx, openTag := range slices.Backward(stack) {
-				if openTag == name {
+				if openTag == string(tagName) {
 					stack = stack[:idx]
 					if len(stack) == 0 {
 						return sb.String(), nil

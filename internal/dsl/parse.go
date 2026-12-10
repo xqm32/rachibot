@@ -24,7 +24,11 @@ type TagSet struct {
 	entries map[string]*TagEntry
 }
 
-// NewTagSet returns an empty immutable TagSet.
+// emptyTagSet is a shared read-only TagSet used on tagless Parse invocations.
+// Never return it from NewTagSet(), which backs mutable builders.
+var emptyTagSet = &TagSet{}
+
+// NewTagSet returns an empty TagSet with an initialized map for builders.
 func NewTagSet() *TagSet {
 	return &TagSet{
 		entries: make(map[string]*TagEntry),
@@ -313,15 +317,16 @@ func Parse(req model.Request) (Invocation, error) {
 		RefAuthor:  req.RefAuthor,
 		Image:      req.Image,
 		Attachment: parseAttachment(req.Image, req.ImageData, req.ImageMIME),
-		Chain:      []string{""},
-		Tags:       NewTagSet(),
+		Tags:       emptyTagSet,
 	}
 	if req.Msg == "" {
+		inv.Chain = []string{""}
 		return inv, nil
 	}
 
 	head, tail := splitHeader(req.Msg)
 	if !isHeaderToken(head) {
+		inv.Chain = []string{""}
 		return inv, nil
 	}
 
@@ -488,14 +493,14 @@ func parseNonNegDigits(s string) (int, bool) {
 	if s == "" {
 		return 0, false
 	}
+	n := 0
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
 			return 0, false
 		}
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, false
+		if n <= MaxContextLength {
+			n = n*10 + int(s[i]-'0')
+		}
 	}
 	return n, true
 }

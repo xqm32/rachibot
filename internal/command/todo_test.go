@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -331,5 +332,49 @@ func TestTodoBoardStateMachineModelCheck(t *testing.T) {
 			}
 		}
 		assertInvariants(step)
+	}
+}
+
+func TestTodoBoardIdempotencyAndUnmarshalRepair(t *testing.T) {
+	t1 := time.Date(2026, 12, 10, 9, 0, 0, 0, shanghaiLoc)
+	t2 := t1.Add(30 * time.Minute)
+	var b TodoBoard
+	it, err := b.Add("写设计文档", TodoPrioMed, "2026-12-12", []string{"work"}, "u1", t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneIt, ok := b.SetDone(it.ID, true, t1)
+	if !ok || doneIt.DoneAt == nil {
+		t.Fatalf("expected DoneAt set, got %#v", doneIt)
+	}
+	// Repeating SetDone(id, true, t2) must preserve original DoneAt and report no AI delta.
+	againIt, ok := b.SetDone(it.ID, true, t2)
+	if !ok || againIt.DoneAt == nil || !againIt.DoneAt.Equal(*doneIt.DoneAt) {
+		t.Fatalf("SetDone not idempotent on DoneAt: got %v want %v", againIt.DoneAt, doneIt.DoneAt)
+	}
+	logs, warnings, changed := applyTodoActionsLocale(i18n.Zh, &b, []TodoAction{
+		SetTodoDoneAction{ID: it.ID, Done: true},
+		EditTodoAction{ID: it.ID},
+		EditTodoAction{ID: it.ID, Title: Some("写设计文档")},
+	}, "u1", t2)
+	if changed || len(logs) != 0 || len(warnings) != 0 {
+		t.Fatalf("expected no-op actions to produce changed=false, got changed=%v logs=%v warnings=%v", changed, logs, warnings)
+	}
+
+	// UnmarshalJSON repairs corrupt persisted invariants without mutating value-receiver inputs.
+	corruptJSON := `{"nextId":1,"items":[{"id":0,"title":"bad"},{"id":2,"title":"done-no-ts","done":true,"createdAt":"2026-12-10T01:00:00Z"},{"id":2,"title":"dup-id","done":false},{"id":3,"title":"pending-with-ts","done":false,"doneAt":"2026-12-10T02:00:00Z"}]}`
+	var loaded TodoBoard
+	if err := json.Unmarshal([]byte(corruptJSON), &loaded); err != nil {
+		t.Fatalf("Unmarshal corrupt JSON failed: %v", err)
+	}
+	if loaded.NextID() != 4 || loaded.Len() != 2 {
+		t.Fatalf("repaired board NextID=%d Len=%d, want NextID=4 Len=2", loaded.NextID(), loaded.Len())
+	}
+	items := loaded.Items()
+	if !items[0].Done || items[0].DoneAt == nil {
+		t.Fatalf("expected item #2 DoneAt repaired, got %#v", items[0])
+	}
+	if items[1].Done || items[1].DoneAt != nil {
+		t.Fatalf("expected item #3 DoneAt cleared, got %#v", items[1])
 	}
 }

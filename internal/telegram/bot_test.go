@@ -729,3 +729,53 @@ func TestBotCallbacksAndCardButtons(t *testing.T) {
 		}
 	}
 }
+
+func TestCachedBotUsernameCoalescesAndSurvivesCallerCancel(t *testing.T) {
+	var getMeCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/getMe" {
+			if getMeCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"username":"coalesced_bot"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	bot := NewBot(Config{BotToken: "tok", BaseContext: t.Context()}, stubHandler{}, srv.Client())
+	bot.apiBase = srv.URL
+
+	upd := Update{Message: &Message{Chat: Chat{ID: 1, Type: "group"}, Text: "/x@coalesced_bot ping"}}
+	leaderCtx, leaderCancel := context.WithCancel(t.Context())
+
+	var wg sync.WaitGroup
+	results := make([]string, 6)
+	wg.Go(func() {
+		results[0] = bot.cachedBotUsername(leaderCtx, upd)
+	})
+	<-started
+	leaderCancel()
+	for i := 1; i < len(results); i++ {
+		idx := i
+		wg.Go(func() {
+			results[idx] = bot.cachedBotUsername(t.Context(), upd)
+		})
+	}
+	close(release)
+	wg.Wait()
+
+	if got := getMeCalls.Load(); got != 1 {
+		t.Fatalf("getMeCalls = %d, want 1 (coalesced via singleflight)", got)
+	}
+	for i, got := range results {
+		if got != "coalesced_bot" {
+			t.Fatalf("results[%d] = %q, want coalesced_bot", i, got)
+		}
+	}
+}

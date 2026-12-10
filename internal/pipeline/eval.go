@@ -65,12 +65,15 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 	detachedMemoCh := make(chan string, 1)
 	var abort abortFlag
 
+	raceDeadline := time.Now().Add(p.raceTimeout)
+	admitCtx, cancelAdmit := context.WithDeadline(ctx, raceDeadline)
+
 	attrs := []attribute.KeyValue{
 		attribute.String("rachibot.provider", plan.Call.Backend()),
 		attribute.String("rachibot.model", plan.Call.ModelID()),
 	}
 	err := p.pool.SpawnWithPanic(
-		ctx,
+		admitCtx,
 		p.tracer,
 		"pipeline.respond",
 		attrs,
@@ -80,7 +83,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			defer cancelGen()
 			abort.attach(cancelGen)
 
-			resp, memoBody, execErr := p.respond(genCtx, bgCtx, plan, hasMemos)
+			resp, memoBody, execErr := p.respond(genCtx, bgCtx, plan, hasMemos, sender.IsDetached)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), execErr)
 			if execErr != nil {
 				if !sender.Deliver(raceOutcome{err: execErr}) {
@@ -118,11 +121,16 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			}
 		},
 	)
+	cancelAdmit()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, "error", model.ErrServiceUnavailable(i18n.ByLocaleKey(loc, i18n.KeyTimeoutUnavailable))
+		}
 		return nil, "error", err
 	}
 
-	timer := time.NewTimer(p.raceTimeout)
+	remaining := max(time.Until(raceDeadline), 0)
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 
 	handleSpan := trace.SpanFromContext(ctx)
@@ -165,7 +173,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 	}
 }
 
-func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan, hasMemos bool) (model.Response, string, error) {
+func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan, hasMemos bool, isDetached func() bool) (model.Response, string, error) {
 	var res provider.GenerateResult
 	var err error
 	switch mode := plan.Mode.(type) {
@@ -193,7 +201,7 @@ func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan, h
 	if ppErr != nil {
 		return nil, "", ppErr
 	}
-	if plan.WantMemo && hasMemos && memoBody != "" {
+	if plan.WantMemo && hasMemos && memoBody != "" && (isDetached == nil || !isDetached()) {
 		if memoName := p.createMemoBestEffort(bgCtx, memoBody); memoName != "" {
 			span := trace.SpanFromContext(bgCtx)
 			span.SetAttributes(attribute.String("rachibot.memo", memoName))
@@ -305,8 +313,8 @@ func (p *Pipeline) limiterForCall(call ProviderCall) *bg.AdaptiveLimiter {
 }
 
 func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
-	if plan.Call == nil {
-		return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
+	if err := p.validateProviderConfigured(ctx, plan.Call); err != nil {
+		return provider.GenerateResult{}, err
 	}
 
 	backend := plan.Call.Backend()
@@ -346,6 +354,34 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 	}
 	telemetry.RecordGenAICall(ctx, backend, modelName, telemetry.ErrorType(err), elapsed, 0, 0, 0)
 	return provider.GenerateResult{}, err
+}
+
+func (p *Pipeline) validateProviderConfigured(ctx context.Context, call ProviderCall) error {
+	switch call.(type) {
+	case nil:
+		return model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
+	case GeminiCall:
+		if p.gemini == nil {
+			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
+		}
+		return nil
+	case OpenCodeCall:
+		if p.openCode == nil {
+			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenCode 服务（缺少 OPENCODE_URL）", "OpenCode service not configured (missing OPENCODE_URL)"))
+		}
+		return nil
+	case JevCall:
+		if p.decider == nil {
+			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置决策模型服务（缺少 OpenRouter Key）", "Decision model service not configured (missing OpenRouter key)"))
+		}
+		return nil
+	case OpenRouterCall:
+		if p.openRouter == nil {
+			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
+		}
+		return nil
+	}
+	return model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
 }
 
 func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderCall) (provider.GenerateResult, error) {
@@ -420,7 +456,7 @@ func (p *Pipeline) postProcessCore(
 		turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), assistantMsgs...))
 		if ctxJSON, marshalErr := json.Marshal(turnToSave); marshalErr != nil {
 			slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", marshalErr)
-		} else {
+		} else if p.kv != nil {
 			ctxKey := store.ContextKey(plan.QQ, plan.Group)
 			if saveErr := p.kv.AppendCappedList(ctx, ctxKey, 42, 2*time.Hour, string(ctxJSON)); saveErr != nil {
 				slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", saveErr)

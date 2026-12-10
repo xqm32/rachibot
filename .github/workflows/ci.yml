@@ -16,38 +16,44 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          test -z "$unformatted" || { echo "Unformatted files:"; echo "$unformatted"; exit 1; }
       - run: go mod verify
       - run: go vet ./...
       - run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
       - run: |
           go test -run='^$' -fuzz='^FuzzParse$' -fuzztime=2s ./internal/dsl
+          go test -run='^$' -fuzz='^FuzzParseFormatRetract$' -fuzztime=2s ./internal/dsl
           go test -run='^$' -fuzz='^FuzzExtractURLs$' -fuzztime=2s ./internal/dsl
           go test -run='^$' -fuzz='^FuzzExtractText$' -fuzztime=2s ./internal/dsl
+          go test -run='^$' -fuzz='^FuzzCalc$' -fuzztime=2s ./internal/command
           go test -run='^$' -fuzz='^FuzzDecodeDataURL$' -fuzztime=2s ./internal/provider/gemini
-      - run: go build -trimpath ./cmd/server ./cmd/bot
+      - run: go build -trimpath ./cmd/server ./cmd/bot ./cmd/migrate
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - uses: golangci/golangci-lint-action@v7
+      - uses: golangci/golangci-lint-action@v9
         with:
           version: latest
 
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true

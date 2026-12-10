@@ -26,6 +26,14 @@ type KVReader interface {
 	HGetAll(ctx context.Context, key HashKey) (map[string]string, error)
 }
 
+// KVReadScanner extends KVReader with read-only key inspection (TTL and Scan),
+// allowing dry-run migration passes to be statically incapable of mutating Redis.
+type KVReadScanner interface {
+	KVReader
+	TTL(ctx context.Context, key RedisKey) (time.Duration, error)
+	Scan(ctx context.Context, match string, count int64) ([]string, error)
+}
+
 // ScalarMutation is a sealed Sum Type representing the atomic outcome of a Redis CAS read-modify-write.
 // Concrete variants are KeepScalar, SetScalar, and DeleteScalar.
 type ScalarMutation interface {
@@ -51,13 +59,11 @@ func (DeleteScalar) isScalarMutation() {}
 
 // KVStore defines the key-value, list, hash, and optimistic CAS operations needed by rachibot.
 type KVStore interface {
-	KVReader
+	KVReadScanner
 	Set(ctx context.Context, key ScalarKey, value string) error
 	SetEX(ctx context.Context, key ScalarKey, value string, ttl time.Duration) error
 	Expire(ctx context.Context, key RedisKey, ttl time.Duration) error
-	TTL(ctx context.Context, key RedisKey) (time.Duration, error)
 	Del(ctx context.Context, key RedisKey) (int64, error)
-	Scan(ctx context.Context, match string, count int64) ([]string, error)
 	UpdateScalar(ctx context.Context, key ScalarKey, ttl time.Duration, fn func(cur string, exists bool) (ScalarMutation, error)) error
 	AppendCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error
 	HSet(ctx context.Context, key HashKey, field, value string) (int64, error)

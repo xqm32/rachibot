@@ -255,7 +255,13 @@ func TestRuntimeAndPipelineMetrics(t *testing.T) {
 	}
 	for _, want := range []string{
 		"process.runtime.go.mem.heap_alloc",
+		"process.runtime.go.mem.heap_live",
 		"process.runtime.go.mem.gomemlimit",
+		"process.runtime.go.gc.count",
+		"process.runtime.go.gc.limiter_last_cycle",
+		"process.runtime.go.cpu.gc",
+		"process.runtime.go.cpu.user",
+		"process.runtime.go.gc.pause_cpu",
 		"process.runtime.go.goroutines",
 		"rachibot.requests",
 		"rachibot.request.duration",

@@ -81,7 +81,7 @@ func (d *Deps) http() *http.Client {
 	if d.HTTPClient != nil {
 		return d.HTTPClient
 	}
-	return http.DefaultClient
+	return defaultCommandHTTPClient()
 }
 
 var defaultPublicHTTPClient = sync.OnceValue(func() *http.Client {
@@ -172,44 +172,60 @@ func parseSetCmd(inv dsl.Invocation) (string, bool) {
 	return rest, true
 }
 
+func exactCommand(name string, fn func(context.Context, *Deps, dsl.Invocation) (model.Response, error), keys ...string) ShortCommand {
+	return ShortCommand{
+		Name:      name,
+		ExactKeys: keys,
+		Bind:      bindExact(fn, keys...),
+	}
+}
+
+func wordsCommand(name string, fn func(context.Context, *Deps, dsl.Invocation, string) (model.Response, error), prefixes ...string) ShortCommand {
+	return ShortCommand{
+		Name:        name,
+		PrefixWords: prefixes,
+		Bind:        bindWords(prefixes, fn),
+	}
+}
+
 var (
 	defaultShortCommands = []ShortCommand{
-		{Name: "tags", ExactKeys: []string{"tags"}, Bind: bindExact(func(ctx context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+		exactCommand("tags", func(ctx context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 			keys := inv.Tags.Keys()
 			if len(keys) == 0 {
 				return textResp(i18n.Pick(ctx, "📭 当前消息未携带任何标签", "📭 No tags on this message")), nil
 			}
 			return textResp(strings.Join(keys, ", ")), nil
-		}, "tags")},
-		{Name: "labels", ExactKeys: []string{"labels"}, Bind: bindExact(handleLabels, "labels")},
-		{Name: "lang", PrefixWords: []string{"lang"}, Bind: bindWord("lang", handleLang)},
+		}, "tags"),
+		exactCommand("labels", handleLabels, "labels"),
+		wordsCommand("lang", handleLang, "lang"),
 		{Name: "set", PrefixWords: []string{"set"}, Bind: bindParsed(parseSetCmd, handleSet)},
-		{Name: "get_history", PrefixWords: []string{"get history"}, Bind: bindWord("get history", handleGetHistory)},
-		{Name: "get", PrefixWords: []string{"get"}, Bind: bindWord("get", handleGet)},
-		{Name: "migrate", PrefixWords: []string{"migrate"}, Bind: bindWord("migrate", handleMigrate)},
-		{Name: "logs", PrefixWords: []string{"logs"}, Bind: bindWord("logs", handleLogs)},
-		{Name: "log", PrefixWords: []string{"log"}, Bind: bindWord("log", handleLog)},
-		{Name: "memo", PrefixWords: []string{"memo"}, Bind: bindWord("memo", handleMemo)},
-		{Name: "echo", PrefixWords: []string{"echo"}, Bind: bindWord("echo", handleEcho)},
+		wordsCommand("get_history", handleGetHistory, "get history"),
+		wordsCommand("get", handleGet, "get"),
+		wordsCommand("migrate", handleMigrate, "migrate"),
+		wordsCommand("logs", handleLogs, "logs"),
+		wordsCommand("log", handleLog, "log"),
+		wordsCommand("memo", handleMemo, "memo"),
+		wordsCommand("echo", handleEcho, "echo"),
 
-		{Name: "ping", ExactKeys: []string{"ping"}, Bind: bindExact(func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
+		exactCommand("ping", func(_ context.Context, _ *Deps, _ dsl.Invocation) (model.Response, error) {
 			return textResp("pong"), nil
-		}, "ping")},
-		{Name: "snapshot", ExactKeys: []string{"snapshot"}, Bind: bindExact(handleSnapshot, "snapshot")},
-		{Name: "enable", PrefixWords: []string{"enable"}, Bind: bindWord("enable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+		}, "ping"),
+		exactCommand("snapshot", handleSnapshot, "snapshot"),
+		wordsCommand("enable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 			return handleToggleFeature(ctx, d, inv, rest, true)
-		})},
-		{Name: "disable", PrefixWords: []string{"disable"}, Bind: bindWord("disable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+		}, "enable"),
+		wordsCommand("disable", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 			return handleToggleFeature(ctx, d, inv, rest, false)
-		})},
-		{Name: "features", ExactKeys: []string{"features"}, Bind: bindExact(handleFeatures, "features")},
-		{Name: "rooms", ExactKeys: []string{"rooms"}, Bind: bindExact(handleRooms, "rooms")},
-		{Name: "guyu", ExactKeys: []string{"guyu", "gy"}, Bind: bindExact(handleGuyu, "guyu", "gy")},
-		{Name: "list_models", PrefixWords: []string{"list models"}, Bind: bindWord("list models", handleListModels)},
-		{Name: "decks", ExactKeys: []string{"来点儿牌组", "来点牌组", "牌组", "decks"}, Bind: bindExact(handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks")},
-		{Name: "usage", ExactKeys: []string{"usage"}, Bind: bindExact(handleUsage, "usage")},
-		{Name: "credits", ExactKeys: []string{"credits"}, Bind: bindExact(handleCredits, "credits")},
-		{Name: "aliyun_balance", ExactKeys: []string{"💰💰", "ly", "yy"}, Bind: bindExact(handleAliyunBalance, "💰💰", "ly", "yy")},
+		}, "disable"),
+		exactCommand("features", handleFeatures, "features"),
+		exactCommand("rooms", handleRooms, "rooms"),
+		exactCommand("guyu", handleGuyu, "guyu", "gy"),
+		wordsCommand("list_models", handleListModels, "list models"),
+		exactCommand("decks", handleDecks, "来点儿牌组", "来点牌组", "牌组", "decks"),
+		exactCommand("usage", handleUsage, "usage"),
+		exactCommand("credits", handleCredits, "credits"),
+		exactCommand("aliyun_balance", handleAliyunBalance, "💰💰", "ly", "yy"),
 		{Name: "market_quotes", AllowLong: true, Bind: bindParsed(func(inv dsl.Invocation) ([]quoteQuery, bool) {
 			return parseMarketQuery(inv.Msg)
 		}, handleMarketQuotes)},
@@ -221,22 +237,18 @@ var (
 		}, handleWeather)},
 		{Name: "time", PrefixWords: []string{"time"}, Bind: bindParsed(parseTimeCmd, handleTime)},
 		{Name: "roll", PrefixWords: []string{"roll"}, Bind: bindParsed(parseRollCmd, handleRoll)},
-		{Name: "pick", PrefixWords: []string{"pick"}, Bind: bindWord("pick", handlePick)},
-		{Name: "github_repo", PrefixWords: []string{"gh"}, Bind: bindWord("gh", handleGitHubRepo)},
-		{Name: "steam", PrefixWords: []string{"steam"}, Bind: bindWord("steam", handleSteam)},
-		{Name: "jrrp", ExactKeys: []string{"jrrp", "今日人品"}, Bind: bindExact(handleJRRP, "jrrp", "今日人品")},
-		{Name: "watchlist", PrefixWords: []string{"watch"}, Bind: bindWord("watch", handleWatch)},
+		wordsCommand("pick", handlePick, "pick"),
+		wordsCommand("github_repo", handleGitHubRepo, "gh"),
+		wordsCommand("steam", handleSteam, "steam"),
+		exactCommand("jrrp", handleJRRP, "jrrp", "今日人品"),
+		wordsCommand("watchlist", handleWatch, "watch"),
 		{Name: "todo", PrefixWords: []string{"todo", "td", "待办"}, Bind: bindParsed(parseTodoShortCmd, handleTodoShort)},
-		{Name: "vote", PrefixWords: []string{"vote"}, Bind: bindWord("vote", handleVote)},
-		{Name: "quote", PrefixWords: []string{"quote"}, Bind: bindWord("quote", handleQuote)},
-		{Name: "epic_free", ExactKeys: []string{"free", "喜加一"}, Bind: bindExact(handleEpicFree, "free", "喜加一")},
-		{
-			Name:        "hoyo_calendar",
-			PrefixWords: []string{"hoyo", "mhy", "米哈游日历", "米游日历"},
-			Bind:        bindWords([]string{"hoyo", "mhy", "米哈游日历", "米游日历"}, handleHoyoCalendar),
-		},
-		{Name: "bangumi", PrefixWords: []string{"bgm"}, Bind: bindWord("bgm", handleBangumi)},
-		{Name: "calc", PrefixWords: []string{"calc"}, Bind: bindWord("calc", handleCalc)},
+		wordsCommand("vote", handleVote, "vote"),
+		wordsCommand("quote", handleQuote, "quote"),
+		exactCommand("epic_free", handleEpicFree, "free", "喜加一"),
+		wordsCommand("hoyo_calendar", handleHoyoCalendar, "hoyo", "mhy", "米哈游日历", "米游日历"),
+		wordsCommand("bangumi", handleBangumi, "bgm"),
+		wordsCommand("calc", handleCalc, "calc"),
 	}
 
 	defaultCommandIndex = compileCommandIndex(defaultShortCommands)
@@ -247,13 +259,23 @@ func compileCommandIndex(cmds []ShortCommand) commandIndex {
 		exact:     make(map[string][]ShortCommand),
 		firstWord: make(map[string][]wordRule),
 	}
+	seenExact := make(map[string]string)
+	seenPrefix := make(map[string]string)
 	for _, cmd := range cmds {
 		indexed := false
 		for _, k := range cmd.ExactKeys {
+			if prev, dup := seenExact[k]; dup {
+				panic(fmt.Sprintf("command registry: duplicate ExactKey %q (%s vs %s)", k, prev, cmd.Name))
+			}
+			seenExact[k] = cmd.Name
 			idx.exact[k] = append(idx.exact[k], cmd)
 			indexed = true
 		}
 		for _, p := range cmd.PrefixWords {
+			if prev, dup := seenPrefix[p]; dup {
+				panic(fmt.Sprintf("command registry: duplicate PrefixWord %q (%s vs %s)", p, prev, cmd.Name))
+			}
+			seenPrefix[p] = cmd.Name
 			fw, _ := splitArg(p)
 			if fw == "" {
 				continue
@@ -282,18 +304,6 @@ func bindExact(fn func(context.Context, *Deps, dsl.Invocation) (model.Response, 
 		}
 		return func(ctx context.Context, d *Deps) (model.Response, error) {
 			return fn(ctx, d, inv)
-		}, true
-	}
-}
-
-func bindWord(prefix string, fn func(context.Context, *Deps, dsl.Invocation, string) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
-	return func(inv dsl.Invocation) (shortRunner, bool) {
-		rest, ok := matchWord(inv.Msg, prefix)
-		if !ok {
-			return nil, false
-		}
-		return func(ctx context.Context, d *Deps) (model.Response, error) {
-			return fn(ctx, d, inv, rest)
 		}, true
 	}
 }

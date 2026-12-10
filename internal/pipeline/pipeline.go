@@ -438,6 +438,8 @@ func (p *Pipeline) evalWithImageCache(ctx context.Context, plan ResolvedAIPlan) 
 		}
 	}
 
+	loc := i18n.FromContext(ctx)
+	parentLink := trace.LinkFromContext(ctx)
 	sfKey := plan.ImageCacheKey
 	if plan.ImageCacheRefresh {
 		sfKey = "refresh:" + plan.ImageCacheKey
@@ -445,46 +447,8 @@ func (p *Pipeline) evalWithImageCache(ctx context.Context, plan ResolvedAIPlan) 
 	ch := p.imgCacheSF.DoChan(sfKey, func() (any, error) {
 		flightCtx, cancel := context.WithTimeout(p.baseCtx, p.raceTimeout)
 		defer cancel()
-
-		if !plan.ImageCacheRefresh {
-			exists, existsErr := p.mainS3.Exists(flightCtx, plan.ImageCacheKey)
-			if existsErr == nil && exists {
-				return cachedImageArtifact{
-					keys:        []string{plan.ImageCacheKey},
-					preExisting: true,
-				}, nil
-			}
-		}
-
-		res, genErr := p.generate(flightCtx, plan)
-		if genErr != nil {
-			return nil, genErr
-		}
-		p.recordUsage(flightCtx, plan.QQ, plan.Group, res.ModelID, res.Usage)
-		if len(res.Images) == 0 {
-			return cachedImageArtifact{
-				fallbackText: res.Text,
-			}, nil
-		}
-
-		keys := make([]string, 0, len(res.Images))
-		for _, img := range res.Images {
-			key := plan.ImageCacheKey
-			if len(res.Images) != 1 {
-				id, idErr := model.UUIDv7()
-				if idErr != nil {
-					return nil, idErr
-				}
-				key = id + "." + imageExt(img.MediaType)
-			}
-			if putErr := p.mainS3.Put(flightCtx, key, img.Data, img.MediaType); putErr != nil {
-				return nil, putErr
-			}
-			keys = append(keys, key)
-		}
-		return cachedImageArtifact{
-			keys: keys,
-		}, nil
+		flightCtx = i18n.WithLocale(flightCtx, loc)
+		return p.fillImageCache(flightCtx, parentLink, plan)
 	})
 
 	select {
@@ -522,6 +486,60 @@ func (p *Pipeline) evalWithImageCache(ctx context.Context, plan ResolvedAIPlan) 
 		}
 		return model.ImagesResponse{URLs: urls}, outcome, nil
 	}
+}
+
+func (p *Pipeline) fillImageCache(
+	ctx context.Context,
+	parentLink trace.Link,
+	plan ResolvedAIPlan,
+) (art cachedImageArtifact, err error) {
+	ctx, span := p.tracer.Start(ctx, "pipeline.image_cache_fill",
+		trace.WithLinks(parentLink),
+		trace.WithAttributes(
+			attribute.String("rachibot.provider", plan.Call.Backend()),
+			attribute.String("rachibot.model", plan.Call.ModelID()),
+			attribute.Bool("rachibot.image_cache_refresh", plan.ImageCacheRefresh),
+		),
+	)
+	defer func() { telemetry.EndSpan(span, err) }()
+
+	if !plan.ImageCacheRefresh {
+		exists, existsErr := p.mainS3.Exists(ctx, plan.ImageCacheKey)
+		if existsErr == nil && exists {
+			return cachedImageArtifact{
+				keys:        []string{plan.ImageCacheKey},
+				preExisting: true,
+			}, nil
+		}
+	}
+
+	res, genErr := p.generate(ctx, plan)
+	if genErr != nil {
+		return cachedImageArtifact{}, genErr
+	}
+	p.recordUsage(ctx, plan.QQ, plan.Group, res.ModelID, res.Usage)
+	if len(res.Images) == 0 {
+		return cachedImageArtifact{
+			fallbackText: res.Text,
+		}, nil
+	}
+
+	keys := make([]string, 0, len(res.Images))
+	for _, img := range res.Images {
+		key := plan.ImageCacheKey
+		if len(res.Images) != 1 {
+			id, idErr := model.UUIDv7()
+			if idErr != nil {
+				return cachedImageArtifact{}, idErr
+			}
+			key = id + "." + imageExt(img.MediaType)
+		}
+		if putErr := p.mainS3.Put(ctx, key, img.Data, img.MediaType); putErr != nil {
+			return cachedImageArtifact{}, putErr
+		}
+		keys = append(keys, key)
+	}
+	return cachedImageArtifact{keys: keys}, nil
 }
 
 func (p *Pipeline) resolveEvalMode(

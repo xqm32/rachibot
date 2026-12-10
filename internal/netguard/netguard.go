@@ -9,18 +9,28 @@ import (
 )
 
 var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),     // RFC 1122 "this network" (routes to loopback on Linux)
-	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT (RFC 6598)
-	netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking (RFC 2544)
-	netip.MustParsePrefix("240.0.0.0/4"),   // Reserved / Class E (RFC 1112)
-	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64 well-known prefix (RFC 6052)
-	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this network" (routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1 documentation (RFC 5737)
+	netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2 documentation (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3 documentation (RFC 5737)
+	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved / Class E (RFC 1112)
+	netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast (RFC 919)
+	netip.MustParsePrefix("::/96"),              // Deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use prefix (RFC 8215)
+	netip.MustParsePrefix("100::/64"),           // Discard-Only address block (RFC 6666)
+	netip.MustParsePrefix("2001::/32"),          // Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2001:db8::/32"),      // Documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),          // 6to4 (RFC 3056, embeds IPv4)
 }
 
 // IsBlockedIP reports whether addr targets a loopback, private, link-local, CGNAT,
 // NAT64, multicast, unspecified, reserved, or invalid address that must not be reached by untrusted fetches.
 func IsBlockedIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -51,9 +61,8 @@ func Control(_, address string, _ syscall.RawConn) error {
 	if err != nil {
 		return fmt.Errorf("invalid dial ip %q: %w", host, err)
 	}
-	addr = addr.Unmap()
 	if IsBlockedIP(addr) {
-		return fmt.Errorf("ssrf blocked: target ip %s is not allowed", addr.String())
+		return fmt.Errorf("ssrf blocked: target ip %s is not allowed", addr.Unmap().String())
 	}
 	return nil
 }

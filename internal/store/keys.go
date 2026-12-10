@@ -83,26 +83,51 @@ func CfgKey(name string) ScalarKey {
 // KVKey returns the Redis scalar key for general user-managed key-value data ("rb:v2:kv:<name>").
 func KVKey(name string) ScalarKey { return ScalarKey{raw: "rb:v2:kv:" + name} }
 
+// ConfigKind identifies the closed logical domain of a user configuration key.
+type ConfigKind uint8
+
+// Closed configuration key domains.
+const (
+	KindKV ConfigKind = iota
+	KindAlias
+	KindPrompt
+	KindCfg
+)
+
+// String returns the canonical rb:v2 key segment for k ("alias", "prompt", "cfg", or "kv").
+func (k ConfigKind) String() string {
+	switch k {
+	case KindAlias:
+		return "alias"
+	case KindPrompt:
+		return "prompt"
+	case KindCfg:
+		return "cfg"
+	default:
+		return "kv"
+	}
+}
+
 // AuditKey returns the Redis list key recording change history for a configuration entry ("rb:v2:audit:<kind>:<name>").
-func AuditKey(kind, name string) ListKey {
-	return ListKey{raw: fmt.Sprintf("rb:v2:audit:%s:%s", kind, name)}
+func AuditKey(kind ConfigKind, name string) ListKey {
+	return ListKey{raw: fmt.Sprintf("rb:v2:audit:%s:%s", kind.String(), name)}
 }
 
 // ParseConfigKey routes a logical user key ("/alias", "#prompt", "$cfg", or plain KV)
-// into its typed v2 domain kind, scalar key, and audit list key.
-func ParseConfigKey(raw string) (kind string, key ScalarKey, audit ListKey) {
+// into its typed ConfigKind ADT, scalar key, and audit list key.
+func ParseConfigKey(raw string) (kind ConfigKind, key ScalarKey, audit ListKey) {
 	switch {
 	case strings.HasPrefix(raw, "/"):
 		name := normalizeAliasName(raw[1:])
-		return "alias", AliasKey(raw[1:]), AuditKey("alias", name)
+		return KindAlias, ScalarKey{raw: "rb:v2:alias:" + name}, AuditKey(KindAlias, name)
 	case strings.HasPrefix(raw, "#"):
 		name := raw[1:]
-		return "prompt", TagKey(name), AuditKey("prompt", name)
+		return KindPrompt, TagKey(name), AuditKey(KindPrompt, name)
 	case strings.HasPrefix(raw, "$"):
 		name := strings.TrimPrefix(raw[1:], "$")
-		return "cfg", CfgKey(name), AuditKey("cfg", name)
+		return KindCfg, ScalarKey{raw: "rb:v2:cfg:" + name}, AuditKey(KindCfg, name)
 	default:
-		return "kv", KVKey(raw), AuditKey("kv", raw)
+		return KindKV, KVKey(raw), AuditKey(KindKV, raw)
 	}
 }
 

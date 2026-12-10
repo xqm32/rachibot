@@ -287,12 +287,10 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			CreatedBy: watchOwner(inv),
 			CreatedAt: d.now().UTC(),
 		}
-		if _, err := d.KV.Del(ctx, key); err != nil {
-			return nil, err
-		}
 		if err := savePollMeta(ctx, d.KV, key, poll); err != nil {
 			return nil, err
 		}
+		pruneStalePollVotes(ctx, d.KV, key, poll.ID)
 		return model.TextResponse{
 			Text:    formatPollResult(ctx, poll, false),
 			Buttons: pollButtons(ctx, poll),
@@ -432,6 +430,25 @@ func savePollMeta(ctx context.Context, kv store.KVStore, key store.HashKey, poll
 		return err
 	}
 	return kv.Expire(ctx, key, voteTTL)
+}
+
+func pruneStalePollVotes(ctx context.Context, kv store.KVStore, key store.HashKey, activePollID string) {
+	fields, err := kv.HGetAll(ctx, key)
+	if err != nil {
+		return
+	}
+	var stale []string
+	for field, raw := range fields {
+		if !strings.HasPrefix(field, "v:") {
+			continue
+		}
+		if _, valid := decodePollVote(raw, activePollID); !valid {
+			stale = append(stale, field)
+		}
+	}
+	if len(stale) > 0 {
+		_, _ = kv.HDel(ctx, key, stale...)
+	}
 }
 
 func formatPollResult(ctx context.Context, poll groupPoll, closed bool) string {

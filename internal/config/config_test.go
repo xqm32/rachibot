@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -135,14 +136,45 @@ func TestSafePublicHTTPClientBlocksLoopback(t *testing.T) {
 }
 
 func TestSafePublicHTTPClientDisablesProxy(t *testing.T) {
-	safeTr, ok := NewSafePublicHTTPClient(time.Second).Transport.(*http.Transport)
+	safeClient := NewSafePublicHTTPClient(time.Second)
+	safeTr, ok := safeClient.Transport.(*http.Transport)
 	if !ok {
 		t.Fatal("expected *http.Transport for safe client")
 	}
 	if safeTr.Proxy != nil {
 		t.Fatal("expected safe public HTTP transport to disable environment proxy")
 	}
-	if baseTr := NewBaseTransport(); baseTr.Proxy == nil {
+	if safeTr.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 15s", safeTr.ResponseHeaderTimeout)
+	}
+	if safeTr.TLSClientConfig == nil || safeTr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("TLSClientConfig.MinVersion = %v, want TLS 1.2", safeTr.TLSClientConfig)
+	}
+	baseTr := NewBaseTransport()
+	if baseTr.Proxy == nil {
 		t.Fatal("expected base transport to support environment proxy")
+	}
+	if baseTr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("base transport ResponseHeaderTimeout = %v, want 0 for long-polling/streaming", baseTr.ResponseHeaderTimeout)
+	}
+	if baseTr.TLSClientConfig == nil || baseTr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("base transport TLSClientConfig.MinVersion = %v, want TLS 1.2", baseTr.TLSClientConfig)
+	}
+
+	userReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://user:pass@example.com/", nil)
+	if err := safeClient.CheckRedirect(userReq, []*http.Request{userReq}); err == nil {
+		t.Fatal("expected CheckRedirect to reject URL with userinfo")
+	}
+	emptyHostReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https:///path", nil)
+	if err := safeClient.CheckRedirect(emptyHostReq, []*http.Request{emptyHostReq}); err == nil {
+		t.Fatal("expected CheckRedirect to reject empty host")
+	}
+	blockedIPReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if err := safeClient.CheckRedirect(blockedIPReq, []*http.Request{blockedIPReq}); err == nil {
+		t.Fatal("expected CheckRedirect to reject metadata IP")
+	}
+	okReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/next", nil)
+	if err := safeClient.CheckRedirect(okReq, []*http.Request{okReq}); err != nil {
+		t.Fatalf("expected CheckRedirect to allow public HTTPS redirect, got %v", err)
 	}
 }

@@ -3,11 +3,23 @@ package provider
 
 import (
 	"context"
+	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
+
+var defaultProviderHTTPClient = sync.OnceValue(func() *http.Client {
+	return &http.Client{Timeout: 10 * time.Minute}
+})
+
+// DefaultHTTPClient returns a shared bounded HTTP client for provider adapters constructed without an explicit client.
+func DefaultHTTPClient() *http.Client {
+	return defaultProviderHTTPClient()
+}
 
 // Target is a sealed Sum Type representing a parsed AI backend routing target.
 // Concrete variants are GeminiTarget, OpenRouterTarget, OpenCodeTarget, and JevTarget.

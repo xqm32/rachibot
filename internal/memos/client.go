@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -32,7 +33,7 @@ type Client struct {
 // NewClient constructs a Memos client.
 func NewClient(baseURL, token string, httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),

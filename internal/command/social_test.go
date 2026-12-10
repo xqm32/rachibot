@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -200,5 +201,69 @@ func TestVoteEpochIsolationPreventsGhostVotes(t *testing.T) {
 	}
 	if txt := model.ResponseText(statusRes); !strings.Contains(txt, "共 0 票") {
 		t.Fatalf("expected stale-epoch ghost votes to be ignored, got:\n%s", txt)
+	}
+}
+
+type noMissingPollKV struct {
+	store.KVStore
+	t        *testing.T
+	watchKey store.HashKey
+	delCount int
+}
+
+func (k *noMissingPollKV) Del(ctx context.Context, key store.RedisKey) (int64, error) {
+	if key.String() == k.watchKey.String() {
+		k.delCount++
+	}
+	return k.KVStore.Del(ctx, key)
+}
+
+func (k *noMissingPollKV) HDel(ctx context.Context, key store.HashKey, fields ...string) (int64, error) {
+	if key.String() == k.watchKey.String() {
+		if _, ok, err := k.HGet(ctx, key, "_meta"); err != nil || !ok {
+			k.t.Fatalf("_meta missing when HDel(%v) ran", fields)
+		}
+	}
+	return k.KVStore.HDel(ctx, key, fields...)
+}
+
+func TestVoteEpochReplacementKeepsMetaPresentAndPrunesOnlyStaleVotes(t *testing.T) {
+	baseKV := newMemKV()
+	voteKey := store.VoteKey("g1")
+	kv := &noMissingPollKV{KVStore: baseKV, t: t, watchKey: voteKey}
+	d := &Deps{
+		KV:    kv,
+		Clock: func() time.Time { return time.Date(2026, 6, 1, 20, 0, 0, 0, shanghaiLoc) },
+	}
+
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "Old | A | B"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u2", Group: "g1"}, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := baseKV.HSet(t.Context(), voteKey, "v:legacy", "0"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace poll: must NEVER Del the hash key, must write _meta before pruning stale votes.
+	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "New | P | Q"); err != nil {
+		t.Fatal(err)
+	}
+	if kv.delCount != 0 {
+		t.Fatalf("poll replacement called Del %d times, want 0 (no missing-_meta window)", kv.delCount)
+	}
+	fields, err := baseKV.HGetAll(t.Context(), voteKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasOld := fields["v:u2"]; hasOld {
+		t.Fatalf("expected stale v:u2 to be pruned, fields=%v", fields)
+	}
+	if _, hasLegacy := fields["v:legacy"]; hasLegacy {
+		t.Fatalf("expected legacy v:legacy to be pruned, fields=%v", fields)
+	}
+	if _, hasMeta := fields["_meta"]; !hasMeta {
+		t.Fatal("expected _meta to remain present")
 	}
 }

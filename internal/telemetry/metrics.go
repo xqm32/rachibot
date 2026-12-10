@@ -188,6 +188,11 @@ func registerRuntimeMetrics(m metric.Meter) error {
 	if err != nil {
 		return err
 	}
+	heapLive, err := m.Int64ObservableGauge("process.runtime.go.mem.heap_live",
+		metric.WithDescription("Bytes of live heap objects marked by the previous GC"), metric.WithUnit("By"))
+	if err != nil {
+		return err
+	}
 	heapInuse, err := m.Int64ObservableGauge("process.runtime.go.mem.heap_inuse",
 		metric.WithDescription("Bytes in in-use spans"), metric.WithUnit("By"))
 	if err != nil {
@@ -213,6 +218,26 @@ func registerRuntimeMetrics(m metric.Meter) error {
 	if err != nil {
 		return err
 	}
+	gcLimiterLastCycle, err := m.Int64ObservableGauge("process.runtime.go.gc.limiter_last_cycle",
+		metric.WithDescription("Last GC cycle in which the GOMEMLIMIT CPU limiter was active"), metric.WithUnit("{gc}"))
+	if err != nil {
+		return err
+	}
+	cpuGC, err := m.Float64ObservableCounter("process.runtime.go.cpu.gc",
+		metric.WithDescription("Estimated CPU seconds spent performing GC tasks"), metric.WithUnit("s"))
+	if err != nil {
+		return err
+	}
+	cpuUser, err := m.Float64ObservableCounter("process.runtime.go.cpu.user",
+		metric.WithDescription("Estimated CPU seconds spent executing user Go code"), metric.WithUnit("s"))
+	if err != nil {
+		return err
+	}
+	gcPauseCPU, err := m.Float64ObservableCounter("process.runtime.go.gc.pause_cpu",
+		metric.WithDescription("Estimated CPU seconds paused by GC stop-the-world"), metric.WithUnit("s"))
+	if err != nil {
+		return err
+	}
 	goroutines, err := m.Int64ObservableGauge("process.runtime.go.goroutines",
 		metric.WithDescription("Number of goroutines that currently exist"), metric.WithUnit("{goroutine}"))
 	if err != nil {
@@ -222,12 +247,17 @@ func registerRuntimeMetrics(m metric.Meter) error {
 	var mu sync.Mutex
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/gc/heap/live:bytes"},
 		{Name: "/memory/classes/heap/unused:bytes"},
 		{Name: "/memory/classes/heap/free:bytes"},
 		{Name: "/memory/classes/heap/released:bytes"},
 		{Name: "/memory/classes/total:bytes"},
 		{Name: "/gc/gomemlimit:bytes"},
 		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/gc/limiter/last-enabled:gc-cycle"},
+		{Name: "/cpu/classes/gc/total:cpu-seconds"},
+		{Name: "/cpu/classes/user:cpu-seconds"},
+		{Name: "/cpu/classes/gc/pause:cpu-seconds"},
 		{Name: "/sched/goroutines:goroutines"},
 	}
 
@@ -235,24 +265,34 @@ func registerRuntimeMetrics(m metric.Meter) error {
 		mu.Lock()
 		metrics.Read(samples)
 		objects := sampleInt64(samples[0])
-		unused := sampleInt64(samples[1])
-		free := sampleInt64(samples[2])
-		released := sampleInt64(samples[3])
-		totalSys := sampleInt64(samples[4])
-		softLimit := sampleInt64(samples[5])
-		cycles := sampleInt64(samples[6])
-		goros := sampleInt64(samples[7])
+		live := sampleInt64(samples[1])
+		unused := sampleInt64(samples[2])
+		free := sampleInt64(samples[3])
+		released := sampleInt64(samples[4])
+		totalSys := sampleInt64(samples[5])
+		softLimit := sampleInt64(samples[6])
+		cycles := sampleInt64(samples[7])
+		limiterCycle := sampleInt64(samples[8])
+		gcCPU := sampleFloat64(samples[9])
+		userCPU := sampleFloat64(samples[10])
+		pauseCPU := sampleFloat64(samples[11])
+		goros := sampleInt64(samples[12])
 		mu.Unlock()
 
 		o.ObserveInt64(heapAlloc, objects)
+		o.ObserveInt64(heapLive, live)
 		o.ObserveInt64(heapInuse, objects+unused)
 		o.ObserveInt64(heapIdle, free+released)
 		o.ObserveInt64(memSys, totalSys)
 		o.ObserveInt64(goMemLimit, softLimit)
 		o.ObserveInt64(gcCount, cycles)
+		o.ObserveInt64(gcLimiterLastCycle, limiterCycle)
+		o.ObserveFloat64(cpuGC, gcCPU)
+		o.ObserveFloat64(cpuUser, userCPU)
+		o.ObserveFloat64(gcPauseCPU, pauseCPU)
 		o.ObserveInt64(goroutines, goros)
 		return nil
-	}, heapAlloc, heapInuse, heapIdle, memSys, goMemLimit, gcCount, goroutines)
+	}, heapAlloc, heapLive, heapInuse, heapIdle, memSys, goMemLimit, gcCount, gcLimiterLastCycle, cpuGC, cpuUser, gcPauseCPU, goroutines)
 	return err
 }
 
@@ -265,4 +305,15 @@ func sampleInt64(s metrics.Sample) int64 {
 		return math.MaxInt64
 	}
 	return int64(v)
+}
+
+func sampleFloat64(s metrics.Sample) float64 {
+	if s.Value.Kind() != metrics.KindFloat64 {
+		return 0
+	}
+	v := s.Value.Float64()
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }

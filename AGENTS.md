@@ -6,7 +6,7 @@ Engineering guide for AI coding agents working on `rachibot`.
 
 - **Language & Version**: Go `1.27.4` (pinned in `mise.toml` and `go.mod`).
 - **Lint & CI**: Strict `golangci-lint` v2 rules in `.golangci.yml`; GitHub Actions workflow in `.github/workflows/ci.yml` (`test` including fuzz smoke tests, `lint`, `security` via `govulncheck`).
-- **Container**: Google Distroless multi-stage/multi-target build in `Dockerfile` (`server` final stage and `--target bot`, `golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`, default `GOGC=50 GOMEMLIMIT=96MiB`).
+- **Container**: Google Distroless multi-stage/multi-target build in `Dockerfile` (`server` final stage, `--target bot`, and `--target migrate`, `golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`, default `GOGC=50 GOMEMLIMIT=96MiB`).
 - **Entrypoints**:
   - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /<BOT_TOKEN>`, `POST /memos`)
   - `cmd/bot` — Telegram Bot long-polling runner (`getUpdates`)
@@ -23,7 +23,7 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 ## Architecture & Package Map
 
-- `internal/netguard` — Pure stdlib SSRF guard & safe public DNS/IP dial control (`SafePublicHost`, `SafePublicDialContext`).
+- `internal/netguard` — Pure stdlib SSRF guard & safe dial control (`IsBlockedIP`, `Control`).
 - `internal/i18n` — Pure stdlib compile-time-verified bilingual localization (`zh` default + `en`, no auto-sniffing).
 - `internal/ui` — Pure stdlib + `i18n` proportional-font, QQ/Telegram multi-surface presentation primitives (`Divider`, `Section`, `Title`, `KV`, `Meta`, `Bar`, `CompactCount`, `CompactMetric`, `Usage`, `Card`).
 - `internal/config` — Environment variable loading and tuned HTTP client factories (`NewHTTPClient`, SSRF-safe `NewSafePublicHTTPClient`).
@@ -36,10 +36,10 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 - `internal/provider` — Sealed `Target` Sum Types (`GeminiTarget`, `OpenRouterTarget`, `OpenCodeTarget`, `JevTarget`), `ImageOptions` monoid & narrow provider ports (`GeminiProvider`, `OpenRouterProvider`, `OpenCodeProvider`, `Decider`).
 - `internal/command` — Value-immutable Stage 1 short-circuit registry (`registry.go`, `cmd_*.go`), `EnrichResult` monoid (`enrich.go`), pure cores (`lol.go`, `market.go`, `calc.go`, `util.go`, `dev.go`, `todo.go`), shared HTTP helpers (`http.go`), bilingual `help_zh.md` / `help_en.md` (`help.go`), and deterministic `Clock` injection.
 - `internal/pipeline` — Multi-pass immutable IR orchestrator (`pipeline.go`, `plan.go`, `eval.go`) with locale resolution, `ResolvedAIPlan`, `O(cycle)` alias guard, safe retry filtering, exhaustive `Target` dispatch, pure `singleflight` image caching, and async Memos archival / 90s fallback.
-- `internal/telegram` — Zero-regex Telegram Bot API client (`/7s`, `/card`, `/x`, Markdown→HTML + 400 plain-text fallback, inline keyboards + `callback_query`, PDF upload, cached `getMe` bot username check, `UpdateID` deduplication).
-- `internal/server` — `net/http` router, readiness probe (`/readyz`), idempotent webhooks (`bg.Deduper`), and HTTP `DomainError` mapping.
-- `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing & runtime/request metrics.
-- `internal/app` — Shared composition root (`app.New`, `App.Drain`, `App.Close`) for `cmd/server` and `cmd/bot`.
+- `internal/telegram` — Zero-regex Telegram Bot API client (`/7s`, `/card`, `/x`, Markdown→HTML + 400 plain-text fallback, inline keyboards + `callback_query`, PDF upload, singleflight-coalesced `getMe` bot username check, `UpdateID` deduplication).
+- `internal/server` — `net/http` router, readiness probe (`/readyz`), idempotent webhooks (`bg.Deduper`), `MaxBytesReader` 413 bounds, `nosniff` security headers, and HTTP `DomainError` mapping.
+- `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing & runtime/GC/request metrics.
+- `internal/app` — Shared composition root (`app.NewServer`, `app.NewBot`, `App.Drain`, `App.Close`) for `cmd/server` and `cmd/bot`.
 - `arch_test.go` — Architectural, sealed Sum Type exhaustiveness, and AST/types-verified `i18n` invariant tests (`TestArchitecturalBoundaries`, `TestSealedSumTypeExhaustiveness`, `TestI18nInvariants`).
 
 ### Design & Performance Principles

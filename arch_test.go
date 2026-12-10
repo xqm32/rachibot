@@ -1,6 +1,7 @@
 package rachibot_test
 
 import (
+	"context"
 	"encoding/json"
 	"go/ast"
 	"go/constant"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode"
 )
@@ -82,6 +84,101 @@ func TestArchitecturalBoundaries(t *testing.T) {
 				moduleInternalPrefix + "memos",
 				moduleInternalPrefix + "config",
 			},
+		},
+		"internal/provider/gemini": {
+			name: "provider adapter must not depend on outer layers or sibling provider adapters",
+			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "bg",
+				moduleInternalPrefix + "cards",
+				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "provider/opencode",
+				moduleInternalPrefix + "provider/openrouter",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "store",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "ui",
+			},
+		},
+		"internal/provider/opencode": {
+			name: "provider adapter must not depend on outer layers or sibling provider adapters",
+			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "bg",
+				moduleInternalPrefix + "cards",
+				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "provider/gemini",
+				moduleInternalPrefix + "provider/openrouter",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "store",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "ui",
+			},
+		},
+		"internal/provider/openrouter": {
+			name: "provider adapter must not depend on outer layers or sibling provider adapters",
+			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "bg",
+				moduleInternalPrefix + "cards",
+				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "provider/gemini",
+				moduleInternalPrefix + "provider/opencode",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "store",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "ui",
+			},
+		},
+		"internal/store": {
+			name: "store must not depend on application, pipeline, command, or transport layers",
+			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "bg",
+				moduleInternalPrefix + "cards",
+				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "provider",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "ui",
+			},
+		},
+		"internal/memos": {
+			name: "memos must only depend on model and telemetry within internal/",
+			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "bg",
+				moduleInternalPrefix + "cards",
+				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "i18n",
+				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "provider",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "store",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "ui",
+			},
+		},
+		"internal/telemetry": {
+			name:      "telemetry must only depend on model within internal/",
+			forbidden: []string{moduleInternalPrefix},
 		},
 		"internal/command": {
 			name: "command layer must not depend on config, memos, pipeline, transport, or provider",
@@ -161,9 +258,23 @@ func TestArchitecturalBoundaries(t *testing.T) {
 				t.Errorf("%s imports %q: %s", p, impPath, r.name)
 				continue
 			}
+			if dir == "internal/telemetry" && impPath == moduleInternalPrefix+"model" {
+				continue
+			}
 			for _, forbid := range r.forbidden {
 				if hasForbiddenImport(impPath, forbid) {
 					t.Errorf("%s imports forbidden %q: %s", p, impPath, r.name)
+				}
+			}
+		}
+
+		// Verify documented pure-core files remain free of net/http and regexp.
+		switch filepath.ToSlash(p) {
+		case "internal/command/calc.go", "internal/command/lol.go", "internal/command/todo.go", "internal/pipeline/plan.go":
+			for _, imp := range f.Imports {
+				impPath := strings.Trim(imp.Path.Value, `"`)
+				if impPath == "net/http" || impPath == "regexp" {
+					t.Errorf("%s imports forbidden %q: pure core must remain net/http- and regex-free", p, impPath)
 				}
 			}
 		}
@@ -189,6 +300,108 @@ type typeKey struct {
 	name string
 }
 
+type checkedInternalPkg struct {
+	pkgPath string
+	tPkg    *types.Package
+	files   []*ast.File
+	info    *types.Info
+}
+
+type internalGraph struct {
+	fset *token.FileSet
+	pkgs []checkedInternalPkg
+}
+
+var (
+	internalGraphOnce sync.Once
+	cachedGraph       *internalGraph
+	cachedGraphErr    error
+)
+
+func mustLoadInternalGraph(t *testing.T) *internalGraph {
+	t.Helper()
+	ctx := t.Context()
+	internalGraphOnce.Do(func() {
+		cachedGraph, cachedGraphErr = buildInternalGraph(ctx)
+	})
+	if cachedGraphErr != nil {
+		t.Fatal(cachedGraphErr)
+	}
+	return cachedGraph
+}
+
+func buildInternalGraph(ctx context.Context) (*internalGraph, error) {
+	type listedPkg struct {
+		ImportPath string   `json:"ImportPath"`
+		Dir        string   `json:"Dir"`
+		Export     string   `json:"Export"`
+		GoFiles    []string `json:"GoFiles"`
+	}
+
+	out, err := exec.CommandContext(ctx, "go", "list", "-export", "-deps", "-json", "./internal/...").Output()
+	if err != nil {
+		return nil, err
+	}
+
+	exportFiles := make(map[string]string)
+	var internalPkgs []listedPkg
+	dec := json.NewDecoder(strings.NewReader(string(out)))
+	for dec.More() {
+		var lp listedPkg
+		if err := dec.Decode(&lp); err != nil {
+			return nil, err
+		}
+		if lp.Export != "" {
+			exportFiles[lp.ImportPath] = lp.Export
+		}
+		if strings.HasPrefix(lp.ImportPath, moduleInternalPrefix) && len(lp.GoFiles) > 0 {
+			internalPkgs = append(internalPkgs, lp)
+		}
+	}
+	if len(internalPkgs) == 0 {
+		return nil, os.ErrNotExist
+	}
+
+	fset := token.NewFileSet()
+	gcImporter := importer.ForCompiler(fset, "gc", func(importPath string) (io.ReadCloser, error) {
+		expPath, ok := exportFiles[importPath]
+		if !ok || expPath == "" {
+			return nil, fs.ErrNotExist
+		}
+		return os.Open(expPath)
+	})
+
+	pkgs := make([]checkedInternalPkg, 0, len(internalPkgs))
+	for _, lp := range internalPkgs {
+		astFiles := make([]*ast.File, 0, len(lp.GoFiles))
+		for _, gf := range lp.GoFiles {
+			full := filepath.Join(lp.Dir, gf)
+			f, err := parser.ParseFile(fset, full, nil, 0)
+			if err != nil {
+				return nil, err
+			}
+			astFiles = append(astFiles, f)
+		}
+
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Uses:  make(map[*ast.Ident]types.Object),
+		}
+		conf := types.Config{Importer: gcImporter}
+		tPkg, err := conf.Check(lp.ImportPath, fset, astFiles, info)
+		if err != nil {
+			return nil, err
+		}
+		pkgs = append(pkgs, checkedInternalPkg{
+			pkgPath: lp.ImportPath,
+			tPkg:    tPkg,
+			files:   astFiles,
+			info:    info,
+		})
+	}
+	return &internalGraph{fset: fset, pkgs: pkgs}, nil
+}
+
 type sealedSumType struct {
 	key      typeKey
 	iface    *types.Interface
@@ -203,82 +416,13 @@ type sealedSumType struct {
 //   - Every TypeSwitchStmt over a sealed sum type must cover ALL concrete variants.
 //   - Catch-all `default:` branches on sealed sum-type switches are forbidden (explicit `case nil:` is allowed).
 func TestSealedSumTypeExhaustiveness(t *testing.T) {
-	type listedPkg struct {
-		ImportPath string   `json:"ImportPath"`
-		Dir        string   `json:"Dir"`
-		Export     string   `json:"Export"`
-		GoFiles    []string `json:"GoFiles"`
-	}
-
-	out, err := exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json", "./internal/...").Output()
-	if err != nil {
-		t.Fatalf("go list -export -deps ./internal/...: %v", err)
-	}
-
-	exportFiles := make(map[string]string)
-	var internalPkgs []listedPkg
-	dec := json.NewDecoder(strings.NewReader(string(out)))
-	for dec.More() {
-		var lp listedPkg
-		if err := dec.Decode(&lp); err != nil {
-			t.Fatalf("decode go list output: %v", err)
-		}
-		if lp.Export != "" {
-			exportFiles[lp.ImportPath] = lp.Export
-		}
-		if strings.HasPrefix(lp.ImportPath, moduleInternalPrefix) && len(lp.GoFiles) > 0 {
-			internalPkgs = append(internalPkgs, lp)
-		}
-	}
-	if len(internalPkgs) == 0 {
-		t.Fatal("go list returned zero internal packages")
-	}
-
-	fset := token.NewFileSet()
-	gcImporter := importer.ForCompiler(fset, "gc", func(importPath string) (io.ReadCloser, error) {
-		expPath, ok := exportFiles[importPath]
-		if !ok || expPath == "" {
-			return nil, fs.ErrNotExist
-		}
-		return os.Open(expPath)
-	})
-
-	type checkedPkg struct {
-		pkgPath string
-		files   []*ast.File
-		info    *types.Info
-	}
+	graph := mustLoadInternalGraph(t)
+	fset := graph.fset
 
 	sealedByKey := make(map[typeKey]*sealedSumType)
-	var checked []checkedPkg
-
-	for _, lp := range internalPkgs {
-		astFiles := make([]*ast.File, 0, len(lp.GoFiles))
-		for _, gf := range lp.GoFiles {
-			full := filepath.Join(lp.Dir, gf)
-			f, err := parser.ParseFile(fset, full, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", full, err)
-			}
-			astFiles = append(astFiles, f)
-		}
-
-		info := &types.Info{
-			Types: make(map[ast.Expr]types.TypeAndValue),
-		}
-		conf := types.Config{Importer: gcImporter}
-		tPkg, err := conf.Check(lp.ImportPath, fset, astFiles, info)
-		if err != nil {
-			t.Fatalf("type-check %s: %v", lp.ImportPath, err)
-		}
-		checked = append(checked, checkedPkg{
-			pkgPath: lp.ImportPath,
-			files:   astFiles,
-			info:    info,
-		})
-
-		// Pass 1: discover sealed interfaces declared in tPkg.
-		scope := tPkg.Scope()
+	for _, cp := range graph.pkgs {
+		// Pass 1: discover sealed interfaces declared in cp.tPkg.
+		scope := cp.tPkg.Scope()
 		var pkgSums []*sealedSumType
 		for _, name := range scope.Names() {
 			tn, ok := scope.Lookup(name).(*types.TypeName)
@@ -302,7 +446,7 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 					continue
 				}
 				st := &sealedSumType{
-					key:      typeKey{pkg: lp.ImportPath, name: tn.Name()},
+					key:      typeKey{pkg: cp.pkgPath, name: tn.Name()},
 					iface:    iface,
 					marker:   mname,
 					variants: make(map[typeKey]struct{}),
@@ -328,7 +472,7 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 			for _, st := range pkgSums {
 				switch {
 				case types.Implements(tn.Type(), st.iface):
-					st.variants[typeKey{pkg: lp.ImportPath, name: tn.Name()}] = struct{}{}
+					st.variants[typeKey{pkg: cp.pkgPath, name: tn.Name()}] = struct{}{}
 				case types.Implements(ptrType, st.iface):
 					pos := fset.Position(tn.Pos())
 					t.Errorf("%s:%d sealed variant %s uses pointer receiver for %s(); use value receiver for type-switch soundness",
@@ -340,7 +484,7 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 
 	// Pass 3: semantically verify every TypeSwitchStmt whose switched expression has a sealed Sum Type.
 	checkedSwitches := 0
-	for _, cp := range checked {
+	for _, cp := range graph.pkgs {
 		for _, file := range cp.files {
 			ast.Inspect(file, func(n ast.Node) bool {
 				tsw, ok := n.(*ast.TypeSwitchStmt)
@@ -452,42 +596,8 @@ func canonicalNamedKey(t types.Type) (typeKey, bool) {
 }
 
 func TestI18nInvariants(t *testing.T) {
-	type listedPkg struct {
-		ImportPath string   `json:"ImportPath"`
-		Dir        string   `json:"Dir"`
-		Export     string   `json:"Export"`
-		GoFiles    []string `json:"GoFiles"`
-	}
-
-	out, err := exec.CommandContext(t.Context(), "go", "list", "-export", "-deps", "-json", "./internal/...").Output()
-	if err != nil {
-		t.Fatalf("go list -export -deps ./internal/...: %v", err)
-	}
-
-	exportFiles := make(map[string]string)
-	var internalPkgs []listedPkg
-	dec := json.NewDecoder(strings.NewReader(string(out)))
-	for dec.More() {
-		var lp listedPkg
-		if err := dec.Decode(&lp); err != nil {
-			t.Fatalf("decode go list output: %v", err)
-		}
-		if lp.Export != "" {
-			exportFiles[lp.ImportPath] = lp.Export
-		}
-		if strings.HasPrefix(lp.ImportPath, moduleInternalPrefix) && len(lp.GoFiles) > 0 {
-			internalPkgs = append(internalPkgs, lp)
-		}
-	}
-
-	fset := token.NewFileSet()
-	gcImporter := importer.ForCompiler(fset, "gc", func(importPath string) (io.ReadCloser, error) {
-		expPath, ok := exportFiles[importPath]
-		if !ok || expPath == "" {
-			return nil, fs.ErrNotExist
-		}
-		return os.Open(expPath)
-	})
+	graph := mustLoadInternalGraph(t)
+	fset := graph.fset
 
 	i18nPkgPath := moduleInternalPrefix + "i18n"
 	modelPkgPath := moduleInternalPrefix + "model"
@@ -504,26 +614,9 @@ func TestI18nInvariants(t *testing.T) {
 	}
 
 	checkedI18nCalls := 0
-	for _, lp := range internalPkgs {
-		astFiles := make([]*ast.File, 0, len(lp.GoFiles))
-		for _, gf := range lp.GoFiles {
-			full := filepath.Join(lp.Dir, gf)
-			f, err := parser.ParseFile(fset, full, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", full, err)
-			}
-			astFiles = append(astFiles, f)
-		}
-		info := &types.Info{
-			Types: make(map[ast.Expr]types.TypeAndValue),
-			Uses:  make(map[*ast.Ident]types.Object),
-		}
-		conf := types.Config{Importer: gcImporter}
-		if _, err := conf.Check(lp.ImportPath, fset, astFiles, info); err != nil {
-			t.Fatalf("type-check %s: %v", lp.ImportPath, err)
-		}
-
-		for _, f := range astFiles {
+	for _, cp := range graph.pkgs {
+		info := cp.info
+		for _, f := range cp.files {
 			ast.Inspect(f, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -635,7 +728,7 @@ func TestI18nInvariants(t *testing.T) {
 				}
 
 				// Exclude dsl.ParseError fallback Error() and domain tests; require all production domain errors to be localized.
-				if pkgPath == modelPkgPath && lp.ImportPath != dslPkgPath {
+				if pkgPath == modelPkgPath && cp.pkgPath != dslPkgPath {
 					if msgIdx, isErrCtor := domainErrorFuncs[name]; isErrCtor && len(call.Args) > msgIdx {
 						if msg, ok := constString(info, call.Args[msgIdx]); ok && containsHanRune(msg) {
 							t.Errorf("%s:%d unlocalized Han rune in model.%s(%q) (route via i18n)", pos.Filename, pos.Line, name, msg)
@@ -650,6 +743,58 @@ func TestI18nInvariants(t *testing.T) {
 	if checkedI18nCalls == 0 {
 		t.Fatal("expected TestI18nInvariants to inspect at least one i18n call")
 	}
+}
+
+// TestInternalSafetyInvariants verifies across all non-test internal/* packages that
+// unbounded default HTTP helpers/clients and process-terminating exits are never used.
+func TestInternalSafetyInvariants(t *testing.T) {
+	graph := mustLoadInternalGraph(t)
+	fset := graph.fset
+
+	for _, cp := range graph.pkgs {
+		for ident, obj := range cp.info.Uses {
+			if obj == nil || obj.Pkg() == nil {
+				continue
+			}
+			pkgPath := obj.Pkg().Path()
+			name := obj.Name()
+			pos := fset.Position(ident.Pos())
+
+			switch pkgPath {
+			case "net/http":
+				switch name {
+				case "DefaultClient":
+					if _, isVar := obj.(*types.Var); isVar {
+						t.Errorf("%s:%d forbidden http.DefaultClient in internal package (use a bounded http.Client)", pos.Filename, pos.Line)
+					}
+				case "Get", "Post", "PostForm", "Head":
+					if isPackageLevelFunc(obj) {
+						t.Errorf("%s:%d forbidden http.%s in internal package (use an explicit bounded http.Client)", pos.Filename, pos.Line, name)
+					}
+				}
+			case "os":
+				if name == "Exit" && isPackageLevelFunc(obj) {
+					t.Errorf("%s:%d forbidden os.Exit in internal package (return error to cmd/)", pos.Filename, pos.Line)
+				}
+			case "log":
+				switch name {
+				case "Fatal", "Fatalf", "Fatalln":
+					if isPackageLevelFunc(obj) {
+						t.Errorf("%s:%d forbidden log.%s in internal package (return error to cmd/)", pos.Filename, pos.Line, name)
+					}
+				}
+			}
+		}
+	}
+}
+
+func isPackageLevelFunc(obj types.Object) bool {
+	fn, ok := obj.(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	return ok && sig.Recv() == nil
 }
 
 func calledFuncObj(info *types.Info, fun ast.Expr) *types.Func {

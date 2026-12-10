@@ -245,14 +245,40 @@ func TestDomainErrorLatticeInvariants(t *testing.T) {
 		{401, ErrForbidden},
 		{403, ErrForbidden},
 		{404, ErrNotFound},
+		{405, ErrInvalidInput},
+		{408, ErrUnavailable},
+		{409, ErrInvalidInput},
+		{413, ErrInvalidInput},
 		{422, ErrUnprocessable},
 		{500, ErrUnavailable},
 		{503, ErrUnavailable},
+		{200, ErrUnavailable},
 	}
 	for _, tc := range statusCases {
-		if got := DomainKindForStatus(tc.code); !errors.Is(got, tc.want) {
+		got := DomainKindForStatus(tc.code)
+		if !errors.Is(got, tc.want) {
 			t.Fatalf("DomainKindForStatus(%d) = %v, want %v", tc.code, got, tc.want)
 		}
+		if tc.code >= 400 {
+			spec := ClassifyError(&HTTPError{Code: tc.code})
+			kindSpec := ClassifyError(got)
+			if spec.IsClient != kindSpec.IsClient && tc.code != http.StatusRequestTimeout {
+				t.Fatalf("status %d IsClient mismatch: HTTPError=%v DomainKind=%v", tc.code, spec.IsClient, kindSpec.IsClient)
+			}
+			if spec.Retryable != kindSpec.Retryable {
+				t.Fatalf("status %d Retryable mismatch: HTTPError=%v DomainKind=%v", tc.code, spec.Retryable, kindSpec.Retryable)
+			}
+		}
+	}
+
+	// Deeply nested stringified JSON must terminate cleanly within depth limit.
+	nested := `"leaf"`
+	for range 12 {
+		b, _ := json.Marshal(map[string]string{"message": nested})
+		nested = string(b)
+	}
+	if got := ExtractErrorMessage(nested); got != "upstream request failed" {
+		t.Fatalf("deep nested JSON error = %q, want bounded fallback", got)
 	}
 	if got := DomainKindForStatus(http.StatusTooManyRequests); !errors.Is(got, ErrRateLimited) {
 		t.Fatalf("DomainKindForStatus(429) = %v, want ErrRateLimited", got)

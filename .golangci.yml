@@ -2,19 +2,29 @@ version: "2"
 
 linters:
   enable:
+    - bidichk
     - bodyclose
+    - copyloopvar
+    - dupword
     - durationcheck
     - errorlint
+    - exptostd
     - fatcontext
     - gocritic
     - gosec
+    - mirror
     - misspell
     - modernize
     - nilerr
+    - nilnesserr
     - noctx
+    - reassign
     - revive
+    - sloglint
     - unconvert
     - unparam
+    - usestdlibvars
+    - usetesting
   settings:
     revive:
       rules:

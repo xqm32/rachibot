@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/singleflight"
 )
 
 var telegramTracer = otel.Tracer("rachibot/telegram")
@@ -415,16 +416,22 @@ type Bot struct {
 	cards       CardRenderer
 	handler     Handler
 	httpClient  *http.Client
+	baseCtx     context.Context
 	pool        *bg.Pool
 	dedup       *bg.Deduper
 	botMu       sync.Mutex
+	botFlight   singleflight.Group
 	botUsername string
 }
 
 // NewBot constructs a Telegram Bot client.
 func NewBot(cfg Config, handler Handler, httpClient *http.Client) *Bot {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: 60 * time.Second}
+	}
+	baseCtx := cfg.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
 	return &Bot{
 		token:      cfg.BotToken,
@@ -433,7 +440,8 @@ func NewBot(cfg Config, handler Handler, httpClient *http.Client) *Bot {
 		cards:      cfg.Cards,
 		handler:    handler,
 		httpClient: httpClient,
-		pool:       bg.New(cfg.BaseContext, maxBotBGJobs, 10*time.Minute),
+		baseCtx:    baseCtx,
+		pool:       bg.New(baseCtx, maxBotBGJobs, 10*time.Minute),
 		dedup:      bg.NewDeduper(botDedupTTL, botDedupMaxEntries),
 	}
 }
@@ -1110,22 +1118,41 @@ func isTelegramMessageNotModified(err error) bool {
 	return ok && apiErr.Status == http.StatusBadRequest && strings.Contains(strings.ToLower(apiErr.Description), "message is not modified")
 }
 
-func (b *Bot) cachedBotUsername(ctx context.Context, upd Update) string {
+func (b *Bot) cachedBotUsername(_ context.Context, upd Update) string {
 	b.botMu.Lock()
 	cached := b.botUsername
 	b.botMu.Unlock()
 	if cached != "" || b.token == "" || !messageHasAtMention(upd.Message) {
 		return cached
 	}
-	getMeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	username, err := b.fetchBotUsername(getMeCtx)
-	if err != nil || username == "" {
+	v, err, _ := b.botFlight.Do("getMe", func() (any, error) {
+		b.botMu.Lock()
+		if b.botUsername != "" {
+			cached := b.botUsername
+			b.botMu.Unlock()
+			return cached, nil
+		}
+		b.botMu.Unlock()
+
+		base := b.baseCtx
+		if base == nil {
+			base = context.Background()
+		}
+		getMeCtx, cancel := context.WithTimeout(base, 2*time.Second)
+		defer cancel()
+		username, err := b.fetchBotUsername(getMeCtx)
+		if err != nil || username == "" {
+			return "", err
+		}
+		b.botMu.Lock()
+		b.botUsername = username
+		b.botMu.Unlock()
+		return username, nil
+	})
+	if err != nil {
 		return ""
 	}
-	b.botMu.Lock()
-	b.botUsername = username
-	b.botMu.Unlock()
+	username, _ := v.(string)
 	return username
 }
 

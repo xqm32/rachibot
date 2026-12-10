@@ -54,6 +54,40 @@ func TestKeyBuilders(t *testing.T) {
 	if got := QuoteKey("g1").String(); got != "rb:v2:quote:g1" {
 		t.Fatalf("QuoteKey = %q", got)
 	}
+	for _, tc := range []struct {
+		raw      string
+		wantKind ConfigKind
+		wantKey  string
+	}{
+		{"/g", KindAlias, "rb:v2:alias:g"},
+		{"//", KindAlias, "rb:v2:alias:default"},
+		{"#concise", KindPrompt, "rb:v2:prompt:concise"},
+		{"$urls", KindCfg, "rb:v2:cfg:urls"},
+		{"plain", KindKV, "rb:v2:kv:plain"},
+	} {
+		kind, k, _ := ParseConfigKey(tc.raw)
+		if kind != tc.wantKind || k.String() != tc.wantKey {
+			t.Fatalf("ParseConfigKey(%q) = (%v, %q), want (%v, %q)", tc.raw, kind, k.String(), tc.wantKind, tc.wantKey)
+		}
+	}
+}
+
+func TestTypedScalarGuards(t *testing.T) {
+	var zero TypedScalar[string]
+	if _, _, err := GetTyped(t.Context(), nil, zero); !errors.Is(err, errNilCodec) {
+		t.Fatalf("GetTyped(nil codec) err = %v, want errNilCodec", err)
+	}
+	if err := SetTyped(t.Context(), nil, zero, "x"); !errors.Is(err, errNilCodec) {
+		t.Fatalf("SetTyped(nil codec) err = %v, want errNilCodec", err)
+	}
+	if err := SetEXTyped(t.Context(), nil, zero, "x", 0); !errors.Is(err, errNilCodec) {
+		t.Fatalf("SetEXTyped(nil codec) err = %v, want errNilCodec", err)
+	}
+	if err := UpdateTyped(t.Context(), nil, zero, 0, func(s string, _ bool) (string, ScalarOp, error) {
+		return s, OpKeep, nil
+	}); !errors.Is(err, errNilCodec) {
+		t.Fatalf("UpdateTyped(nil codec) err = %v, want errNilCodec", err)
+	}
 }
 
 func TestUnconfiguredS3Store(t *testing.T) {

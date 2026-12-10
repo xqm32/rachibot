@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -34,14 +35,18 @@ func run() error {
 	}
 	defer application.Close()
 
+	var menuWG sync.WaitGroup
+	menuParentCtx, cancelMenu := context.WithCancel(ctx)
+	defer menuWG.Wait()
+	defer cancelMenu()
 	if application.Cfg.BotToken != "" && application.Bot != nil {
-		go func() {
-			menuCtx, menuCancel := context.WithTimeout(ctx, 5*time.Second)
+		menuWG.Go(func() {
+			menuCtx, menuCancel := context.WithTimeout(menuParentCtx, 5*time.Second)
 			defer menuCancel()
 			if menuErr := application.Bot.SetMyCommands(menuCtx); menuErr != nil && !errors.Is(menuErr, context.Canceled) {
 				slog.Warn("telegram setMyCommands failed", "err", menuErr)
 			}
-		}()
+		})
 	}
 
 	httpServer := &http.Server{
@@ -49,7 +54,10 @@ func run() error {
 		Handler:           application.Server.Handler(),
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      11 * time.Minute,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	errCh := make(chan error, 1)

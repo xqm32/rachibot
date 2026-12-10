@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/i18n"
@@ -92,11 +93,12 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 
 	i := 0
 	for i < len(src) {
-		ch := src[i]
-		if unicode.IsSpace(rune(ch)) {
-			i++
+		r, size := utf8.DecodeRuneInString(src[i:])
+		if unicode.IsSpace(r) {
+			i += size
 			continue
 		}
+		ch := src[i]
 		switch ch {
 		case '+':
 			if err := push(calcToken{kind: tokPlus}); err != nil {
@@ -201,6 +203,9 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 						}
 					}
 				}
+				if _, err := ensureCalcFinite(loc, val); err != nil {
+					return nil, err
+				}
 				if err := push(calcToken{kind: tokNum, val: val}); err != nil {
 					return nil, err
 				}
@@ -213,7 +218,7 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 					return nil, err
 				}
 			default:
-				return nil, fmt.Errorf("unexpected character %q", ch)
+				return nil, fmt.Errorf("unexpected character %q", r)
 			}
 		}
 	}
@@ -283,12 +288,31 @@ func scanCalcNumber(src string, start int) (float64, int, error) {
 }
 
 func finishFloatToken(src string, start, end int) (float64, int, error) {
-	raw := strings.ReplaceAll(src[start:end], "_", "")
+	lit := src[start:end]
+	if !validCalcUnderscores(lit) {
+		return 0, 0, fmt.Errorf("invalid number %q", lit)
+	}
+	raw := strings.ReplaceAll(lit, "_", "")
 	v, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return 0, 0, fmt.Errorf("invalid number %q", src[start:end])
+		return 0, 0, fmt.Errorf("invalid number %q", lit)
 	}
 	return v, end, nil
+}
+
+func validCalcUnderscores(s string) bool {
+	if !strings.ContainsRune(s, '_') {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '_' {
+			continue
+		}
+		if i == 0 || i == len(s)-1 || !isCalcDigit(s[i-1]) || !isCalcDigit(s[i+1]) {
+			return false
+		}
+	}
+	return true
 }
 
 type calcParser struct {
@@ -299,10 +323,16 @@ type calcParser struct {
 }
 
 func (p *calcParser) peek() calcToken {
+	if p.pos >= len(p.tokens) {
+		return calcToken{kind: tokEOF}
+	}
 	return p.tokens[p.pos]
 }
 
 func (p *calcParser) next() calcToken {
+	if p.pos >= len(p.tokens) {
+		return calcToken{kind: tokEOF}
+	}
 	tok := p.tokens[p.pos]
 	p.pos++
 	return tok
@@ -422,6 +452,13 @@ func (p *calcParser) nud() (float64, error) {
 	}
 }
 
+func ensureCalcFinite(loc i18n.Locale, v float64) (float64, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, model.ErrBadInput(i18n.ByLocale(loc, "计算结果超出范围或未定义", "Result is out of range or undefined"))
+	}
+	return v, nil
+}
+
 func (p *calcParser) led(op calcToken, left float64, lbp int) (float64, error) {
 	if op.kind == tokBang {
 		return evalCalcFactorial(p.loc, left)
@@ -436,23 +473,23 @@ func (p *calcParser) led(op calcToken, left float64, lbp int) (float64, error) {
 	}
 	switch op.kind {
 	case tokPlus:
-		return left + right, nil
+		return ensureCalcFinite(p.loc, left+right)
 	case tokMinus:
-		return left - right, nil
+		return ensureCalcFinite(p.loc, left-right)
 	case tokMul:
-		return left * right, nil
+		return ensureCalcFinite(p.loc, left*right)
 	case tokDiv:
 		if right == 0 {
 			return 0, model.ErrBadInput(i18n.ByLocale(p.loc, "除数不能为 0", "Division by zero"))
 		}
-		return left / right, nil
+		return ensureCalcFinite(p.loc, left/right)
 	case tokMod:
 		if right == 0 {
 			return 0, model.ErrBadInput(i18n.ByLocale(p.loc, "取模运算的除数不能为 0", "Modulo by zero"))
 		}
-		return math.Mod(left, right), nil
+		return ensureCalcFinite(p.loc, math.Mod(left, right))
 	case tokPow:
-		return math.Pow(left, right), nil
+		return ensureCalcFinite(p.loc, math.Pow(left, right))
 	case tokBitAnd:
 		li, ri, err := calcIntPair(p.loc, left, right)
 		if err != nil {
@@ -521,6 +558,14 @@ func calcArityErr(loc i18n.Locale, name string, want int) error {
 }
 
 func evalCalcFunc(loc i18n.Locale, name string, args []float64) (float64, error) {
+	v, err := evalCalcFuncRaw(loc, name, args)
+	if err != nil {
+		return 0, err
+	}
+	return ensureCalcFinite(loc, v)
+}
+
+func evalCalcFuncRaw(loc i18n.Locale, name string, args []float64) (float64, error) {
 	switch name {
 	case "sqrt":
 		if len(args) != 1 {
@@ -592,7 +637,7 @@ func evalCalcFunc(loc i18n.Locale, name string, args []float64) (float64, error)
 		if len(args) != 2 {
 			return 0, calcArityErr(loc, name, 2)
 		}
-		return math.Pow(args[0], args[1]), nil
+		return ensureCalcFinite(loc, math.Pow(args[0], args[1]))
 	case "clamp":
 		if len(args) != 3 {
 			return 0, model.ErrBadInput(i18n.ByLocale(loc, "clamp 需要 3 个参数：clamp(x, lo, hi)", "clamp expects 3 arguments: clamp(x, lo, hi)"))
@@ -667,7 +712,7 @@ func evalCalcExprLocale(loc i18n.Locale, raw string) (string, error) {
 	}
 	lower := strings.ToLower(trimmed)
 	if (strings.Contains(lower, "0x") || strings.Contains(lower, "0b")) &&
-		val == math.Trunc(val) && val >= 0 && val <= float64(math.MaxInt64) {
+		val == math.Trunc(val) && val >= 0 && val < float64(math.MaxInt64) {
 		out += fmt.Sprintf(" (0x%x)", int64(val))
 	}
 	return out, nil

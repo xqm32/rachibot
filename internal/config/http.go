@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -34,15 +35,30 @@ func NewHTTPClientWithTransport(timeout time.Duration, rt http.RoundTripper) *ht
 // fetching untrusted user-supplied URLs. It blocks private, loopback, link-local,
 // CGNAT, and multicast IP addresses after DNS resolution (preventing DNS rebinding).
 func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
+	tr := newTransport(nil, netguard.Control, 8, 2, 16, 30*time.Second)
+	tr.ResponseHeaderTimeout = 15 * time.Second
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: newTransport(nil, netguard.Control, 8, 2, 16, 30*time.Second),
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
 			}
+			if req.URL == nil {
+				return errors.New("disallowed redirect with nil URL")
+			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			if req.URL.User != nil {
+				return errors.New("disallowed redirect with URL credentials")
+			}
+			host := req.URL.Hostname()
+			if host == "" {
+				return errors.New("disallowed redirect with empty host")
+			}
+			if ip, err := netip.ParseAddr(host); err == nil && netguard.IsBlockedIP(ip) {
+				return fmt.Errorf("ssrf blocked: redirect target ip %s is not allowed", ip.Unmap().String())
 			}
 			return nil
 		},
@@ -75,6 +91,7 @@ func newTransport(
 	return &http.Transport{
 		Proxy:                 proxy,
 		DialContext:           dialer.DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          maxIdle,
 		MaxIdleConnsPerHost:   maxIdlePerHost,

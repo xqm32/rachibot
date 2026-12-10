@@ -3,14 +3,27 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 )
+
+var errNilCodec = errors.New("store: nil typed scalar codec")
 
 // Codec encodes and decodes a domain value of type T to/from its serialized Redis scalar representation.
 type Codec[T any] interface {
 	Encode(T) (string, error)
 	Decode(string) (T, error)
 }
+
+// StringCodec implements Codec[string] without JSON escaping overhead.
+type StringCodec struct{}
+
+// Encode returns v verbatim.
+func (StringCodec) Encode(v string) (string, error) { return v, nil }
+
+// Decode returns raw verbatim.
+func (StringCodec) Decode(raw string) (string, error) { return raw, nil }
 
 // JSONCodec implements Codec[T] using encoding/json.
 type JSONCodec[T any] struct{}
@@ -56,9 +69,17 @@ func NewJSONScalar[T any](key ScalarKey) TypedScalar[T] {
 	return TypedScalar[T]{Key: key, Codec: JSONCodec[T]{}}
 }
 
+// NewStringScalar constructs a TypedScalar[string] storing raw string scalars.
+func NewStringScalar(key ScalarKey) TypedScalar[string] {
+	return TypedScalar[string]{Key: key, Codec: StringCodec{}}
+}
+
 // GetTyped reads and decodes ts.Key using ts.Codec.
 func GetTyped[T any](ctx context.Context, kv KVReader, ts TypedScalar[T]) (T, bool, error) {
 	var zero T
+	if ts.Codec == nil {
+		return zero, false, errNilCodec
+	}
 	raw, ok, err := kv.Get(ctx, ts.Key)
 	if err != nil || !ok {
 		return zero, false, err
@@ -70,8 +91,23 @@ func GetTyped[T any](ctx context.Context, kv KVReader, ts TypedScalar[T]) (T, bo
 	return val, true, nil
 }
 
+// SetTyped encodes val and persists it to ts.Key without expiration.
+func SetTyped[T any](ctx context.Context, kv KVStore, ts TypedScalar[T], val T) error {
+	if ts.Codec == nil {
+		return errNilCodec
+	}
+	raw, err := ts.Codec.Encode(val)
+	if err != nil {
+		return err
+	}
+	return kv.Set(ctx, ts.Key, raw)
+}
+
 // SetEXTyped encodes val and persists it to ts.Key with ttl.
 func SetEXTyped[T any](ctx context.Context, kv KVStore, ts TypedScalar[T], val T, ttl time.Duration) error {
+	if ts.Codec == nil {
+		return errNilCodec
+	}
 	raw, err := ts.Codec.Encode(val)
 	if err != nil {
 		return err
@@ -87,6 +123,9 @@ func UpdateTyped[T any](
 	ttl time.Duration,
 	fn func(cur T, exists bool) (next T, op ScalarOp, err error),
 ) error {
+	if ts.Codec == nil {
+		return errNilCodec
+	}
 	return kv.UpdateScalar(ctx, ts.Key, ttl, func(raw string, exists bool) (ScalarMutation, error) {
 		var cur T
 		if exists {
@@ -112,7 +151,7 @@ func UpdateTyped[T any](
 			}
 			return SetScalar{Value: encoded}, nil
 		default:
-			return KeepScalar{}, nil
+			return nil, fmt.Errorf("store: invalid scalar op %d", op)
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -34,7 +35,7 @@ type Renderer struct {
 // NewRenderer constructs a card Renderer.
 func NewRenderer(fuzzyMatchURL, cer string, httpClient *http.Client) *Renderer {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Renderer{
 		fuzzyMatchURL: fuzzyMatchURL,

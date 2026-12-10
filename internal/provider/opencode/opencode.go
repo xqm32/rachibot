@@ -37,7 +37,7 @@ type Provider struct {
 // NewProvider constructs an OpenCode v2 HTTP provider.
 func NewProvider(baseURL, serverPassword string, httpClient *http.Client) *Provider {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = provider.DefaultHTTPClient()
 	}
 	creds := base64.StdEncoding.EncodeToString([]byte("opencode:" + serverPassword))
 	return &Provider{

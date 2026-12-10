@@ -437,6 +437,11 @@ func TestParseAttachmentAndContextDirective(t *testing.T) {
 	} else if pe, ok := errors.AsType[*ParseError](err); !ok || pe.Code != ErrContextFormat {
 		t.Fatalf("expected ErrContextFormat, got %v", err)
 	}
+	if _, err := Parse(model.Request{Msg: "/g<9999999999999999999999> hi"}); err == nil {
+		t.Fatal("expected oversized ContextLength to fail Parse")
+	} else if pe, ok := errors.AsType[*ParseError](err); !ok || pe.Code != ErrContextRange {
+		t.Fatalf("expected ErrContextRange for huge digits, got %v", err)
+	}
 }
 
 func TestFormatHeaderParseRoundTrip(t *testing.T) {

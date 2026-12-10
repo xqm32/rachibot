@@ -425,3 +425,40 @@ func TestServerOTelFilterAndLowCardinalitySpans(t *testing.T) {
 		t.Fatalf("span name = %q, want %q (no raw path cardinality)", spans[0].Name, http.MethodGet)
 	}
 }
+
+func TestServerSecurityHeadersAndWebhookBodyBounds(t *testing.T) {
+	bot := telegram.NewBot(telegram.Config{BotToken: "123:tok"}, &stubPipeline{}, &http.Client{Timeout: time.Second})
+	srv := New(Options{
+		BotToken: "123:tok",
+		Pipeline: &stubPipeline{},
+		Bot:      bot,
+	})
+	h := srv.Handler()
+
+	// Uniform X-Content-Type-Options: nosniff on health and webhook responses.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/", ""},
+		{http.MethodGet, "/readyz", ""},
+		{http.MethodPost, "/memos", `{"activityType":"noop"}`},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, strings.NewReader(tc.body)))
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("%s %s X-Content-Type-Options = %q, want nosniff", tc.method, tc.path, got)
+		}
+	}
+
+	// Oversized webhook payloads (>12 MiB) must return 413 Request Entity Too Large.
+	oversized := `{"memo":{"content":"` + strings.Repeat("a", maxRequestBodyBytes) + `"}}`
+	for _, path := range []string{"/memos", "/123:tok"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(oversized)))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s oversized status = %d, want 413", path, rec.Code)
+		}
+	}
+}

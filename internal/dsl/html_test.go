@@ -61,6 +61,11 @@ func TestExtractElementTextByID(t *testing.T) {
 	if gotDeep != "DeepCoreAfterDeep" {
 		t.Fatalf("deep ExtractElementTextByID = %q, want %q", gotDeep, "DeepCoreAfterDeep")
 	}
+
+	gotSelfClosing, err := ExtractElementTextByID(strings.NewReader(`<div id="js_content"/><div>After</div>`), "js_content")
+	if err != nil || gotSelfClosing != "" {
+		t.Fatalf("self-closing ExtractElementTextByID = (%q, %v), want (\"\", nil)", gotSelfClosing, err)
+	}
 }
 
 func TestExtractOGImage(t *testing.T) {

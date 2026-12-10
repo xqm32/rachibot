@@ -210,19 +210,22 @@ func WrapDomainError(kind DomainKind, msg string, cause error) error {
 	return &DomainError{Kind: kind, Message: msg, Cause: cause}
 }
 
-// DomainKindForStatus maps an HTTP status code to the corresponding closed DomainKind.
+// DomainKindForStatus maps an HTTP status code to the corresponding closed DomainKind,
+// matching classifyHTTPStatus client-vs-unavailable retry semantics.
 func DomainKindForStatus(status int) DomainKind {
-	switch status {
-	case 400:
-		return ErrInvalidInput
-	case 401, 403:
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return ErrForbidden
-	case 404:
+	case status == http.StatusNotFound:
 		return ErrNotFound
-	case 422:
+	case status == http.StatusUnprocessableEntity:
 		return ErrUnprocessable
-	case 429:
+	case status == http.StatusTooManyRequests:
 		return ErrRateLimited
+	case status == http.StatusRequestTimeout:
+		return ErrUnavailable
+	case status >= 400 && status < 500:
+		return ErrInvalidInput
 	default:
 		return ErrUnavailable
 	}
@@ -322,15 +325,22 @@ func looksLikeJSON(s string) bool {
 }
 
 func extractJSONErrorText(data []byte) string {
+	return extractJSONErrorTextDepth(data, 0)
+}
+
+func extractJSONErrorTextDepth(data []byte, depth int) string {
+	if depth > 8 {
+		return ""
+	}
 	var parsed any
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return ""
 	}
-	return extractFromJSONValue(parsed, 0)
+	return extractFromJSONValue(parsed, depth)
 }
 
 func extractFromJSONValue(v any, depth int) string {
-	if depth > 4 || v == nil {
+	if depth > 8 || v == nil {
 		return ""
 	}
 	switch val := v.(type) {
@@ -340,7 +350,7 @@ func extractFromJSONValue(v any, depth int) string {
 			return ""
 		}
 		if looksLikeJSON(s) {
-			return extractJSONErrorText([]byte(s))
+			return extractJSONErrorTextDepth([]byte(s), depth+1)
 		}
 		return s
 	case map[string]any:

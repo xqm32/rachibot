@@ -8,6 +8,12 @@ const (
 	oneShotDetached
 )
 
+var closedOneShotChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 type oneShotState[T any] struct {
 	state atomic.Int32
 	done  chan struct{}
@@ -42,8 +48,19 @@ func (s OneShotSender[T]) Deliver(val T) bool {
 	return true
 }
 
+// IsDetached reports whether the receiver has already detached (or the sender is nil).
+func (s OneShotSender[T]) IsDetached() bool {
+	if s.shared == nil {
+		return true
+	}
+	return s.shared.state.Load() == oneShotDetached
+}
+
 // Done returns a channel that closes when Deliver publishes a value.
 func (r OneShotReceiver[T]) Done() <-chan struct{} {
+	if r.shared == nil {
+		return closedOneShotChan
+	}
 	return r.shared.done
 }
 

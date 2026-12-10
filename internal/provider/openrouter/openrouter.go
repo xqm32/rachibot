@@ -43,7 +43,7 @@ type Provider struct {
 // NewProvider constructs an OpenRouter provider.
 func NewProvider(apiKey string, httpClient *http.Client) *Provider {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = provider.DefaultHTTPClient()
 	}
 	var client *openrouter.OpenRouter
 	if apiKey != "" {

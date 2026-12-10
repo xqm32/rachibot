@@ -13,30 +13,38 @@ import (
 // due to excessive queuing delay.
 var ErrAdaptiveShed = errors.New("adaptive concurrency shed")
 
-// AdaptiveConfig configures a congestion-driven AIMD concurrency limiter.
+// AdaptiveConfig configures a congestion-driven AIMD concurrency limiter with
+// Little's Law bounded queueing and Adaptive LIFO-CoDel overload dispatch.
 type AdaptiveConfig struct {
 	MinLimit     int
 	MaxLimit     int
 	InitialLimit int
 	MaxQueueWait time.Duration
+	MaxQueueLen  int
+	CoDelTarget  time.Duration
 }
 
 type adaptiveWaiter struct {
-	prev     *adaptiveWaiter
-	next     *adaptiveWaiter
-	queued   bool
-	granted  bool
-	canceled bool
-	ch       chan struct{}
+	prev       *adaptiveWaiter
+	next       *adaptiveWaiter
+	enqueuedAt time.Time
+	queued     bool
+	granted    bool
+	canceled   bool
+	ch         chan struct{}
 }
 
 // AdaptiveLimiter protects downstream AI providers from overload using explicit congestion-signal
-// AIMD (+1 per full window on Success, multiplicative cut on 429/5xx Drop) and O(1) FIFO waiter queueing.
-// End-to-end RTT is intentionally ignored because heterogeneous LLM token lengths create 50x-100x natural variance.
+// AIMD (+1 per full window on Success, multiplicative cut on 429/5xx Drop), Little's Law bounded
+// queue admission, and Adaptive LIFO-CoDel dispatch (FIFO under normal load, LIFO while head sojourn
+// exceeds CoDelTarget). End-to-end RTT is intentionally ignored because heterogeneous LLM token
+// lengths create 50x-100x natural variance.
 type AdaptiveLimiter struct {
 	minLimit     int
 	maxLimit     int
 	maxQueueWait time.Duration
+	maxQueueLen  int
+	coDelTarget  time.Duration
 	nowFn        func() time.Time
 
 	mu         sync.Mutex
@@ -75,11 +83,24 @@ func NewAdaptiveLimiter(cfg AdaptiveConfig) *AdaptiveLimiter {
 	if maxWait <= 0 {
 		maxWait = 5 * time.Second
 	}
+	maxQueueLen := cfg.MaxQueueLen
+	if maxQueueLen <= 0 {
+		maxQueueLen = max(maxLim*4, 64)
+	}
+	coDelTarget := cfg.CoDelTarget
+	if coDelTarget <= 0 {
+		coDelTarget = min(maxWait/4, 500*time.Millisecond)
+		if coDelTarget <= 0 {
+			coDelTarget = maxWait
+		}
+	}
 
 	return &AdaptiveLimiter{
 		minLimit:     minLim,
 		maxLimit:     maxLim,
 		maxQueueWait: maxWait,
+		maxQueueLen:  maxQueueLen,
+		coDelTarget:  coDelTarget,
 		nowFn:        time.Now,
 		limit:        initLim,
 		fracLimit:    float64(initLim),
@@ -116,7 +137,14 @@ func (l *AdaptiveLimiter) Acquire(ctx context.Context) (*AdaptiveLease, error) {
 		l.mu.Unlock()
 		return &AdaptiveLease{limiter: l}, nil
 	}
-	w := &adaptiveWaiter{ch: make(chan struct{}, 1)}
+	if l.waiterLen >= l.maxQueueLen {
+		l.mu.Unlock()
+		return nil, ErrAdaptiveShed
+	}
+	w := &adaptiveWaiter{
+		enqueuedAt: l.nowFn(),
+		ch:         make(chan struct{}),
+	}
 	l.pushWaiterLocked(w)
 	l.mu.Unlock()
 
@@ -168,13 +196,32 @@ func (l *AdaptiveLimiter) unlinkWaiterLocked(w *adaptiveWaiter) {
 	l.waiterLen--
 }
 
-func (l *AdaptiveLimiter) popWaiterLocked() *adaptiveWaiter {
+func (l *AdaptiveLimiter) popHeadLocked() *adaptiveWaiter {
 	w := l.head
 	if w == nil {
 		return nil
 	}
 	l.unlinkWaiterLocked(w)
 	return w
+}
+
+func (l *AdaptiveLimiter) popTailLocked() *adaptiveWaiter {
+	w := l.tail
+	if w == nil {
+		return nil
+	}
+	l.unlinkWaiterLocked(w)
+	return w
+}
+
+func (l *AdaptiveLimiter) popNextWaiterLocked(now time.Time) *adaptiveWaiter {
+	if l.head == nil {
+		return nil
+	}
+	if l.coDelTarget > 0 && now.Sub(l.head.enqueuedAt) >= l.coDelTarget {
+		return l.popTailLocked()
+	}
+	return l.popHeadLocked()
 }
 
 func (l *AdaptiveLimiter) cancelWaiter(w *adaptiveWaiter) {
@@ -199,8 +246,12 @@ func (l *AdaptiveLimiter) releaseLocked() {
 	if l.inFlight > 0 {
 		l.inFlight--
 	}
+	if l.inFlight >= l.limit || l.head == nil {
+		return
+	}
+	now := l.nowFn()
 	for l.inFlight < l.limit && l.head != nil {
-		w := l.popWaiterLocked()
+		w := l.popNextWaiterLocked(now)
 		if w.canceled {
 			continue
 		}
