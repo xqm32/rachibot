@@ -132,7 +132,6 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 		{"kv_features", "features", "No custom toggles set"},
 		{"kv_lang_status", "lang", "Current language: en"},
 		{"kv_lang_switch", "lang en", "Language switched to: en"},
-		{"kv_migrate_dry", "migrate dry", "Scanned legacy keys: 0"},
 		{"dev_gh", "gh golang/go", "golang/go"},
 		{"dev_news_hn", "news hn", "Go 1.27 Released"},
 		{"net_ip", "ip 1.1.1.1", "Cloudflare"},

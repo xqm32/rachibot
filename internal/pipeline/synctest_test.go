@@ -271,38 +271,7 @@ func TestEvalAIPlanPoolSaturationBudgetSynctest(t *testing.T) {
 	})
 }
 
-func TestGenerateDoesNotPoisonOpenRouterOnUnconfiguredJev(t *testing.T) {
-	p := New(Options{
-		OpenRouter: &fakeOpenRouter{reply: "ok"},
-	})
-	defer func() {
-		p.Close()
-		p.Wait()
-	}()
-
-	_, initLimit := p.poolLimiters[poolOpenRouter].Stats()
-	jevPlan := ResolvedAIPlan{
-		QQ: "u1",
-		Call: JevCall{
-			TargetVal: provider.JevTarget{Raw: "jev/openai/gpt-5", Model: "openai/gpt-5"},
-			State:     "hello",
-			RuleYAML:  "rules: []",
-		},
-		Mode: singleMode{},
-	}
-	for range 5 {
-		_, err := p.generate(t.Context(), jevPlan)
-		if !errors.Is(err, model.ErrUnavailable) {
-			t.Fatalf("unconfigured Jev err = %v, want ErrUnavailable", err)
-		}
-	}
-	_, afterLimit := p.poolLimiters[poolOpenRouter].Stats()
-	if afterLimit != initLimit {
-		t.Fatalf("OpenRouter AIMD limit poisoned by unconfigured Jev: %d -> %d", initLimit, afterLimit)
-	}
-}
-
-func TestGeneratePanicReleasesAdaptiveLimiter(t *testing.T) {
+func TestGeneratePanicReleasesLimiter(t *testing.T) {
 	p := New(Options{
 		Gemini: panicGeminiProvider{},
 	})
@@ -327,8 +296,8 @@ func TestGeneratePanicReleasesAdaptiveLimiter(t *testing.T) {
 		}()
 		_, _ = p.generate(t.Context(), plan)
 	}()
-	if inFlight, _ := lim.Stats(); inFlight != 0 {
-		t.Fatalf("AdaptiveLimiter inFlight = %d after panic, want 0", inFlight)
+	if inFlight := lim.InFlight(); inFlight != 0 {
+		t.Fatalf("Limiter InFlight = %d after panic, want 0", inFlight)
 	}
 }
 

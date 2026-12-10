@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
@@ -22,15 +23,24 @@ import (
 
 var cardsTracer = otel.Tracer("rachibot/cards")
 
-const maxCardRespBytes = 12 << 20 // 12 MiB
+const (
+	maxCardRespBytes       = 12 << 20 // 12 MiB
+	defaultVersionCacheTTL = 5 * time.Minute
+)
 
 // Renderer resolves card names and renders card preview images.
 type Renderer struct {
-	fuzzyMatchURL string
-	cer           string
-	versionURL    string
-	renderURL     string
-	httpClient    *http.Client
+	fuzzyMatchURL   string
+	cer             string
+	versionURL      string
+	renderURL       string
+	httpClient      *http.Client
+	downloadClient  *http.Client
+	versionTTL      time.Duration
+	nowFn           func() time.Time
+	verMu           sync.Mutex
+	cachedVersion   string
+	cachedVersionAt time.Time
 }
 
 // NewRenderer constructs a card Renderer.
@@ -39,12 +49,24 @@ func NewRenderer(fuzzyMatchURL, cer string, httpClient *http.Client) *Renderer {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Renderer{
-		fuzzyMatchURL: fuzzyMatchURL,
-		cer:           cer,
-		versionURL:    "https://beta.play.piovium.org/api/version",
-		renderURL:     "https://card-img-renderer.7shengzhaohuan.online/render",
-		httpClient:    httpClient,
+		fuzzyMatchURL:  fuzzyMatchURL,
+		cer:            cer,
+		versionURL:     "https://beta.play.piovium.org/api/version",
+		renderURL:      "https://card-img-renderer.7shengzhaohuan.online/render",
+		httpClient:     httpClient,
+		downloadClient: httpClient,
+		versionTTL:     defaultVersionCacheTTL,
+		nowFn:          time.Now,
 	}
+}
+
+// WithDownloadHTTPClient configures a separate HTTP client (e.g., SSRF-safe public client)
+// for downloading the rendered image URL returned by the renderer service.
+func (r *Renderer) WithDownloadHTTPClient(c *http.Client) *Renderer {
+	if c != nil {
+		r.downloadClient = c
+	}
+	return r
 }
 
 type cardRenderRequest struct {
@@ -149,28 +171,11 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 	version := "beta"
 	authorName := "Latest Beta Version"
 	if r.cer != "" {
-		verReq, err := http.NewRequestWithContext(ctx, http.MethodGet, r.versionURL, nil)
+		v, err := r.resolveGameVersion(ctx)
 		if err != nil {
 			return nil, err
 		}
-		verResp, err := r.httpClient.Do(verReq)
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			model.DrainBody(verResp.Body)
-			_ = verResp.Body.Close()
-		}()
-		if verResp.StatusCode >= 400 {
-			return nil, fmt.Errorf("version request failed: status %d", verResp.StatusCode)
-		}
-		var v struct {
-			CurrentGameVersion string `json:"currentGameVersion"`
-		}
-		if err := json.NewDecoder(io.LimitReader(verResp.Body, maxCardRespBytes)).Decode(&v); err != nil {
-			return nil, err
-		}
-		version = v.CurrentGameVersion
+		version = v
 		authorName = ""
 	}
 
@@ -221,7 +226,11 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 	if err != nil {
 		return nil, err
 	}
-	imgResp, err := r.httpClient.Do(imgReq)
+	dlClient := r.downloadClient
+	if dlClient == nil {
+		dlClient = r.httpClient
+	}
+	imgResp, err := dlClient.Do(imgReq)
 	if err != nil {
 		return nil, err
 	}
@@ -240,4 +249,43 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 		return nil, fmt.Errorf("rendered image body is empty")
 	}
 	return imgBytes, nil
+}
+
+func (r *Renderer) resolveGameVersion(ctx context.Context) (string, error) {
+	now := r.nowFn()
+	r.verMu.Lock()
+	if r.cachedVersion != "" && now.Sub(r.cachedVersionAt) < r.versionTTL {
+		v := r.cachedVersion
+		r.verMu.Unlock()
+		return v, nil
+	}
+	r.verMu.Unlock()
+
+	verReq, err := http.NewRequestWithContext(ctx, http.MethodGet, r.versionURL, nil)
+	if err != nil {
+		return "", err
+	}
+	verResp, err := r.httpClient.Do(verReq)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		model.DrainBody(verResp.Body)
+		_ = verResp.Body.Close()
+	}()
+	if verResp.StatusCode >= 400 {
+		return "", fmt.Errorf("version request failed: status %d", verResp.StatusCode)
+	}
+	var v struct {
+		CurrentGameVersion string `json:"currentGameVersion"`
+	}
+	if err := json.NewDecoder(io.LimitReader(verResp.Body, maxCardRespBytes)).Decode(&v); err != nil {
+		return "", err
+	}
+
+	r.verMu.Lock()
+	r.cachedVersion = v.CurrentGameVersion
+	r.cachedVersionAt = r.nowFn()
+	r.verMu.Unlock()
+	return v.CurrentGameVersion, nil
 }

@@ -50,9 +50,10 @@ type JSONResponse struct {
 
 func (JSONResponse) isResponse() {}
 
-// ImagesResponse represents one or more generated image URLs.
+// ImagesResponse represents one or more generated image URLs and optional accompanying text.
 type ImagesResponse struct {
 	URLs []string
+	Text string
 }
 
 func (ImagesResponse) isResponse() {}
@@ -65,7 +66,15 @@ func ResponseText(r Response) string {
 	case TextResponse:
 		return v.Text
 	case ImagesResponse:
-		return strings.Join(v.URLs, "\n")
+		urls := strings.Join(v.URLs, "\n")
+		txt := strings.TrimSpace(v.Text)
+		if txt == "" {
+			return urls
+		}
+		if urls == "" {
+			return txt
+		}
+		return urls + "\n\n" + txt
 	case JSONResponse:
 		if raw, err := json.Marshal(v.Value); err == nil {
 			return string(raw)

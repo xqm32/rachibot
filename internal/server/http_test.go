@@ -462,3 +462,45 @@ func TestServerSecurityHeadersAndWebhookBodyBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestServerFormRefAuthorAndImagesProtocol(t *testing.T) {
+	var captured []model.Request
+	pipe := &stubPipeline{
+		fn: func(_ context.Context, req model.Request) (model.Response, error) {
+			captured = append(captured, req)
+			if req.Msg == "draw" {
+				return model.ImagesResponse{
+					URLs: []string{"https://img.example/1.png"},
+					Text: "ignored over HTTP",
+				}, nil
+			}
+			return model.TextResponse{Text: "ok"}, nil
+		},
+	}
+	srv := New(Options{Pipeline: pipe})
+	h := srv.Handler()
+
+	// 1. urlencoded form preserves ref_author
+	formReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("qq=1&msg=hi&ref=orig&ref_author=Alice"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, formReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("form status = %d, want 200", rec.Code)
+	}
+
+	// 2. multipart form preserves ref_author and ImagesResponse stays pure URLs + X-Images
+	body := "--b1\r\nContent-Disposition: form-data; name=\"msg\"\r\n\r\ndraw\r\n" +
+		"--b1\r\nContent-Disposition: form-data; name=\"ref_author\"\r\n\r\nBob\r\n--b1--\r\n"
+	mpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	mpReq.Header.Set("Content-Type", "multipart/form-data; boundary=b1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, mpReq)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Images") != "1" || rec.Body.String() != "https://img.example/1.png" {
+		t.Fatalf("multipart ImagesResponse = (%d, X-Images=%q, body=%q)", rec.Code, rec.Header().Get("X-Images"), rec.Body.String())
+	}
+
+	if len(captured) != 2 || captured[0].RefAuthor != "Alice" || captured[1].RefAuthor != "Bob" {
+		t.Fatalf("unexpected captured RefAuthors: %+v", captured)
+	}
+}

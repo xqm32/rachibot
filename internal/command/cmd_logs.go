@@ -30,6 +30,12 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			"/x logs <env> (optional #all / #when:<date>)", "/x logs prod",
 		)
 	}
+	if !isValidLogsEnv(env) {
+		return nil, model.ErrBadInput(i18n.Pick(ctx,
+			"环境名仅支持字母、数字、点、横线和下划线（最长 64 字符）",
+			"Environment name may only contain letters, digits, '.', '-', and '_' (max 64 chars)",
+		))
+	}
 
 	now := d.now().UTC()
 	if when, ok := inv.Tags.First("when"); ok && when != "" {
@@ -70,8 +76,16 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	slices.SortFunc(allLogs, func(a, b store.ObjectInfo) int {
 		return b.LastModified.Compare(a.LastModified)
 	})
-	if !inv.Tags.Has("all") && len(allLogs) > 5 {
-		allLogs = allLogs[:5]
+	const (
+		defaultLogsLimit = 5
+		maxAllLogs       = 50
+	)
+	limit := defaultLogsLimit
+	if inv.Tags.Has("all") {
+		limit = maxAllLogs
+	}
+	if len(allLogs) > limit {
+		allLogs = allLogs[:limit]
 	}
 
 	keys := make([]string, len(allLogs))
@@ -161,6 +175,20 @@ func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		return nil, err
 	}
 	return textResp(presigned), nil
+}
+
+func isValidLogsEnv(env string) bool {
+	if env == "" || len(env) > 64 || env == "." || env == ".." {
+		return false
+	}
+	for i := range len(env) {
+		c := env[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func parseFlexibleTime(s string) (time.Time, error) {

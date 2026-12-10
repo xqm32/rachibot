@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -67,23 +68,22 @@ func (m *memKV) UpdateScalar(
 	_ context.Context,
 	key store.ScalarKey,
 	_ time.Duration,
-	fn func(cur string, exists bool) (store.ScalarMutation, error),
+	fn func(cur string, exists bool) (string, store.ScalarOp, error),
 ) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	raw := key.String()
 	cur, ok := m.kv[raw]
-	mut, err := fn(cur, ok)
+	next, op, err := fn(cur, ok)
 	if err != nil {
 		return err
 	}
-	switch v := mut.(type) {
-	case store.KeepScalar:
-	case store.SetScalar:
-		m.kv[raw] = v.Value
-	case store.DeleteScalar:
+	switch op {
+	case store.OpKeep:
+	case store.OpWrite:
+		m.kv[raw] = next
+	case store.OpDelete:
 		delete(m.kv, raw)
-	case nil:
 	}
 	return nil
 }
@@ -185,6 +185,27 @@ func (m *memKV) HIncrBy(_ context.Context, key store.HashKey, field string, incr
 	next := cur + incr
 	m.hashes[raw][field] = strconv.FormatInt(next, 10)
 	return next, nil
+}
+func (m *memKV) RecordUsage(_ context.Context, key store.HashKey, lastJSON string, inTok, outTok int64, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw := key.String()
+	if m.hashes[raw] == nil {
+		m.hashes[raw] = make(map[string]string)
+	}
+	m.hashes[raw]["last"] = lastJSON
+	inc := func(field string, delta int64) {
+		cur, _ := strconv.ParseInt(m.hashes[raw][field], 10, 64)
+		m.hashes[raw][field] = strconv.FormatInt(cur+delta, 10)
+	}
+	inc("total_calls", 1)
+	if inTok > 0 {
+		inc("total_in", inTok)
+	}
+	if outTok > 0 {
+		inc("total_out", outTok)
+	}
+	return nil
 }
 
 type fakeORMeta struct{}
@@ -292,7 +313,7 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatalf("echo #ref = (%+v, %v, %v)", r, ok, err)
 	}
 
-	// features enable/disable/reset + migrate command
+	// features enable/disable/reset
 	r, _, err = run(model.Request{QQ: "u1", Group: "g1", Msg: "enable context"})
 	if err != nil || model.ResponseText(r) != "✅ 已开启 context" {
 		t.Fatalf("enable context = (%+v, %v)", r, err)
@@ -303,11 +324,6 @@ func TestShortCircuitCommands(t *testing.T) {
 	r, _, err = run(model.Request{QQ: "u1", Group: "g1", Msg: "features"})
 	if err != nil || model.ResponseText(r) != "context: true" {
 		t.Fatalf("features = (%+v, %v)", r, err)
-	}
-	kv.kv["key:/legacy"] = "openai/gpt-5"
-	r, ok, err = run(model.Request{QQ: "u1", Msg: "migrate dry"})
-	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "预演") {
-		t.Fatalf("migrate dry = (%+v, %v, %v)", r, ok, err)
 	}
 
 	// rooms using httptest
@@ -677,6 +693,37 @@ func TestCuratedCommandRegressions(t *testing.T) {
 		}
 		if _, err := handleLog(t.Context(), d, dsl.Invocation{QQ: "bob"}, "1"); !errors.Is(err, model.ErrNotFound) {
 			t.Fatalf("bob DM log should not see alice DM logs, got err=%v", err)
+		}
+	})
+
+	t.Run("handleLogs validates env and caps #all", func(t *testing.T) {
+		kv := newMemKV()
+		objs := make([]store.ObjectInfo, 60)
+		docs := make(map[string]string, 60)
+		now := time.Now()
+		for i := range objs {
+			key := fmt.Sprintf("prod/logs/2026-06-01/%02d.json", i+1)
+			objs[i] = store.ObjectInfo{Key: key, Size: 100, LastModified: now.Add(-time.Duration(i) * time.Minute)}
+			docs[key] = fmt.Sprintf(`{"m":{"roomId":%d,"players":[{"name":"P1"}]}}`, i+1)
+		}
+		d := &Deps{KV: kv, LogsS3: &fakeLogsS3{objs: objs, docs: docs}}
+
+		for _, badEnv := range []string{"../secret", "prod/foo", "..", strings.Repeat("a", 65)} {
+			if _, err := handleLogs(t.Context(), d, dsl.Invocation{QQ: "u1"}, badEnv); !errors.Is(err, model.ErrInvalidInput) {
+				t.Fatalf("handleLogs(%q) err = %v, want ErrInvalidInput", badEnv, err)
+			}
+		}
+
+		resp, err := handleLogs(t.Context(), d, dsl.Invocation{
+			QQ:   "u1",
+			Tags: dsl.TagSetFromBare("all"),
+		}, "prod")
+		if err != nil {
+			t.Fatalf("handleLogs #all failed: %v", err)
+		}
+		// 50 entries separated by "\n\n" -> 50 blocks.
+		if got := strings.Count(model.ResponseText(resp), " 👉 "); got != 50 {
+			t.Fatalf("handleLogs #all returned %d entries, want cap 50", got)
 		}
 	})
 }

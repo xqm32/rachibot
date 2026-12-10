@@ -97,24 +97,21 @@ func TestIsGeminiImageModel(t *testing.T) {
 	}
 }
 
-func TestImageOptionsMonoidLaws(t *testing.T) {
+func TestImageOptionsIsZero(t *testing.T) {
 	var zero ImageOptions
 	if !zero.IsZero() {
 		t.Fatal("zero ImageOptions must report IsZero() == true")
 	}
-	a := ImageOptions{AspectRatio: "16:9", Search: false}
-	b := ImageOptions{AspectRatio: "1:1", ImageSize: "2K", Search: true}
-	c := ImageOptions{Background: "transparent", Task: "svg"}
-
-	if !reflect.DeepEqual(zero.Merge(a), a) || !reflect.DeepEqual(a.Merge(zero), a) {
-		t.Fatalf("ImageOptions identity law failed")
+	nonZero := []ImageOptions{
+		{AspectRatio: "16:9"},
+		{ImageSize: "2K"},
+		{Background: "transparent"},
+		{Task: "svg"},
+		{Search: true},
 	}
-	lhs := a.Merge(b).Merge(c)
-	rhs := a.Merge(b.Merge(c))
-	if !reflect.DeepEqual(lhs, rhs) {
-		t.Fatalf("ImageOptions associativity failed: lhs=%+v rhs=%+v", lhs, rhs)
-	}
-	if lhs.IsZero() {
-		t.Fatal("non-zero merged ImageOptions must report IsZero() == false")
+	for _, opts := range nonZero {
+		if opts.IsZero() {
+			t.Fatalf("non-zero ImageOptions %+v reported IsZero() == true", opts)
+		}
 	}
 }

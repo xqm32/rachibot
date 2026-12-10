@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
@@ -28,10 +27,12 @@ import (
 )
 
 type fakeKV struct {
-	mu     sync.Mutex
-	kv     map[string]string
-	lists  map[string][]string
-	hashes map[string]map[string]string
+	mu               sync.Mutex
+	kv               map[string]string
+	lists            map[string][]string
+	hashes           map[string]map[string]string
+	hGetAllCalls     atomic.Int64
+	recordUsageCalls atomic.Int64
 }
 
 func newFakeKV() *fakeKV {
@@ -96,23 +97,22 @@ func (f *fakeKV) UpdateScalar(
 	_ context.Context,
 	key store.ScalarKey,
 	_ time.Duration,
-	fn func(cur string, exists bool) (store.ScalarMutation, error),
+	fn func(cur string, exists bool) (string, store.ScalarOp, error),
 ) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	raw := key.String()
 	cur, ok := f.kv[raw]
-	mut, err := fn(cur, ok)
+	next, op, err := fn(cur, ok)
 	if err != nil {
 		return err
 	}
-	switch v := mut.(type) {
-	case store.KeepScalar:
-	case store.SetScalar:
-		f.kv[raw] = v.Value
-	case store.DeleteScalar:
+	switch op {
+	case store.OpKeep:
+	case store.OpWrite:
+		f.kv[raw] = next
+	case store.OpDelete:
 		delete(f.kv, raw)
-	case nil:
 	}
 	return nil
 }
@@ -192,6 +192,7 @@ func (f *fakeKV) HSet(_ context.Context, key store.HashKey, field, value string)
 }
 
 func (f *fakeKV) HGetAll(_ context.Context, key store.HashKey) (map[string]string, error) {
+	f.hGetAllCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make(map[string]string)
@@ -224,6 +225,29 @@ func (f *fakeKV) HIncrBy(_ context.Context, key store.HashKey, field string, inc
 	next := cur + incr
 	f.hashes[raw][field] = strconv.FormatInt(next, 10)
 	return next, nil
+}
+
+func (f *fakeKV) RecordUsage(_ context.Context, key store.HashKey, lastJSON string, inTok, outTok int64, _ time.Duration) error {
+	f.recordUsageCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw := key.String()
+	if f.hashes[raw] == nil {
+		f.hashes[raw] = make(map[string]string)
+	}
+	f.hashes[raw]["last"] = lastJSON
+	inc := func(field string, delta int64) {
+		cur, _ := strconv.ParseInt(f.hashes[raw][field], 10, 64)
+		f.hashes[raw][field] = strconv.FormatInt(cur+delta, 10)
+	}
+	inc("total_calls", 1)
+	if inTok > 0 {
+		inc("total_in", inTok)
+	}
+	if outTok > 0 {
+		inc("total_out", outTok)
+	}
+	return nil
 }
 
 func (f *fakeKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bool, error) {
@@ -797,8 +821,8 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 		t.Fatalf("unexpected ImageOptions forwarded to Gemini: %+v", gem.lastReq.Image)
 	}
 	imgResp, ok := resp.(model.ImagesResponse)
-	if !ok || len(imgResp.URLs) != 2 {
-		t.Fatalf("unexpected response type/urls: %#v", resp)
+	if !ok || len(imgResp.URLs) != 2 || imgResp.Text != "generated two layers" {
+		t.Fatalf("unexpected response type/urls/text: %#v", resp)
 	}
 	if !strings.HasSuffix(imgResp.URLs[0], ".png") || !strings.HasSuffix(imgResp.URLs[1], ".svg") {
 		t.Fatalf("unexpected image URLs: %q", imgResp.URLs)
@@ -933,7 +957,7 @@ func TestRetryWithBackoffAndIsRetryableError(t *testing.T) {
 
 func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
 	for range 1000 {
-		sender, receiver := bg.NewOneShot[raceOutcome]()
+		h := newRaceHandoff()
 		start := make(chan struct{})
 		var deliveredByWorker, returnedByDetach bool
 		var gotResp model.Response
@@ -943,13 +967,13 @@ func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			deliveredByWorker = sender.Deliver(raceOutcome{resp: model.TextResponse{Text: "done"}})
+			deliveredByWorker = h.deliver(raceOutcome{resp: model.TextResponse{Text: "done"}})
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
 			var out raceOutcome
-			out, returnedByDetach = receiver.Detach()
+			out, returnedByDetach = h.detach(false)
 			gotResp = out.resp
 		}()
 
@@ -957,12 +981,12 @@ func TestRaceHandoffSingleOwnerInvariant(t *testing.T) {
 		wg.Wait()
 
 		if deliveredByWorker {
-			// Worker won CAS -> Detach MUST receive completed result (never discard).
+			// Worker won lock -> Detach MUST receive completed result (never discard).
 			if !returnedByDetach || model.ResponseText(gotResp) != "done" {
-				t.Fatalf("Deliver won CAS but Detach failed to retrieve outcome: returned=%v resp=%#v", returnedByDetach, gotResp)
+				t.Fatalf("Deliver won lock but Detach failed to retrieve outcome: returned=%v resp=%#v", returnedByDetach, gotResp)
 			}
 		} else {
-			// Detach won CAS -> Deliver MUST return false so detached error logging runs.
+			// Detach won lock -> Deliver MUST return false so detached error logging runs.
 			if returnedByDetach {
 				t.Fatal("both Deliver and Detach reported exclusive ownership")
 			}
@@ -1406,26 +1430,26 @@ func TestErrorClassificationInvariants(t *testing.T) {
 
 func TestRaceHandoffEndpointSemantics(t *testing.T) {
 	// Deliver wins -> Detach still returns delivered outcome.
-	s1, r1 := bg.NewOneShot[raceOutcome]()
-	if !s1.Deliver(raceOutcome{resp: model.TextResponse{Text: "ok"}}) {
-		t.Fatal("first Deliver must succeed")
+	h1 := newRaceHandoff()
+	if !h1.deliver(raceOutcome{resp: model.TextResponse{Text: "ok"}}) {
+		t.Fatal("first deliver must succeed")
 	}
-	if s1.Deliver(raceOutcome{resp: model.TextResponse{Text: "dup"}}) {
-		t.Fatal("second Deliver must fail")
+	if h1.deliver(raceOutcome{resp: model.TextResponse{Text: "dup"}}) {
+		t.Fatal("second deliver must fail")
 	}
-	out, delivered := r1.Detach()
+	out, delivered := h1.detach(false)
 	if !delivered || model.ResponseText(out.resp) != "ok" {
-		t.Fatalf("Detach = (%#v, %v), want delivered \"ok\"", out, delivered)
+		t.Fatalf("detach = (%#v, %v), want delivered \"ok\"", out, delivered)
 	}
 
-	// Detach wins -> subsequent Deliver fails cleanly.
-	s2, r2 := bg.NewOneShot[raceOutcome]()
-	out, delivered = r2.Detach()
+	// Detach wins -> subsequent deliver fails cleanly.
+	h2 := newRaceHandoff()
+	out, delivered = h2.detach(true)
 	if delivered {
-		t.Fatalf("Detach before Deliver unexpectedly delivered: %#v", out)
+		t.Fatalf("detach before deliver unexpectedly delivered: %#v", out)
 	}
-	if s2.Deliver(raceOutcome{resp: model.TextResponse{Text: "late"}}) {
-		t.Fatal("Deliver after Detach must return false")
+	if h2.deliver(raceOutcome{resp: model.TextResponse{Text: "late"}}) {
+		t.Fatal("deliver after detach must return false")
 	}
 }
 
@@ -1646,5 +1670,40 @@ func TestParseContextLengthAndTagRouteBuiltinGuards(t *testing.T) {
 	linkResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "#links>", Ref: xkcdSrv.URL})
 	if err != nil || model.ResponseText(linkResp) != "code-route-ok" {
 		t.Fatalf("Handle(#links> with ref) = (%+v, %v), want AI reply", linkResp, err)
+	}
+}
+
+func TestPrefLoaderCoalescingAndRecordUsageSingleCall(t *testing.T) {
+	ctx := t.Context()
+	kv := newFakeKV()
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_, _ = kv.HSet(ctx, store.PrefGlobalKey("u1"), "lang", "en")
+	_, _ = kv.HSet(ctx, store.PrefGlobalKey("u1"), "context", "true")
+	_, _ = kv.HSet(ctx, store.PrefKey("u1", "g1"), "length", "5")
+
+	p := New(Options{
+		Deps:   &command.Deps{KV: kv},
+		KV:     kv,
+		Gemini: &fakeGemini{reply: "ok"},
+	})
+	defer func() {
+		p.Close()
+		p.Wait()
+	}()
+
+	beforeHGetAll := kv.hGetAllCalls.Load()
+	beforeUsage := kv.recordUsageCalls.Load()
+
+	resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g hello"})
+	if err != nil || model.ResponseText(resp) != "ok" {
+		t.Fatalf("Handle = (%+v, %v), want ok", resp, err)
+	}
+
+	// resolveLocale + loadContext(context + length) must load global + scoped hashes only once total (2 HGetAll calls).
+	if got := kv.hGetAllCalls.Load() - beforeHGetAll; got != 2 {
+		t.Fatalf("HGetAll calls during Handle = %d, want 2 (1 global + 1 scoped)", got)
+	}
+	if got := kv.recordUsageCalls.Load() - beforeUsage; got != 1 {
+		t.Fatalf("RecordUsage calls during Handle = %d, want 1", got)
 	}
 }

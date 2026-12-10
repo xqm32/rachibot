@@ -213,10 +213,18 @@ func handleAliyunBalance(ctx context.Context, d *Deps, _ dsl.Invocation) (model.
 		bal string
 		err error
 	)
-	if d.BalanceFn != nil {
+	if d != nil && d.BalanceFn != nil {
 		bal, err = d.BalanceFn()
 	} else {
-		bal, err = queryAliyunBalance(spanCtx, d.http(), d.now())
+		var creds aliyunCredentials
+		if d != nil {
+			creds = aliyunCredentials{
+				accessKeyID:     d.AliyunAccessKeyID,
+				accessKeySecret: d.AliyunAccessKeySecret,
+				securityToken:   d.AliyunSecurityToken,
+			}
+		}
+		bal, err = queryAliyunBalance(spanCtx, d.http(), creds, d.now())
 	}
 	telemetry.EndSpan(balSpan, err)
 	if err != nil {

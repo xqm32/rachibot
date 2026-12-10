@@ -181,6 +181,3 @@ func QuoteKey(group string) HashKey { return HashKey{raw: "rb:v2:quote:" + group
 
 // TodoKey returns the Redis scalar key storing a user or group todo board ("rb:v2:todo:<scope>").
 func TodoKey(scope string) ScalarKey { return ScalarKey{raw: "rb:v2:todo:" + scope} }
-
-// TodoModelKey returns the Redis scalar key storing the default AI model for a todo scope ("rb:v2:todo:model:<scope>").
-func TodoModelKey(scope string) ScalarKey { return ScalarKey{raw: "rb:v2:todo:model:" + scope} }

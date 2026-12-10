@@ -45,6 +45,9 @@ type Config struct {
 	TelegramWebhookSecret  string
 	MemosWebhookSecret     string
 	RateLimitPerMin        int
+	AliyunAccessKeyID      string
+	AliyunAccessKeySecret  string
+	AliyunSecurityToken    string
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -87,6 +90,12 @@ func Load() Config {
 		TelegramWebhookSecret:  os.Getenv("TELEGRAM_WEBHOOK_SECRET"),
 		MemosWebhookSecret:     os.Getenv("MEMOS_WEBHOOK_SECRET"),
 		RateLimitPerMin:        parsePositiveInt(os.Getenv("RATE_LIMIT_PER_MIN")),
+		AliyunAccessKeyID: cmp.Or(
+			strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID")),
+			strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_Id")),
+		),
+		AliyunAccessKeySecret: strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET")),
+		AliyunSecurityToken:   strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_SECURITY_TOKEN")),
 	}
 }
 

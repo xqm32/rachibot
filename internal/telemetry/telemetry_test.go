@@ -241,7 +241,7 @@ func TestRuntimeAndPipelineMetrics(t *testing.T) {
 	}
 	RecordPipelineRequest(t.Context(), "ai", "gemini", 25*time.Millisecond)
 	RecordGenAICall(t.Context(), "gcp.gemini", "gemini-2.5-flash", "", 150*time.Millisecond, 120, 45, 30)
-	RecordAdaptiveShed(t.Context(), "gemini")
+	RecordQueueShed(t.Context(), "gemini")
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(t.Context(), &rm); err != nil {
@@ -267,7 +267,7 @@ func TestRuntimeAndPipelineMetrics(t *testing.T) {
 		"rachibot.request.duration",
 		"gen_ai.client.operation.duration",
 		"gen_ai.client.token.usage",
-		"rachibot.adaptive.sheds",
+		"rachibot.queue.sheds",
 	} {
 		if !names[want] {
 			t.Fatalf("missing metric %q; got %v", want, names)

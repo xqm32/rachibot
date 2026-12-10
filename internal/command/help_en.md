@@ -69,4 +69,3 @@ Header format: /x[/model][#tag][<N>][>] body (no whitespace inside header; every
 • /x set / /x get / /x get history — Read/write aliases (/x set /g ...), prompts (/x set #tag ...), and audit history
 • /x list models / /x usage / /x credits / /x ly — List available models (#price/#gemini), token stats, and balances
 • /x logs <env> / /x log <id> — List recent match logs (supports #all, #when:<date>) and get a download link
-• /x migrate [dry|cleanup] — Inspect or execute Redis v1 to v2 migration

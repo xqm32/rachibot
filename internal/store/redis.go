@@ -247,7 +247,7 @@ func (s *RedisStore) UpdateScalar(
 	ctx context.Context,
 	key ScalarKey,
 	ttl time.Duration,
-	fn func(cur string, exists bool) (ScalarMutation, error),
+	fn func(cur string, exists bool) (next string, op ScalarOp, err error),
 ) error {
 	const (
 		maxCASAttempts = 8
@@ -272,29 +272,28 @@ func (s *RedisStore) UpdateScalar(
 			} else if getErr != nil {
 				return getErr
 			}
-			mut, fnErr := fn(val, exists)
+			next, op, fnErr := fn(val, exists)
 			if fnErr != nil {
 				return fnErr
 			}
-			switch m := mut.(type) {
-			case KeepScalar:
+			switch op {
+			case OpKeep:
 				return nil
-			case SetScalar:
+			case OpWrite:
 				_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-					pipe.Set(ctx, rawKey, m.Value, ttl)
+					pipe.Set(ctx, rawKey, next, ttl)
 					return nil
 				})
 				return pipeErr
-			case DeleteScalar:
+			case OpDelete:
 				_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 					pipe.Del(ctx, rawKey)
 					return nil
 				})
 				return pipeErr
-			case nil:
-				return nil
+			default:
+				return fmt.Errorf("store: invalid scalar op %d", op)
 			}
-			return nil
 		}, rawKey)
 		if err == nil {
 			span.SetAttributes(attribute.Int("redis.cas_attempts", attempt+1))
@@ -414,6 +413,28 @@ func (s *RedisStore) HIncrBy(ctx context.Context, key HashKey, field string, inc
 	return n, err
 }
 
+// RecordUsage atomically updates the last usage JSON, cumulative counters, and TTL in one pipeline RTT.
+func (s *RedisStore) RecordUsage(ctx context.Context, key HashKey, lastJSON string, inTok, outTok int64, ttl time.Duration) error {
+	rawKey := key.String()
+	ctx, span := startRedisSpan(ctx, "PIPELINE RECORD_USAGE", rawKey)
+	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.HSet(ctx, rawKey, "last", lastJSON)
+		pipe.HIncrBy(ctx, rawKey, "total_calls", 1)
+		if inTok > 0 {
+			pipe.HIncrBy(ctx, rawKey, "total_in", inTok)
+		}
+		if outTok > 0 {
+			pipe.HIncrBy(ctx, rawKey, "total_out", outTok)
+		}
+		if ttl > 0 {
+			pipe.Expire(ctx, rawKey, ttl)
+		}
+		return nil
+	})
+	telemetry.EndSpan(span, err)
+	return err
+}
+
 // TTL returns the remaining time-to-live of key (or <= 0 if persistent/missing).
 func (s *RedisStore) TTL(ctx context.Context, key RedisKey) (time.Duration, error) {
 	if key == nil {
@@ -426,7 +447,9 @@ func (s *RedisStore) TTL(ctx context.Context, key RedisKey) (time.Duration, erro
 	return ttl, err
 }
 
-// Scan iterates over keys matching pattern using non-blocking cursor pagination.
+const maxScanKeys = 100_000
+
+// Scan iterates over keys matching pattern using non-blocking cursor pagination up to maxScanKeys.
 func (s *RedisStore) Scan(ctx context.Context, match string, count int64) ([]string, error) {
 	ctx, span := redisTracer.Start(ctx, "redis SCAN",
 		trace.WithSpanKind(trace.SpanKindClient),
@@ -442,6 +465,11 @@ func (s *RedisStore) Scan(ctx context.Context, match string, count int64) ([]str
 		if err != nil {
 			telemetry.EndSpan(span, err)
 			return nil, err
+		}
+		if len(keys)+len(batch) > maxScanKeys {
+			limitErr := fmt.Errorf("redis scan %q exceeded %d keys: %w", match, maxScanKeys, ErrScanLimitExceeded)
+			telemetry.EndSpan(span, limitErr)
+			return nil, limitErr
 		}
 		keys = append(keys, batch...)
 		cursor = nextCursor

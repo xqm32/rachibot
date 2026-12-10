@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -75,21 +76,20 @@ const (
 // Pipeline orchestrates the multi-pass request lifecycle:
 // Parse -> TagRoute -> ShortCircuit -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval.
 type Pipeline struct {
-	baseCtx         context.Context
-	deps            *command.Deps
-	kv              store.KVStore
-	mainS3          ObjectStore
-	memos           MemoStore
-	gemini          provider.GeminiProvider
-	openRouter      provider.OpenRouterProvider
-	decider         provider.Decider
-	openCode        provider.OpenCodeProvider
-	tracer          trace.Tracer
-	raceTimeout     time.Duration
-	pool            *bg.Pool
-	limiter         *bg.RateLimiter
-	poolLimiters    [3]*bg.AdaptiveLimiter
-	memoRetryBudget *bg.RetryBudget
+	baseCtx      context.Context
+	deps         *command.Deps
+	kv           store.KVStore
+	mainS3       ObjectStore
+	memos        MemoStore
+	gemini       provider.GeminiProvider
+	openRouter   provider.OpenRouterProvider
+	decider      provider.Decider
+	openCode     provider.OpenCodeProvider
+	tracer       trace.Tracer
+	raceTimeout  time.Duration
+	pool         *bg.Pool
+	limiter      *bg.RateLimiter
+	poolLimiters [3]*bg.Limiter
 }
 
 // New constructs a Pipeline from opts.
@@ -128,12 +128,11 @@ func New(opts Options) *Pipeline {
 		raceTimeout: race,
 		pool:        bg.New(baseCtx, maxBG, bgTimeout),
 		limiter:     bg.NewRateLimiter(opts.RateLimitPerMin),
-		poolLimiters: [3]*bg.AdaptiveLimiter{
-			poolGemini:     bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
-			poolOpenRouter: bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
-			poolOpenCode:   bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+		poolLimiters: [3]*bg.Limiter{
+			poolGemini:     bg.NewLimiter(0, 0),
+			poolOpenRouter: bg.NewLimiter(0, 0),
+			poolOpenCode:   bg.NewLimiter(0, 0),
 		},
-		memoRetryBudget: bg.NewRetryBudget(10, 0.2),
 	}
 }
 
@@ -206,7 +205,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		loc := p.resolveLocaleForRawRequest(ctx, req)
 		return nil, "error", "", localizeParseError(loc, err)
 	}
-	loc, err := p.resolveLocale(ctx, inv)
+	prefs := &prefLoader{kv: p.kv, qq: inv.QQ, group: inv.Group}
+	loc, err := resolveLocale(ctx, inv, prefs)
 	if err != nil {
 		return nil, "error", "", err
 	}
@@ -252,7 +252,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 			}
 			return textResp(i18n.T(ctx, i18n.KeyClearDone)), "builtin", "", nil
 		case "context":
-			return p.inspectContext(ctx, inv)
+			return p.inspectContext(ctx, inv, prefs)
 		}
 	}
 
@@ -270,7 +270,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 
 	if !inv.Escaped && tagRoute == "" && inv.Msg == "" && inv.Ref == "" && inv.Attachment == nil && inv.Context.Enabled() &&
 		len(delta.Parts) == 0 && delta.MsgOverride == nil && delta.RouteOverride == "" {
-		return p.inspectContext(ctx, inv)
+		return p.inspectContext(ctx, inv, prefs)
 	}
 
 	if delta.RouteOverride != "" {
@@ -307,7 +307,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	var explicitLen int
 	var hasExplicitLen bool
 	if !skipCtx {
-		convContext, explicitLen, hasExplicitLen, err = p.loadContext(ctx, inv, false)
+		convContext, explicitLen, hasExplicitLen, err = p.loadContext(ctx, inv, prefs, false)
 		if err != nil {
 			return nil, "error", target.Backend(), err
 		}
@@ -536,7 +536,39 @@ func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Ta
 	return out, nil
 }
 
-func (p *Pipeline) resolveLocale(ctx context.Context, inv dsl.Invocation) (i18n.Locale, error) {
+type prefLoader struct {
+	kv     store.KVReader
+	qq     string
+	group  string
+	loaded bool
+	vals   map[string]string
+}
+
+func (l *prefLoader) get(ctx context.Context, field string) (string, error) {
+	if l == nil || l.kv == nil {
+		return "", nil
+	}
+	if !l.loaded {
+		merged := make(map[string]string)
+		if l.group != "" {
+			global, err := l.kv.HGetAll(ctx, store.PrefGlobalKey(l.qq))
+			if err != nil {
+				return "", err
+			}
+			maps.Copy(merged, global)
+		}
+		scoped, err := l.kv.HGetAll(ctx, store.PrefKey(l.qq, l.group))
+		if err != nil {
+			return "", err
+		}
+		maps.Copy(merged, scoped)
+		l.vals = merged
+		l.loaded = true
+	}
+	return l.vals[field], nil
+}
+
+func resolveLocale(ctx context.Context, inv dsl.Invocation, prefs *prefLoader) (i18n.Locale, error) {
 	var tagLoc i18n.Locale
 	var hasTagLoc bool
 	for _, tag := range inv.Tags.BareKeys() {
@@ -555,18 +587,9 @@ func (p *Pipeline) resolveLocale(ctx context.Context, inv dsl.Invocation) (i18n.
 			return loc, nil
 		}
 	}
-	if p.kv == nil {
-		return i18n.Zh, nil
-	}
-	rawPref, found, err := p.kv.HGet(ctx, store.PrefKey(inv.QQ, inv.Group), "lang")
+	rawPref, err := prefs.get(ctx, "lang")
 	if err != nil {
 		return i18n.Zh, err
-	}
-	if !found && inv.Group != "" {
-		rawPref, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "lang")
-		if err != nil {
-			return i18n.Zh, err
-		}
 	}
 	if loc, ok := i18n.ParseLocale(rawPref); ok {
 		return loc, nil
@@ -611,7 +634,7 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 	return store.ResolveAliasChain(ctx, p.kv, start, maxContextLength)
 }
 
-func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceInspect bool) (out []model.Message, explicitLen int, hasExplicitLen bool, err error) {
+func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, prefs *prefLoader, forceInspect bool) (out []model.Message, explicitLen int, hasExplicitLen bool, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.load_context")
 	defer func() {
 		span.SetAttributes(attribute.Int("rachibot.context_messages", len(out)))
@@ -620,17 +643,10 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 
 	out = []model.Message{}
 	hasExplicit := forceInspect || inv.Context.Enabled() || inv.Tags.Has("context")
-	prefKey := store.PrefKey(inv.QQ, inv.Group)
 	if !hasExplicit {
-		featCtx, found, err := p.kv.HGet(ctx, prefKey, "context")
+		featCtx, err := prefs.get(ctx, "context")
 		if err != nil {
 			return nil, 0, false, err
-		}
-		if !found && inv.Group != "" {
-			featCtx, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "context")
-			if err != nil {
-				return nil, 0, false, err
-			}
 		}
 		if featCtx != "true" {
 			return out, 0, false, nil
@@ -648,15 +664,9 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 			explicitLen = length
 		}
 	} else {
-		featLen, found, err := p.kv.HGet(ctx, prefKey, "length")
+		featLen, err := prefs.get(ctx, "length")
 		if err != nil {
 			return nil, 0, false, err
-		}
-		if !found && inv.Group != "" {
-			featLen, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "length")
-			if err != nil {
-				return nil, 0, false, err
-			}
 		}
 		length, _ = parseContextLength(featLen, defaultContext)
 	}
@@ -710,8 +720,8 @@ func (p *Pipeline) loadInstructions(
 	return instructions, nil
 }
 
-func (p *Pipeline) inspectContext(ctx context.Context, inv dsl.Invocation) (model.Response, string, string, error) {
-	convContext, _, _, err := p.loadContext(ctx, inv, true)
+func (p *Pipeline) inspectContext(ctx context.Context, inv dsl.Invocation, prefs *prefLoader) (model.Response, string, string, error) {
+	convContext, _, _, err := p.loadContext(ctx, inv, prefs, true)
 	if err != nil {
 		return nil, "error", "", err
 	}

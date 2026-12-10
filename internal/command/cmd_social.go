@@ -49,13 +49,12 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	key := store.WatchKey(watchOwner(inv))
-	typedList := store.NewJSONScalar[[]string](key)
 	sub, tail := splitArg(rest)
 	subLower := strings.ToLower(sub)
 
 	switch subLower {
 	case "":
-		list, _, err := store.GetTyped(ctx, d.KV, typedList)
+		list, _, err := store.GetJSON[[]string](ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
@@ -84,7 +83,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return textResp(strings.Join(blocks, "\n\n")), nil
 
 	case "list", "ls":
-		list, _, err := store.GetTyped(ctx, d.KV, typedList)
+		list, _, err := store.GetJSON[[]string](ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +111,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			)
 		}
 		var updatedList []string
-		if err := store.UpdateTyped(ctx, d.KV, typedList, 0, func(list []string, _ bool) ([]string, store.ScalarOp, error) {
+		if err := store.UpdateJSON(ctx, d.KV, key, 0, func(list []string, _ bool) ([]string, store.ScalarOp, error) {
 			seen := make(map[string]struct{}, len(list))
 			for _, item := range list {
 				seen[strings.ToUpper(item)] = struct{}{}
@@ -157,7 +156,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 			drop[strings.ToUpper(tok)] = struct{}{}
 		}
 		var keptList []string
-		if err := store.UpdateTyped(ctx, d.KV, typedList, 0, func(list []string, _ bool) ([]string, store.ScalarOp, error) {
+		if err := store.UpdateJSON(ctx, d.KV, key, 0, func(list []string, _ bool) ([]string, store.ScalarOp, error) {
 			kept := make([]string, 0, len(list))
 			changed := false
 			for _, item := range list {

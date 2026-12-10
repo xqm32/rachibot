@@ -37,14 +37,9 @@ func TestSignAliyunACS3Vector(t *testing.T) {
 	}
 }
 
-func TestLoadAliyunCredentials(t *testing.T) {
+func TestValidateAliyunCredentials(t *testing.T) {
 	t.Run("missing returns unavailable", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_Id", "")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "")
-
-		_, err := loadAliyunCredentials()
+		_, err := validateAliyunCredentials(aliyunCredentials{})
 		if err == nil {
 			t.Fatal("expected error for missing credentials")
 		}
@@ -53,32 +48,16 @@ func TestLoadAliyunCredentials(t *testing.T) {
 		}
 	})
 
-	t.Run("standard env vars", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", " ak-std ")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_Id", "")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", " sk-std ")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "")
-
-		creds, err := loadAliyunCredentials()
+	t.Run("trims fields and preserves STS token", func(t *testing.T) {
+		creds, err := validateAliyunCredentials(aliyunCredentials{
+			accessKeyID:     " ak-std ",
+			accessKeySecret: " sk-std ",
+			securityToken:   " sts-tok ",
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if creds.accessKeyID != "ak-std" || creds.accessKeySecret != "sk-std" || creds.securityToken != "" {
-			t.Fatalf("unexpected creds: %+v", creds)
-		}
-	})
-
-	t.Run("legacy Id fallback and STS token", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_Id", "ak-legacy")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "sk-legacy")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "sts-tok")
-
-		creds, err := loadAliyunCredentials()
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if creds.accessKeyID != "ak-legacy" || creds.accessKeySecret != "sk-legacy" || creds.securityToken != "sts-tok" {
+		if creds.accessKeyID != "ak-std" || creds.accessKeySecret != "sk-std" || creds.securityToken != "sts-tok" {
 			t.Fatalf("unexpected creds: %+v", creds)
 		}
 	})
@@ -88,10 +67,6 @@ func TestQueryAliyunBalance(t *testing.T) {
 	fixedNow := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
 
 	t.Run("success and signature verification", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "ak-live")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "sk-live")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "")
-
 		var capturedMethod, capturedPath, capturedAuth string
 		var capturedHeaders http.Header
 		var capturedHost string
@@ -111,7 +86,10 @@ func TestQueryAliyunBalance(t *testing.T) {
 		aliyunBSSEndpoint = srv.URL
 		defer func() { aliyunBSSEndpoint = orig }()
 
-		got, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
+		got, err := queryAliyunBalance(context.Background(), srv.Client(), aliyunCredentials{
+			accessKeyID:     "ak-live",
+			accessKeySecret: "sk-live",
+		}, fixedNow)
 		if err != nil {
 			t.Fatalf("queryAliyunBalance returned error: %v", err)
 		}
@@ -153,10 +131,6 @@ func TestQueryAliyunBalance(t *testing.T) {
 	})
 
 	t.Run("sts headers included and signed", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "sts-ak")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "sts-sk")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "sts-token-val")
-
 		var gotAKHeader, gotTokenHeader, gotAuth, gotHost string
 		var gotHeaders http.Header
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +147,11 @@ func TestQueryAliyunBalance(t *testing.T) {
 		aliyunBSSEndpoint = srv.URL
 		defer func() { aliyunBSSEndpoint = orig }()
 
-		got, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
+		got, err := queryAliyunBalance(context.Background(), srv.Client(), aliyunCredentials{
+			accessKeyID:     "sts-ak",
+			accessKeySecret: "sts-sk",
+			securityToken:   "sts-token-val",
+		}, fixedNow)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -199,10 +177,6 @@ func TestQueryAliyunBalance(t *testing.T) {
 	})
 
 	t.Run("logical failure on 200", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "ak")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "sk")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "")
-
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"Success":false,"Code":"InvalidAccount","Message":"account invalid"}`))
 		}))
@@ -212,17 +186,16 @@ func TestQueryAliyunBalance(t *testing.T) {
 		aliyunBSSEndpoint = srv.URL
 		defer func() { aliyunBSSEndpoint = orig }()
 
-		_, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
+		_, err := queryAliyunBalance(context.Background(), srv.Client(), aliyunCredentials{
+			accessKeyID:     "ak",
+			accessKeySecret: "sk",
+		}, fixedNow)
 		if err == nil || !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "account invalid") {
 			t.Fatalf("expected ErrUnavailable account invalid error, got %v", err)
 		}
 	})
 
 	t.Run("http 403 error message extracted", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "ak")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "sk")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "")
-
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"Code":"InvalidAccessKeyId.NotFound","Message":"Specified access key is not found."}`))
@@ -233,17 +206,16 @@ func TestQueryAliyunBalance(t *testing.T) {
 		aliyunBSSEndpoint = srv.URL
 		defer func() { aliyunBSSEndpoint = orig }()
 
-		_, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
+		_, err := queryAliyunBalance(context.Background(), srv.Client(), aliyunCredentials{
+			accessKeyID:     "ak",
+			accessKeySecret: "sk",
+		}, fixedNow)
 		if err == nil || !strings.Contains(err.Error(), "Specified access key is not found.") {
 			t.Fatalf("expected extracted 403 message, got %v", err)
 		}
 	})
 
 	t.Run("empty balance data", func(t *testing.T) {
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "ak")
-		t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "sk")
-		t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", "")
-
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"Success":true,"Code":"200","Data":{}}`))
 		}))
@@ -253,7 +225,10 @@ func TestQueryAliyunBalance(t *testing.T) {
 		aliyunBSSEndpoint = srv.URL
 		defer func() { aliyunBSSEndpoint = orig }()
 
-		_, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
+		_, err := queryAliyunBalance(context.Background(), srv.Client(), aliyunCredentials{
+			accessKeyID:     "ak",
+			accessKeySecret: "sk",
+		}, fixedNow)
 		if err == nil || !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "empty balance response") {
 			t.Fatalf("expected ErrUnavailable empty balance response error, got %v", err)
 		}

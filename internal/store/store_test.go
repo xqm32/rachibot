@@ -75,21 +75,37 @@ func TestKeyBuilders(t *testing.T) {
 	}
 }
 
-func TestTypedScalarGuards(t *testing.T) {
-	var zero TypedScalar[string]
-	if _, _, err := GetTyped(t.Context(), nil, zero); !errors.Is(err, errNilCodec) {
-		t.Fatalf("GetTyped(nil codec) err = %v, want errNilCodec", err)
+func TestJSONScalarHelpers(t *testing.T) {
+	if _, _, err := GetJSON[string](t.Context(), nil, KVKey("x")); !errors.Is(err, errNilKV) {
+		t.Fatalf("GetJSON(nil kv) err = %v, want errNilKV", err)
 	}
-	if err := SetTyped(t.Context(), nil, zero, "x"); !errors.Is(err, errNilCodec) {
-		t.Fatalf("SetTyped(nil codec) err = %v, want errNilCodec", err)
-	}
-	if err := SetEXTyped(t.Context(), nil, zero, "x", 0); !errors.Is(err, errNilCodec) {
-		t.Fatalf("SetEXTyped(nil codec) err = %v, want errNilCodec", err)
-	}
-	if err := UpdateTyped(t.Context(), nil, zero, 0, func(s string, _ bool) (string, ScalarOp, error) {
+	if err := UpdateJSON(t.Context(), nil, KVKey("x"), 0, func(s string, _ bool) (string, ScalarOp, error) {
 		return s, OpKeep, nil
-	}); !errors.Is(err, errNilCodec) {
-		t.Fatalf("UpdateTyped(nil codec) err = %v, want errNilCodec", err)
+	}); !errors.Is(err, errNilKV) {
+		t.Fatalf("UpdateJSON(nil kv) err = %v, want errNilKV", err)
+	}
+
+	kv := newMemMigrateKV()
+	key := KVKey("json_test")
+	if err := UpdateJSON(t.Context(), kv, key, 0, func(cur []string, exists bool) ([]string, ScalarOp, error) {
+		if exists {
+			t.Fatal("expected exists=false on initial write")
+		}
+		return []string{"a", "b"}, OpWrite, nil
+	}); err != nil {
+		t.Fatalf("UpdateJSON write failed: %v", err)
+	}
+	got, ok, err := GetJSON[[]string](t.Context(), kv, key)
+	if err != nil || !ok || len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("GetJSON = (%v, %v, %v)", got, ok, err)
+	}
+	if err := UpdateJSON(t.Context(), kv, key, 0, func(_ []string, _ bool) ([]string, ScalarOp, error) {
+		return nil, OpDelete, nil
+	}); err != nil {
+		t.Fatalf("UpdateJSON delete failed: %v", err)
+	}
+	if _, ok, err := GetJSON[[]string](t.Context(), kv, key); err != nil || ok {
+		t.Fatalf("expected deleted key after OpDelete, got ok=%v err=%v", ok, err)
 	}
 }
 

@@ -395,7 +395,7 @@ func decodeCommandRequest(w http.ResponseWriter, r *http.Request) (model.Request
 			}
 			name := part.FormName()
 			switch name {
-			case "qq", "group", "msg", "ref", "image":
+			case "qq", "group", "msg", "ref", "ref_author", "image":
 				data, readErr := io.ReadAll(io.LimitReader(part, maxRequestBodyBytes))
 				_ = part.Close()
 				if readErr != nil {
@@ -443,11 +443,12 @@ func isMaxBytesError(err error) bool {
 
 func formToRequest(values url.Values) model.Request {
 	return model.Request{
-		QQ:    values.Get("qq"),
-		Group: values.Get("group"),
-		Msg:   values.Get("msg"),
-		Ref:   values.Get("ref"),
-		Image: values.Get("image"),
+		QQ:        values.Get("qq"),
+		Group:     values.Get("group"),
+		Msg:       values.Get("msg"),
+		Ref:       values.Get("ref"),
+		RefAuthor: values.Get("ref_author"),
+		Image:     values.Get("image"),
 	}
 }
 

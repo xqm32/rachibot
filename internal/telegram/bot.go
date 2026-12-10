@@ -78,6 +78,7 @@ func (startCommand) isBotCommand() {}
 type callbackCommand struct {
 	QueryID    string
 	Target     replyTarget
+	ChatType   string
 	FromUserID int64
 	Data       string
 }
@@ -91,7 +92,6 @@ var compactXCommands = map[string]struct{}{
 	"lang":     {},
 	"set":      {},
 	"get":      {},
-	"migrate":  {},
 	"logs":     {},
 	"log":      {},
 	"memo":     {},
@@ -104,35 +104,27 @@ var compactXCommands = map[string]struct{}{
 	"rooms":    {},
 	"guyu":     {},
 	"gy":       {},
-	"list":     {},
 	"decks":    {},
-	"牌组":       {},
 	"usage":    {},
 	"credits":  {},
 	"ly":       {},
 	"yy":       {},
 	"fx":       {},
 	"weather":  {},
-	"天气":       {},
 	"time":     {},
 	"roll":     {},
 	"pick":     {},
 	"gh":       {},
 	"steam":    {},
 	"jrrp":     {},
-	"今日人品":     {},
 	"watch":    {},
 	"todo":     {},
 	"td":       {},
-	"待办":       {},
 	"vote":     {},
 	"quote":    {},
 	"free":     {},
-	"喜加一":      {},
 	"hoyo":     {},
 	"mhy":      {},
-	"米哈游日历":    {},
-	"米游日历":     {},
 	"bgm":      {},
 	"calc":     {},
 	"ip":       {},
@@ -144,6 +136,7 @@ var compactXCommands = map[string]struct{}{
 	"arxiv":    {},
 	"bv":       {},
 	"wiki":     {},
+	"xkcd":     {},
 }
 
 func messageText(m *Message) string {
@@ -200,6 +193,13 @@ func pickAttachment(m *Message) (fileID, mimeHint string, ok bool) {
 	return "", "", false
 }
 
+func chatGroup(chat Chat) string {
+	if chat.Type == "private" {
+		return ""
+	}
+	return strconv.FormatInt(chat.ID, 10)
+}
+
 func buildXCommand(msg *Message, target replyTarget, forwarded string) xCommand {
 	var qq string
 	if msg.From != nil {
@@ -219,7 +219,7 @@ func buildXCommand(msg *Message, target replyTarget, forwarded string) xCommand 
 		FileMIME: fileMIME,
 		Req: model.Request{
 			QQ:        qq,
-			Group:     strconv.FormatInt(msg.Chat.ID, 10),
+			Group:     chatGroup(msg.Chat),
 			Msg:       forwarded,
 			Ref:       messageText(msg.ReplyToMessage),
 			RefAuthor: refAuthor,
@@ -244,6 +244,7 @@ func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
 				ThreadID:  cq.Message.MessageThreadID,
 				MessageID: cq.Message.MessageID,
 			},
+			ChatType:   cq.Message.Chat.Type,
 			FromUserID: fromID,
 			Data:       cq.Data,
 		}, true
@@ -523,13 +524,13 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 	case startCommand:
 		if !launch("telegram.start", cmd.Target.ChatID, func(bgCtx context.Context) {
 			welcome := strings.Join([]string{
-				"👋 欢迎使用 rachibot！",
-				"• 对话 / 模型：/x/g 你好 或 /x/<provider/model> 提问（私聊可直接发消息，支持图片、PDF 与回复上下文）",
-				"• 待办与投票：/x todo · /x todo add <内容> · /x todo ai <指令> · /x vote <主题> | <选项1> | <选项2>",
-				"• 资讯与工具：/x news（科技热点）· /x match（电竞赛程）· /x$<代码>（行情）· /x 天气 <城市>",
-				"• 游戏与卡牌：/x hoyo（米哈游日历）· /7s <卡牌> · /card <card>",
-				"• 语言 / English：/x lang en | /x lang zh（单次英文可用 /x#en）",
-				"• 完整帮助：发送 /x help 查看使用指南（/x help <问题> 可直接问 AI）",
+				"👋 欢迎使用 rachibot！/ Welcome to rachibot!",
+				"• 对话 / Chat：/x/g 你好（私聊可直接发消息，支持图片、PDF 与回复上下文 / DM works without /x）",
+				"• 待办与投票 / Todo & Poll：/x todo · /x todo add <内容> · /x vote <主题> | <选项1> | <选项2>",
+				"• 资讯与工具 / Feeds & Tools：/x news · /x match · /x$<ticker> · /x weather <city>",
+				"• 游戏与卡牌 / Gaming & TCG：/x hoyo · /7s <卡牌> · /card <card>",
+				"• 语言 / Language：/x lang en | /x lang zh（单次覆盖 / one-off：/x#en / /x#zh）",
+				"• 完整帮助 / Full Guide：/x help（/x help <question> 可直接问 AI）",
 			}, "\n")
 			if sendErr := b.sendMessage(bgCtx, cmd.Target, welcome); sendErr != nil {
 				slog.ErrorContext(bgCtx, "telegram send start reply failed", "chat_id", cmd.Target.ChatID, "err", sendErr)
@@ -600,6 +601,11 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 						if txtErr := b.sendMessage(bgCtx, replyTo, imgURL); txtErr != nil {
 							slog.ErrorContext(bgCtx, "telegram fallback text send failed", "chat_id", cmd.Target.ChatID, "err", txtErr)
 						}
+					}
+				}
+				if note := strings.TrimSpace(r.Text); note != "" {
+					if txtErr := b.sendMessage(bgCtx, replyTarget{ChatID: cmd.Target.ChatID, ThreadID: cmd.Target.ThreadID}, note); txtErr != nil {
+						slog.ErrorContext(bgCtx, "telegram send image text note failed", "chat_id", cmd.Target.ChatID, "err", txtErr)
 					}
 				}
 			case model.TextResponse:
@@ -1042,7 +1048,7 @@ func (b *Bot) handleCallbackQuery(ctx context.Context, cmd callbackCommand) {
 		return
 	}
 	qq := strconv.FormatInt(cmd.FromUserID, 10)
-	group := strconv.FormatInt(cmd.Target.ChatID, 10)
+	group := chatGroup(Chat{ID: cmd.Target.ChatID, Type: cmd.ChatType})
 
 	switch {
 	case strings.HasPrefix(cmd.Data, "c:zh:"), strings.HasPrefix(cmd.Data, "c:en:"):

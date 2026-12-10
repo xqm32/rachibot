@@ -78,15 +78,18 @@ func newCore(ctx context.Context, serviceName string) (*App, error) {
 	ocProvider := opencode.NewProvider(cfg.OpenCodeURL, cfg.OpenCodeServerPassword, aiHTTPClient)
 
 	deps := &command.Deps{
-		KV:               kv,
-		LogsS3:           logsS3,
-		Memos:            memosClient,
-		OpenRouter:       orProvider,
-		GitHubToken:      cfg.GitHubToken,
-		GoogleAPIKey:     cfg.GoogleAPIKey,
-		LOLAPIToken:      cfg.LOLAPIToken,
-		HTTPClient:       apiHTTPClient,
-		PublicHTTPClient: publicHTTPClient,
+		KV:                    kv,
+		LogsS3:                logsS3,
+		Memos:                 memosClient,
+		OpenRouter:            orProvider,
+		GitHubToken:           cfg.GitHubToken,
+		GoogleAPIKey:          cfg.GoogleAPIKey,
+		LOLAPIToken:           cfg.LOLAPIToken,
+		AliyunAccessKeyID:     cfg.AliyunAccessKeyID,
+		AliyunAccessKeySecret: cfg.AliyunAccessKeySecret,
+		AliyunSecurityToken:   cfg.AliyunSecurityToken,
+		HTTPClient:            apiHTTPClient,
+		PublicHTTPClient:      publicHTTPClient,
 	}
 
 	bgCtx, cancelBG := context.WithCancel(context.Background())
@@ -103,7 +106,8 @@ func newCore(ctx context.Context, serviceName string) (*App, error) {
 		RateLimitPerMin: cfg.RateLimitPerMin,
 	})
 
-	cardRenderer := cards.NewRenderer(cfg.FuzzyMatchURL, cfg.CER, apiHTTPClient)
+	cardRenderer := cards.NewRenderer(cfg.FuzzyMatchURL, cfg.CER, apiHTTPClient).
+		WithDownloadHTTPClient(publicHTTPClient)
 	bot := telegram.NewBot(telegram.Config{
 		BotToken:    cfg.BotToken,
 		Cards:       cardRenderer,

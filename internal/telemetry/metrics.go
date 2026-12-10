@@ -22,7 +22,7 @@ type appInstruments struct {
 	reqDuration   metric.Float64Histogram
 	genAIDuration metric.Float64Histogram
 	genAITokens   metric.Int64Counter
-	adaptiveSheds metric.Int64Counter
+	queueSheds    metric.Int64Counter
 }
 
 var (
@@ -75,9 +75,9 @@ func newAppInstruments(m metric.Meter) *appInstruments {
 		metric.WithDescription("GenAI tokens consumed per operation"),
 		metric.WithUnit("{token}"),
 	)
-	adaptiveSheds, _ := m.Int64Counter(
-		"rachibot.adaptive.sheds",
-		metric.WithDescription("Requests shed by per-provider CoDel/AIMD concurrency limiters"),
+	queueSheds, _ := m.Int64Counter(
+		"rachibot.queue.sheds",
+		metric.WithDescription("Requests shed by per-provider concurrency limiters"),
 		metric.WithUnit("{request}"),
 	)
 	return &appInstruments{
@@ -85,7 +85,7 @@ func newAppInstruments(m metric.Meter) *appInstruments {
 		reqDuration:   reqDuration,
 		genAIDuration: genAIDuration,
 		genAITokens:   genAITokens,
-		adaptiveSheds: adaptiveSheds,
+		queueSheds:    queueSheds,
 	}
 }
 
@@ -142,11 +142,11 @@ func RecordGenAICall(
 	}
 }
 
-// RecordAdaptiveShed increments the per-provider overload shedding counter.
-func RecordAdaptiveShed(ctx context.Context, providerName string) {
+// RecordQueueShed increments the per-provider concurrency shed counter.
+func RecordQueueShed(ctx context.Context, providerName string) {
 	inst := getAppInstruments()
-	if inst.adaptiveSheds != nil {
-		inst.adaptiveSheds.Add(ctx, 1, metric.WithAttributes(attribute.String("rachibot.provider", providerName)))
+	if inst.queueSheds != nil {
+		inst.queueSheds.Add(ctx, 1, metric.WithAttributes(attribute.String("rachibot.provider", providerName)))
 	}
 }
 

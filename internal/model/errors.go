@@ -9,54 +9,8 @@ import (
 	"strings"
 )
 
-// DomainKind is an opaque, closed value algebra enumerating canonical semantic domain error classes.
-// External packages can match exported kinds via errors.Is without forging arbitrary error kinds.
-type DomainKind struct {
-	code   ErrorKind
-	parent *DomainKind
-	msg    string
-}
-
-// Error implements the error interface.
-func (k DomainKind) Error() string {
-	if k.msg != "" {
-		return k.msg
-	}
-	return "domain error"
-}
-
-// Is reports whether k equals or refines target within the DomainKind hierarchy.
-func (k DomainKind) Is(target error) bool {
-	t, ok := target.(DomainKind)
-	if !ok {
-		return false
-	}
-	for cur := &k; cur != nil; cur = cur.parent {
-		if cur.code == t.code && cur.msg == t.msg {
-			return true
-		}
-	}
-	return false
-}
-
-// IsZero reports whether k is an uninitialized zero-value DomainKind.
-func (k DomainKind) IsZero() bool {
-	return k.code == ErrorKindInternal && k.msg == "" && k.parent == nil
-}
-
-// Sentinel domain error kinds mapped at protocol boundaries (e.g., HTTP status codes).
-var (
-	ErrInvalidInput  = DomainKind{code: ErrorKindInvalidInput, msg: "invalid input"}
-	ErrNotFound      = DomainKind{code: ErrorKindNotFound, msg: "not found"}
-	ErrForbidden     = DomainKind{code: ErrorKindForbidden, msg: "forbidden"}
-	ErrUnprocessable = DomainKind{code: ErrorKindUnprocessable, msg: "unprocessable"}
-	ErrUnavailable   = DomainKind{code: ErrorKindUnavailable, msg: "unavailable"}
-	// ErrRateLimited refines ErrUnavailable so upstream 429 errors remain distinguishable
-	// while still matching errors.Is(err, ErrUnavailable).
-	ErrRateLimited = DomainKind{code: ErrorKindRateLimited, parent: &ErrUnavailable, msg: "unavailable: rate limited"}
-)
-
 // ErrorKind enumerates the normalized semantic error classes across transport and retry layers.
+// It implements error and errors.Is directly so callers can match sentinel kinds without forging arbitrary classes.
 type ErrorKind uint8
 
 // Normalized semantic error classes.
@@ -68,6 +22,47 @@ const (
 	ErrorKindUnprocessable
 	ErrorKindUnavailable
 	ErrorKindRateLimited
+)
+
+// Error implements the error interface.
+func (k ErrorKind) Error() string {
+	switch k {
+	case ErrorKindInvalidInput:
+		return "invalid input"
+	case ErrorKindNotFound:
+		return "not found"
+	case ErrorKindForbidden:
+		return "forbidden"
+	case ErrorKindUnprocessable:
+		return "unprocessable"
+	case ErrorKindUnavailable:
+		return "unavailable"
+	case ErrorKindRateLimited:
+		return "unavailable: rate limited"
+	default:
+		return "domain error"
+	}
+}
+
+// Is reports whether k matches target, refining ErrorKindRateLimited under ErrorKindUnavailable.
+func (k ErrorKind) Is(target error) bool {
+	t, ok := target.(ErrorKind)
+	if !ok {
+		return false
+	}
+	return k == t || (k == ErrorKindRateLimited && t == ErrorKindUnavailable)
+}
+
+// Sentinel domain error kinds mapped at protocol boundaries (e.g., HTTP status codes).
+var (
+	ErrInvalidInput  = ErrorKindInvalidInput
+	ErrNotFound      = ErrorKindNotFound
+	ErrForbidden     = ErrorKindForbidden
+	ErrUnprocessable = ErrorKindUnprocessable
+	ErrUnavailable   = ErrorKindUnavailable
+	// ErrRateLimited refines ErrUnavailable so upstream 429 errors remain distinguishable
+	// while still matching errors.Is(err, ErrUnavailable).
+	ErrRateLimited = ErrorKindRateLimited
 )
 
 // ErrorSpec holds the canonical transport, client-classification, and retry policy
@@ -88,28 +83,16 @@ func ClassifyError(err error) ErrorSpec {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ErrorSpec{Kind: ErrorKindUnavailable, HTTPStatus: http.StatusGatewayTimeout, Retryable: false}
 	}
-	if de, ok := errors.AsType[*DomainError](err); ok && !de.Kind.IsZero() {
-		return classifyErrorKind(de.Kind.code)
+	if de, ok := errors.AsType[*DomainError](err); ok && de.Kind != ErrorKindInternal {
+		return classifyErrorKind(de.Kind)
 	}
 	if he, ok := errors.AsType[*HTTPError](err); ok {
 		return classifyHTTPStatus(he.Code)
 	}
-	switch {
-	case errors.Is(err, ErrInvalidInput):
-		return classifyErrorKind(ErrorKindInvalidInput)
-	case errors.Is(err, ErrForbidden):
-		return classifyErrorKind(ErrorKindForbidden)
-	case errors.Is(err, ErrNotFound):
-		return classifyErrorKind(ErrorKindNotFound)
-	case errors.Is(err, ErrUnprocessable):
-		return classifyErrorKind(ErrorKindUnprocessable)
-	case errors.Is(err, ErrRateLimited):
-		return classifyErrorKind(ErrorKindRateLimited)
-	case errors.Is(err, ErrUnavailable):
-		return classifyErrorKind(ErrorKindUnavailable)
-	default:
-		return classifyErrorKind(ErrorKindInternal)
+	if kind, ok := errors.AsType[ErrorKind](err); ok {
+		return classifyErrorKind(kind)
 	}
+	return classifyErrorKind(ErrorKindInternal)
 }
 
 func classifyErrorKind(kind ErrorKind) ErrorSpec {
@@ -161,10 +144,10 @@ func errorKindForClientCode(code int) ErrorKind {
 	}
 }
 
-// DomainError pairs a transport-agnostic closed DomainKind with a user-facing message
+// DomainError pairs a transport-agnostic ErrorKind with a user-facing message
 // and an optional underlying cause for structured logging and error inspection.
 type DomainError struct {
-	Kind    DomainKind
+	Kind    ErrorKind
 	Message string
 	Cause   error
 }
@@ -174,7 +157,7 @@ func (e *DomainError) Error() string {
 	if e.Message != "" {
 		return e.Message
 	}
-	if !e.Kind.IsZero() {
+	if e.Kind != ErrorKindInternal {
 		return e.Kind.Error()
 	}
 	return "domain error"
@@ -183,7 +166,7 @@ func (e *DomainError) Error() string {
 // Unwrap returns Kind and Cause so errors.Is and errors.As work across layers.
 func (e *DomainError) Unwrap() []error {
 	var out []error
-	if !e.Kind.IsZero() {
+	if e.Kind != ErrorKindInternal {
 		out = append(out, e.Kind)
 	}
 	if e.Cause != nil {
@@ -196,7 +179,7 @@ func (e *DomainError) Unwrap() []error {
 func (e *DomainError) LogValue() slog.Value {
 	attrs := make([]slog.Attr, 0, 3)
 	attrs = append(attrs, slog.String("message", e.Error()))
-	if !e.Kind.IsZero() {
+	if e.Kind != ErrorKindInternal {
 		attrs = append(attrs, slog.String("kind", e.Kind.Error()))
 	}
 	if e.Cause != nil {
@@ -205,14 +188,14 @@ func (e *DomainError) LogValue() slog.Value {
 	return slog.GroupValue(attrs...)
 }
 
-// WrapDomainError constructs a DomainError with a closed DomainKind, clean user message, and underlying cause.
-func WrapDomainError(kind DomainKind, msg string, cause error) error {
+// WrapDomainError constructs a DomainError with an ErrorKind, clean user message, and underlying cause.
+func WrapDomainError(kind ErrorKind, msg string, cause error) error {
 	return &DomainError{Kind: kind, Message: msg, Cause: cause}
 }
 
-// DomainKindForStatus maps an HTTP status code to the corresponding closed DomainKind,
+// DomainKindForStatus maps an HTTP status code to the corresponding ErrorKind,
 // matching classifyHTTPStatus client-vs-unavailable retry semantics.
-func DomainKindForStatus(status int) DomainKind {
+func DomainKindForStatus(status int) ErrorKind {
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return ErrForbidden

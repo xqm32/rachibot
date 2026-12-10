@@ -374,11 +374,7 @@ func migrateSingleV1Key(
 		return migrateKeyResult{cat: "vote", dstSlot: slot, migrated: true, v2Exists: true, v1Key: v1}, nil
 
 	case strings.HasPrefix(rawKey, "todo:model:"):
-		scope := strings.TrimPrefix(rawKey, "todo:model:")
-		v1 := rawScalarKey(rawKey)
-		dst := TodoModelKey(scope)
-		mig, exists, mErr := migrateScalarKey(ctx, reader, writer, v1, dst, 0)
-		return migrateKeyResult{cat: "todo_model", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
+		return migrateKeyResult{}, nil
 
 	case strings.HasPrefix(rawKey, "todo:"):
 		scope := strings.TrimPrefix(rawKey, "todo:")

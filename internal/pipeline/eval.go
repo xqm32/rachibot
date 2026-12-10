@@ -33,38 +33,94 @@ type raceOutcome struct {
 	err      error
 }
 
-type abortFlag struct {
+const (
+	handoffPending uint8 = iota
+	handoffDelivered
+	handoffDetached
+)
+
+type raceHandoff struct {
 	mu      sync.Mutex
+	state   uint8
+	out     raceOutcome
+	done    chan struct{}
 	aborted bool
 	cancel  context.CancelFunc
+	memoCh  chan string
 }
 
-func (a *abortFlag) attach(cancel context.CancelFunc) {
-	a.mu.Lock()
-	alreadyAborted := a.aborted
-	a.cancel = cancel
-	a.mu.Unlock()
+func newRaceHandoff() *raceHandoff {
+	return &raceHandoff{
+		done:   make(chan struct{}),
+		memoCh: make(chan string, 1),
+	}
+}
+
+func (h *raceHandoff) attachCancel(cancel context.CancelFunc) {
+	h.mu.Lock()
+	alreadyAborted := h.aborted
+	h.cancel = cancel
+	h.mu.Unlock()
 	if alreadyAborted && cancel != nil {
 		cancel()
 	}
 }
 
-func (a *abortFlag) abort() {
-	a.mu.Lock()
-	a.aborted = true
-	cancel := a.cancel
-	a.mu.Unlock()
+func (h *raceHandoff) abortGeneration() {
+	h.mu.Lock()
+	h.aborted = true
+	cancel := h.cancel
+	h.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 }
 
+func (h *raceHandoff) deliver(out raceOutcome) bool {
+	h.mu.Lock()
+	if h.state != handoffPending {
+		h.mu.Unlock()
+		return false
+	}
+	h.state = handoffDelivered
+	h.out = out
+	close(h.done)
+	h.mu.Unlock()
+	return true
+}
+
+func (h *raceHandoff) detach(abort bool) (raceOutcome, bool) {
+	h.mu.Lock()
+	if h.state == handoffPending {
+		h.state = handoffDetached
+		if abort {
+			h.aborted = true
+		}
+		cancel := h.cancel
+		h.mu.Unlock()
+		if abort && cancel != nil {
+			cancel()
+		}
+		return raceOutcome{}, false
+	}
+	delivered := h.state == handoffDelivered
+	out := h.out
+	h.mu.Unlock()
+	return out, delivered
+}
+
+func (h *raceHandoff) value() (raceOutcome, bool) {
+	h.mu.Lock()
+	delivered := h.state == handoffDelivered
+	out := h.out
+	h.mu.Unlock()
+	return out, delivered
+}
+
 func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	loc := i18n.FromContext(ctx)
 	hasMemos := p.memos != nil && p.memos.Configured()
-	sender, receiver := bg.NewOneShot[raceOutcome]()
-	detachedMemoCh := make(chan string, 1)
-	var abort abortFlag
+	handoff := newRaceHandoff()
 
 	raceDeadline := time.Now().Add(p.raceTimeout)
 	admitCtx, cancelAdmit := context.WithDeadline(ctx, raceDeadline)
@@ -82,21 +138,21 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			bgCtx = i18n.WithLocale(bgCtx, loc)
 			genCtx, cancelGen := context.WithCancel(bgCtx)
 			defer cancelGen()
-			abort.attach(cancelGen)
+			handoff.attachCancel(cancelGen)
 
 			resp, memoBody, execErr := p.respond(genCtx, bgCtx, plan)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), execErr)
 			if execErr != nil {
-				if !sender.Deliver(raceOutcome{err: execErr}) {
+				if !handoff.deliver(raceOutcome{err: execErr}) {
 					if hasMemos {
-						p.patchDetachedMemo(bgCtx, detachedMemoCh, "❌ "+model.UserErrorMessage(execErr))
+						p.patchDetachedMemo(bgCtx, handoff.memoCh, "❌ "+model.UserErrorMessage(execErr))
 					}
 					slog.ErrorContext(bgCtx, "detached respond failed", "err", execErr)
 				}
 				return
 			}
 
-			if sender.Deliver(raceOutcome{resp: resp, memoBody: memoBody}) {
+			if handoff.deliver(raceOutcome{resp: resp, memoBody: memoBody}) {
 				if hasMemos && !plan.WantMemo && memoBody != "" {
 					if memoName := p.createMemoBestEffort(bgCtx, memoBody); memoName != "" {
 						span := trace.SpanFromContext(bgCtx)
@@ -108,15 +164,15 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			}
 
 			if hasMemos {
-				p.patchDetachedMemo(bgCtx, detachedMemoCh, memoBody)
+				p.patchDetachedMemo(bgCtx, handoff.memoCh, memoBody)
 			}
 		},
 		func(bgCtx context.Context, r any) {
 			panicErr := fmt.Errorf("pipeline panic: %v", r)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), panicErr)
-			if !sender.Deliver(raceOutcome{err: panicErr}) {
+			if !handoff.deliver(raceOutcome{err: panicErr}) {
 				if hasMemos {
-					p.patchDetachedMemo(bgCtx, detachedMemoCh, "❌ "+model.UserErrorMessage(panicErr))
+					p.patchDetachedMemo(bgCtx, handoff.memoCh, "❌ "+model.UserErrorMessage(panicErr))
 				}
 				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
 			}
@@ -136,11 +192,11 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 
 	handleSpan := trace.SpanFromContext(ctx)
 	select {
-	case <-receiver.Done():
-		out, _ := receiver.Value()
+	case <-handoff.done:
+		out, _ := handoff.value()
 		return p.finalizeRaceOutcome(ctx, handleSpan, plan, hasMemos, out)
 	case <-timer.C:
-		if out, delivered := receiver.Detach(); delivered {
+		if out, delivered := handoff.detach(false); delivered {
 			return p.finalizeRaceOutcome(ctx, handleSpan, plan, hasMemos, out)
 		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
@@ -150,23 +206,22 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			memoName, createErr := p.memos.Create(createCtx, i18n.ByLocale(loc, "少女祈祷中...", "Thinking... (pending)"))
 			cancel()
 			if createErr == nil && memoName != "" {
-				detachedMemoCh <- memoName
-				close(detachedMemoCh)
+				handoff.memoCh <- memoName
+				close(handoff.memoCh)
 				handleSpan.SetAttributes(attribute.String("rachibot.memo", memoName))
 				return textResp(p.memos.MemoURL(memoName)), "ai_detached", nil
 			}
 			slog.WarnContext(ctx, "create detached placeholder memo failed", "err", createErr)
 		}
-		close(detachedMemoCh)
-		abort.abort()
+		close(handoff.memoCh)
+		handoff.abortGeneration()
 		return nil, "error", model.ErrServiceUnavailable(i18n.ByLocaleKey(loc, i18n.KeyTimeoutUnavailable))
 	case <-ctx.Done():
-		if out, delivered := receiver.Detach(); delivered {
+		if out, delivered := handoff.detach(true); delivered {
 			return p.finalizeRaceOutcome(ctx, handleSpan, plan, hasMemos, out)
 		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
-		close(detachedMemoCh)
-		abort.abort()
+		close(handoff.memoCh)
 		return nil, "error", ctx.Err()
 	}
 }
@@ -310,7 +365,7 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	}, nil
 }
 
-func (p *Pipeline) limiterForCall(call ProviderCall) *bg.AdaptiveLimiter {
+func (p *Pipeline) limiterForCall(call ProviderCall) *bg.Limiter {
 	switch call.(type) {
 	case nil:
 		return nil
@@ -325,7 +380,8 @@ func (p *Pipeline) limiterForCall(call ProviderCall) *bg.AdaptiveLimiter {
 }
 
 func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
-	if err := p.validateProviderConfigured(ctx, plan.Call); err != nil {
+	invoke, err := p.prepareProviderCall(ctx, plan.QQ, plan.Call)
+	if err != nil {
 		return provider.GenerateResult{}, err
 	}
 
@@ -333,115 +389,81 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 	modelName := plan.Call.ModelID()
 	limiter := p.limiterForCall(plan.Call)
 	if span := trace.SpanFromContext(ctx); span.IsRecording() && limiter != nil {
-		inFlight, limit := limiter.Stats()
-		span.SetAttributes(
-			attribute.Int("rachibot.aimd.inflight", inFlight),
-			attribute.Int("rachibot.aimd.limit", limit),
-		)
+		span.SetAttributes(attribute.Int("rachibot.queue.inflight", limiter.InFlight()))
 	}
-	lease, acquireErr := limiter.Acquire(ctx)
+	release, acquireErr := limiter.Acquire(ctx)
 	if acquireErr != nil {
-		if errors.Is(acquireErr, bg.ErrAdaptiveShed) {
-			telemetry.RecordAdaptiveShed(ctx, backend)
-			telemetry.RecordGenAICall(ctx, backend, modelName, "adaptive_shed", 0, 0, 0, 0)
+		if errors.Is(acquireErr, bg.ErrQueueBusy) {
+			telemetry.RecordQueueShed(ctx, backend)
+			telemetry.RecordGenAICall(ctx, backend, modelName, "queue_shed", 0, 0, 0, 0)
 			return provider.GenerateResult{}, model.ErrTooManyRequests(i18n.Pick(ctx, "当前模型队列繁忙，请稍后再试", "Model queue is busy; please try again shortly"))
 		}
 		return provider.GenerateResult{}, acquireErr
 	}
-	defer lease.Ignore()
+	defer release()
 
 	startedAt := time.Now()
-	res, err := p.dispatchCall(ctx, plan.QQ, plan.Call)
+	res, err := invoke(ctx)
 	elapsed := time.Since(startedAt)
 	if err == nil {
-		lease.Success()
 		inTok, outTok, reasonTok := extractGenAITokens(res.Usage)
 		telemetry.RecordGenAICall(ctx, backend, modelName, "", elapsed, inTok, outTok, reasonTok)
 		return res, nil
-	}
-	spec := model.ClassifyError(err)
-	if ctx.Err() == nil && (spec.Kind == model.ErrorKindRateLimited || (spec.Kind == model.ErrorKindUnavailable && !spec.IsClient)) {
-		lease.Drop()
-	} else {
-		lease.Ignore()
 	}
 	telemetry.RecordGenAICall(ctx, backend, modelName, telemetry.ErrorType(err), elapsed, 0, 0, 0)
 	return provider.GenerateResult{}, err
 }
 
-func (p *Pipeline) validateProviderConfigured(ctx context.Context, call ProviderCall) error {
-	switch call.(type) {
-	case nil:
-		return model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
-	case GeminiCall:
-		if p.gemini == nil {
-			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
-		}
-		return nil
-	case OpenCodeCall:
-		if p.openCode == nil {
-			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenCode 服务（缺少 OPENCODE_URL）", "OpenCode service not configured (missing OPENCODE_URL)"))
-		}
-		return nil
-	case JevCall:
-		if p.decider == nil {
-			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置决策模型服务（缺少 OpenRouter Key）", "Decision model service not configured (missing OpenRouter key)"))
-		}
-		return nil
-	case OpenRouterCall:
-		if p.openRouter == nil {
-			return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
-		}
-		return nil
-	}
-	return model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
-}
-
-func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderCall) (provider.GenerateResult, error) {
+func (p *Pipeline) prepareProviderCall(ctx context.Context, user string, call ProviderCall) (func(context.Context) (provider.GenerateResult, error), error) {
 	switch c := call.(type) {
 	case nil:
-		return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
+		return nil, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
 	case GeminiCall:
 		if p.gemini == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
+			return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
 		}
-		return p.gemini.Generate(ctx, provider.GeminiRequest{
-			Target:       c.TargetVal,
-			User:         user,
-			Instructions: c.Instructions,
-			Messages:     c.Messages,
-			Image:        c.Image,
-		})
-
+		return func(callCtx context.Context) (provider.GenerateResult, error) {
+			return p.gemini.Generate(callCtx, provider.GeminiRequest{
+				Target:       c.TargetVal,
+				User:         user,
+				Instructions: c.Instructions,
+				Messages:     c.Messages,
+				Image:        c.Image,
+			})
+		}, nil
 	case OpenCodeCall:
 		if p.openCode == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenCode 服务（缺少 OPENCODE_URL）", "OpenCode service not configured (missing OPENCODE_URL)"))
+			return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenCode 服务（缺少 OPENCODE_URL）", "OpenCode service not configured (missing OPENCODE_URL)"))
 		}
-		return p.openCode.Generate(ctx, provider.OpenCodeRequest{
-			Target: c.TargetVal,
-			User:   user,
-			RawMsg: c.RawMsg,
-			RawRef: c.RawRef,
-		})
-
+		return func(callCtx context.Context) (provider.GenerateResult, error) {
+			return p.openCode.Generate(callCtx, provider.OpenCodeRequest{
+				Target: c.TargetVal,
+				User:   user,
+				RawMsg: c.RawMsg,
+				RawRef: c.RawRef,
+			})
+		}, nil
 	case JevCall:
 		if p.decider == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置决策模型服务（缺少 OpenRouter Key）", "Decision model service not configured (missing OpenRouter key)"))
+			return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置决策模型服务（缺少 OpenRouter Key）", "Decision model service not configured (missing OpenRouter key)"))
 		}
-		return p.decider.Decide(ctx, c.TargetVal, c.State, c.RuleYAML, user)
-
+		return func(callCtx context.Context) (provider.GenerateResult, error) {
+			return p.decider.Decide(callCtx, c.TargetVal, c.State, c.RuleYAML, user)
+		}, nil
 	case OpenRouterCall:
 		if p.openRouter == nil {
-			return provider.GenerateResult{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
+			return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
 		}
-		return p.openRouter.Generate(ctx, provider.OpenRouterRequest{
-			Target:       c.TargetVal,
-			User:         user,
-			Instructions: c.Instructions,
-			Messages:     c.Messages,
-		})
+		return func(callCtx context.Context) (provider.GenerateResult, error) {
+			return p.openRouter.Generate(callCtx, provider.OpenRouterRequest{
+				Target:       c.TargetVal,
+				User:         user,
+				Instructions: c.Instructions,
+				Messages:     c.Messages,
+			})
+		}, nil
 	}
-	return provider.GenerateResult{}, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
+	return nil, model.ErrBadInput(i18n.Pick(ctx, "不支持的模型目标格式", "Unsupported model target format"))
 }
 
 func (p *Pipeline) postProcessCore(
@@ -500,10 +522,11 @@ func (p *Pipeline) postProcessCore(
 		}
 		imagesUploaded = len(urls)
 		memoBody = strings.Join(urls, "\n")
-		if res.Text != "" {
-			memoBody += "\n\n" + res.Text
+		trimmedText := strings.TrimSpace(res.Text)
+		if trimmedText != "" {
+			memoBody += "\n\n" + trimmedText
 		}
-		return model.ImagesResponse{URLs: urls}, memoBody, nil
+		return model.ImagesResponse{URLs: urls, Text: trimmedText}, memoBody, nil
 	}
 
 	return textResp(res.Text), res.Text, nil
@@ -521,19 +544,10 @@ func (p *Pipeline) recordUsage(ctx context.Context, qq, group, modelID string, u
 		slog.WarnContext(ctx, "marshal usage payload failed", "qq", qq, "group", group, "err", err)
 		return
 	}
-	if _, err := p.kv.HSet(ctx, usageKey, "last", string(usageJSON)); err != nil {
-		slog.WarnContext(ctx, "save usage failed", "qq", qq, "group", group, "err", err)
-		return
-	}
-	_, _ = p.kv.HIncrBy(ctx, usageKey, "total_calls", 1)
 	inTok, outTok, _ := extractGenAITokens(usage)
-	if inTok > 0 {
-		_, _ = p.kv.HIncrBy(ctx, usageKey, "total_in", inTok)
+	if err := p.kv.RecordUsage(ctx, usageKey, string(usageJSON), inTok, outTok, 30*24*time.Hour); err != nil {
+		slog.WarnContext(ctx, "save usage failed", "qq", qq, "group", group, "err", err)
 	}
-	if outTok > 0 {
-		_, _ = p.kv.HIncrBy(ctx, usageKey, "total_out", outTok)
-	}
-	_ = p.kv.Expire(ctx, usageKey, 30*24*time.Hour)
 }
 
 func (p *Pipeline) createMemoBestEffort(ctx context.Context, content string) string {
@@ -543,7 +557,7 @@ func (p *Pipeline) createMemoBestEffort(ctx context.Context, content string) str
 	createCtx, cancel := context.WithTimeout(ctx, memoCreateTimeout)
 	defer cancel()
 	var memoName string
-	if err := retryWithBackoffBudget(createCtx, p.memoRetryBudget, 200*time.Millisecond, func() error {
+	if err := retryWithBackoff(createCtx, 200*time.Millisecond, func() error {
 		var err error
 		memoName, err = p.memos.Create(createCtx, content)
 		return err
@@ -581,7 +595,7 @@ func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content st
 	if p.memos == nil || !p.memos.Configured() || memoName == "" {
 		return false
 	}
-	if err := retryWithBackoffBudget(ctx, p.memoRetryBudget, 200*time.Millisecond, func() error {
+	if err := retryWithBackoff(ctx, 200*time.Millisecond, func() error {
 		return p.memos.PatchContent(ctx, memoName, content)
 	}); err != nil {
 		slog.ErrorContext(ctx, "patch memo failed", "memo", memoName, "err", err)
@@ -591,18 +605,13 @@ func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content st
 }
 
 func retryWithBackoff(ctx context.Context, baseDelay time.Duration, fn func() error) error {
-	return retryWithBackoffBudget(ctx, nil, baseDelay, fn)
-}
-
-func retryWithBackoffBudget(ctx context.Context, budget *bg.RetryBudget, baseDelay time.Duration, fn func() error) error {
 	const attempts = 3
-	budget.RecordAttempt()
 	var err error
 	for i := range attempts {
 		if err = fn(); err == nil {
 			return nil
 		}
-		if i == attempts-1 || !isRetryableError(err) || ctx.Err() != nil || !budget.AllowRetry() {
+		if i == attempts-1 || !isRetryableError(err) || ctx.Err() != nil {
 			return err
 		}
 		wait := bg.FullJitter(baseDelay, 2*time.Second, i)

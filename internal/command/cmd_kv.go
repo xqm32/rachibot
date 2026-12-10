@@ -62,7 +62,7 @@ func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if _, err := d.KV.HDel(ctx, prefKey, "lang"); err != nil {
 			return nil, err
 		}
-		return textResp("🌐 已恢复默认语言：zh（中文）"), nil
+		return textResp(i18n.Pick(ctx, "🌐 已恢复默认语言：zh（中文）", "🌐 Language reset to default: zh (Chinese)")), nil
 	}
 	loc, ok := i18n.ParseLocale(arg)
 	if !ok {
@@ -270,30 +270,4 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 		lines[i] = k + ": " + features[k]
 	}
 	return textResp(strings.Join(lines, "\n")), nil
-}
-
-func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if err := requireKV(ctx, d); err != nil {
-		return nil, err
-	}
-	arg := strings.ToLower(strings.TrimSpace(rest))
-	dryRun := inv.Tags.Has("dry") || inv.Tags.Has("dry-run")
-	cleanup := inv.Tags.Has("cleanup")
-	switch arg {
-	case "":
-	case "dry", "dry-run":
-		dryRun = true
-	case "cleanup":
-		cleanup = true
-	default:
-		return nil, usageErrorCtx(ctx, "/x migrate [dry|cleanup]", "/x migrate dry", "/x migrate [dry|cleanup]", "/x migrate dry")
-	}
-	report, err := store.MigrateV1ToV2(ctx, d.KV, store.MigrateOptions{
-		DryRun:  dryRun,
-		Cleanup: cleanup,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return textResp(report.FormatLocale(i18n.FromContext(ctx))), nil
 }

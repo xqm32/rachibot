@@ -309,4 +309,10 @@ func TestDomainErrorLatticeInvariants(t *testing.T) {
 	if sp := ClassifyError(wrapped); sp.Kind != ErrorKindInvalidInput || sp.HTTPStatus != http.StatusBadRequest || !sp.IsClient || sp.Retryable {
 		t.Fatalf("ClassifyError(WrapDomainError(ErrInvalidInput, HTTPError500)) = %+v, want InvalidInput/400", sp)
 	}
+	if !errors.Is(ErrRateLimited, ErrUnavailable) {
+		t.Fatal("ErrRateLimited must refine ErrUnavailable")
+	}
+	if got := ResponseText(ImagesResponse{URLs: []string{"https://img.example/1.png"}, Text: "caption"}); got != "https://img.example/1.png\n\ncaption" {
+		t.Fatalf("ResponseText(ImagesResponse with text) = %q", got)
+	}
 }

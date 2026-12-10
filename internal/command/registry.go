@@ -4,10 +4,12 @@ package command
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -64,17 +66,20 @@ type OpenRouterMeta interface {
 
 // Deps bundles the narrow external ports and settings needed by command handlers.
 type Deps struct {
-	KV               store.KVStore
-	LogsS3           ObjectStore
-	Memos            MemoClient
-	OpenRouter       OpenRouterMeta
-	GitHubToken      string
-	GoogleAPIKey     string
-	LOLAPIToken      string
-	HTTPClient       *http.Client
-	PublicHTTPClient *http.Client
-	BalanceFn        func() (string, error)
-	Clock            func() time.Time
+	KV                    store.KVStore
+	LogsS3                ObjectStore
+	Memos                 MemoClient
+	OpenRouter            OpenRouterMeta
+	GitHubToken           string
+	GoogleAPIKey          string
+	LOLAPIToken           string
+	AliyunAccessKeyID     string
+	AliyunAccessKeySecret string
+	AliyunSecurityToken   string
+	HTTPClient            *http.Client
+	PublicHTTPClient      *http.Client
+	BalanceFn             func() (string, error)
+	Clock                 func() time.Time
 }
 
 func (d *Deps) http() *http.Client {
@@ -95,11 +100,13 @@ var defaultPublicHTTPClient = sync.OnceValue(func() *http.Client {
 		Transport: &http.Transport{
 			Proxy:                 nil,
 			DialContext:           dialer.DialContext,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          8,
 			MaxIdleConnsPerHost:   2,
 			MaxConnsPerHost:       16,
 			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		},
@@ -107,8 +114,21 @@ var defaultPublicHTTPClient = sync.OnceValue(func() *http.Client {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
 			}
+			if req.URL == nil {
+				return errors.New("disallowed redirect with nil URL")
+			}
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			if req.URL.User != nil {
+				return errors.New("disallowed redirect with URL credentials")
+			}
+			host := req.URL.Hostname()
+			if host == "" {
+				return errors.New("disallowed redirect with empty host")
+			}
+			if ip, err := netip.ParseAddr(host); err == nil && netguard.IsBlockedIP(ip) {
+				return fmt.Errorf("%w: redirect target ip %s is not allowed", netguard.ErrSSRFBlocked, ip.Unmap().String())
 			}
 			return nil
 		},
@@ -202,7 +222,6 @@ var (
 		{Name: "set", PrefixWords: []string{"set"}, Bind: bindParsed(parseSetCmd, handleSet)},
 		wordsCommand("get_history", handleGetHistory, "get history"),
 		wordsCommand("get", handleGet, "get"),
-		wordsCommand("migrate", handleMigrate, "migrate"),
 		wordsCommand("logs", handleLogs, "logs"),
 		wordsCommand("log", handleLog, "log"),
 		wordsCommand("memo", handleMemo, "memo"),

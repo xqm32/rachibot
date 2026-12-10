@@ -178,3 +178,22 @@ func TestSafePublicHTTPClientDisablesProxy(t *testing.T) {
 		t.Fatalf("expected CheckRedirect to allow public HTTPS redirect, got %v", err)
 	}
 }
+
+func TestLoadAliyunCredentials(t *testing.T) {
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", " ak-std ")
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_Id", "ak-legacy")
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", " sk-std ")
+	t.Setenv("ALIBABA_CLOUD_SECURITY_TOKEN", " sts-tok ")
+
+	cfg := Load()
+	if cfg.AliyunAccessKeyID != "ak-std" || cfg.AliyunAccessKeySecret != "sk-std" || cfg.AliyunSecurityToken != "sts-tok" {
+		t.Fatalf("unexpected standard aliyun config: %+v", cfg)
+	}
+
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_Id", " ak-legacy ")
+	cfg = Load()
+	if cfg.AliyunAccessKeyID != "ak-legacy" {
+		t.Fatalf("expected legacy ALIBABA_CLOUD_ACCESS_KEY_Id fallback, got %q", cfg.AliyunAccessKeyID)
+	}
+}

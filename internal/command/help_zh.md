@@ -69,4 +69,3 @@
 • /x set / /x get / /x get history — 读写别名（/x set /g ...）、提示词标签（/x set #tag ...）与历史版本
 • /x list models / /x usage / /x credits / /x ly — 查看可用模型（#price/#gemini）、Token 统计与余额
 • /x logs <环境名> / /x log <序号> — 查看近两日对局日志列表（支持 #all、#when:<日期>）并获取下载链接
-• /x migrate [dry|cleanup] — Redis v1 → v2 数据迁移工具

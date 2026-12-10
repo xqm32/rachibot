@@ -136,26 +136,25 @@ func (m *memMigrateKV) UpdateScalar(
 	_ context.Context,
 	key ScalarKey,
 	ttl time.Duration,
-	fn func(cur string, exists bool) (ScalarMutation, error),
+	fn func(cur string, exists bool) (string, ScalarOp, error),
 ) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	raw := key.String()
 	cur, ok := m.kv[raw]
-	mut, err := fn(cur, ok)
+	next, op, err := fn(cur, ok)
 	if err != nil {
 		return err
 	}
-	switch v := mut.(type) {
-	case KeepScalar:
-	case SetScalar:
-		m.kv[raw] = v.Value
+	switch op {
+	case OpKeep:
+	case OpWrite:
+		m.kv[raw] = next
 		if ttl > 0 {
 			m.ttls[raw] = ttl
 		}
-	case DeleteScalar:
+	case OpDelete:
 		delete(m.kv, raw)
-	case nil:
 	}
 	return nil
 }
@@ -243,6 +242,10 @@ func (m *memMigrateKV) HIncrBy(_ context.Context, _ HashKey, _ string, _ int64) 
 	return 0, errors.New("not needed")
 }
 
+func (m *memMigrateKV) RecordUsage(_ context.Context, _ HashKey, _ string, _, _ int64, _ time.Duration) error {
+	return errors.New("not needed")
+}
+
 func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 	kv := newMemMigrateKV()
 	kv.kv["key:/g"] = "gemini/gemini-2.5-flash"
@@ -260,7 +263,6 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 	kv.kv["vote:g1"] = `{"id":"p1","topic":"eat","options":["a","b"]}`
 	kv.hashes["vote:g1:votes"] = map[string]string{"u1": "p1:0"}
 	kv.kv["todo:u1"] = `{"nextId":2}`
-	kv.kv["todo:model:u1"] = "openai/gpt-5"
 	kv.kv["logs:g1"] = `["a.log"]`
 
 	ctx := t.Context()
@@ -270,7 +272,7 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DryRun failed: %v", err)
 	}
-	if dryRep.Scanned != 16 || dryRep.Migrated != 16 || dryRep.Cleaned != 16 {
+	if dryRep.Scanned != 15 || dryRep.Migrated != 15 || dryRep.Cleaned != 15 {
 		t.Fatalf("unexpected DryRun report: %+v", dryRep)
 	}
 	if len(dryRep.Warnings) != 1 || !strings.Contains(dryRep.Warnings[0], "$lol") {
@@ -280,12 +282,12 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 		t.Fatal("DryRun must not write v2 keys")
 	}
 
-	// 2. Real migration without cleanup copies all 16 keys and keeps v1 intact.
+	// 2. Real migration without cleanup copies all 15 keys and keeps v1 intact.
 	rep, err := MigrateV1ToV2(ctx, kv, MigrateOptions{})
 	if err != nil {
 		t.Fatalf("Migrate failed: %v", err)
 	}
-	if rep.Migrated != 16 || rep.Cleaned != 0 {
+	if rep.Migrated != 15 || rep.Cleaned != 0 {
 		t.Fatalf("unexpected Migrate report: %+v", rep)
 	}
 	if got, ok, _ := kv.Get(ctx, AliasKey("")); !ok || got != "openrouter/gpt-5" {
@@ -316,12 +318,12 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 		t.Fatalf("MetaKey version = (%q, %v)", ver, ok)
 	}
 
-	// 3. Re-running migration is 100% idempotent (migrated=0, skipped=16).
+	// 3. Re-running migration is 100% idempotent (migrated=0, skipped=15).
 	rep2, err := MigrateV1ToV2(ctx, kv, MigrateOptions{})
 	if err != nil {
 		t.Fatalf("2nd Migrate failed: %v", err)
 	}
-	if rep2.Migrated != 0 || rep2.Skipped != 16 {
+	if rep2.Migrated != 0 || rep2.Skipped != 15 {
 		t.Fatalf("expected full idempotent skip on 2nd run, got %+v", rep2)
 	}
 
@@ -330,8 +332,8 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cleanup failed: %v", err)
 	}
-	if rep3.Cleaned != 16 {
-		t.Fatalf("expected 16 v1 keys cleaned, got %d", rep3.Cleaned)
+	if rep3.Cleaned != 15 {
+		t.Fatalf("expected 15 v1 keys cleaned, got %d", rep3.Cleaned)
 	}
 	if _, ok := kv.kv["key:/g"]; ok {
 		t.Fatal("legacy key:/g should have been deleted")

@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -37,20 +36,14 @@ type aliyunBalanceResponse struct {
 	} `json:"Data"`
 }
 
-func loadAliyunCredentials() (aliyunCredentials, error) {
-	accessKeyID := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID"))
-	if accessKeyID == "" {
-		accessKeyID = strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_Id"))
-	}
-	accessKeySecret := strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET"))
-	if accessKeyID == "" || accessKeySecret == "" {
+func validateAliyunCredentials(creds aliyunCredentials) (aliyunCredentials, error) {
+	creds.accessKeyID = strings.TrimSpace(creds.accessKeyID)
+	creds.accessKeySecret = strings.TrimSpace(creds.accessKeySecret)
+	creds.securityToken = strings.TrimSpace(creds.securityToken)
+	if creds.accessKeyID == "" || creds.accessKeySecret == "" {
 		return aliyunCredentials{}, model.ErrServiceUnavailable("alibaba cloud credentials are not configured")
 	}
-	return aliyunCredentials{
-		accessKeyID:     accessKeyID,
-		accessKeySecret: accessKeySecret,
-		securityToken:   strings.TrimSpace(os.Getenv("ALIBABA_CLOUD_SECURITY_TOKEN")),
-	}, nil
+	return creds, nil
 }
 
 // signAliyunACS3 computes the ACS3-HMAC-SHA256 Authorization header value for an empty-body POST / RPC request.
@@ -98,8 +91,8 @@ func newAliyunNonce() string {
 	return hex.EncodeToString(buf[:])
 }
 
-func queryAliyunBalance(ctx context.Context, client *http.Client, now time.Time) (string, error) {
-	creds, err := loadAliyunCredentials()
+func queryAliyunBalance(ctx context.Context, client *http.Client, rawCreds aliyunCredentials, now time.Time) (string, error) {
+	creds, err := validateAliyunCredentials(rawCreds)
 	if err != nil {
 		return "", err
 	}

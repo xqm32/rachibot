@@ -85,15 +85,11 @@ func todoBoardButtons(ctx context.Context, board TodoBoard, groupMode bool) [][]
 	return rows
 }
 
-func todoTypedKey(scope string) store.TypedScalar[TodoBoard] {
-	return store.NewJSONScalar[TodoBoard](store.TodoKey(scope))
-}
-
 func loadTodoBoard(ctx context.Context, kv store.KVReader, scope string) (TodoBoard, error) {
 	if kv == nil {
 		return TodoBoard{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
-	board, ok, err := store.GetTyped(ctx, kv, todoTypedKey(scope))
+	board, ok, err := store.GetJSON[TodoBoard](ctx, kv, store.TodoKey(scope))
 	if err != nil {
 		return TodoBoard{}, fmt.Errorf("decode todo board: %w", err)
 	}
@@ -114,7 +110,7 @@ func updateTodoBoard(
 		return TodoBoard{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	var finalBoard TodoBoard
-	err := store.UpdateTyped(ctx, kv, todoTypedKey(scope), 0, func(board TodoBoard, exists bool) (TodoBoard, store.ScalarOp, error) {
+	err := store.UpdateJSON(ctx, kv, store.TodoKey(scope), 0, func(board TodoBoard, exists bool) (TodoBoard, store.ScalarOp, error) {
 		if !exists {
 			board = TodoBoard{nextID: 1}
 		}

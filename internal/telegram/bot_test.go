@@ -141,7 +141,7 @@ func TestParseBotCommand(t *testing.T) {
 		t.Fatalf("unexpected reply document parse: (%v, %#v)", ok, cmd)
 	}
 
-	// Private chat direct message without /x prefix
+	// Private chat direct message without /x prefix sets empty Group for global preference fallback
 	cmd, ok = parseBotCommand(Update{
 		Message: &Message{
 			From: &User{ID: 9},
@@ -149,8 +149,27 @@ func TestParseBotCommand(t *testing.T) {
 			Text: "/g 私聊直发",
 		},
 	})
-	if !ok || cmd.(xCommand).Req.Msg != "/g 私聊直发" {
+	if !ok || cmd.(xCommand).Req.Msg != "/g 私聊直发" || cmd.(xCommand).Req.Group != "" {
 		t.Fatalf("unexpected private chat parse: (%v, %#v)", ok, cmd)
+	}
+
+	// Group chat keeps numeric Chat.ID as Group; /xxkcd parses, /xmigrate and /xlist do not.
+	cmd, ok = parseBotCommand(Update{
+		Message: &Message{
+			From: &User{ID: 9},
+			Chat: Chat{ID: -100, Type: "group"},
+			Text: "/xxkcd 303",
+		},
+	})
+	if !ok || cmd.(xCommand).Req.Group != "-100" || cmd.(xCommand).Req.Msg != "xkcd 303" {
+		t.Fatalf("unexpected group /xxkcd parse: (%v, %#v)", ok, cmd)
+	}
+	for _, removed := range []string{"/xmigrate dry", "/xlist"} {
+		if _, ok := parseBotCommand(Update{
+			Message: &Message{Chat: Chat{ID: -100, Type: "group"}, Text: removed},
+		}); ok {
+			t.Fatalf("compact command %q must not match in group chat", removed)
+		}
 	}
 }
 
@@ -854,6 +873,78 @@ func TestCuratedTelegramRegressions(t *testing.T) {
 		}, "mybot")
 		if !ok2 || cmd2.(xCommand).Req.Msg != "/agent/openai/gpt-5@openai query" {
 			t.Fatalf("compact @openai => (%v, %#v)", ok2, cmd2)
+		}
+	})
+
+	t.Run("private callback uses empty Group and ImagesResponse forwards Text", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotGroup string
+		var photos []string
+		var messages []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sendPhoto":
+				var body struct {
+					Photo string `json:"photo"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				photos = append(photos, body.Photo)
+				mu.Unlock()
+			case "/sendMessage":
+				var body struct {
+					Text string `json:"text"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				messages = append(messages, body.Text)
+				mu.Unlock()
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		h := stubHandler{
+			fn: func(_ context.Context, req model.Request) (model.Response, error) {
+				if req.Msg == "todo" {
+					mu.Lock()
+					gotGroup = req.Group
+					mu.Unlock()
+					return model.TextResponse{Text: "DM board"}, nil
+				}
+				return model.ImagesResponse{
+					URLs: []string{"https://img.example/1.png"},
+					Text: "Here is your cat",
+				}, nil
+			},
+		}
+		bot := NewBot(Config{BotToken: "tok"}, h, srv.Client())
+		bot.apiBase = srv.URL
+
+		bot.handleCallbackQuery(t.Context(), callbackCommand{
+			QueryID:    "cq-dm",
+			Target:     replyTarget{ChatID: 77, MessageID: 1},
+			ChatType:   "private",
+			FromUserID: 77,
+			Data:       "t:ls",
+		})
+		bot.HandleUpdate(t.Context(), Update{
+			UpdateID: 900,
+			Message:  &Message{Chat: Chat{ID: 77, Type: "private"}, From: &User{ID: 77}, Text: "/x draw"},
+		})
+		bot.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if gotGroup != "" {
+			t.Fatalf("private callback Group = %q, want empty", gotGroup)
+		}
+		if len(photos) != 1 || photos[0] != "https://img.example/1.png" {
+			t.Fatalf("photos = %v, want [https://img.example/1.png]", photos)
+		}
+		if len(messages) != 1 || messages[0] != "Here is your cat" {
+			t.Fatalf("messages = %v, want [Here is your cat]", messages)
 		}
 	})
 }
