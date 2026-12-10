@@ -565,10 +565,23 @@ func (p *Pipeline) postProcess(
 
 	usagePayload := map[string]any{"modelId": res.ModelID}
 	maps.Copy(usagePayload, res.Usage)
+	usageKey := store.UsageKey(plan.QQ, plan.Group)
 	if usageJSON, err := json.Marshal(usagePayload); err != nil {
 		slog.WarnContext(ctx, "marshal usage payload failed", "qq", plan.QQ, "group", plan.Group, "err", err)
-	} else if err := p.kv.Set(ctx, store.UsageKey(plan.QQ, plan.Group), string(usageJSON)); err != nil {
-		slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+	} else {
+		if _, err := p.kv.HSet(ctx, usageKey, "last", string(usageJSON)); err != nil {
+			slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+		} else {
+			_, _ = p.kv.HIncrBy(ctx, usageKey, "total_calls", 1)
+			inTok, outTok, _ := extractGenAITokens(res.Usage)
+			if inTok > 0 {
+				_, _ = p.kv.HIncrBy(ctx, usageKey, "total_in", inTok)
+			}
+			if outTok > 0 {
+				_, _ = p.kv.HIncrBy(ctx, usageKey, "total_out", outTok)
+			}
+			_ = p.kv.Expire(ctx, usageKey, 30*24*time.Hour)
+		}
 	}
 
 	if !plan.SkipContext {
@@ -577,7 +590,7 @@ func (p *Pipeline) postProcess(
 			slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", err)
 		} else {
 			ctxKey := store.ContextKey(plan.QQ, plan.Group)
-			if err := p.kv.AppendCappedList(ctx, ctxKey, 42, time.Hour, string(ctxJSON)); err != nil {
+			if err := p.kv.AppendCappedList(ctx, ctxKey, 42, 2*time.Hour, string(ctxJSON)); err != nil {
 				slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", err)
 			}
 		}

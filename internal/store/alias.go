@@ -18,7 +18,10 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 		return "", nil, model.ErrBadInput("未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好")
 	}
 	name = chain[len(chain)-1]
-	seen := map[string]struct{}{name: {}}
+	seen := make(map[string]struct{}, len(chain))
+	for _, entry := range chain {
+		seen[entry] = struct{}{}
+	}
 
 	for !strings.Contains(name, "/") {
 		if len(chain) > maxHops {

@@ -231,7 +231,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 			if err != nil {
 				return nil, "error", "", err
 			}
-			return textResp(strconv.FormatInt(n, 10)), "builtin", "", nil
+			if n == 0 {
+				return textResp("📭 当前没有需要清空的会话记忆"), "builtin", "", nil
+			}
+			return textResp("🧹 已清空当前会话记忆"), "builtin", "", nil
 		case "context":
 			convContext, err := p.loadContext(ctx, inv, true)
 			if err != nil {
@@ -239,6 +242,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 			}
 			if inv.Tags.Has("raw") {
 				return model.JSONResponse{Value: convContext}, "builtin", "", nil
+			}
+			if len(convContext) == 0 {
+				return textResp("📭 当前暂无对话记忆"), "builtin", "", nil
 			}
 			return textResp(formatContextSummary(convContext)), "builtin", "", nil
 		}
@@ -595,11 +601,17 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 
 	out = []model.Message{}
 	hasExplicit := forceInspect || inv.Context.Enabled() || inv.Tags.Has("context")
-	featKey := store.FeatureKey(inv.QQ)
+	prefKey := store.PrefKey(inv.QQ, inv.Group)
 	if !hasExplicit {
-		featCtx, _, err := p.kv.HGet(ctx, featKey, "context")
+		featCtx, found, err := p.kv.HGet(ctx, prefKey, "context")
 		if err != nil {
 			return nil, err
+		}
+		if !found && inv.Group != "" {
+			featCtx, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "context")
+			if err != nil {
+				return nil, err
+			}
 		}
 		if featCtx != "true" {
 			return out, nil
@@ -617,13 +629,19 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 		length = defaultContext
 	}
 	if hasExplicitLen {
-		if _, err := p.kv.HSet(ctx, featKey, "length", strconv.Itoa(length)); err != nil {
-			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "err", err)
+		if _, err := p.kv.HSet(ctx, prefKey, "length", strconv.Itoa(length)); err != nil {
+			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "group", inv.Group, "err", err)
 		}
 	} else {
-		featLen, _, err := p.kv.HGet(ctx, featKey, "length")
+		featLen, found, err := p.kv.HGet(ctx, prefKey, "length")
 		if err != nil {
 			return nil, err
+		}
+		if !found && inv.Group != "" {
+			featLen, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "length")
+			if err != nil {
+				return nil, err
+			}
 		}
 		length, _ = parseContextLength(featLen, defaultContext)
 	}

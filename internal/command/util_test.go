@@ -10,6 +10,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
 )
 
 func TestTimestampAndWorldClock(t *testing.T) {
@@ -52,7 +53,7 @@ func TestRollAndPick(t *testing.T) {
 	}
 
 	kv := newMemKV()
-	kv.kv["key:lunch"] = "火锅\n烧烤\n日料"
+	_ = kv.Set(t.Context(), store.Key("lunch"), "火锅\n烧烤\n日料")
 	d := &Deps{KV: kv}
 
 	// "roll back" without digits must not falsely trigger dice roller.

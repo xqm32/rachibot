@@ -55,10 +55,14 @@ type KVStore interface {
 	Set(ctx context.Context, key ScalarKey, value string) error
 	SetEX(ctx context.Context, key ScalarKey, value string, ttl time.Duration) error
 	Expire(ctx context.Context, key RedisKey, ttl time.Duration) error
+	TTL(ctx context.Context, key RedisKey) (time.Duration, error)
 	Del(ctx context.Context, key RedisKey) (int64, error)
+	Scan(ctx context.Context, match string, count int64) ([]string, error)
 	UpdateScalar(ctx context.Context, key ScalarKey, ttl time.Duration, fn func(cur string, exists bool) (ScalarMutation, error)) error
 	AppendCappedList(ctx context.Context, key ListKey, maxLen int64, ttl time.Duration, values ...string) error
 	HSet(ctx context.Context, key HashKey, field, value string) (int64, error)
+	HDel(ctx context.Context, key HashKey, fields ...string) (int64, error)
+	HIncrBy(ctx context.Context, key HashKey, field string, incr int64) (int64, error)
 }
 
 // ObjectStore defines the object storage operations needed by rachibot.

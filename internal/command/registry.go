@@ -159,6 +159,7 @@ var (
 		{Name: "set", AllowLong: true, PrefixWords: []string{"set"}, Bind: bindWord("set", handleSet)},
 		{Name: "get_history", AllowLong: true, PrefixWords: []string{"get history"}, Bind: bindWord("get history", handleGetHistory)},
 		{Name: "get", AllowLong: true, PrefixWords: []string{"get"}, Bind: bindWord("get", handleGet)},
+		{Name: "migrate", PrefixWords: []string{"migrate"}, Bind: bindWord("migrate", handleMigrate)},
 		{Name: "logs", AllowLong: true, PrefixWords: []string{"logs"}, Bind: bindWord("logs", handleLogs)},
 		{Name: "log", AllowLong: true, PrefixWords: []string{"log"}, Bind: bindWord("log", handleLog)},
 		{Name: "memo", AllowLong: true, PrefixWords: []string{"memo"}, Bind: bindWord("memo", handleMemo)},

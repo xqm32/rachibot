@@ -12,38 +12,47 @@ import (
 )
 
 func TestKeyBuilders(t *testing.T) {
-	if got := Key("foo").String(); got != "key:foo" {
+	if got := Key("foo").String(); got != "rb:v2:kv:foo" {
 		t.Fatalf("Key = %q", got)
 	}
-	if got := KeyHistory("foo").String(); got != "key:foo:history" {
+	if got := KeyHistory("foo").String(); got != "rb:v2:audit:kv:foo" {
 		t.Fatalf("KeyHistory = %q", got)
 	}
-	if got := AliasKey("g").String(); got != "key:/g" {
+	if got := AliasKey("g").String(); got != "rb:v2:alias:g" {
 		t.Fatalf("AliasKey = %q", got)
 	}
-	if got := TagKey("concise").String(); got != "key:#concise" {
+	if got := AliasKey("").String(); got != "rb:v2:alias:default" {
+		t.Fatalf("AliasKey(\"\") = %q", got)
+	}
+	if got := TagKey("concise").String(); got != "rb:v2:prompt:concise" {
 		t.Fatalf("TagKey = %q", got)
 	}
-	if got := FeatureKey("u1").String(); got != "feature:u1" {
-		t.Fatalf("FeatureKey = %q", got)
+	if got := CfgKey("$urls").String(); got != "rb:v2:cfg:urls" {
+		t.Fatalf("CfgKey = %q", got)
 	}
-	if got := ContextKey("u1", "g1").String(); got != "context:u1:g1" {
+	if got := PrefKey("u1", "g1").String(); got != "rb:v2:pref:u1:g1" {
+		t.Fatalf("PrefKey = %q", got)
+	}
+	if got := PrefGlobalKey("u1").String(); got != "rb:v2:pref:u1:global" {
+		t.Fatalf("PrefGlobalKey = %q", got)
+	}
+	if got := ContextKey("u1", "g1").String(); got != "rb:v2:ctx:u1:g1" {
 		t.Fatalf("ContextKey = %q", got)
 	}
-	if got := UsageKey("u1", "g1").String(); got != "usage:u1:g1:last" {
+	if got := UsageKey("u1", "g1").String(); got != "rb:v2:usage:u1:g1" {
 		t.Fatalf("UsageKey = %q", got)
 	}
-	if got := LogsKey("g1").String(); got != "logs:g1" {
+	if got := LogsKey("g1").String(); got != "rb:v2:logs:g1" {
 		t.Fatalf("LogsKey = %q", got)
 	}
-	if got := WatchKey("u1").String(); got != "watch:u1" {
+	if got := WatchKey("u1").String(); got != "rb:v2:watch:u1" {
 		t.Fatalf("WatchKey = %q", got)
 	}
-	if got := VoteKey("g1").String(); got != "vote:g1" {
+	if got := VoteKey("g1").String(); got != "rb:v2:vote:g1" {
 		t.Fatalf("VoteKey = %q", got)
 	}
-	if got := QuotesKey("g1").String(); got != "quotes:g1" {
-		t.Fatalf("QuotesKey = %q", got)
+	if got := QuoteKey("g1").String(); got != "rb:v2:quote:g1" {
+		t.Fatalf("QuoteKey = %q", got)
 	}
 }
 

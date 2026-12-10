@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -110,6 +111,31 @@ func (m *memKV) LRange(_ context.Context, key store.ListKey, _, _ int64) ([]stri
 	copy(out, m.lists[key.String()])
 	return out, nil
 }
+func (m *memKV) TTL(_ context.Context, _ store.RedisKey) (time.Duration, error) {
+	return -1, nil
+}
+func (m *memKV) Scan(_ context.Context, match string, _ int64) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix, hasStar := strings.CutSuffix(match, "*")
+	var out []string
+	for k := range m.kv {
+		if !hasStar && k == match || hasStar && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	for k := range m.lists {
+		if !hasStar && k == match || hasStar && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	for k := range m.hashes {
+		if !hasStar && k == match || hasStar && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
 func (m *memKV) HGet(_ context.Context, key store.HashKey, field string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -132,6 +158,31 @@ func (m *memKV) HGetAll(_ context.Context, key store.HashKey) (map[string]string
 	out := make(map[string]string, len(m.hashes[key.String()]))
 	maps.Copy(out, m.hashes[key.String()])
 	return out, nil
+}
+func (m *memKV) HDel(_ context.Context, key store.HashKey, fields ...string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.hashes[key.String()]
+	var n int64
+	for _, f := range fields {
+		if _, ok := h[f]; ok {
+			delete(h, f)
+			n++
+		}
+	}
+	return n, nil
+}
+func (m *memKV) HIncrBy(_ context.Context, key store.HashKey, field string, incr int64) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw := key.String()
+	if m.hashes[raw] == nil {
+		m.hashes[raw] = make(map[string]string)
+	}
+	cur, _ := strconv.ParseInt(m.hashes[raw][field], 10, 64)
+	next := cur + incr
+	m.hashes[raw][field] = strconv.FormatInt(next, 10)
+	return next, nil
 }
 
 type fakeORMeta struct{}
@@ -224,13 +275,22 @@ func TestShortCircuitCommands(t *testing.T) {
 		t.Fatalf("echo #ref = (%+v, %v, %v)", r, ok, err)
 	}
 
-	// features enable/disable/reset
-	if _, _, err := run(model.Request{QQ: "u1", Msg: "enable context"}); err != nil {
-		t.Fatal(err)
+	// features enable/disable/reset + migrate command
+	r, _, err = run(model.Request{QQ: "u1", Group: "g1", Msg: "enable context"})
+	if err != nil || model.ResponseText(r) != "✅ 已开启 context" {
+		t.Fatalf("enable context = (%+v, %v)", r, err)
 	}
-	r, _, err = run(model.Request{QQ: "u1", Msg: "features"})
+	if _, _, err := run(model.Request{QQ: "u1", Group: "g1", Msg: "enable unknown_flag"}); err == nil {
+		t.Fatal("expected unknown feature name to fail")
+	}
+	r, _, err = run(model.Request{QQ: "u1", Group: "g1", Msg: "features"})
 	if err != nil || model.ResponseText(r) != "context: true" {
 		t.Fatalf("features = (%+v, %v)", r, err)
+	}
+	kv.kv["key:/legacy"] = "openai/gpt-5"
+	r, ok, err = run(model.Request{QQ: "u1", Msg: "migrate dry"})
+	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "预演") {
+		t.Fatalf("migrate dry = (%+v, %v, %v)", r, ok, err)
 	}
 
 	// rooms using httptest
@@ -240,8 +300,8 @@ func TestShortCircuitCommands(t *testing.T) {
 	defer roomSrv.Close()
 	d.HTTPClient = roomSrv.Client()
 	d.PublicHTTPClient = roomSrv.Client()
-	kv.kv["key:$urls"] = "S1: " + roomSrv.URL
-	kv.kv["key:#announcement"] = "🈚️"
+	_ = kv.Set(ctx, store.Key("$urls"), "S1: "+roomSrv.URL)
+	_ = kv.Set(ctx, store.Key("#announcement"), "🈚️")
 	r, ok, err = run(model.Request{Msg: "r"})
 	if err != nil || !ok || !strings.Contains(model.ResponseText(r), "0007 👉 Alice 🆚 Bob") {
 		t.Fatalf("rooms = (%+v, %v, %v)", r, ok, err)

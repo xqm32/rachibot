@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +62,34 @@ func (f *fakeKV) SetEX(_ context.Context, key store.ScalarKey, value string, _ t
 
 func (f *fakeKV) Expire(_ context.Context, _ store.RedisKey, _ time.Duration) error {
 	return nil
+}
+
+func (f *fakeKV) TTL(_ context.Context, _ store.RedisKey) (time.Duration, error) {
+	return -1, nil
+}
+
+func (f *fakeKV) Scan(_ context.Context, match string, _ int64) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prefix, hasStar := strings.CutSuffix(match, "*")
+	var out []string
+	for k := range f.kv {
+		if !hasStar && k == match || hasStar && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	for k := range f.lists {
+		if !hasStar && k == match || hasStar && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	for k := range f.hashes {
+		if !hasStar && k == match || hasStar && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 func (f *fakeKV) UpdateScalar(
@@ -167,6 +197,33 @@ func (f *fakeKV) HGetAll(_ context.Context, key store.HashKey) (map[string]strin
 	out := make(map[string]string)
 	maps.Copy(out, f.hashes[key.String()])
 	return out, nil
+}
+
+func (f *fakeKV) HDel(_ context.Context, key store.HashKey, fields ...string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h := f.hashes[key.String()]
+	var n int64
+	for _, field := range fields {
+		if _, ok := h[field]; ok {
+			delete(h, field)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *fakeKV) HIncrBy(_ context.Context, key store.HashKey, field string, incr int64) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw := key.String()
+	if f.hashes[raw] == nil {
+		f.hashes[raw] = make(map[string]string)
+	}
+	cur, _ := strconv.ParseInt(f.hashes[raw][field], 10, 64)
+	next := cur + incr
+	f.hashes[raw][field] = strconv.FormatInt(next, 10)
+	return next, nil
 }
 
 func (f *fakeKV) MGet(_ context.Context, keys ...store.ScalarKey) ([]string, []bool, error) {
@@ -1257,7 +1314,7 @@ func TestEvalAIPlanFastErrorCancelsHungMemo(t *testing.T) {
 func TestPipelineHelpImageAndFallbacks(t *testing.T) {
 	t.Run("bare help generates 2K 3:4 infographic without reading or polluting context", func(t *testing.T) {
 		kv := newFakeKV()
-		_, _ = kv.HSet(t.Context(), store.FeatureKey("u1"), "context", "true")
+		_, _ = kv.HSet(t.Context(), store.PrefKey("u1", "g1"), "context", "true")
 		_ = kv.AppendCappedList(t.Context(), store.ContextKey("u1", "g1"), 42, time.Hour, `[{"role":"user","parts":[{"type":"text","text":"prior"}]}]`)
 		s3 := &fakeS3{}
 		gem := &fakeGemini{

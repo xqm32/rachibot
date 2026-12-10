@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -133,38 +132,56 @@ func handleEcho(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 
 func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest string, enable bool) (model.Response, error) {
 	val := "false"
+	verb := "关闭"
 	if enable {
 		val = "true"
+		verb = "开启"
 	}
 	feature, _ := splitArg(rest)
-	if feature == "" {
+	featureLower := strings.ToLower(strings.TrimSpace(feature))
+	if featureLower == "" {
 		if enable {
 			return nil, usageError("/xenable <功能名>", "/xenable context")
 		}
 		return nil, usageError("/xdisable <功能名>", "/xdisable context")
 	}
-	n, err := d.KV.HSet(ctx, store.FeatureKey(inv.QQ), feature, val)
-	if err != nil {
+	switch featureLower {
+	case "context", "cheerio":
+	default:
+		return nil, model.ErrBadInput("支持的功能开关：context（自动上下文）、cheerio（链接正文抓取）\n示例：/xenable context")
+	}
+	if _, err := d.KV.HSet(ctx, store.PrefKey(inv.QQ, inv.Group), featureLower, val); err != nil {
 		return nil, err
 	}
-	return textResp(strconv.FormatInt(n, 10)), nil
+	return textResp(fmt.Sprintf("✅ 已%s %s", verb, featureLower)), nil
 }
 
 func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	key := store.FeatureKey(inv.QQ)
+	key := store.PrefKey(inv.QQ, inv.Group)
 	if inv.Tags.Has("reset") {
-		n, err := d.KV.Del(ctx, key)
-		if err != nil {
+		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
-		return textResp(strconv.FormatInt(n, 10)), nil
+		return textResp("🧹 已重置当前会话偏好"), nil
 	}
-	features, err := d.KV.HGetAll(ctx, key)
+	features := make(map[string]string)
+	if inv.Group != "" {
+		if global, err := d.KV.HGetAll(ctx, store.PrefGlobalKey(inv.QQ)); err != nil {
+			return nil, err
+		} else {
+			maps.Copy(features, global)
+		}
+	}
+	scoped, err := d.KV.HGetAll(ctx, key)
 	if err != nil {
 		return nil, err
 	}
+	maps.Copy(features, scoped)
 	if inv.Tags.Has("raw") {
 		return jsonResp(features), nil
+	}
+	if len(features) == 0 {
+		return textResp("📭 当前暂无自定义功能开关（可用 /xenable context 开启）"), nil
 	}
 	keys := slices.Sorted(maps.Keys(features))
 	lines := make([]string, len(keys))
@@ -172,4 +189,30 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 		lines[i] = k + ": " + features[k]
 	}
 	return textResp(strings.Join(lines, "\n")), nil
+}
+
+func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if d == nil || d.KV == nil {
+		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
+	}
+	arg := strings.ToLower(strings.TrimSpace(rest))
+	dryRun := inv.Tags.Has("dry") || inv.Tags.Has("dry-run")
+	cleanup := inv.Tags.Has("cleanup")
+	switch arg {
+	case "":
+	case "dry", "dry-run":
+		dryRun = true
+	case "cleanup":
+		cleanup = true
+	default:
+		return nil, usageError("/xmigrate [dry|cleanup]", "/xmigrate dry")
+	}
+	report, err := store.MigrateV1ToV2(ctx, d.KV, store.MigrateOptions{
+		DryRun:  dryRun,
+		Cleanup: cleanup,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return textResp(report.Format()), nil
 }

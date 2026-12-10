@@ -116,6 +116,15 @@ func TestQuoteBoard(t *testing.T) {
 	if err != nil || !strings.Contains(model.ResponseText(randRes), "💬") {
 		t.Fatalf("quote random = (%q, %v)", model.ResponseText(randRes), err)
 	}
+
+	rmRes, err := handleQuote(t.Context(), d, dsl.Invocation{Group: "g1"}, "rm 2")
+	if err != nil || !strings.Contains(model.ResponseText(rmRes), "已删除语录 #2") {
+		t.Fatalf("quote rm 2 = (%q, %v)", model.ResponseText(rmRes), err)
+	}
+	listAfter, err := handleQuote(t.Context(), d, dsl.Invocation{Group: "g1"}, "list")
+	if err != nil || strings.Contains(model.ResponseText(listAfter), "需求又改了") {
+		t.Fatalf("expected quote #2 deleted, got:\n%s", model.ResponseText(listAfter))
+	}
 }
 
 func TestVoteConcurrentNoLostUpdates(t *testing.T) {
@@ -172,10 +181,10 @@ func TestVoteEpochIsolationPreventsGhostVotes(t *testing.T) {
 	if _, err := handleVote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, "B | P | Q"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kv.HSet(t.Context(), store.VoteVotesKey("g1"), "ghost-voter", "stale-epoch:0"); err != nil {
+	if _, err := kv.HSet(t.Context(), store.VoteKey("g1"), "v:ghost-voter", "stale-epoch:0"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kv.HSet(t.Context(), store.VoteVotesKey("g1"), "legacy-ghost", "0"); err != nil {
+	if _, err := kv.HSet(t.Context(), store.VoteKey("g1"), "v:legacy-ghost", "0"); err != nil {
 		t.Fatal(err)
 	}
 

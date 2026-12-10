@@ -113,21 +113,45 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 }
 
 func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
-	raw, ok, err := d.KV.Get(ctx, store.UsageKey(inv.QQ, inv.Group))
+	fields, err := d.KV.HGetAll(ctx, store.UsageKey(inv.QQ, inv.Group))
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	raw := fields["last"]
+	if raw == "" {
 		return nil, model.ErrMissing("当前会话还没有用量记录（请先发起一次模型对话）")
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return nil, err
 	}
+	if inv.Tags.Has("raw") {
+		if totalCalls := fields["total_calls"]; totalCalls != "" {
+			m["totalCalls"] = totalCalls
+		}
+		if totalIn := fields["total_in"]; totalIn != "" {
+			m["totalIn"] = totalIn
+		}
+		if totalOut := fields["total_out"]; totalOut != "" {
+			m["totalOut"] = totalOut
+		}
+		return jsonResp(m), nil
+	}
 	keys := slices.Sorted(maps.Keys(m))
-	lines := make([]string, len(keys))
-	for i, k := range keys {
-		lines[i] = fmt.Sprintf("%s: %v", k, m[k])
+	lines := make([]string, 0, len(keys)+1)
+	for _, k := range keys {
+		lines = append(lines, fmt.Sprintf("%s: %v", k, m[k]))
+	}
+	if totalCalls, ok := fields["total_calls"]; ok && totalCalls != "" {
+		inTot := fields["total_in"]
+		if inTot == "" {
+			inTot = "0"
+		}
+		outTot := fields["total_out"]
+		if outTot == "" {
+			outTot = "0"
+		}
+		lines = append(lines, fmt.Sprintf("累计: %s 次调用 · 输入 %s / 输出 %s tokens", totalCalls, inTot, outTot))
 	}
 	return textResp(strings.Join(lines, "\n")), nil
 }

@@ -19,6 +19,13 @@ import (
 var redisTracer = otel.Tracer("rachibot/store/redis")
 
 func redisKeyPrefix(key string) string {
+	if strings.HasPrefix(key, "rb:v2:") {
+		rest := key[len("rb:v2:"):]
+		if domain, _, ok := strings.Cut(rest, ":"); ok {
+			return "rb:v2:" + domain
+		}
+		return key
+	}
 	prefix, rest, ok := strings.Cut(key, ":")
 	if !ok {
 		return key
@@ -386,4 +393,63 @@ func (s *RedisStore) HGetAll(ctx context.Context, key HashKey) (map[string]strin
 	}
 	telemetry.EndSpan(span, err)
 	return out, err
+}
+
+// HDel removes fields from hash key and returns the number of deleted fields.
+func (s *RedisStore) HDel(ctx context.Context, key HashKey, fields ...string) (int64, error) {
+	if len(fields) == 0 {
+		return 0, nil
+	}
+	ctx, span := startRedisSpan(ctx, "HDEL", key.String(), attribute.Int("redis.count", len(fields)))
+	n, err := s.client.HDel(ctx, key.String(), fields...).Result()
+	telemetry.EndSpan(span, err)
+	return n, err
+}
+
+// HIncrBy atomically increments hash field by incr and returns the updated value.
+func (s *RedisStore) HIncrBy(ctx context.Context, key HashKey, field string, incr int64) (int64, error) {
+	ctx, span := startRedisSpan(ctx, "HINCRBY", key.String(), attribute.String("redis.field", field))
+	n, err := s.client.HIncrBy(ctx, key.String(), field, incr).Result()
+	telemetry.EndSpan(span, err)
+	return n, err
+}
+
+// TTL returns the remaining time-to-live of key (or <= 0 if persistent/missing).
+func (s *RedisStore) TTL(ctx context.Context, key RedisKey) (time.Duration, error) {
+	if key == nil {
+		return -2, nil
+	}
+	rawKey := key.String()
+	ctx, span := startRedisSpan(ctx, "TTL", rawKey)
+	ttl, err := s.client.TTL(ctx, rawKey).Result()
+	telemetry.EndSpan(span, err)
+	return ttl, err
+}
+
+// Scan iterates over keys matching pattern using non-blocking cursor pagination.
+func (s *RedisStore) Scan(ctx context.Context, match string, count int64) ([]string, error) {
+	ctx, span := redisTracer.Start(ctx, "redis SCAN",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("db.system.name", "redis"),
+			attribute.String("db.operation.name", "SCAN"),
+		),
+	)
+	var keys []string
+	var cursor uint64
+	for {
+		batch, nextCursor, err := s.client.Scan(ctx, cursor, match, count).Result()
+		if err != nil {
+			telemetry.EndSpan(span, err)
+			return nil, err
+		}
+		keys = append(keys, batch...)
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+	span.SetAttributes(attribute.Int("redis.count", len(keys)))
+	telemetry.EndSpan(span, nil)
+	return keys, nil
 }

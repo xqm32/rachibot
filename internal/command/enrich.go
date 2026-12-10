@@ -568,9 +568,14 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 	if uaErr != nil {
 		slog.WarnContext(ctx, "load $user-agent failed", "err", uaErr)
 	}
-	featureCheerio, _, chErr := d.KV.HGet(ctx, store.FeatureKey(inv.QQ), "cheerio")
+	featureCheerio, hasCheerio, chErr := d.KV.HGet(ctx, store.PrefKey(inv.QQ, inv.Group), "cheerio")
 	if chErr != nil {
 		slog.WarnContext(ctx, "load cheerio feature failed", "qq", inv.QQ, "err", chErr)
+	} else if !hasCheerio && inv.Group != "" {
+		featureCheerio, _, chErr = d.KV.HGet(ctx, store.PrefGlobalKey(inv.QQ), "cheerio")
+		if chErr != nil {
+			slog.WarnContext(ctx, "load global cheerio feature failed", "qq", inv.QQ, "err", chErr)
+		}
 	}
 	useCheerio := featureCheerio == "true" || inv.Tags.Has("cheerio")
 

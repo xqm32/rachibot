@@ -1,6 +1,7 @@
 package command
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -196,15 +197,13 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	if d == nil || d.KV == nil {
 		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	scope := groupScope(inv)
-	key := store.VoteKey(scope)
-	votesKey := store.VoteVotesKey(scope)
+	key := store.VoteKey(groupScope(inv))
 	trimmed := strings.TrimSpace(rest)
 	lower := strings.ToLower(trimmed)
 
 	switch {
 	case trimmed == "" || lower == "status":
-		poll, ok, err := loadPollWithVotes(ctx, d.KV, key, votesKey)
+		poll, ok, err := loadPollWithVotes(ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
@@ -214,7 +213,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		return textResp(formatPollResult(poll, false)), nil
 
 	case lower == "close" || lower == "clear" || lower == "end":
-		poll, ok, err := loadPollWithVotes(ctx, d.KV, key, votesKey)
+		poll, ok, err := loadPollWithVotes(ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +223,6 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
-		_, _ = d.KV.Del(ctx, votesKey)
 		return textResp(formatPollResult(poll, true)), nil
 
 	case strings.ContainsAny(trimmed, "|｜"):
@@ -251,7 +249,7 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			CreatedBy: watchOwner(inv),
 			CreatedAt: d.now().UTC(),
 		}
-		if _, err := d.KV.Del(ctx, votesKey); err != nil {
+		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
 		if err := savePollMeta(ctx, d.KV, key, poll); err != nil {
@@ -274,11 +272,11 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if choice < 1 || choice > len(poll.Options) {
 			return nil, model.ErrBadInput(fmt.Sprintf("选项编号需在 1~%d 之间", len(poll.Options)))
 		}
-		if _, err := d.KV.HSet(ctx, votesKey, watchOwner(inv), encodePollVote(poll.ID, choice-1)); err != nil {
+		if _, err := d.KV.HSet(ctx, key, "v:"+watchOwner(inv), encodePollVote(poll.ID, choice-1)); err != nil {
 			return nil, err
 		}
-		_ = d.KV.Expire(ctx, votesKey, voteTTL)
-		pollWithVotes, ok, err := loadPollWithVotes(ctx, d.KV, key, votesKey)
+		_ = d.KV.Expire(ctx, key, voteTTL)
+		pollWithVotes, ok, err := loadPollWithVotes(ctx, d.KV, key)
 		if err != nil {
 			return nil, err
 		}
@@ -312,22 +310,38 @@ func decodePollVote(raw, expectedPollID string) (int, bool) {
 	return idx, err == nil
 }
 
-func loadPoll(ctx context.Context, kv store.KVReader, key store.ScalarKey) (groupPoll, bool, error) {
-	return store.GetTyped(ctx, kv, store.NewJSONScalar[groupPoll](key))
-}
-
-func loadPollWithVotes(ctx context.Context, kv store.KVReader, key store.ScalarKey, votesKey store.HashKey) (groupPoll, bool, error) {
-	poll, ok, err := loadPoll(ctx, kv, key)
-	if err != nil || !ok {
+func loadPoll(ctx context.Context, kv store.KVReader, key store.HashKey) (groupPoll, bool, error) {
+	rawMeta, ok, err := kv.HGet(ctx, key, "_meta")
+	if err != nil || !ok || rawMeta == "" {
 		return groupPoll{}, false, err
 	}
-	rawVotes, err := kv.HGetAll(ctx, votesKey)
+	var poll groupPoll
+	if err := json.Unmarshal([]byte(rawMeta), &poll); err != nil {
+		return groupPoll{}, false, err
+	}
+	return poll, true, nil
+}
+
+func loadPollWithVotes(ctx context.Context, kv store.KVReader, key store.HashKey) (groupPoll, bool, error) {
+	fields, err := kv.HGetAll(ctx, key)
 	if err != nil {
 		return groupPoll{}, false, err
 	}
-	merged := make(map[string]int, len(poll.Votes)+len(rawVotes))
+	rawMeta := fields["_meta"]
+	if rawMeta == "" {
+		return groupPoll{}, false, nil
+	}
+	var poll groupPoll
+	if err := json.Unmarshal([]byte(rawMeta), &poll); err != nil {
+		return groupPoll{}, false, err
+	}
+	merged := make(map[string]int, len(poll.Votes)+len(fields))
 	maps.Copy(merged, poll.Votes)
-	for voter, raw := range rawVotes {
+	for field, raw := range fields {
+		voter, isVote := strings.CutPrefix(field, "v:")
+		if !isVote {
+			continue
+		}
 		if idx, valid := decodePollVote(raw, poll.ID); valid {
 			merged[voter] = idx
 		}
@@ -336,8 +350,15 @@ func loadPollWithVotes(ctx context.Context, kv store.KVReader, key store.ScalarK
 	return poll, true, nil
 }
 
-func savePollMeta(ctx context.Context, kv store.KVStore, key store.ScalarKey, poll groupPoll) error {
-	return store.SetEXTyped(ctx, kv, store.NewJSONScalar[groupPoll](key), poll, voteTTL)
+func savePollMeta(ctx context.Context, kv store.KVStore, key store.HashKey, poll groupPoll) error {
+	raw, err := json.Marshal(poll)
+	if err != nil {
+		return err
+	}
+	if _, err := kv.HSet(ctx, key, "_meta", string(raw)); err != nil {
+		return err
+	}
+	return kv.Expire(ctx, key, voteTTL)
 }
 
 func formatPollResult(poll groupPoll, closed bool) string {
@@ -374,7 +395,9 @@ func formatPollResult(poll groupPoll, closed bool) string {
 // ---------- Group Quote Board (quote) ----------
 
 type groupQuote struct {
+	ID      int       `json:"id,omitempty"`
 	Text    string    `json:"text"`
+	Author  string    `json:"author,omitempty"`
 	AddedBy string    `json:"addedBy"`
 	AddedAt time.Time `json:"addedAt"`
 }
@@ -383,39 +406,62 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	if d == nil || d.KV == nil {
 		return nil, model.ErrServiceUnavailable("未配置存储服务（Redis/KV）")
 	}
-	key := store.QuotesKey(groupScope(inv))
+	key := store.QuoteKey(groupScope(inv))
 	sub, tail := splitArg(rest)
 	subLower := strings.ToLower(sub)
 
-	if subLower == "add" {
+	switch subLower {
+	case "add":
 		text := firstNonEmptyArg(tail, inv.Ref)
 		if text == "" {
 			return nil, usageError("/xquote add <语录文本>（或回复一条消息发 /xquote add）", "/xquote add 先跑通测试再重构")
 		}
-		raw, err := json.Marshal(groupQuote{
-			Text:    text,
-			AddedBy: watchOwner(inv),
-			AddedAt: d.now().UTC(),
-		})
+		seq, err := d.KV.HIncrBy(ctx, key, "_seq", 1)
 		if err != nil {
 			return nil, err
 		}
-		if err := d.KV.AppendCappedList(ctx, key, maxSavedQuotes, 0, string(raw)); err != nil {
+		id := int(seq)
+		q := groupQuote{
+			ID:      id,
+			Text:    text,
+			AddedBy: watchOwner(inv),
+			AddedAt: d.now().UTC(),
+		}
+		raw, err := json.Marshal(q)
+		if err != nil {
 			return nil, err
 		}
-		return textResp("💬 已收录语录: " + modelTruncateSingleLine(text, 80)), nil
+		if _, err := d.KV.HSet(ctx, key, strconv.Itoa(id), string(raw)); err != nil {
+			return nil, err
+		}
+		if quotes, lErr := loadGroupQuotes(ctx, d.KV, key); lErr == nil && len(quotes) > maxSavedQuotes {
+			excess := len(quotes) - maxSavedQuotes
+			oldIDs := make([]string, excess)
+			for i := range excess {
+				oldIDs[i] = strconv.Itoa(quotes[i].ID)
+			}
+			_, _ = d.KV.HDel(ctx, key, oldIDs...)
+		}
+		return textResp(fmt.Sprintf("💬 已收录语录 #%d: %s", id, modelTruncateSingleLine(text, 80))), nil
+
+	case "rm", "del", "remove":
+		idStr := strings.TrimPrefix(strings.TrimSpace(tail), "#")
+		if _, err := strconv.Atoi(idStr); err != nil || idStr == "" {
+			return nil, usageError("/xquote rm <语录编号>", "/xquote rm 3")
+		}
+		n, err := d.KV.HDel(ctx, key, idStr)
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, model.ErrMissing("未找到语录 #" + idStr)
+		}
+		return textResp("🗑️ 已删除语录 #" + idStr), nil
 	}
 
-	rawItems, err := d.KV.LRange(ctx, key, 0, -1)
+	quotes, err := loadGroupQuotes(ctx, d.KV, key)
 	if err != nil {
 		return nil, err
-	}
-	quotes := make([]groupQuote, 0, len(rawItems))
-	for _, raw := range rawItems {
-		var q groupQuote
-		if err := json.Unmarshal([]byte(raw), &q); err == nil && q.Text != "" {
-			quotes = append(quotes, q)
-		}
 	}
 	if len(quotes) == 0 {
 		return nil, model.ErrMissing("暂无语录，回复消息发送 `/xquote add` 即可收录")
@@ -451,7 +497,45 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	return textResp(formatSingleQuote(picked)), nil
 }
 
+func loadGroupQuotes(ctx context.Context, kv store.KVReader, key store.HashKey) ([]groupQuote, error) {
+	fields, err := kv.HGetAll(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	quotes := make([]groupQuote, 0, len(fields))
+	for field, raw := range fields {
+		if field == "_seq" {
+			continue
+		}
+		var q groupQuote
+		if err := json.Unmarshal([]byte(raw), &q); err != nil || q.Text == "" {
+			continue
+		}
+		if q.ID == 0 {
+			if parsedID, convErr := strconv.Atoi(field); convErr == nil {
+				q.ID = parsedID
+			}
+		}
+		quotes = append(quotes, q)
+	}
+	slices.SortFunc(quotes, func(a, b groupQuote) int {
+		if a.ID != b.ID {
+			return cmp.Compare(a.ID, b.ID)
+		}
+		return a.AddedAt.Compare(b.AddedAt)
+	})
+	return quotes, nil
+}
+
 func formatSingleQuote(q groupQuote) string {
+	who := q.Author
+	if who == "" {
+		who = q.AddedBy
+	}
+	if q.ID > 0 {
+		return fmt.Sprintf("#%d 💬 「%s」\n✍️ %s · %s",
+			q.ID, q.Text, who, q.AddedAt.In(shanghaiLoc).Format("2006-01-02"))
+	}
 	return fmt.Sprintf("💬 「%s」\n✍️ %s · %s",
-		q.Text, q.AddedBy, q.AddedAt.In(shanghaiLoc).Format("2006-01-02"))
+		q.Text, who, q.AddedAt.In(shanghaiLoc).Format("2006-01-02"))
 }
