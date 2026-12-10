@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -91,8 +92,8 @@ func TestEnrichHelpModes(t *testing.T) {
 				len(cont.Delta.InlineInstructions), len(cont.Delta.Parts))
 		}
 		tp, ok := cont.Delta.Parts[0].(model.TextPart)
-		if !ok || !strings.Contains(tp.Text, helpMarkdown) {
-			t.Fatalf("expected helpMarkdown inside prompt part, got %#v", cont.Delta.Parts[0])
+		if !ok || !strings.Contains(tp.Text, helpMarkdownZh) {
+			t.Fatalf("expected helpMarkdownZh inside prompt part, got %#v", cont.Delta.Parts[0])
 		}
 	})
 
@@ -164,7 +165,7 @@ func TestEnrichHelpModes(t *testing.T) {
 		}
 	})
 
-	t.Run("text and raw modes short-circuit with helpMarkdown", func(t *testing.T) {
+	t.Run("text and raw modes short-circuit with localized help markdown", func(t *testing.T) {
 		kv := newMemKV()
 		_ = kv.Set(ctx, store.AliasKey("help"), "openai/gpt-5")
 		d := &Deps{KV: kv}
@@ -182,9 +183,20 @@ func TestEnrichHelpModes(t *testing.T) {
 			if !ok {
 				t.Fatalf("msg=%q expected ShortCircuitOutcome, got %#v", msg, out)
 			}
-			if got := model.ResponseText(sc.Response); got != helpMarkdown {
+			if got := model.ResponseText(sc.Response); got != helpMarkdownZh {
 				t.Fatalf("msg=%q response mismatch", msg)
 			}
+		}
+
+		ctxEn := i18n.WithLocale(ctx, i18n.En)
+		invEn, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "help text"})
+		outEn, err := RunEnrichers(ctxEn, d, invEn)
+		if err != nil {
+			t.Fatalf("RunEnrichers(en help text) error: %v", err)
+		}
+		scEn, ok := outEn.(ShortCircuitOutcome)
+		if !ok || model.ResponseText(scEn.Response) != helpMarkdownEn {
+			t.Fatalf("expected English help doc, got %#v", outEn)
 		}
 	})
 

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -169,7 +169,7 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 	)
 
 	if p.limiter != nil && !p.limiter.Allow(req.QQ) {
-		err = model.ErrDenied("请求过于频繁，请稍后再试")
+		err = model.ErrDenied(i18n.T(ctx, i18n.KeyRateLimited))
 		slog.WarnContext(ctx, "request rate limited", "qq", req.QQ, "group", req.Group, "err", err)
 		span.SetAttributes(attribute.String("rachibot.outcome", "rate_limited"))
 		telemetry.RecordPipelineRequest(ctx, "rate_limited", "", 0)
@@ -205,7 +205,13 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	if err != nil {
 		return nil, "error", "", err
 	}
+	loc, err := p.resolveLocale(ctx, inv)
+	if err != nil {
+		return nil, "error", "", err
+	}
+	ctx = i18n.WithLocale(ctx, loc)
 	span.SetAttributes(
+		attribute.String("rachibot.locale", loc.String()),
 		attribute.String("rachibot.route", inv.Name),
 		attribute.Int("rachibot.tags_count", len(inv.Tags.Keys())),
 		attribute.Bool("rachibot.has_image", inv.Attachment != nil),
@@ -241,9 +247,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 				return nil, "error", "", err
 			}
 			if n == 0 {
-				return textResp("📭 当前没有需要清空的会话记忆"), "builtin", "", nil
+				return textResp(i18n.T(ctx, i18n.KeyClearEmpty)), "builtin", "", nil
 			}
-			return textResp("🧹 已清空当前会话记忆"), "builtin", "", nil
+			return textResp(i18n.T(ctx, i18n.KeyClearDone)), "builtin", "", nil
 		case (inv.Msg == "context" && inv.Name == "") || (inv.Msg == "" && inv.Ref == "" && inv.Attachment == nil && inv.Context.Enabled()):
 			convContext, _, _, err := p.loadContext(ctx, inv, true)
 			if err != nil {
@@ -253,7 +259,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 				return model.JSONResponse{Value: convContext}, "builtin", "", nil
 			}
 			if len(convContext) == 0 {
-				return textResp("📭 当前暂无对话记忆"), "builtin", "", nil
+				return textResp(i18n.T(ctx, i18n.KeyContextEmpty)), "builtin", "", nil
 			}
 			return textResp(formatContextSummary(convContext)), "builtin", "", nil
 		}
@@ -546,7 +552,7 @@ func (p *Pipeline) resolveEvalMode(
 			return nil, jErr
 		}
 		if _, isJev := jt.(provider.JevTarget); isJev {
-			return nil, model.ErrBadInput("裁判模型不支持决策模型（jev）")
+			return nil, model.ErrBadInput(i18n.Pick(ctx, "裁判模型不支持决策模型（jev）", "Judge model cannot be a decision model (jev)"))
 		}
 		judgeTarget = jt
 	}
@@ -559,7 +565,7 @@ func (p *Pipeline) resolveEvalMode(
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
 	cleaned := strings.TrimPrefix(strings.TrimSpace(spec), "/")
 	if cleaned == "" {
-		return nil, model.ErrBadInput("模型配置为空，请检查 /xset 别名设置")
+		return nil, model.ErrBadInput(i18n.Pick(ctx, "模型配置为空，请检查 set 别名设置", "Empty model configuration; check your set alias settings"))
 	}
 	if strings.Contains(cleaned, "/") {
 		return provider.ParseTarget(cleaned)
@@ -597,11 +603,49 @@ func (p *Pipeline) resolveVersusTargets(ctx context.Context, primary provider.Ta
 	return out, nil
 }
 
+func (p *Pipeline) resolveLocale(ctx context.Context, inv dsl.Invocation) (i18n.Locale, error) {
+	var tagLoc i18n.Locale
+	var hasTagLoc bool
+	for _, tag := range inv.Tags.BareKeys() {
+		switch tag {
+		case "zh":
+			tagLoc, hasTagLoc = i18n.Zh, true
+		case "en":
+			tagLoc, hasTagLoc = i18n.En, true
+		}
+	}
+	if hasTagLoc {
+		return tagLoc, nil
+	}
+	if raw, ok := inv.Tags.First("lang"); ok {
+		if loc, parsed := i18n.ParseLocale(raw); parsed {
+			return loc, nil
+		}
+	}
+	if p.kv == nil {
+		return i18n.Zh, nil
+	}
+	rawPref, found, err := p.kv.HGet(ctx, store.PrefKey(inv.QQ, inv.Group), "lang")
+	if err != nil {
+		return i18n.Zh, err
+	}
+	if !found && inv.Group != "" {
+		rawPref, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "lang")
+		if err != nil {
+			return i18n.Zh, err
+		}
+	}
+	if loc, ok := i18n.ParseLocale(rawPref); ok {
+		return loc, nil
+	}
+	return i18n.Zh, nil
+}
+
 func (p *Pipeline) findTagRoute(ctx context.Context, tags *dsl.TagSet) (string, error) {
 	var candidateTags []string
 	var keys []store.ScalarKey
 	for _, tag := range tags.BareKeys() {
-		if tag == "" {
+		if tag == "" || tag == "zh" || tag == "en" {
 			continue
 		}
 		candidateTags = append(candidateTags, tag)
@@ -726,7 +770,7 @@ func (p *Pipeline) loadInstructions(
 	instructions = make([]string, 0, len(keys))
 	for i, tag := range activeTags {
 		if !found[i] {
-			return nil, model.ErrMissing(fmt.Sprintf("未找到提示词标签 #%s，可用 /xset #%s <提示词内容> 设置", tag, tag))
+			return nil, model.ErrMissing(i18n.PickF(ctx, "未找到提示词标签 #%s，可用 set #%s <提示词内容> 设置", "Prompt tag #%s not found; set it with set #%s <prompt>", tag, tag))
 		}
 		instructions = append(instructions, vals[i])
 	}

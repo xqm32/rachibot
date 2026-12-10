@@ -10,6 +10,7 @@ Engineering guide for AI coding agents working on `rachibot`.
 - **Entrypoints**:
   - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /<BOT_TOKEN>`, `POST /memos`)
   - `cmd/bot` — Telegram Bot long-polling runner (`getUpdates`)
+  - `cmd/migrate` — One-shot Redis v1 → `rb:v2:` migration CLI (`--dry-run`, `--cleanup`)
 
 ## Dependency Policy
 
@@ -22,36 +23,42 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 ## Architecture & Package Map
 
+- `internal/netguard` — Pure stdlib SSRF guard & safe public DNS/IP dial control (`SafePublicHost`, `SafePublicDialContext`).
+- `internal/i18n` — Pure stdlib compile-time-verified bilingual localization (`zh` default + `en`, no auto-sniffing).
 - `internal/config` — Environment variable loading and tuned HTTP client factories (`NewHTTPClient`, SSRF-safe `NewSafePublicHTTPClient`).
-- `internal/bg` — Bounded background worker `Pool` (64-slot bulkhead, lifecycle context, OTel span linking, panic recovery, graceful `Wait`), TTL idempotency `Deduper`, and per-user `RateLimiter`.
+- `internal/bg` — Bounded background worker `Pool` (64-slot bulkhead, lifecycle context, OTel span linking, panic recovery, graceful `Drain`), congestion-only AIMD `AdaptiveLimiter`, `RetryBudget`, TTL idempotency `Deduper`, and per-user `RateLimiter`.
 - `internal/cards` — Genius Invokation TCG card fuzzy-matching & image rendering adapter decoupled from Telegram.
-- `internal/model` — Core domain ADTs (`Response` and `Part` sealed Sum Types with Redis-compatible `Message` JSON marshaling, `Request`, `CatalogEntry`, `DomainError` with `slog.LogValuer`, `HTTPError`, `UUIDv7`, `StripANSI`, `TruncateRunes`, `DrainBody`).
+- `internal/model` — Core domain ADTs (`Response` with `ActionButton` inline actions and `Part` sealed Sum Types with Redis-compatible `Message` JSON marshaling), `Request` (including `RefAuthor`), `CatalogEntry`, `DomainError` with `slog.LogValuer`, `HTTPError`, `UUIDv7`, `StripANSI`, `TruncateRunes`, `DrainBody`, `NormalizeMIME`.
 - `internal/dsl` — Pure zero-I/O, zero-regex LL(1) DSL parser (`doc.go`, `parse.go`, `TagSet` monoid, `FormatHeader`) and streaming HTML tokenizer (`html.go`) with property-based fuzz tests.
-- `internal/store` — `KVStore` / `ObjectStore` ports, centralized Redis key builders (`keys.go`), and `go-redis/v9` (pipelined `MGet` / `AppendCappedList`) + AWS SDK v2 S3 adapters.
+- `internal/store` — `KVStore` / `ObjectStore` ports, centralized `rb:v2:` Redis key builders (`keys.go`), atomic CAS (`UpdateTyped`), `MigrateV1ToV2` (`migrate.go`), and `go-redis/v9` (pipelined `MGet` / `AppendCappedList`) + AWS SDK v2 S3 adapters.
 - `internal/memos` — Memos `/api` REST client.
 - `internal/provider` — Sealed `Target` Sum Types (`GeminiTarget`, `OpenRouterTarget`, `OpenCodeTarget`, `JevTarget`), `ImageOptions` monoid & narrow provider ports (`GeminiProvider`, `OpenRouterProvider`, `OpenCodeProvider`, `Decider`).
-- `internal/command` — Value-immutable Stage 1 short-circuit registry (`registry.go`, `cmd_*.go`), `EnrichResult` monoid (`enrich.go`), pure cores (`lol.go`, `market.go`, `util.go`, `dev.go`), shared HTTP helpers (`http.go`), embedded `help.md`, and deterministic `Clock` injection.
-- `internal/pipeline` — Multi-pass immutable IR orchestrator (`pipeline.go`, `plan.go`, `eval.go`) with `ResolvedAIPlan`, `O(cycle)` alias guard, safe retry filtering, exhaustive `Target` dispatch, and concurrent Memos archival / 90s fallback.
-- `internal/telegram` — Zero-regex Telegram Bot API client (`/7s`, `/card`, `/x`, webhook & polling) with `UpdateID` deduplication via `bg.Deduper`.
+- `internal/command` — Value-immutable Stage 1 short-circuit registry (`registry.go`, `cmd_*.go`), `EnrichResult` monoid (`enrich.go`), pure cores (`lol.go`, `market.go`, `calc.go`, `util.go`, `dev.go`, `todo.go`), shared HTTP helpers (`http.go`), bilingual `help_zh.md` / `help_en.md` (`help.go`), and deterministic `Clock` injection.
+- `internal/pipeline` — Multi-pass immutable IR orchestrator (`pipeline.go`, `plan.go`, `eval.go`) with locale resolution, `ResolvedAIPlan`, `O(cycle)` alias guard, safe retry filtering, exhaustive `Target` dispatch, pure `singleflight` image caching, and async Memos archival / 90s fallback.
+- `internal/telegram` — Zero-regex Telegram Bot API client (`/7s`, `/card`, `/x`, Markdown→HTML + 400 plain-text fallback, inline keyboards + `callback_query`, PDF upload, cached `getMe` bot username check, `UpdateID` deduplication).
 - `internal/server` — `net/http` router, readiness probe (`/readyz`), idempotent webhooks (`bg.Deduper`), and HTTP `DomainError` mapping.
 - `internal/telemetry` — Structured single-line JSON `log/slog` logger (`time`, lowercase `level`, `message`, `trace_id`/`span_id`) and optional OTLP/HTTP OpenTelemetry tracing & runtime/request metrics.
 - `internal/app` — Shared composition root (`app.New`, `App.Drain`, `App.Close`) for `cmd/server` and `cmd/bot`.
-- `arch_test.go` — Architectural fitness tests enforcing Clean/Hexagonal import boundaries across `internal/*`.
+- `arch_test.go` — Architectural & sealed Sum Type exhaustiveness fitness tests enforcing Clean/Hexagonal import boundaries and exhaustive switches across `internal/*`.
 
 ### Design & Performance Principles
 
-1. **Make Illegal States Unrepresentable (ADT / Sum Types)** — Incoming `model.Request` parses upfront into typed `dsl.Invocation`, `provider.Target`, `model.Part`, `model.Response`, and `telegram.botCommand` sealed Sum Types so cross-provider or mutually-exclusive fields cannot exist.
-2. **Algebraic Monoids & Multi-Pass Immutable IR** — `TagSet.Merge`/`Without`, `ImageOptions.Merge`, and `EnrichResult.Merge` obey monoid laws; `pipeline` lowers immutably through `Parse -> TagRoute -> ShortCircuit (no /model) -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval (concurrent Memos archival) -> PostProcess` while enforcing `O(cycle)` alias guards and `[0, 42]` context bounds.
+1. **Make Illegal States Unrepresentable (ADT / Sum Types)** — Incoming `model.Request` parses upfront into typed `dsl.Invocation`, `provider.Target`, `model.Part`, `model.Response`, `pipeline.evalMode`, and `telegram.botCommand` sealed Sum Types so cross-provider or mutually-exclusive fields cannot exist.
+2. **Algebraic Monoids & Multi-Pass Immutable IR** — `TagSet.Merge`/`Without`, `ImageOptions.Merge`, and `EnrichResult.Merge` obey monoid laws; `pipeline` lowers immutably through `Parse -> LocaleResolve -> TagRoute -> ShortCircuit (no /model) -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval (async Memos archival) -> PostProcess` while enforcing `O(cycle)` alias guards and `[0, 42]` context bounds.
 3. **Hexagonal Architecture & Deep Modules** — Consumers define minimal typed ports (`store.KVStore`, `telegram.CardRenderer`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.GeminiProvider`, `provider.OpenRouterProvider`, `provider.OpenCodeProvider`, `provider.Decider`), verified by `arch_test.go`, avoiding shallow pass-through wrappers.
-4. **Functional Core, Imperative Shell** — Keep `internal/dsl`, `internal/command/lol.go`, `internal/pipeline/plan.go`, `parseBotCommand`, formatting, and model-spec splitting pure (`net/http`-free) with algebraic, table-driven, and fuzz tests.
-5. **CALM Idempotence & Structured Concurrency** — Webhook/polling retries are suppressed monotonically by `bg.Deduper`; detached background work uses `internal/bg.Pool` (`64` slots, `panic` recovery, `sync.WaitGroup` tracking, and lifecycle `BaseContext` drained with a grace timeout on shutdown).
+4. **Functional Core, Imperative Shell** — Keep `internal/dsl`, `internal/i18n`, `internal/netguard`, `internal/command/lol.go`, `internal/command/calc.go`, `internal/command/todo.go`, `internal/pipeline/plan.go`, `parseBotCommandWithBot`, `markdownToTelegramHTML`, and formatting pure (`net/http`-free) with algebraic, table-driven, and fuzz tests.
+5. **CALM Idempotence & Structured Concurrency** — Webhook/polling retries are suppressed monotonically by `bg.Deduper`; detached background work uses `internal/bg.Pool` (`64` slots, `panic` recovery, `sync.WaitGroup` tracking, and lifecycle `BaseContext` drained with a grace timeout in strict DAG order on shutdown).
 6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly through `html.NewTokenizer` / `json.NewDecoder`, share one compact `config.NewBaseTransport` across trusted HTTP/S3 clients, cap fan-out concurrency with `errgroup.SetLimit(8)`, and reuse cached SDK/HTTP clients.
 
 ## Compatibility Invariants
 
-- **Redis key schema**: `key:<k>`, `key:<k>:history` (capped to `-42..-1`), `key:/<alias>`, `key:#<tag>`, `feature:<qq>`, `context:<qq>:<group>` (capped `-42..-1`, TTL `3600s`), `usage:<qq>:<group>:last`, `logs:<group>` (TTL `3600s`), `watch:<qq>`, `vote:<group>` (TTL `86400s`), `quotes:<group>` (capped `-100..-1`).
-- **Limits & defaults**: `42` max short-command rune length / alias chain depth / max context turns / history cap; default context length `7`; `137`-rune context summary truncation; `90s` Memos timeout race.
-- **Headers & encoding**: Set `X-Images` when returning generated image URLs; slice Telegram replies by **runes** (`<= 4096`), never bytes.
+- **Redis key schema (`rb:v2:` namespace; legacy v1 keys remain migrable via `migrate` / `cmd/migrate`)**:
+  - KV & Aliases: `rb:v2:k:<k>`, `rb:v2:k:<k>:hist` (capped to `-42..-1`), `rb:v2:k:/<alias>`, `rb:v2:k:#<tag>`
+  - Preferences (Hash, fields `context`, `cheerio`, `length`, `lang`): `rb:v2:pref:<qq>` (DM/global), `rb:v2:pref:<qq>:<group>` (group override)
+  - Session State: `rb:v2:ctx:<qq>[:<group>]` (capped `-42..-1`, TTL `3600s`), `rb:v2:use:<qq>[:<group>]` (Hash, fields `last`, `total_calls`, `total_in`, `total_out`, TTL `30d`)
+  - Logs & Social: `rb:v2:logs:<group>` (TTL `3600s`), `rb:v2:watch:<qq>[:<group>]`, `rb:v2:vote:<group>` (TTL `86400s`), `rb:v2:quotes:<group>` (capped `-100..-1`), `rb:v2:todo:<user|group:gid>`
+- **Limits & defaults**: `42` max alias chain depth / max context turns / history cap; default context length `7`; `137`-rune context summary truncation; default locale `zh` (switchable via `lang` or `#en`/`#zh`); `90s` Memos timeout race.
+- **Headers & encoding**: Set `X-Images` when returning generated image URLs; slice Telegram replies by **runes** (`<= 4096`), never bytes; QQ `/x` prefix is trimmed upstream before HTTP delivery.
 - **Redis Nil**: `KVStore.Get` and `KVStore.HGet` return `("", false, nil)` on `redis.Nil`.
 
 ## Verification Commands
@@ -60,5 +67,5 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 go test -race ./...
 go vet ./...
 golangci-lint run
-go build ./cmd/server ./cmd/bot
+go build ./cmd/server ./cmd/bot ./cmd/migrate
 ```

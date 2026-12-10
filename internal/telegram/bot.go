@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/bg"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/telemetry"
 	"go.opentelemetry.io/otel"
@@ -72,6 +74,75 @@ type startCommand struct {
 
 func (startCommand) isBotCommand() {}
 
+type callbackCommand struct {
+	QueryID    string
+	Target     replyTarget
+	FromUserID int64
+	Data       string
+}
+
+func (callbackCommand) isBotCommand() {}
+
+var compactXCommands = map[string]struct{}{
+	"help":     {},
+	"clear":    {},
+	"context":  {},
+	"lang":     {},
+	"set":      {},
+	"get":      {},
+	"migrate":  {},
+	"logs":     {},
+	"log":      {},
+	"memo":     {},
+	"echo":     {},
+	"ping":     {},
+	"snapshot": {},
+	"enable":   {},
+	"disable":  {},
+	"features": {},
+	"rooms":    {},
+	"guyu":     {},
+	"gy":       {},
+	"list":     {},
+	"decks":    {},
+	"牌组":       {},
+	"usage":    {},
+	"credits":  {},
+	"ly":       {},
+	"yy":       {},
+	"fx":       {},
+	"weather":  {},
+	"天气":       {},
+	"time":     {},
+	"roll":     {},
+	"pick":     {},
+	"gh":       {},
+	"steam":    {},
+	"jrrp":     {},
+	"今日人品":     {},
+	"watch":    {},
+	"todo":     {},
+	"td":       {},
+	"待办":       {},
+	"vote":     {},
+	"quote":    {},
+	"free":     {},
+	"喜加一":      {},
+	"hoyo":     {},
+	"mhy":      {},
+	"米哈游日历":    {},
+	"米游日历":     {},
+	"bgm":      {},
+	"calc":     {},
+	"tags":     {},
+	"labels":   {},
+	"news":     {},
+	"match":    {},
+	"arxiv":    {},
+	"bv":       {},
+	"wiki":     {},
+}
+
 func messageText(m *Message) string {
 	if m == nil {
 		return ""
@@ -82,7 +153,24 @@ func messageText(m *Message) string {
 	return m.Caption
 }
 
-func pickImageAttachment(m *Message) (fileID, mimeHint string, ok bool) {
+func formatUserDisplayName(u *User) string {
+	if u == nil {
+		return ""
+	}
+	name := strings.TrimSpace(strings.TrimSpace(u.FirstName + " " + u.LastName))
+	if name != "" {
+		if u.Username != "" {
+			return name + " (@" + u.Username + ")"
+		}
+		return name
+	}
+	if u.Username != "" {
+		return "@" + u.Username
+	}
+	return strconv.FormatInt(u.ID, 10)
+}
+
+func pickAttachment(m *Message) (fileID, mimeHint string, ok bool) {
 	if m == nil {
 		return "", "", false
 	}
@@ -102,7 +190,7 @@ func pickImageAttachment(m *Message) (fileID, mimeHint string, ok bool) {
 	}
 	if m.Document != nil && m.Document.FileID != "" {
 		mimeType := model.NormalizeMIME(m.Document.MimeType)
-		if strings.HasPrefix(mimeType, "image/") {
+		if strings.HasPrefix(mimeType, "image/") || mimeType == "application/pdf" {
 			return m.Document.FileID, mimeType, true
 		}
 	}
@@ -114,24 +202,49 @@ func buildXCommand(msg *Message, target replyTarget, forwarded string) xCommand 
 	if msg.From != nil {
 		qq = strconv.FormatInt(msg.From.ID, 10)
 	}
-	fileID, fileMIME, ok := pickImageAttachment(msg)
+	fileID, fileMIME, ok := pickAttachment(msg)
 	if !ok {
-		fileID, fileMIME, _ = pickImageAttachment(msg.ReplyToMessage)
+		fileID, fileMIME, _ = pickAttachment(msg.ReplyToMessage)
+	}
+	var refAuthor string
+	if msg.ReplyToMessage != nil {
+		refAuthor = formatUserDisplayName(msg.ReplyToMessage.From)
 	}
 	return xCommand{
 		Target:   target,
 		FileID:   fileID,
 		FileMIME: fileMIME,
 		Req: model.Request{
-			QQ:    qq,
-			Group: strconv.FormatInt(msg.Chat.ID, 10),
-			Msg:   forwarded,
-			Ref:   messageText(msg.ReplyToMessage),
+			QQ:        qq,
+			Group:     strconv.FormatInt(msg.Chat.ID, 10),
+			Msg:       forwarded,
+			Ref:       messageText(msg.ReplyToMessage),
+			RefAuthor: refAuthor,
 		},
 	}
 }
 
 func parseBotCommand(upd Update) (botCommand, bool) {
+	return parseBotCommandWithBot(upd, "")
+}
+
+func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
+	if cq := upd.CallbackQuery; cq != nil && cq.Message != nil && strings.TrimSpace(cq.Data) != "" {
+		var fromID int64
+		if cq.From != nil {
+			fromID = cq.From.ID
+		}
+		return callbackCommand{
+			QueryID: cq.ID,
+			Target: replyTarget{
+				ChatID:    cq.Message.Chat.ID,
+				ThreadID:  cq.Message.MessageThreadID,
+				MessageID: cq.Message.MessageID,
+			},
+			FromUserID: fromID,
+			Data:       cq.Data,
+		}, true
+	}
 	if upd.Message == nil {
 		return nil, false
 	}
@@ -164,8 +277,13 @@ func parseBotCommand(upd Update) (botCommand, bool) {
 		}
 
 		cmd, botMention, hasAt := strings.Cut(rawCmd, "@")
-		if hasAt && botMention == "" {
-			return nil, false
+		if hasAt {
+			if botMention == "" {
+				return nil, false
+			}
+			if botUsername != "" && !strings.EqualFold(botMention, botUsername) {
+				return nil, false
+			}
 		}
 
 		switch {
@@ -185,13 +303,19 @@ func parseBotCommand(upd Update) (botCommand, bool) {
 			return buildXCommand(msg, target, forwarded), true
 		case cmd == "x":
 			return buildXCommand(msg, target, tail), true
-		case strings.HasPrefix(cmd, "x") && len(cmd) > 1:
-			// Compact subcommand form: /xhoyo, /xtodo, /xping, /xset, etc.
-			forwarded := cmd[1:]
-			if tail != "" {
-				forwarded += " " + tail
+		case len(cmd) > 1 && (cmd[0] == 'x' || cmd[0] == 'X'):
+			sub := strings.ToLower(cmd[1:])
+			if _, ok := compactXCommands[sub]; ok {
+				forwarded := cmd[1:]
+				if tail != "" {
+					forwarded += " " + tail
+				}
+				return buildXCommand(msg, target, forwarded), true
 			}
-			return buildXCommand(msg, target, forwarded), true
+			if msg.Chat.Type == "private" {
+				return buildXCommand(msg, target, rawText), true
+			}
+			return nil, false
 		case msg.Chat.Type == "private":
 			return buildXCommand(msg, target, rawText), true
 		default:
@@ -200,8 +324,8 @@ func parseBotCommand(upd Update) (botCommand, bool) {
 	}
 
 	if msg.Chat.Type == "private" {
-		_, _, hasImg := pickImageAttachment(msg)
-		if strings.TrimSpace(rawText) != "" || hasImg {
+		_, _, hasAttachment := pickAttachment(msg)
+		if strings.TrimSpace(rawText) != "" || hasAttachment {
 			return buildXCommand(msg, target, rawText), true
 		}
 	}
@@ -220,8 +344,17 @@ type CardRenderer interface {
 
 // Update represents an incoming Telegram Bot API update.
 type Update struct {
-	UpdateID int64    `json:"update_id"`
-	Message  *Message `json:"message,omitempty"`
+	UpdateID      int64          `json:"update_id"`
+	Message       *Message       `json:"message,omitempty"`
+	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
+}
+
+// CallbackQuery represents an inline keyboard button press.
+type CallbackQuery struct {
+	ID      string   `json:"id"`
+	From    *User    `json:"from,omitempty"`
+	Message *Message `json:"message,omitempty"`
+	Data    string   `json:"data,omitempty"`
 }
 
 // Message represents a Telegram message, including caption, topic thread, and media attachments.
@@ -245,7 +378,7 @@ type PhotoSize struct {
 	FileSize int    `json:"file_size,omitempty"`
 }
 
-// Document represents a Telegram file attachment (including uncompressed image documents).
+// Document represents a Telegram file attachment (including image and PDF documents).
 type Document struct {
 	FileID   string `json:"file_id"`
 	FileName string `json:"file_name,omitempty"`
@@ -255,7 +388,10 @@ type Document struct {
 
 // User represents a Telegram user.
 type User struct {
-	ID int64 `json:"id"`
+	ID        int64  `json:"id"`
+	FirstName string `json:"first_name,omitempty"`
+	LastName  string `json:"last_name,omitempty"`
+	Username  string `json:"username,omitempty"`
 }
 
 // Chat represents a Telegram chat or private conversation.
@@ -273,14 +409,16 @@ type Config struct {
 
 // Bot handles Telegram webhook updates and long polling via the official Bot HTTP API.
 type Bot struct {
-	token      string
-	apiBase    string
-	fileBase   string
-	cards      CardRenderer
-	handler    Handler
-	httpClient *http.Client
-	pool       *bg.Pool
-	dedup      *bg.Deduper
+	token       string
+	apiBase     string
+	fileBase    string
+	cards       CardRenderer
+	handler     Handler
+	httpClient  *http.Client
+	pool        *bg.Pool
+	dedup       *bg.Deduper
+	botMu       sync.Mutex
+	botUsername string
 }
 
 // NewBot constructs a Telegram Bot client.
@@ -314,18 +452,22 @@ func (b *Bot) Wait() {
 func (b *Bot) SetMyCommands(ctx context.Context) error {
 	commands := []map[string]string{
 		{"command": "x", "description": "运行 rachibot 命令或调用模型（如 /x/g 你好）"},
-		{"command": "xtodo", "description": "智能待办清单（add/done/ai/plan/model）"},
-		{"command": "xhoyo", "description": "米哈游游戏日历（原神/星铁/绝区零/星布谷地/崩坏3）"},
+		{"command": "xtodo", "description": "智能待办清单（add/done/ai/plan/review）"},
+		{"command": "xvote", "description": "群组投票（发起 / 投票 / 结束）"},
+		{"command": "xhoyo", "description": "米哈游游戏日历（原神/星铁/绝区零等）"},
+		{"command": "xnews", "description": "V2EX / Hacker News / GitHub 热门精选"},
+		{"command": "xmatch", "description": "电竞赛事日程与 LOL 对局分析"},
+		{"command": "xlang", "description": "切换输出语言（zh / en）"},
 		{"command": "7s", "description": "七圣召唤卡牌查询（中文）"},
 		{"command": "card", "description": "Genius Invokation TCG card lookup (EN)"},
-		{"command": "help", "description": "生成高清命令速查图（/help text 查看文字版）"},
+		{"command": "help", "description": "生成命令速查图（/help text 查看文本指南）"},
 	}
 	return b.postJSON(ctx, "setMyCommands", map[string]any{
 		"commands": commands,
 	})
 }
 
-// HandleUpdate routes a single Telegram Update to /7s, /card, /start, or /x handlers,
+// HandleUpdate routes a single Telegram Update to /7s, /card, /start, /x, or callback handlers,
 // blocking if the worker pool is saturated (suitable for long polling).
 func (b *Bot) HandleUpdate(ctx context.Context, upd Update) {
 	b.dispatchUpdate(ctx, upd, false)
@@ -338,7 +480,8 @@ func (b *Bot) TryHandleUpdate(ctx context.Context, upd Update) bool {
 }
 
 func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) bool {
-	parsed, ok := parseBotCommand(upd)
+	botUsername := b.cachedBotUsername(ctx, upd)
+	parsed, ok := parseBotCommandWithBot(upd, botUsername)
 	if !ok {
 		return true
 	}
@@ -364,10 +507,11 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 		if !launch("telegram.start", cmd.Target.ChatID, func(bgCtx context.Context) {
 			welcome := strings.Join([]string{
 				"👋 欢迎使用 rachibot！",
-				"• 对话 / 模型：/x/g 你好 或 /x/<provider/model> 提问（私聊可直接发消息，支持直接传图/回复消息）",
-				"• 智能待办：/xtodo、/xtodo add <内容>、/xtodo ai <指令>、/xtodo plan、/xtodo model <模型>",
-				"• 游戏与工具：/xhoyo（米哈游日历）、/x$<代码>（行情）、/x天气 <城市>、/7s <卡牌>、/card <card>",
-				"• 完整帮助：发送 /help 生成高清速查图（/help text 看文字版）",
+				"• 对话 / 模型：/x/g 你好 或 /x/<provider/model> 提问（私聊可直接发消息，支持图片、PDF 与回复上下文）",
+				"• 智能待办与投票：/xtodo、/xtodo add <内容>、/xtodo ai <指令>、/xvote <主题> | <选项1> | <选项2>",
+				"• 资讯与工具：/xnews（科技热点）、/xmatch（电竞赛程）、/x$<代码>（行情）、/x天气 <城市>、/xlang [zh|en]",
+				"• 游戏与卡牌：/xhoyo（米哈游日历）、/7s <卡牌>、/card <card>",
+				"• 完整帮助：发送 /help 生成视觉速查图（/help text 看完整文档）",
 			}, "\n")
 			if sendErr := b.sendMessage(bgCtx, cmd.Target, welcome); sendErr != nil {
 				slog.ErrorContext(bgCtx, "telegram send start reply failed", "chat_id", cmd.Target.ChatID, "err", sendErr)
@@ -440,11 +584,22 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 						}
 					}
 				}
-			case model.TextResponse, model.JSONResponse:
+			case model.TextResponse:
+				if sendErr := b.sendMessageWithButtons(bgCtx, cmd.Target, r.Text, r.Buttons); sendErr != nil {
+					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", cmd.Target.ChatID, "err", sendErr)
+				}
+			case model.JSONResponse:
 				if sendErr := b.sendMessage(bgCtx, cmd.Target, model.ResponseText(r)); sendErr != nil {
 					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", cmd.Target.ChatID, "err", sendErr)
 				}
 			}
+		}) {
+			lease.Release()
+			return false
+		}
+	case callbackCommand:
+		if !launch("telegram.callback", cmd.Target.ChatID, func(bgCtx context.Context) {
+			b.handleCallbackQuery(bgCtx, cmd)
 		}) {
 			lease.Release()
 			return false
@@ -511,7 +666,38 @@ func (b *Bot) handleCard(ctx context.Context, target replyTarget, isCHS bool, ar
 		return err
 	}
 	if len(suggestions) > 0 {
-		return b.sendMessage(ctx, target, fmt.Sprintf("did you mean %s?", strings.Join(suggestions, ", ")))
+		loc := i18n.En
+		cbPrefix := "c:en:"
+		if isCHS {
+			loc = i18n.Zh
+			cbPrefix = "c:zh:"
+		}
+		var rows [][]model.ActionButton
+		var row []model.ActionButton
+		for _, name := range suggestions {
+			if len(cbPrefix+name) > 64 {
+				continue
+			}
+			row = append(row, model.ActionButton{
+				Label: name,
+				Data:  cbPrefix + name,
+			})
+			if len(row) == 2 {
+				rows = append(rows, row)
+				row = nil
+			}
+			if len(rows) == 3 {
+				break
+			}
+		}
+		if len(row) > 0 {
+			rows = append(rows, row)
+		}
+		prompt := fmt.Sprintf(i18n.ByLocaleKey(loc, i18n.KeyTelegramCardChoose), args)
+		if len(rows) == 0 {
+			prompt += "\n" + strings.Join(suggestions, ", ")
+		}
+		return b.sendMessageWithButtons(ctx, target, prompt, rows)
 	}
 
 	if err := b.sendChatAction(ctx, target, "upload_photo"); err != nil {
@@ -567,7 +753,7 @@ func (b *Bot) downloadFile(ctx context.Context, fileID, mimeHint string) (data [
 		return nil, "", fmt.Errorf("telegram getFile failed: %s", meta.Description)
 	}
 	if meta.Result.FileSize > maxTelegramFileBytes {
-		return nil, "", model.ErrBadInput("图片体积超过 12 MiB 上限")
+		return nil, "", model.ErrBadInput(i18n.Tf(ctx, i18n.KeyTelegramFileTooBig, maxTelegramFileBytes/(1<<20)))
 	}
 
 	dlURL := b.fileBase + "/" + strings.TrimLeft(meta.Result.FilePath, "/")
@@ -591,11 +777,11 @@ func (b *Bot) downloadFile(ctx context.Context, fileID, mimeHint string) (data [
 		return nil, "", b.redactError(err)
 	}
 	if len(raw) > maxTelegramFileBytes {
-		return nil, "", model.ErrBadInput("图片体积超过 12 MiB 上限")
+		return nil, "", model.ErrBadInput(i18n.Tf(ctx, i18n.KeyTelegramFileTooBig, maxTelegramFileBytes/(1<<20)))
 	}
 
 	ct := model.NormalizeMIME(mimeHint)
-	if ct == "" || !strings.HasPrefix(ct, "image/") {
+	if ct != "application/pdf" && (ct == "" || !strings.HasPrefix(ct, "image/")) {
 		ct = model.NormalizeMIME(http.DetectContentType(raw))
 	}
 	span.SetAttributes(attribute.Int("file.bytes", len(raw)))
@@ -732,26 +918,257 @@ func runeByteOffset(s string, maxRunes int) int {
 }
 
 func (b *Bot) sendMessage(ctx context.Context, target replyTarget, text string) error {
+	return b.sendMessageWithButtons(ctx, target, text, nil)
+}
+
+func serializeInlineKeyboard(buttons [][]model.ActionButton) [][]map[string]string {
+	keyboard := make([][]map[string]string, 0, len(buttons))
+	for _, row := range buttons {
+		if len(row) == 0 {
+			continue
+		}
+		serializedRow := make([]map[string]string, 0, len(row))
+		for _, btn := range row {
+			if btn.Label == "" || btn.Data == "" {
+				continue
+			}
+			serializedRow = append(serializedRow, map[string]string{
+				"text":          btn.Label,
+				"callback_data": btn.Data,
+			})
+		}
+		if len(serializedRow) > 0 {
+			keyboard = append(keyboard, serializedRow)
+		}
+	}
+	return keyboard
+}
+
+func isTelegramBadRequest(err error) bool {
+	apiErr, ok := errors.AsType[telegramAPIError](err)
+	return ok && apiErr.Status == http.StatusBadRequest
+}
+
+func (b *Bot) sendMessageWithButtons(ctx context.Context, target replyTarget, text string, buttons [][]model.ActionButton) error {
 	chunks := splitTelegramMessage(text, maxMessageRunes)
 	for i, chunk := range chunks {
-		payload := map[string]any{
+		basePayload := map[string]any{
 			"chat_id": target.ChatID,
-			"text":    chunk,
 		}
 		if target.ThreadID != 0 {
-			payload["message_thread_id"] = target.ThreadID
+			basePayload["message_thread_id"] = target.ThreadID
 		}
 		if i == 0 && target.MessageID != 0 {
-			payload["reply_parameters"] = map[string]any{
+			basePayload["reply_parameters"] = map[string]any{
 				"message_id":                  target.MessageID,
 				"allow_sending_without_reply": true,
 			}
 		}
-		if err := b.postJSON(ctx, "sendMessage", payload); err != nil {
+		if i == len(chunks)-1 && len(buttons) > 0 {
+			if kb := serializeInlineKeyboard(buttons); len(kb) > 0 {
+				basePayload["reply_markup"] = map[string]any{"inline_keyboard": kb}
+			}
+		}
+		if err := b.postFormattedText(ctx, "sendMessage", basePayload, chunk); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (b *Bot) editMessageText(ctx context.Context, target replyTarget, text string, buttons [][]model.ActionButton) error {
+	chunks := splitTelegramMessage(text, maxMessageRunes)
+	if len(chunks) == 0 {
+		return nil
+	}
+	basePayload := map[string]any{
+		"chat_id":      target.ChatID,
+		"message_id":   target.MessageID,
+		"reply_markup": map[string]any{"inline_keyboard": serializeInlineKeyboard(buttons)},
+	}
+	return b.postFormattedText(ctx, "editMessageText", basePayload, chunks[0])
+}
+
+func (b *Bot) postFormattedText(ctx context.Context, method string, basePayload map[string]any, plainChunk string) error {
+	htmlChunk := markdownToTelegramHTML(plainChunk)
+	if utf8.RuneCountInString(htmlChunk) <= maxMessageRunes {
+		htmlPayload := make(map[string]any, len(basePayload)+2)
+		maps.Copy(htmlPayload, basePayload)
+		htmlPayload["text"] = htmlChunk
+		htmlPayload["parse_mode"] = "HTML"
+		err := b.postJSON(ctx, method, htmlPayload)
+		if err == nil || !isTelegramBadRequest(err) {
+			return err
+		}
+		slog.WarnContext(ctx, "telegram HTML send rejected with 400; retrying plain text", "method", method, "err", err)
+	}
+	plainPayload := make(map[string]any, len(basePayload)+1)
+	maps.Copy(plainPayload, basePayload)
+	plainPayload["text"] = plainChunk
+	return b.postJSON(ctx, method, plainPayload)
+}
+
+func (b *Bot) answerCallbackQuery(ctx context.Context, queryID, text string) error {
+	if b.token == "" || queryID == "" {
+		return nil
+	}
+	payload := map[string]any{"callback_query_id": queryID}
+	if text != "" {
+		payload["text"] = model.TruncateRunes(text, 200)
+	}
+	return b.postJSON(ctx, "answerCallbackQuery", payload)
+}
+
+func (b *Bot) handleCallbackQuery(ctx context.Context, cmd callbackCommand) {
+	if b.handler == nil && !strings.HasPrefix(cmd.Data, "c:") {
+		return
+	}
+	qq := strconv.FormatInt(cmd.FromUserID, 10)
+	group := strconv.FormatInt(cmd.Target.ChatID, 10)
+
+	switch {
+	case strings.HasPrefix(cmd.Data, "c:zh:"), strings.HasPrefix(cmd.Data, "c:en:"):
+		isCHS := strings.HasPrefix(cmd.Data, "c:zh:")
+		cardName := strings.TrimPrefix(strings.TrimPrefix(cmd.Data, "c:zh:"), "c:en:")
+		if err := b.answerCallbackQuery(ctx, cmd.QueryID, ""); err != nil {
+			slog.WarnContext(ctx, "answerCallbackQuery failed", "err", err)
+		}
+		if err := b.handleCard(ctx, replyTarget{
+			ChatID:    cmd.Target.ChatID,
+			ThreadID:  cmd.Target.ThreadID,
+			MessageID: cmd.Target.MessageID,
+		}, isCHS, cardName); err != nil {
+			slog.ErrorContext(ctx, "card callback failed", "card", cardName, "err", err)
+		}
+
+	case strings.HasPrefix(cmd.Data, "v:"):
+		arg := strings.TrimPrefix(cmd.Data, "v:")
+		resp, err := b.handler.Handle(ctx, model.Request{
+			QQ:    qq,
+			Group: group,
+			Msg:   "vote " + arg,
+		})
+		if err != nil {
+			_ = b.answerCallbackQuery(ctx, cmd.QueryID, model.UserErrorMessage(err))
+			return
+		}
+		var buttons [][]model.ActionButton
+		if tr, ok := resp.(model.TextResponse); ok {
+			buttons = tr.Buttons
+		}
+		if editErr := b.editMessageText(ctx, cmd.Target, model.ResponseText(resp), buttons); editErr != nil && !isTelegramMessageNotModified(editErr) {
+			slog.WarnContext(ctx, "editMessageText for vote callback failed", "err", editErr)
+		}
+		_ = b.answerCallbackQuery(ctx, cmd.QueryID, "✅")
+
+	case strings.HasPrefix(cmd.Data, "t:"), strings.HasPrefix(cmd.Data, "tg:"):
+		todoCmd := "todo"
+		restData := strings.TrimPrefix(cmd.Data, "t:")
+		if strings.HasPrefix(cmd.Data, "tg:") {
+			todoCmd = "todo group"
+			restData = strings.TrimPrefix(cmd.Data, "tg:")
+		}
+		if idStr, isDone := strings.CutPrefix(restData, "d:"); isDone {
+			if _, err := b.handler.Handle(ctx, model.Request{
+				QQ:    qq,
+				Group: group,
+				Msg:   todoCmd + " done " + idStr,
+			}); err != nil {
+				_ = b.answerCallbackQuery(ctx, cmd.QueryID, model.UserErrorMessage(err))
+				return
+			}
+		} else if restData != "ls" {
+			_ = b.answerCallbackQuery(ctx, cmd.QueryID, "")
+			return
+		}
+		boardResp, err := b.handler.Handle(ctx, model.Request{
+			QQ:    qq,
+			Group: group,
+			Msg:   todoCmd,
+		})
+		if err != nil {
+			_ = b.answerCallbackQuery(ctx, cmd.QueryID, model.UserErrorMessage(err))
+			return
+		}
+		var buttons [][]model.ActionButton
+		if tr, ok := boardResp.(model.TextResponse); ok {
+			buttons = tr.Buttons
+		}
+		if editErr := b.editMessageText(ctx, cmd.Target, model.ResponseText(boardResp), buttons); editErr != nil && !isTelegramMessageNotModified(editErr) {
+			slog.WarnContext(ctx, "editMessageText for todo callback failed", "err", editErr)
+		}
+		_ = b.answerCallbackQuery(ctx, cmd.QueryID, "✅")
+
+	default:
+		_ = b.answerCallbackQuery(ctx, cmd.QueryID, "")
+	}
+}
+
+func isTelegramMessageNotModified(err error) bool {
+	apiErr, ok := errors.AsType[telegramAPIError](err)
+	return ok && apiErr.Status == http.StatusBadRequest && strings.Contains(strings.ToLower(apiErr.Description), "message is not modified")
+}
+
+func (b *Bot) cachedBotUsername(ctx context.Context, upd Update) string {
+	b.botMu.Lock()
+	cached := b.botUsername
+	b.botMu.Unlock()
+	if cached != "" || b.token == "" || !messageHasAtMention(upd.Message) {
+		return cached
+	}
+	getMeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	username, err := b.fetchBotUsername(getMeCtx)
+	if err != nil || username == "" {
+		return ""
+	}
+	b.botMu.Lock()
+	b.botUsername = username
+	b.botMu.Unlock()
+	return username
+}
+
+func messageHasAtMention(m *Message) bool {
+	txt := messageText(m)
+	if !strings.HasPrefix(txt, "/") {
+		return false
+	}
+	firstLine := txt[1:]
+	if idx := strings.IndexFunc(firstLine, unicode.IsSpace); idx >= 0 {
+		firstLine = firstLine[:idx]
+	}
+	return strings.ContainsRune(firstLine, '@')
+}
+
+func (b *Bot) fetchBotUsername(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.apiBase+"/getMe", nil)
+	if err != nil {
+		return "", b.redactError(err)
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return "", b.redactError(err)
+	}
+	defer func() {
+		model.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("telegram getMe status %d", resp.StatusCode)
+	}
+	var out struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Username string `json:"username"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramRespBytes)).Decode(&out); err != nil {
+		return "", err
+	}
+	if !out.OK {
+		return "", fmt.Errorf("telegram getMe returned ok=false")
+	}
+	return strings.TrimSpace(out.Result.Username), nil
 }
 
 func (b *Bot) sendPhotoURL(ctx context.Context, target replyTarget, photoURL string) error {
@@ -859,6 +1276,19 @@ func (b *Bot) postJSON(ctx context.Context, method string, payload any) (err err
 	return checkTelegramAPIResponse(method, resp.StatusCode, respBytes)
 }
 
+type telegramAPIError struct {
+	Method      string
+	Status      int
+	Description string
+}
+
+func (e telegramAPIError) Error() string {
+	if e.Description != "" {
+		return fmt.Sprintf("telegram %s failed (status %d): %s", e.Method, e.Status, e.Description)
+	}
+	return fmt.Sprintf("telegram %s status %d", e.Method, e.Status)
+}
+
 func checkTelegramAPIResponse(method string, status int, body []byte) error {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
@@ -871,11 +1301,11 @@ func checkTelegramAPIResponse(method string, status int, body []byte) error {
 			if desc == "" {
 				desc = string(trimmed)
 			}
-			return fmt.Errorf("telegram %s failed (status %d): %s", method, status, desc)
+			return telegramAPIError{Method: method, Status: status, Description: desc}
 		}
 	}
 	if status >= 400 {
-		return fmt.Errorf("telegram %s status %d: %s", method, status, strings.TrimSpace(string(body)))
+		return telegramAPIError{Method: method, Status: status, Description: strings.TrimSpace(string(body))}
 	}
 	return nil
 }

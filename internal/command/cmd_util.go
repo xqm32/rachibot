@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -120,7 +121,7 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 		}
 	}
 
-	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=zh&format=json", openMeteoGeoURL, url.QueryEscape(trimmed))
+	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=%s&format=json", openMeteoGeoURL, url.QueryEscape(trimmed), i18n.FromContext(ctx).String())
 	geo, err := fetchJSON[struct {
 		Results []struct {
 			Name     string `json:"name"`
@@ -133,12 +134,12 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 		return nil, err
 	}
 	if len(geo.Results) == 0 || strings.TrimSpace(geo.Results[0].Timezone) == "" {
-		return nil, model.ErrMissing("未找到城市或时区：" + trimmed)
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市或时区：", "City or timezone not found: ") + trimmed)
 	}
 	locInfo := geo.Results[0]
 	tz, err := time.LoadLocation(locInfo.Timezone)
 	if err != nil {
-		return nil, model.ErrMissing("未找到城市或时区：" + trimmed)
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市或时区：", "City or timezone not found: ") + trimmed)
 	}
 	place := locInfo.Name
 	if locInfo.Admin1 != "" && locInfo.Admin1 != locInfo.Name {
@@ -193,10 +194,10 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 		city = strings.TrimSpace(inv.Ref)
 	}
 	if city == "" {
-		return nil, usageError("/xweather <城市名> 或 /x天气 <城市名>", "/x天气 上海")
+		return nil, usageError("weather <city> / 天气 <城市名>", "weather Shanghai")
 	}
 
-	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=zh&format=json", openMeteoGeoURL, url.QueryEscape(city))
+	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=%s&format=json", openMeteoGeoURL, url.QueryEscape(city), i18n.FromContext(ctx).String())
 	geo, err := fetchJSON[struct {
 		Results []struct {
 			Name      string  `json:"name"`
@@ -210,7 +211,7 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 		return nil, err
 	}
 	if len(geo.Results) == 0 {
-		return nil, model.ErrMissing("未找到城市：" + city)
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市：", "City not found: ") + city)
 	}
 	loc := geo.Results[0]
 	place := loc.Name

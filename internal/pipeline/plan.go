@@ -10,6 +10,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/command"
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -225,7 +226,7 @@ func formatContenderLabel(idx int, t provider.Target) string {
 	return fmt.Sprintf("%s %s (%s)", badge, t.RawSpec(), t.Backend())
 }
 
-func formatVersusResult(entries []versusEntry, judgeLabel, judgeVerdict string) string {
+func formatVersusResult(loc i18n.Locale, entries []versusEntry, judgeLabel, judgeVerdict string) string {
 	blocks := make([]string, 0, len(entries)+1)
 	for _, e := range entries {
 		hdr := fmt.Sprintf("━━ %s · %.2fs ━━", e.Label, e.Latency.Seconds())
@@ -236,7 +237,11 @@ func formatVersusResult(entries []versusEntry, judgeLabel, judgeVerdict string) 
 		blocks = append(blocks, hdr+"\n"+body)
 	}
 	if judgeVerdict != "" {
-		blocks = append(blocks, fmt.Sprintf("━━ ⚖️ 裁判 %s ━━\n%s", judgeLabel, strings.TrimSpace(judgeVerdict)))
+		blocks = append(blocks, fmt.Sprintf(
+			i18n.ByLocale(loc, "━━ ⚖️ 裁判 %s ━━\n%s", "━━ ⚖️ Judge %s ━━\n%s"),
+			judgeLabel,
+			strings.TrimSpace(judgeVerdict),
+		))
 	}
 	return strings.Join(blocks, "\n\n")
 }
@@ -342,9 +347,13 @@ func buildJevState(enrichedText, rawRef, rawMsg string) string {
 	return buildJudgeQuestion(enrichedText, rawRef, rawMsg)
 }
 
-func buildJudgePrompt(question string, entries []versusEntry) string {
+func buildJudgePrompt(loc i18n.Locale, question string, entries []versusEntry) string {
 	var b strings.Builder
-	b.WriteString("请作为客观严谨的技术评审，对比以下多个模型对同一问题的回答质量，从准确性、完整性、简洁度与可执行性给出简明点评，并选出更优回答。\n\n")
+	b.WriteString(i18n.ByLocale(
+		loc,
+		"请作为客观严谨的技术评审，对比以下多个模型对同一问题的回答质量，从准确性、完整性、简洁度与可执行性给出简明点评，并选出更优回答。\n\n",
+		"As an objective, rigorous technical reviewer, compare the following model responses to the same prompt across accuracy, completeness, conciseness, and actionability, then declare the stronger answer.\n\n",
+	))
 	if strings.TrimSpace(question) != "" {
 		b.WriteString("<question>\n")
 		b.WriteString(question)
@@ -429,7 +438,7 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 	return parsed, true
 }
 
-var reservedInstructionTags = []string{"", "memo", "context", "vs"}
+var reservedInstructionTags = []string{"", "memo", "context", "vs", "zh", "en"}
 
 // planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
 // by subtracting reserved and enricher-consumed tags from the effective tag set.

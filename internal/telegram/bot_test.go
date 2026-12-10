@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -478,5 +479,253 @@ func TestBotTryHandleUpdateBackpressure(t *testing.T) {
 	bot.Wait()
 	if runs.Load() != 2 {
 		t.Fatalf("runs = %d, want 2", runs.Load())
+	}
+}
+
+func TestMarkdownToTelegramHTML(t *testing.T) {
+	src := "# Heading Title\n**bold** *italic* ~~old~~ snake_case_var `code <T>` [doc](https://example.com/a?b=1&c=2) [bad](javascript:alert(1))\n2 * 3 * 4 & <tag>\n```go\nif a < b && c > 0 {\n    println(\"ok\")\n}\n```"
+	got := markdownToTelegramHTML(src)
+	for _, want := range []string{
+		"<b>Heading Title</b>",
+		"<b>bold</b> <i>italic</i> <s>old</s> snake_case_var",
+		"<code>code &lt;T&gt;</code>",
+		`<a href="https://example.com/a?b=1&amp;c=2">doc</a>`,
+		"[bad](javascript:alert(1))",
+		"2 * 3 * 4 &amp; &lt;tag&gt;",
+		`<pre><code class="language-go">if a &lt; b &amp;&amp; c &gt; 0 {`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("markdownToTelegramHTML missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestParseBotCommandWithBotEdges(t *testing.T) {
+	if _, ok := parseBotCommandWithBot(Update{
+		Message: &Message{Chat: Chat{ID: -1, Type: "group"}, Text: "/x@otherbot ping"},
+	}, "rachibot"); ok {
+		t.Fatal("expected @otherbot command to be ignored")
+	}
+	if _, ok := parseBotCommandWithBot(Update{
+		Message: &Message{Chat: Chat{ID: -1, Type: "group"}, Text: "/x@RachiBot ping"},
+	}, "rachibot"); !ok {
+		t.Fatal("expected case-insensitive @rachibot command to parse")
+	}
+
+	// /xkcd and /x-ai/grok-4 must NOT be greedily stripped in groups, and preserved in DMs.
+	for _, raw := range []string{"/xkcd", "/x-ai/grok-4 explain"} {
+		if _, ok := parseBotCommand(Update{Message: &Message{Chat: Chat{ID: -1, Type: "group"}, Text: raw}}); ok {
+			t.Fatalf("group message %q should not be misparsed by /x prefix", raw)
+		}
+		cmd, ok := parseBotCommand(Update{Message: &Message{Chat: Chat{ID: 9, Type: "private"}, Text: raw}})
+		if !ok || cmd.(xCommand).Req.Msg != raw {
+			t.Fatalf("DM %q => (%v, %#v), want verbatim %q", raw, ok, cmd, raw)
+		}
+	}
+
+	// PDF document attachment + RefAuthor extraction.
+	cmd, ok := parseBotCommand(Update{
+		Message: &Message{
+			From: &User{ID: 7},
+			Chat: Chat{ID: -10, Type: "group"},
+			Text: "/x/g summarize",
+			ReplyToMessage: &Message{
+				Text:     "paper summary request",
+				From:     &User{ID: 88, FirstName: "Alice", Username: "alice_dev"},
+				Document: &Document{FileID: "pdf-1", FileName: "paper.pdf", MimeType: "application/pdf"},
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("PDF reply command should parse")
+	}
+	xc := cmd.(xCommand)
+	if xc.FileID != "pdf-1" || xc.FileMIME != "application/pdf" || xc.Req.RefAuthor != "Alice (@alice_dev)" {
+		t.Fatalf("unexpected PDF/RefAuthor parse: %#v", xc)
+	}
+}
+
+func TestBotHTMLFallbackOnBadRequest(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sendMessage" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		payloads = append(payloads, body)
+		attempt := len(payloads)
+		mu.Unlock()
+		if attempt == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Bad Request: can't parse entities"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	bot := NewBot(Config{BotToken: "tok"}, stubHandler{}, srv.Client())
+	bot.apiBase = srv.URL
+
+	if err := bot.sendMessage(t.Context(), replyTarget{ChatID: 12}, "**hi**"); err != nil {
+		t.Fatalf("sendMessage fallback failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 sendMessage calls (HTML then plain), got %d", len(payloads))
+	}
+	if payloads[0]["parse_mode"] != "HTML" || payloads[0]["text"] != "<b>hi</b>" {
+		t.Fatalf("unexpected first attempt payload: %#v", payloads[0])
+	}
+	if _, hasPM := payloads[1]["parse_mode"]; hasPM || payloads[1]["text"] != "**hi**" {
+		t.Fatalf("unexpected fallback payload: %#v", payloads[1])
+	}
+}
+
+type stubCards struct{}
+
+func (stubCards) RenderCard(_ context.Context, query string, isCHS bool) ([]byte, []string, error) {
+	if query == "ke" {
+		return nil, []string{"刻晴", "可莉"}, nil
+	}
+	return []byte("WEBP"), nil, nil
+}
+
+func TestBotCallbacksAndCardButtons(t *testing.T) {
+	var mu sync.Mutex
+	var sentBodies []map[string]any
+	var editedBodies []map[string]any
+	var answeredIDs []string
+	var sentPhotos int
+	var handled []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sendChatAction":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/getMe":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"username":"my_rachi_bot"}}`))
+		case "/sendMessage":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			sentBodies = append(sentBodies, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/editMessageText":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			editedBodies = append(editedBodies, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/answerCallbackQuery":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			answeredIDs = append(answeredIDs, body["callback_query_id"])
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/sendPhoto":
+			mu.Lock()
+			sentPhotos++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := stubHandler{
+		fn: func(_ context.Context, req model.Request) (model.Response, error) {
+			mu.Lock()
+			handled = append(handled, req.Msg)
+			mu.Unlock()
+			switch req.Msg {
+			case "vote 1":
+				return model.TextResponse{
+					Text:    "Poll updated",
+					Buttons: [][]model.ActionButton{{{Label: "Close", Data: "v:close"}}},
+				}, nil
+			case "todo group done 1":
+				return model.TextResponse{Text: "done"}, nil
+			case "todo group":
+				return model.TextResponse{Text: "Group board", Buttons: [][]model.ActionButton{{{Label: "Refresh", Data: "tg:ls"}}}}, nil
+			default:
+				return model.TextResponse{Text: "ok"}, nil
+			}
+		},
+	}
+
+	bot := NewBot(Config{BotToken: "tok", Cards: stubCards{}}, h, srv.Client())
+	bot.apiBase = srv.URL
+
+	// 1. @otherbot ignored via lazy getMe cache
+	bot.HandleUpdate(t.Context(), Update{
+		UpdateID: 500,
+		Message:  &Message{Chat: Chat{ID: 1, Type: "group"}, Text: "/x@some_other_bot ping"},
+	})
+	// 2. /7s suggestions inline keyboard
+	bot.HandleUpdate(t.Context(), Update{
+		UpdateID: 501,
+		Message:  &Message{MessageID: 10, Chat: Chat{ID: 1, Type: "group"}, Text: "/7s ke"},
+	})
+	// 3. Card callback click
+	bot.HandleUpdate(t.Context(), Update{
+		UpdateID: 502,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cq-card",
+			From:    &User{ID: 7},
+			Message: &Message{MessageID: 11, Chat: Chat{ID: 1}},
+			Data:    "c:zh:刻晴",
+		},
+	})
+	// 4. Vote callback click
+	bot.HandleUpdate(t.Context(), Update{
+		UpdateID: 503,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cq-vote",
+			From:    &User{ID: 7},
+			Message: &Message{MessageID: 12, Chat: Chat{ID: 1}},
+			Data:    "v:1",
+		},
+	})
+	// 5. Group todo done callback click
+	bot.HandleUpdate(t.Context(), Update{
+		UpdateID: 504,
+		CallbackQuery: &CallbackQuery{
+			ID:      "cq-todo",
+			From:    &User{ID: 7},
+			Message: &Message{MessageID: 13, Chat: Chat{ID: 1}},
+			Data:    "tg:d:1",
+		},
+	})
+	bot.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sentBodies) != 1 || sentBodies[0]["reply_markup"] == nil {
+		t.Fatalf("expected /7s suggestion message with inline keyboard, got %#v", sentBodies)
+	}
+	if sentPhotos != 1 {
+		t.Fatalf("sentPhotos = %d, want 1", sentPhotos)
+	}
+	if len(editedBodies) != 2 {
+		t.Fatalf("editedBodies = %d, want 2", len(editedBodies))
+	}
+	if len(answeredIDs) != 3 {
+		t.Fatalf("answeredIDs = %v, want 3 callback acks", answeredIDs)
+	}
+	for _, wantMsg := range []string{"vote 1", "todo group done 1", "todo group"} {
+		if !slices.Contains(handled, wantMsg) {
+			t.Fatalf("handler never saw %q; handled=%v", wantMsg, handled)
+		}
 	}
 }

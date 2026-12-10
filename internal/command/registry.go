@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/netguard"
 	"github.com/xqm32/rachibot/internal/store"
@@ -173,14 +174,15 @@ func parseSetCmd(inv dsl.Invocation) (string, bool) {
 
 var (
 	defaultShortCommands = []ShortCommand{
-		{Name: "tags", ExactKeys: []string{"tags"}, Bind: bindExact(func(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+		{Name: "tags", ExactKeys: []string{"tags"}, Bind: bindExact(func(ctx context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 			keys := inv.Tags.Keys()
 			if len(keys) == 0 {
-				return textResp("📭 当前消息未携带任何标签"), nil
+				return textResp(i18n.Pick(ctx, "📭 当前消息未携带任何标签", "📭 No tags on this message")), nil
 			}
 			return textResp(strings.Join(keys, ", ")), nil
 		}, "tags")},
 		{Name: "labels", ExactKeys: []string{"labels"}, Bind: bindExact(handleLabels, "labels")},
+		{Name: "lang", PrefixWords: []string{"lang"}, Bind: bindWord("lang", handleLang)},
 		{Name: "set", PrefixWords: []string{"set"}, Bind: bindParsed(parseSetCmd, handleSet)},
 		{Name: "get_history", PrefixWords: []string{"get history"}, Bind: bindWord("get history", handleGetHistory)},
 		{Name: "get", PrefixWords: []string{"get"}, Bind: bindWord("get", handleGet)},

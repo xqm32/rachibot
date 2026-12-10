@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/bg"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -58,6 +59,7 @@ func (a *abortFlag) abort() {
 }
 
 func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
+	loc := i18n.FromContext(ctx)
 	hasMemos := p.memos != nil && p.memos.Configured()
 	sender, receiver := bg.NewOneShot[raceOutcome]()
 	detachedMemoCh := make(chan string, 1)
@@ -73,6 +75,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		"pipeline.respond",
 		attrs,
 		func(bgCtx context.Context) {
+			bgCtx = i18n.WithLocale(bgCtx, loc)
 			genCtx, cancelGen := context.WithCancel(bgCtx)
 			defer cancelGen()
 			abort.attach(cancelGen)
@@ -137,7 +140,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		handleSpan.AddEvent("race.timeout_detached")
 		if hasMemos {
 			createCtx, cancel := context.WithTimeout(ctx, memoDetachWaitTimeout)
-			memoName, createErr := p.memos.Create(createCtx, "少女祈祷中...")
+			memoName, createErr := p.memos.Create(createCtx, i18n.ByLocale(loc, "少女祈祷中...", "Thinking... (pending)"))
 			cancel()
 			if createErr == nil && memoName != "" {
 				detachedMemoCh <- memoName
@@ -149,7 +152,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		}
 		close(detachedMemoCh)
 		abort.abort()
-		return nil, "error", model.ErrServiceUnavailable("请求处理超时，请稍后重试")
+		return nil, "error", model.ErrServiceUnavailable(i18n.ByLocaleKey(loc, i18n.KeyTimeoutUnavailable))
 	case <-ctx.Done():
 		if out, delivered := receiver.Detach(); delivered {
 			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
@@ -259,7 +262,7 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	var judgeUsage map[string]any
 	if mode.Judge != nil && succeeded >= 2 {
 		judgeLabel = mode.Judge.RawSpec()
-		judgePrompt := buildJudgePrompt(plan.JudgeQuestion, entries)
+		judgePrompt := buildJudgePrompt(i18n.FromContext(ctx), plan.JudgeQuestion, entries)
 		judgeCall, jErr := buildProviderCall(mode.Judge, nil, []model.Message{{
 			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
@@ -277,7 +280,7 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 		}
 	}
 
-	combined := formatVersusResult(entries, judgeLabel, judgeVerdict)
+	combined := formatVersusResult(i18n.FromContext(ctx), entries, judgeLabel, judgeVerdict)
 	return provider.GenerateResult{
 		Text:     combined,
 		Usage:    aggregateVersusUsage(entries, judgeUsage),

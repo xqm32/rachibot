@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -51,7 +52,7 @@ func stripTodoGroupPrefix(inv dsl.Invocation, rest string) (scope string, groupM
 	return watchOwner(inv), false, effectiveRest
 }
 
-func todoBoardButtons(board TodoBoard, groupMode bool) [][]model.ActionButton {
+func todoBoardButtons(ctx context.Context, board TodoBoard, groupMode bool) [][]model.ActionButton {
 	prefix := "t:"
 	if groupMode {
 		prefix = "tg:"
@@ -78,7 +79,7 @@ func todoBoardButtons(board TodoBoard, groupMode bool) [][]model.ActionButton {
 		rows = append(rows, curRow)
 	}
 	rows = append(rows, []model.ActionButton{{
-		Label: "🔄 刷新",
+		Label: i18n.T(ctx, i18n.KeyTodoBtnRefresh),
 		Data:  prefix + "ls",
 	}})
 	return rows
@@ -223,7 +224,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		return model.TextResponse{
 			Text:    formatTodoBoard(board, filter, groupMode, now),
-			Buttons: todoBoardButtons(board, groupMode),
+			Buttons: todoBoardButtons(ctx, board, groupMode),
 		}, nil
 
 	case "all":
@@ -233,7 +234,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		return model.TextResponse{
 			Text:    formatTodoBoard(board, "all", groupMode, now),
-			Buttons: todoBoardButtons(board, groupMode),
+			Buttons: todoBoardButtons(ctx, board, groupMode),
 		}, nil
 
 	case "add", "a", "新增", "添加":

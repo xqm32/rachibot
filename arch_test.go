@@ -47,6 +47,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			name:      "netguard must remain pure stdlib SSRF leaf package",
 			forbidden: []string{moduleInternalPrefix, "regexp"},
 		},
+		"internal/i18n": {
+			name:      "i18n must remain pure stdlib leaf package",
+			forbidden: []string{moduleInternalPrefix, "regexp"},
+		},
 		"internal/cards": {
 			name: "cards adapter must not depend on config, store, memos, command, pipeline, server, telegram, or provider",
 			forbidden: []string{

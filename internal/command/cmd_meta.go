@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -20,7 +21,7 @@ import (
 
 func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string) (model.Response, error) {
 	if d.Memos == nil || !d.Memos.Configured() {
-		return nil, model.ErrServiceUnavailable("未配置 Memos 服务")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Memos 服务", "Memos service is not configured"))
 	}
 	if content == "" && inv.Ref != "" {
 		if name, isMemoURL := parseMemoRefPath(inv.Ref, d.Memos.BaseURL()); isMemoURL {
@@ -52,7 +53,7 @@ func parseMemoRefPath(rawRef, baseURL string) (string, bool) {
 func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter string) (model.Response, error) {
 	if inv.Tags.Has("gemini") {
 		if d.GoogleAPIKey == "" {
-			return nil, model.ErrServiceUnavailable("未配置 Gemini 服务（缺少 API Key）")
+			return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
 		}
 		bodyBytes, err := fetchBytes(ctx, d.http(),
 			"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
@@ -84,13 +85,13 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 			}
 		}
 		if len(lines) == 0 {
-			return textResp("📭 未找到匹配的模型"), nil
+			return textResp(i18n.Pick(ctx, "📭 未找到匹配的模型", "📭 No matching models found")), nil
 		}
 		return textResp(strings.Join(lines, "\n")), nil
 	}
 
 	if d.OpenRouter == nil {
-		return nil, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
 	}
 	models, err := d.OpenRouter.ListModels(ctx)
 	if err != nil {
@@ -126,7 +127,7 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 		}
 	}
 	if len(lines) == 0 {
-		return textResp("📭 未找到匹配的模型"), nil
+		return textResp(i18n.Pick(ctx, "📭 未找到匹配的模型", "📭 No matching models found")), nil
 	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
@@ -138,7 +139,7 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	}
 	raw := fields["last"]
 	if raw == "" {
-		return nil, model.ErrMissing("当前会话还没有用量记录（请先发起一次模型对话）")
+		return nil, model.ErrMissing(i18n.Pick(ctx, "当前会话还没有用量记录（请先发起一次模型对话）", "No usage recorded in this session yet (send a model prompt first)"))
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
@@ -170,17 +171,21 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		if outTot == "" {
 			outTot = "0"
 		}
-		lines = append(lines, fmt.Sprintf("累计: %s 次调用 · 输入 %s / 输出 %s tokens", totalCalls, inTot, outTot))
+		lines = append(lines, i18n.PickF(ctx,
+			"累计: %s 次调用 · 输入 %s / 输出 %s tokens",
+			"Total: %s calls · %s in / %s out tokens",
+			totalCalls, inTot, outTot,
+		))
 	}
 	if len(lines) == 0 {
-		return textResp("📭 未找到匹配的模型"), nil
+		return textResp(i18n.Pick(ctx, "📭 当前暂无用量字段", "📭 No usage fields available")), nil
 	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
 func handleCredits(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	if d.OpenRouter == nil {
-		return nil, model.ErrServiceUnavailable("未配置 OpenRouter 服务（缺少 API Key）")
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
 	}
 	totalCredits, totalUsage, err := d.OpenRouter.GetCredits(ctx)
 	if err != nil {
@@ -220,7 +225,7 @@ func pollMemoURL(ctx context.Context, d *Deps, inv dsl.Invocation, name string) 
 			return nil, err
 		}
 		content = strings.TrimSpace(raw)
-		if inv.Tags.Has("now") || content != "少女祈祷中..." {
+		if inv.Tags.Has("now") || (content != "少女祈祷中..." && content != "Thinking... (pending)") {
 			break
 		}
 		timer := time.NewTimer(3 * time.Second)

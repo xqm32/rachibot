@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -22,14 +22,9 @@ import (
 )
 
 const (
-	maxEnrichRespBytes      = 4 << 20 // 4 MiB
-	maxRawLinkBytes         = 2 << 20 // 2 MiB
-	newsSummarySystemPrompt = "你是精炼高效的科技资讯主编。请结合下方 <news> 中的实时热门列表与用户的关注点，用清晰、客观、分点精炼的中文提炼核心看点与关键链接。"
-	lolAnalysisSystemPrompt = "你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘。"
+	maxEnrichRespBytes = 4 << 20 // 4 MiB
+	maxRawLinkBytes    = 2 << 20 // 2 MiB
 )
-
-//go:embed help.md
-var helpMarkdown string
 
 // PostProcessor transforms a generated AI response and may perform command-specific side effects.
 // Under ComposePostProcessors, PostProcessor forms an associative Endomorphism Monoid with identity = nil.
@@ -392,8 +387,11 @@ func enrichNews(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 	trimmedPrompt := strings.TrimSpace(prompt)
 	return ContinueOutcome{Delta: PromptDelta{
-		MsgOverride:        &trimmedPrompt,
-		InlineInstructions: []string{newsSummarySystemPrompt},
+		MsgOverride: &trimmedPrompt,
+		InlineInstructions: []string{i18n.Pick(ctx,
+			"你是精炼高效的科技资讯主编。请结合下方 <news> 中的实时热门列表与用户的关注点，用清晰、客观、分点精炼的中文提炼核心看点与关键链接。",
+			"You are a concise tech news editor. Synthesize key takeaways and notable links from the <news> feed below, tailored to the user's focus, in clear bullet points in English.",
+		)},
 		Parts: []model.Part{model.TextPart{
 			Text: fmt.Sprintf("<news source=%q>\n%s\n</news>", src, formatted),
 		}},
@@ -431,10 +429,13 @@ func enrichMatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		}
 		empty := ""
 		return ContinueOutcome{Delta: PromptDelta{
-			MsgOverride:        &empty,
-			ConsumedTags:       []string{"gaming", "last", "news", "detail", "grade"},
-			InlineInstructions: []string{lolAnalysisSystemPrompt},
-			Parts:              parts,
+			MsgOverride:  &empty,
+			ConsumedTags: []string{"gaming", "last", "news", "detail", "grade"},
+			InlineInstructions: []string{i18n.Pick(ctx,
+				"你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘。",
+				"You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance based on the data below.",
+			)},
+			Parts: parts,
 		}}, nil
 	}
 

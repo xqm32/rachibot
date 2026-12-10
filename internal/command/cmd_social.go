@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -208,11 +209,14 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			return textResp("当前没有进行中的投票\n发起示例: /xvote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳"), nil
+			return textResp(i18n.Pick(ctx,
+				"当前没有进行中的投票\n发起示例: /xvote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳",
+				"No active poll right now\nStart one with: /xvote Dinner | Hotpot | BBQ | Tacos",
+			)), nil
 		}
 		return model.TextResponse{
-			Text:    formatPollResult(poll, false),
-			Buttons: pollButtons(poll),
+			Text:    formatPollResult(ctx, poll, false),
+			Buttons: pollButtons(ctx, poll),
 		}, nil
 
 	case lower == "close" || lower == "clear" || lower == "end":
@@ -221,12 +225,15 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：/xvote 今晚吃啥 | 火锅 | 烧烤")
+			return nil, model.ErrMissing(i18n.Pick(ctx,
+				"当前没有进行中的投票\n发起示例：/xvote 今晚吃啥 | 火锅 | 烧烤",
+				"No active poll right now\nStart one with: /xvote Dinner | Hotpot | BBQ",
+			))
 		}
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
-		return textResp(formatPollResult(poll, true)), nil
+		return textResp(formatPollResult(ctx, poll, true)), nil
 
 	case strings.ContainsAny(trimmed, "|｜"):
 		normalized := strings.ReplaceAll(trimmed, "｜", "|")
@@ -259,8 +266,8 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		return model.TextResponse{
-			Text:    formatPollResult(poll, false),
-			Buttons: pollButtons(poll),
+			Text:    formatPollResult(ctx, poll, false),
+			Buttons: pollButtons(ctx, poll),
 		}, nil
 
 	default:
@@ -273,10 +280,13 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			return nil, model.ErrMissing("当前没有进行中的投票\n发起示例：/xvote 今晚吃啥 | 火锅 | 烧烤")
+			return nil, model.ErrMissing(i18n.Pick(ctx,
+				"当前没有进行中的投票\n发起示例：/xvote 今晚吃啥 | 火锅 | 烧烤",
+				"No active poll right now\nStart one with: /xvote Dinner | Hotpot | BBQ",
+			))
 		}
 		if choice < 1 || choice > len(poll.Options) {
-			return nil, model.ErrBadInput(fmt.Sprintf("选项编号需在 1~%d 之间", len(poll.Options)))
+			return nil, model.ErrBadInput(i18n.PickF(ctx, "选项编号需在 1~%d 之间", "Option number must be between 1 and %d", len(poll.Options)))
 		}
 		if _, err := d.KV.HSet(ctx, key, "v:"+watchOwner(inv), encodePollVote(poll.ID, choice-1)); err != nil {
 			return nil, err
@@ -290,13 +300,13 @@ func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			poll = pollWithVotes
 		}
 		return model.TextResponse{
-			Text:    formatPollResult(poll, false),
-			Buttons: pollButtons(poll),
+			Text:    formatPollResult(ctx, poll, false),
+			Buttons: pollButtons(ctx, poll),
 		}, nil
 	}
 }
 
-func pollButtons(poll groupPoll) [][]model.ActionButton {
+func pollButtons(ctx context.Context, poll groupPoll) [][]model.ActionButton {
 	var rows [][]model.ActionButton
 	var cur []model.ActionButton
 	for i, opt := range poll.Options {
@@ -313,7 +323,7 @@ func pollButtons(poll groupPoll) [][]model.ActionButton {
 		rows = append(rows, cur)
 	}
 	rows = append(rows, []model.ActionButton{{
-		Label: "🏁 结束投票",
+		Label: i18n.T(ctx, i18n.KeyVoteBtnClose),
 		Data:  "v:close",
 	}})
 	return rows
@@ -393,7 +403,7 @@ func savePollMeta(ctx context.Context, kv store.KVStore, key store.HashKey, poll
 	return kv.Expire(ctx, key, voteTTL)
 }
 
-func formatPollResult(poll groupPoll, closed bool) string {
+func formatPollResult(ctx context.Context, poll groupPoll, closed bool) string {
 	counts := make([]int, len(poll.Options))
 	total := 0
 	for _, idx := range poll.Votes {
@@ -403,9 +413,9 @@ func formatPollResult(poll groupPoll, closed bool) string {
 		}
 	}
 
-	header := fmt.Sprintf("📊 投票: %s (共 %d 票)", poll.Topic, total)
+	header := i18n.PickF(ctx, "📊 投票: %s (共 %d 票)", "📊 Poll: %s (%d votes)", poll.Topic, total)
 	if closed {
-		header = fmt.Sprintf("🏁 投票已结束: %s (共 %d 票)", poll.Topic, total)
+		header = i18n.PickF(ctx, "🏁 投票已结束: %s (共 %d 票)", "🏁 Poll Closed: %s (%d votes)", poll.Topic, total)
 	}
 	lines := []string{header}
 	for i, opt := range poll.Options {
@@ -416,7 +426,7 @@ func formatPollResult(poll groupPoll, closed bool) string {
 		}
 		filled := min(int(pct/10+0.5), 10)
 		bar := strings.Repeat("█", filled) + strings.Repeat("░", 10-filled)
-		lines = append(lines, fmt.Sprintf("%d. %s\n   [%s] %d票 (%.0f%%)", i+1, opt, bar, c, pct))
+		lines = append(lines, i18n.PickF(ctx, "%d. %s\n   [%s] %d票 (%.0f%%)", "%d. %s\n   [%s] %d votes (%.0f%%)", i+1, opt, bar, c, pct))
 	}
 	if !closed {
 		lines = append(lines, "发送 `/xvote <序号>` 投票/改票，`/xvote close` 结束")

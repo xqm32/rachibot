@@ -1673,3 +1673,60 @@ func TestPipelineHelpImageCacheLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestPipelineLocaleAndLang(t *testing.T) {
+	kv := newFakeKV()
+	p := New(Options{
+		Deps:   &command.Deps{KV: kv},
+		KV:     kv,
+		MainS3: &fakeS3{},
+	})
+
+	resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "clear"})
+	if err != nil {
+		t.Fatalf("default clear error: %v", err)
+	}
+	if got := model.ResponseText(resp); !strings.Contains(got, "当前没有需要清空的会话记忆") {
+		t.Fatalf("expected zh default response, got %q", got)
+	}
+
+	respEnTag, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "#en help text"})
+	if err != nil {
+		t.Fatalf("#en help text error: %v", err)
+	}
+	if got := model.ResponseText(respEnTag); !strings.Contains(got, "# rachibot Quick Guide") {
+		t.Fatalf("expected English guide via #en, got %q", got[:min(len(got), 80)])
+	}
+
+	respSet, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "lang en"})
+	if err != nil {
+		t.Fatalf("lang en error: %v", err)
+	}
+	if got := model.ResponseText(respSet); !strings.Contains(got, "English") {
+		t.Fatalf("expected lang en confirmation, got %q", got)
+	}
+
+	respClearEn, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "clear"})
+	if err != nil {
+		t.Fatalf("clear after lang en error: %v", err)
+	}
+	if got := model.ResponseText(respClearEn); !strings.Contains(got, "No conversation memory") {
+		t.Fatalf("expected persisted English clear response, got %q", got)
+	}
+
+	respZhTag, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "#zh clear"})
+	if err != nil {
+		t.Fatalf("#zh override error: %v", err)
+	}
+	if got := model.ResponseText(respZhTag); !strings.Contains(got, "当前没有需要清空的会话记忆") {
+		t.Fatalf("expected one-off #zh override, got %q", got)
+	}
+
+	respReset, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "lang reset"})
+	if err != nil {
+		t.Fatalf("lang reset error: %v", err)
+	}
+	if got := model.ResponseText(respReset); !strings.Contains(got, "zh") {
+		t.Fatalf("expected lang reset confirmation, got %q", got)
+	}
+}

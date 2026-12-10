@@ -3,13 +3,13 @@ package command
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -20,7 +20,7 @@ type historyEntry struct {
 	UpdatedBy string    `json:"updatedBy"`
 }
 
-func handleLabels(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
+func handleLabels(ctx context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
 	entries := inv.Tags.Entries()
 	lines := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -31,9 +31,43 @@ func handleLabels(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Respons
 		}
 	}
 	if len(lines) == 0 {
-		return textResp("📭 当前消息未携带任何标签"), nil
+		return textResp(i18n.Pick(ctx, "📭 当前消息未携带任何标签", "📭 No tags on this message")), nil
 	}
 	return textResp(strings.Join(lines, "\n")), nil
+}
+
+func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	arg := strings.ToLower(strings.TrimSpace(rest))
+	if arg == "" {
+		cur := i18n.FromContext(ctx)
+		return textResp(i18n.ByLocaleF(cur,
+			"🌐 当前语言：%s（默认 zh）\n切换：lang zh | lang en | lang reset\n单次覆盖：#en / #zh",
+			"🌐 Current language: %s (default zh)\nSwitch: lang zh | lang en | lang reset\nOne-off override: #en / #zh",
+			cur.String(),
+		)), nil
+	}
+	if d == nil || d.KV == nil {
+		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	}
+	prefKey := store.PrefKey(inv.QQ, inv.Group)
+	if arg == "reset" || arg == "clear" || arg == "default" {
+		if _, err := d.KV.HDel(ctx, prefKey, "lang"); err != nil {
+			return nil, err
+		}
+		return textResp("🌐 已恢复默认语言：zh（中文）"), nil
+	}
+	loc, ok := i18n.ParseLocale(arg)
+	if !ok {
+		return nil, usageError("lang [zh|en|reset]", "lang en")
+	}
+	if _, err := d.KV.HSet(ctx, prefKey, "lang", loc.String()); err != nil {
+		return nil, err
+	}
+	return textResp(i18n.ByLocale(
+		loc,
+		"🌐 已切换当前会话语言为：zh（简体中文）",
+		"🌐 Language switched to: en (English)",
+	)), nil
 }
 
 func handleSnapshot(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Response, error) {
@@ -85,7 +119,7 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 		return nil, err
 	}
 	if len(histories) == 0 {
-		return nil, model.ErrMissing(fmt.Sprintf("未找到 %s 的修改历史", key))
+		return nil, model.ErrMissing(i18n.PickF(ctx, "未找到 %s 的修改历史", "No history found for %s", key))
 	}
 	if inv.Tags.Has("raw") {
 		return jsonResp(histories), nil
@@ -118,7 +152,7 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing(fmt.Sprintf("未找到键 %s", key))
+		return nil, model.ErrMissing(i18n.PickF(ctx, "未找到键 %s", "Key %s not found", key))
 	}
 	return textResp(val), nil
 }
@@ -138,28 +172,31 @@ func handleEcho(_ context.Context, _ *Deps, inv dsl.Invocation, rest string) (mo
 
 func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest string, enable bool) (model.Response, error) {
 	val := "false"
-	verb := "关闭"
+	verbZh, verbEn := "关闭", "Disabled"
 	if enable {
 		val = "true"
-		verb = "开启"
+		verbZh, verbEn = "开启", "Enabled"
 	}
 	feature, _ := splitArg(rest)
 	featureLower := strings.ToLower(strings.TrimSpace(feature))
 	if featureLower == "" {
 		if enable {
-			return nil, usageError("/xenable <功能名>", "/xenable context")
+			return nil, usageError("enable <feature>", "enable context")
 		}
-		return nil, usageError("/xdisable <功能名>", "/xdisable context")
+		return nil, usageError("disable <feature>", "disable context")
 	}
 	switch featureLower {
 	case "context", "cheerio":
 	default:
-		return nil, model.ErrBadInput("支持的功能开关：context（自动上下文）、cheerio（链接正文抓取）\n示例：/xenable context")
+		return nil, model.ErrBadInput(i18n.Pick(ctx,
+			"支持的功能开关：context（自动上下文）、cheerio（链接正文抓取）\n示例：enable context",
+			"Supported toggles: context (auto context), cheerio (link fetching)\nExample: enable context",
+		))
 	}
 	if _, err := d.KV.HSet(ctx, store.PrefKey(inv.QQ, inv.Group), featureLower, val); err != nil {
 		return nil, err
 	}
-	return textResp(fmt.Sprintf("✅ 已%s %s", verb, featureLower)), nil
+	return textResp(i18n.PickF(ctx, "✅ 已%s %s", "✅ %s %s", i18n.Pick(ctx, verbZh, verbEn), featureLower)), nil
 }
 
 func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
@@ -168,7 +205,7 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 		if _, err := d.KV.Del(ctx, key); err != nil {
 			return nil, err
 		}
-		return textResp("🧹 已重置当前会话偏好"), nil
+		return textResp(i18n.Pick(ctx, "🧹 已重置当前会话偏好", "🧹 Session preferences reset")), nil
 	}
 	features := make(map[string]string)
 	if inv.Group != "" {
@@ -187,7 +224,7 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 		return jsonResp(features), nil
 	}
 	if len(features) == 0 {
-		return textResp("📭 当前暂无自定义功能开关（可用 /xenable context 开启）"), nil
+		return textResp(i18n.Pick(ctx, "📭 当前暂无自定义功能开关（可用 enable context 开启）", "📭 No custom toggles set (use enable context)")), nil
 	}
 	keys := slices.Sorted(maps.Keys(features))
 	lines := make([]string, len(keys))

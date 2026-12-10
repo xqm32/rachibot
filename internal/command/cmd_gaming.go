@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 	"go.yaml.in/yaml/v3"
@@ -30,7 +31,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing("未配置房间数据源（请先设置 $urls）")
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未配置房间数据源（请先设置 $urls）", "Rooms data source is not configured (set $urls first)"))
 	}
 
 	var root yaml.Node
@@ -125,7 +126,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		}
 	}
 	if len(lines) == 0 {
-		return textResp("📭 当前暂无在线房间"), nil
+		return textResp(i18n.Pick(ctx, "📭 当前暂无在线房间", "📭 No active rooms right now")), nil
 	}
 	return textResp(strings.Join(lines, "\n")), nil
 }
@@ -213,7 +214,7 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 		out = append(out, strings.Join(lines, "\n"))
 	}
 	if len(out) == 0 {
-		return textResp("📭 当日暂无该赛事赛程"), nil
+		return textResp(i18n.Pick(ctx, "📭 当日暂无该赛事赛程", "📭 No matches scheduled for that date")), nil
 	}
 	return textResp(strings.Join(out, "\n")), nil
 }
@@ -241,7 +242,7 @@ func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response
 		}, "\n")
 	}
 	if len(blocks) == 0 {
-		return textResp("📭 暂无推荐牌组"), nil
+		return textResp(i18n.Pick(ctx, "📭 暂无推荐牌组", "📭 No recommended decks available")), nil
 	}
 	return textResp(strings.Join(blocks, "\n\n")), nil
 }
