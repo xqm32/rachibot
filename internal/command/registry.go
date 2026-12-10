@@ -4,12 +4,8 @@ package command
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -90,49 +86,7 @@ func (d *Deps) http() *http.Client {
 }
 
 var defaultPublicHTTPClient = sync.OnceValue(func() *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   netguard.Control,
-	}
-	return &http.Client{
-		Timeout: 20 * time.Second,
-		Transport: &http.Transport{
-			Proxy:                 nil,
-			DialContext:           dialer.DialContext,
-			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          8,
-			MaxIdleConnsPerHost:   2,
-			MaxConnsPerHost:       16,
-			IdleConnTimeout:       30 * time.Second,
-			ResponseHeaderTimeout: 15 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("stopped after 5 redirects")
-			}
-			if req.URL == nil {
-				return errors.New("disallowed redirect with nil URL")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
-			}
-			if req.URL.User != nil {
-				return errors.New("disallowed redirect with URL credentials")
-			}
-			host := req.URL.Hostname()
-			if host == "" {
-				return errors.New("disallowed redirect with empty host")
-			}
-			if ip, err := netip.ParseAddr(host); err == nil && netguard.IsBlockedIP(ip) {
-				return fmt.Errorf("%w: redirect target ip %s is not allowed", netguard.ErrSSRFBlocked, ip.Unmap().String())
-			}
-			return nil
-		},
-	}
+	return netguard.NewSafePublicHTTPClient(20 * time.Second)
 })
 
 func (d *Deps) publicHTTP() *http.Client {
@@ -149,8 +103,6 @@ func (d *Deps) now() time.Time {
 	return time.Now()
 }
 
-type shortRunner func(ctx context.Context, d *Deps) (model.Response, error)
-
 // ShortCommand defines a declarative Stage 1 command entry in the indexed dispatch table.
 // ExactKeys and PrefixWords enable O(1) relational projection before checking pattern fallbacks.
 type ShortCommand struct {
@@ -158,7 +110,7 @@ type ShortCommand struct {
 	AllowLong   bool
 	ExactKeys   []string
 	PrefixWords []string
-	Bind        func(inv dsl.Invocation) (shortRunner, bool)
+	run         func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, bool, error)
 }
 
 type wordRule struct {
@@ -167,7 +119,7 @@ type wordRule struct {
 }
 
 type commandIndex struct {
-	exact     map[string][]ShortCommand
+	exact     map[string]ShortCommand
 	firstWord map[string][]wordRule
 	fallback  []ShortCommand
 }
@@ -178,11 +130,7 @@ var setEnglishStopwords = map[string]struct{}{
 	"for": {}, "your": {}, "our": {}, "down": {}, "back": {}, "aside": {},
 }
 
-func parseSetCmd(inv dsl.Invocation) (string, bool) {
-	rest, ok := matchWord(inv.Msg, "set")
-	if !ok {
-		return "", false
-	}
+func parseSetCmd(_ dsl.Invocation, rest string) (string, bool) {
 	key, _ := splitArg(rest)
 	if key != "" {
 		if _, isStop := setEnglishStopwords[strings.ToLower(key)]; isStop {
@@ -196,7 +144,10 @@ func exactCommand(name string, fn func(context.Context, *Deps, dsl.Invocation) (
 	return ShortCommand{
 		Name:      name,
 		ExactKeys: keys,
-		Bind:      bindExact(fn, keys...),
+		run: func(ctx context.Context, d *Deps, inv dsl.Invocation, _ string) (model.Response, bool, error) {
+			r, err := fn(ctx, d, inv)
+			return r, true, err
+		},
 	}
 }
 
@@ -204,7 +155,50 @@ func wordsCommand(name string, fn func(context.Context, *Deps, dsl.Invocation, s
 	return ShortCommand{
 		Name:        name,
 		PrefixWords: prefixes,
-		Bind:        bindWords(prefixes, fn),
+		run: func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, bool, error) {
+			r, err := fn(ctx, d, inv, rest)
+			return r, true, err
+		},
+	}
+}
+
+func parsedWordsCommand[T any](
+	name string,
+	parse func(dsl.Invocation, string) (T, bool),
+	fn func(context.Context, *Deps, dsl.Invocation, T) (model.Response, error),
+	prefixes ...string,
+) ShortCommand {
+	return ShortCommand{
+		Name:        name,
+		PrefixWords: prefixes,
+		run: func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, bool, error) {
+			parsed, ok := parse(inv, rest)
+			if !ok {
+				return nil, false, nil
+			}
+			r, err := fn(ctx, d, inv, parsed)
+			return r, true, err
+		},
+	}
+}
+
+func fallbackCommand[T any](
+	name string,
+	allowLong bool,
+	parse func(dsl.Invocation) (T, bool),
+	fn func(context.Context, *Deps, dsl.Invocation, T) (model.Response, error),
+) ShortCommand {
+	return ShortCommand{
+		Name:      name,
+		AllowLong: allowLong,
+		run: func(ctx context.Context, d *Deps, inv dsl.Invocation, _ string) (model.Response, bool, error) {
+			parsed, ok := parse(inv)
+			if !ok {
+				return nil, false, nil
+			}
+			r, err := fn(ctx, d, inv, parsed)
+			return r, true, err
+		},
 	}
 }
 
@@ -219,7 +213,7 @@ var (
 		}, "tags"),
 		exactCommand("labels", handleLabels, "labels"),
 		wordsCommand("lang", handleLang, "lang"),
-		{Name: "set", PrefixWords: []string{"set"}, Bind: bindParsed(parseSetCmd, handleSet)},
+		parsedWordsCommand("set", parseSetCmd, handleSet, "set"),
 		wordsCommand("get_history", handleGetHistory, "get history"),
 		wordsCommand("get", handleGet, "get"),
 		wordsCommand("logs", handleLogs, "logs"),
@@ -245,31 +239,31 @@ var (
 		exactCommand("usage", handleUsage, "usage"),
 		exactCommand("credits", handleCredits, "credits"),
 		exactCommand("aliyun_balance", handleAliyunBalance, "💰💰", "ly", "yy"),
-		{Name: "market_quotes", AllowLong: true, Bind: bindParsed(func(inv dsl.Invocation) ([]quoteQuery, bool) {
+		fallbackCommand("market_quotes", true, func(inv dsl.Invocation) ([]quoteQuery, bool) {
 			return parseMarketQuery(inv.Msg)
-		}, handleMarketQuotes)},
-		{Name: "fx", Bind: bindParsed(func(inv dsl.Invocation) (fxQuery, bool) {
+		}, handleMarketQuotes),
+		fallbackCommand("fx", false, func(inv dsl.Invocation) (fxQuery, bool) {
 			return parseFXQuery(inv.Msg)
-		}, handleFX)},
-		{Name: "weather", PrefixWords: []string{"weather", "天气"}, Bind: bindParsed(func(inv dsl.Invocation) (string, bool) {
-			return matchWeatherPrefix(inv.Msg)
-		}, handleWeather)},
-		{Name: "time", PrefixWords: []string{"time"}, Bind: bindParsed(parseTimeCmd, handleTime)},
-		{Name: "roll", PrefixWords: []string{"roll"}, Bind: bindParsed(parseRollCmd, handleRoll)},
+		}, handleFX),
+		wordsCommand("weather", func(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+			return handleWeather(ctx, d, inv, strings.TrimSpace(rest))
+		}, "weather", "天气"),
+		parsedWordsCommand("time", parseTimeCmd, handleTime, "time"),
+		parsedWordsCommand("roll", parseRollCmd, handleRoll, "roll"),
 		wordsCommand("pick", handlePick, "pick"),
 		wordsCommand("github_repo", handleGitHubRepo, "gh"),
 		wordsCommand("steam", handleSteam, "steam"),
 		exactCommand("jrrp", handleJRRP, "jrrp", "今日人品"),
 		wordsCommand("watchlist", handleWatch, "watch"),
-		{Name: "todo", PrefixWords: []string{"todo", "td", "待办"}, Bind: bindParsed(parseTodoShortCmd, handleTodoShort)},
+		parsedWordsCommand("todo", parseTodoShortCmd, handleTodoShort, "todo", "td", "待办"),
 		wordsCommand("vote", handleVote, "vote"),
 		wordsCommand("quote", handleQuote, "quote"),
 		exactCommand("epic_free", handleEpicFree, "free", "喜加一"),
 		wordsCommand("hoyo_calendar", handleHoyoCalendar, "hoyo", "mhy", "米哈游日历", "米游日历"),
 		wordsCommand("bangumi", handleBangumi, "bgm"),
 		wordsCommand("calc", handleCalc, "calc"),
-		{Name: "ip", PrefixWords: []string{"ip"}, Bind: bindParsed(parseIPCmd, handleIP)},
-		{Name: "resolve", PrefixWords: []string{"resolve"}, Bind: bindParsed(parseResolveCmd, handleResolve)},
+		parsedWordsCommand("ip", parseIPCmd, handleIP, "ip"),
+		parsedWordsCommand("resolve", parseResolveCmd, handleResolve, "resolve"),
 	}
 
 	defaultCommandIndex = compileCommandIndex(defaultShortCommands)
@@ -277,7 +271,7 @@ var (
 
 func compileCommandIndex(cmds []ShortCommand) commandIndex {
 	idx := commandIndex{
-		exact:     make(map[string][]ShortCommand),
+		exact:     make(map[string]ShortCommand),
 		firstWord: make(map[string][]wordRule),
 	}
 	seenExact := make(map[string]string)
@@ -289,7 +283,7 @@ func compileCommandIndex(cmds []ShortCommand) commandIndex {
 				panic(fmt.Sprintf("command registry: duplicate ExactKey %q (%s vs %s)", k, prev, cmd.Name))
 			}
 			seenExact[k] = cmd.Name
-			idx.exact[k] = append(idx.exact[k], cmd)
+			idx.exact[k] = cmd
 			indexed = true
 		}
 		for _, p := range cmd.PrefixWords {
@@ -316,42 +310,6 @@ func compileCommandIndex(cmds []ShortCommand) commandIndex {
 		idx.firstWord[fw] = rules
 	}
 	return idx
-}
-
-func bindExact(fn func(context.Context, *Deps, dsl.Invocation) (model.Response, error), words ...string) func(dsl.Invocation) (shortRunner, bool) {
-	return func(inv dsl.Invocation) (shortRunner, bool) {
-		if !slices.Contains(words, inv.Msg) {
-			return nil, false
-		}
-		return func(ctx context.Context, d *Deps) (model.Response, error) {
-			return fn(ctx, d, inv)
-		}, true
-	}
-}
-
-func bindWords(prefixes []string, fn func(context.Context, *Deps, dsl.Invocation, string) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
-	return func(inv dsl.Invocation) (shortRunner, bool) {
-		for _, prefix := range prefixes {
-			if rest, ok := matchWord(inv.Msg, prefix); ok {
-				return func(ctx context.Context, d *Deps) (model.Response, error) {
-					return fn(ctx, d, inv, rest)
-				}, true
-			}
-		}
-		return nil, false
-	}
-}
-
-func bindParsed[T any](parse func(dsl.Invocation) (T, bool), fn func(context.Context, *Deps, dsl.Invocation, T) (model.Response, error)) func(dsl.Invocation) (shortRunner, bool) {
-	return func(inv dsl.Invocation) (shortRunner, bool) {
-		parsed, ok := parse(inv)
-		if !ok {
-			return nil, false
-		}
-		return func(ctx context.Context, d *Deps) (model.Response, error) {
-			return fn(ctx, d, inv, parsed)
-		}, true
-	}
 }
 
 func matchWord(msg, prefix string) (string, bool) {
@@ -389,22 +347,21 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp mod
 		telemetry.EndSpan(span, err)
 	}()
 
-	for _, cmd := range defaultCommandIndex.exact[inv.Msg] {
-		if run, ok := cmd.Bind(inv); ok {
+	if cmd, ok := defaultCommandIndex.exact[inv.Msg]; ok {
+		if r, matched, runErr := cmd.run(ctx, d, inv, ""); matched {
 			span.SetAttributes(attribute.String("rachibot.command", cmd.Name))
-			r, runErr := run(ctx, d)
 			return r, true, runErr
 		}
 	}
 
 	firstTok, _ := splitArg(inv.Msg)
 	for _, rule := range defaultCommandIndex.firstWord[firstTok] {
-		if _, ok := matchWord(inv.Msg, rule.prefix); !ok {
+		rest, ok := matchWord(inv.Msg, rule.prefix)
+		if !ok {
 			continue
 		}
-		if run, ok := rule.cmd.Bind(inv); ok {
+		if r, matched, runErr := rule.cmd.run(ctx, d, inv, rest); matched {
 			span.SetAttributes(attribute.String("rachibot.command", rule.cmd.Name))
-			r, runErr := run(ctx, d)
 			return r, true, runErr
 		}
 	}
@@ -414,9 +371,8 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp mod
 		if !cmd.AllowLong && !isShort {
 			continue
 		}
-		if run, ok := cmd.Bind(inv); ok {
+		if r, matched, runErr := cmd.run(ctx, d, inv, ""); matched {
 			span.SetAttributes(attribute.String("rachibot.command", cmd.Name))
-			r, runErr := run(ctx, d)
 			return r, true, runErr
 		}
 	}

@@ -86,8 +86,8 @@ func todoBoardButtons(ctx context.Context, board TodoBoard, groupMode bool) [][]
 }
 
 func loadTodoBoard(ctx context.Context, kv store.KVReader, scope string) (TodoBoard, error) {
-	if kv == nil {
-		return TodoBoard{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKVReader(ctx, kv); err != nil {
+		return TodoBoard{}, err
 	}
 	board, ok, err := store.GetJSON[TodoBoard](ctx, kv, store.TodoKey(scope))
 	if err != nil {
@@ -106,8 +106,8 @@ func updateTodoBoard(
 	scope string,
 	mutate func(b *TodoBoard) (changed bool, err error),
 ) (TodoBoard, error) {
-	if kv == nil {
-		return TodoBoard{}, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKVReader(ctx, kv); err != nil {
+		return TodoBoard{}, err
 	}
 	var finalBoard TodoBoard
 	err := store.UpdateJSON(ctx, kv, store.TodoKey(scope), 0, func(board TodoBoard, exists bool) (TodoBoard, store.ScalarOp, error) {
@@ -179,11 +179,7 @@ func extractTodoTagMeta(tags *dsl.TagSet) (prio TodoPriority, hasPrio bool, due 
 
 // ---------- Stage 1 Short-Circuit Commands ----------
 
-func parseTodoShortCmd(inv dsl.Invocation) (string, bool) {
-	rest, ok := matchTodoTrigger(inv.Msg)
-	if !ok {
-		return "", false
-	}
+func parseTodoShortCmd(inv dsl.Invocation, rest string) (string, bool) {
 	_, _, effectiveRest := stripTodoGroupPrefix(inv, rest)
 	sub, _ := splitArg(effectiveRest)
 	if isTodoAISubcommand(strings.ToLower(sub)) {
@@ -193,8 +189,8 @@ func parseTodoShortCmd(inv dsl.Invocation) (string, bool) {
 }
 
 func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	loc := i18n.FromContext(ctx)
 	scope, groupMode, effectiveRest := stripTodoGroupPrefix(inv, rest)
@@ -238,8 +234,8 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		title := firstNonEmptyArg(tail, inv.Ref)
 		if title == "" {
 			return nil, usageErrorCtx(ctx,
-				"/x todo add <待办内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）", "/x todo add 交水电费 · /x#p1#due:2026-12-20 todo add 交房租",
-				"/x todo add <title> (supports #p1/#p2/#p3 #due:YYYY-MM-DD)", "/x todo add buy milk · /x#p1#due:2026-12-20 todo add pay rent",
+				"/x todo add <待办内容>（可选前缀 /x#p1#due:YYYY-MM-DD）", "/x todo add 交水电费 · /x#p1#due:2026-12-20 todo add 交房租",
+				"/x todo add <title> (optional header /x#p1#due:YYYY-MM-DD)", "/x todo add buy milk · /x#p1#due:2026-12-20 todo add pay rent",
 			)
 		}
 		prio, _, due, _ := extractTodoTagMeta(inv.Tags)
@@ -302,7 +298,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		return textResp(strings.Join(removedLines, "\n")), nil
 
 	case "edit", "修改":
-		idStr, newTitle := splitArg(tail)
+		idStr, rawNewTitle := splitArg(tail)
 		id, err := parseSingleTodoID(loc, idStr)
 		if err != nil {
 			return nil, usageErrorCtx(ctx,
@@ -310,28 +306,29 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 				"/x todo edit <id> <new title>", "/x todo edit 1 Buy 2 cartons of milk",
 			)
 		}
+		newTitle := strings.TrimSpace(rawNewTitle)
 		prio, hasPrio, due, hasDue := extractTodoTagMeta(inv.Tags)
-		if newTitle == "" && !hasPrio && !hasDue {
+		if newTitle == "" && (rawNewTitle != "" || (!hasPrio && !hasDue)) {
 			return nil, usageErrorCtx(ctx,
 				"/x todo edit <编号> <新内容>", "/x todo edit 1 买两盒牛奶",
 				"/x todo edit <id> <new title>", "/x todo edit 1 Buy 2 cartons of milk",
 			)
 		}
-		var titleOpt Optional[string]
+		var titlePtr *string
 		if newTitle != "" {
-			titleOpt = Some(newTitle)
+			titlePtr = &newTitle
 		}
-		var prioOpt Optional[TodoPriority]
+		var prioPtr *TodoPriority
 		if hasPrio {
-			prioOpt = Some(prio)
+			prioPtr = &prio
 		}
-		var dueOpt Optional[string]
+		var duePtr *string
 		if hasDue {
-			dueOpt = Some(due)
+			duePtr = &due
 		}
 		var edited TodoItem
 		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
-			it, ok := b.Edit(id, titleOpt, prioOpt, dueOpt, None[[]string]())
+			it, ok := b.Edit(id, titlePtr, prioPtr, duePtr, nil)
 			if !ok {
 				return false, model.ErrMissing(fmt.Sprintf(i18n.ByLocale(loc, "未找到待办 #%d", "Todo #%d not found"), id))
 			}
@@ -360,7 +357,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		var edited TodoItem
 		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
-			it, found := b.Edit(id, None[string](), Some(prio), None[string](), None[[]string]())
+			it, found := b.Edit(id, nil, &prio, nil, nil)
 			if !found {
 				return false, model.ErrMissing(fmt.Sprintf(i18n.ByLocale(loc, "未找到待办 #%d", "Todo #%d not found"), id))
 			}
@@ -386,7 +383,7 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		var edited TodoItem
 		if _, err := updateTodoBoard(ctx, d.KV, scope, func(b *TodoBoard) (bool, error) {
-			it, found := b.Edit(id, None[string](), None[TodoPriority](), Some(dueVal), None[[]string]())
+			it, found := b.Edit(id, nil, nil, &dueVal, nil)
 			if !found {
 				return false, model.ErrMissing(fmt.Sprintf(i18n.ByLocale(loc, "未找到待办 #%d", "Todo #%d not found"), id))
 			}
@@ -496,16 +493,16 @@ func handleTodoDoneToggle(
 func todoHelpText(loc i18n.Locale) string {
 	if loc == i18n.En {
 		return strings.Join([]string{
-			"📋 Todo List (triggers: /x todo · /x td; add group or #group for shared group board)",
-			"• Basics: /x todo (pending), /x todo done (completed), /x todo all, /x todo add <title> (#p1/#p2/#p3 #due:YYYY-MM-DD)",
+			"📋 Todo List (triggers: /x todo · /x td; use todo group or /x#group todo for shared group board)",
+			"• Basics: /x todo (pending), /x todo done (completed), /x todo all, /x todo add <title> (header tags: /x#p1#due:2026-12-20 todo add <title>; supports #p1/#p2/#p3)",
 			"• Manage: /x todo done/undone/rm <id...>, /x todo edit <id> <title>, /x todo prio <id> <high|med|low|none>, /x todo due <id> <date|clear>, /x todo clear [all]",
 			"• AI Assistant: /x todo ai <prompt>, /x todo extract <text/reply>, /x todo split <id>, /x todo plan, /x todo review, /x todo ask <question>",
 			"• Model Config: /x set /todo <alias/model> (falls back to default / when unset; or target directly via /x/g todo ...)",
 		}, "\n")
 	}
 	return strings.Join([]string{
-		"📋 待办清单（触发词：/x todo · /x td · /x 待办，群待办可加 group 或 #group）",
-		"• 基础操作：/x todo（看未完成）、/x todo done（看已完成）、/x todo all（看全部）、/x todo add <内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）",
+		"📋 待办清单（触发词：/x todo · /x td · /x 待办；群待办可用 todo group 或 /x#group todo）",
+		"• 基础操作：/x todo（看未完成）、/x todo done（看已完成）、/x todo all（看全部）、/x todo add <内容>（前缀标签：/x#p1#due:2026-12-20 todo add <内容>，支持 #p1/#p2/#p3）",
 		"• 状态管理：/x todo done/undone/rm <编号...>、/x todo edit <编号> <新内容>、/x todo prio <编号> <high|med|low|none>、/x todo due <编号> <日期|clear>、/x todo clear [all]",
 		"• AI 助手：/x todo ai <自然语言指令>、/x todo extract <文本或回复消息>、/x todo split <编号>、/x todo plan、/x todo review、/x todo ask <问题>",
 		"• 模型设置：/x set /todo <别名或模型>（未设置时回退到默认 /，也可用 /x/g todo ... 临时指定）",
@@ -651,8 +648,8 @@ func (p todoPostProcessor) Apply(ctx context.Context, rawText, modelLabel string
 }
 
 func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (EnrichOutcome, error) {
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 
 	loc := i18n.FromContext(ctx)
@@ -790,7 +787,7 @@ func ApplyTodoAIResponse(
 		return out, nil
 	}
 
-	parsed, ok := parseTodoAIResponse(rawText)
+	parsed, ok := parseTodoAIResponse(loc, rawText)
 	if !ok {
 		out := strings.TrimSpace(rawText)
 		if modelFooter != "" {
@@ -802,8 +799,8 @@ func ApplyTodoAIResponse(
 		return out, nil
 	}
 
-	if kv == nil {
-		return "", model.ErrServiceUnavailable(i18n.ByLocale(loc, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKVReader(ctx, kv); err != nil {
+		return "", err
 	}
 	var (
 		board          TodoBoard

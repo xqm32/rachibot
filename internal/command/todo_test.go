@@ -317,7 +317,8 @@ func TestTodoBoardStateMachineModelCheck(t *testing.T) {
 			if len(items) > 0 {
 				id := items[rng.IntN(len(items))].ID
 				newTitle := fmt.Sprintf("Edited-%d", step)
-				b.Edit(id, Some(newTitle), Some(prios[rng.IntN(len(prios))]), None[string](), None[[]string]())
+				prio := prios[rng.IntN(len(prios))]
+				b.Edit(id, &newTitle, &prio, nil, nil)
 			}
 		case 4:
 			if len(items) > 0 {
@@ -352,10 +353,11 @@ func TestTodoBoardIdempotencyAndUnmarshalRepair(t *testing.T) {
 	if !ok || againIt.DoneAt == nil || !againIt.DoneAt.Equal(*doneIt.DoneAt) {
 		t.Fatalf("SetDone not idempotent on DoneAt: got %v want %v", againIt.DoneAt, doneIt.DoneAt)
 	}
+	sameTitle := "写设计文档"
 	logs, warnings, changed := applyTodoActionsLocale(i18n.Zh, &b, []TodoAction{
 		SetTodoDoneAction{ID: it.ID, Done: true},
 		EditTodoAction{ID: it.ID},
-		EditTodoAction{ID: it.ID, Title: Some("写设计文档")},
+		EditTodoAction{ID: it.ID, Title: &sameTitle},
 	}, "u1", t2)
 	if changed || len(logs) != 0 || len(warnings) != 0 {
 		t.Fatalf("expected no-op actions to produce changed=false, got changed=%v logs=%v warnings=%v", changed, logs, warnings)
@@ -376,5 +378,51 @@ func TestTodoBoardIdempotencyAndUnmarshalRepair(t *testing.T) {
 	}
 	if items[1].Done || items[1].DoneAt != nil {
 		t.Fatalf("expected item #3 DoneAt cleared, got %#v", items[1])
+	}
+}
+
+func TestTodoEdgeCasesAndRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, shanghaiLoc)
+
+	// 1. Fenced JSON scanning handles empty fences, inline fences, and multiline JSON without info string.
+	for _, raw := range []string{
+		"```json\n```\n```json\n{\"reply\":\"after-empty\",\"actions\":[]}\n```",
+		"```{\"reply\":\"inline\",\"actions\":[]}```",
+		"```\n{\"reply\":\"no-lang\",\"actions\":[]}\n```",
+	} {
+		parsed, ok := parseTodoAIResponse(i18n.En, raw)
+		if !ok || parsed.Reply == "" {
+			t.Fatalf("parseTodoAIResponse(%q) failed: (%+v, %v)", raw, parsed, ok)
+		}
+	}
+
+	// 2. AI edit with priority: "" clears priority; unknown action warning is localized.
+	kv := newMemKV()
+	d := &Deps{KV: kv, Clock: func() time.Time { return now }}
+	invAdd, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "#p1 todo add task one"})
+	if _, _, err := RunShortCircuit(t.Context(), d, invAdd); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := ApplyTodoAIResponse(t.Context(), kv, "u1", false, TodoModeApply, "u1",
+		`{"reply":"cleared","actions":[{"op":"edit","id":1,"priority":""},{"op":"bogus"}]}`, "m", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "已忽略未知动作：bogus") {
+		t.Fatalf("expected localized zh warning, got:\n%s", out)
+	}
+	board, err := loadTodoBoard(t.Context(), kv, "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it, ok := board.Find(1); !ok || it.Priority != "" {
+		t.Fatalf("expected priority cleared by AI edit, got %+v (ok=%v)", it, ok)
+	}
+
+	// 3. todo edit with whitespace-only newTitle (no tags) is rejected without modifying KV.
+	invBadEdit, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "todo edit 1   "})
+	if _, handled, err := RunShortCircuit(t.Context(), d, invBadEdit); !handled || err == nil {
+		t.Fatalf("expected usage error for whitespace-only edit title, got handled=%v err=%v", handled, err)
 	}
 }

@@ -240,23 +240,21 @@ func parseAndRollDiceLocale(loc i18n.Locale, expr string, randIntn func(int) int
 
 	var mod int
 	sidesStr := rest
-	switch {
-	case strings.Contains(rest, "+"):
-		var modStr string
-		sidesStr, modStr, _ = strings.Cut(rest, "+")
-		parsedMod, err := strconv.Atoi(modStr)
-		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
+	if sepIdx := strings.IndexAny(rest, "+-"); sepIdx >= 0 {
+		sidesStr = rest[:sepIdx]
+		modStr := rest[sepIdx+1:]
+		if !isASCIIAlnumDigitsOnly(modStr) {
 			return "", model.ErrBadInput(fmt.Sprintf(i18n.ByLocale(loc, "骰子加值格式有误（范围 -%d~%d）", "Invalid dice modifier (range -%d~%d)"), maxDiceMod, maxDiceMod))
 		}
-		mod = parsedMod
-	case strings.Contains(rest, "-"):
-		var modStr string
-		sidesStr, modStr, _ = strings.Cut(rest, "-")
 		parsedMod, err := strconv.Atoi(modStr)
-		if err != nil || parsedMod < -maxDiceMod || parsedMod > maxDiceMod {
+		if err != nil || parsedMod > maxDiceMod {
 			return "", model.ErrBadInput(fmt.Sprintf(i18n.ByLocale(loc, "骰子加值格式有误（范围 -%d~%d）", "Invalid dice modifier (range -%d~%d)"), maxDiceMod, maxDiceMod))
 		}
-		mod = -parsedMod
+		if rest[sepIdx] == '-' {
+			mod = -parsedMod
+		} else {
+			mod = parsedMod
+		}
 	}
 
 	sides, err := strconv.Atoi(sidesStr)

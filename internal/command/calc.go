@@ -584,17 +584,17 @@ func evalCalcFuncRaw(loc i18n.Locale, name string, args []float64) (float64, err
 		if len(args) != 1 {
 			return 0, calcArityErr(loc, name, 1)
 		}
-		return math.Sin(args[0]), nil
+		return snapTrigZero(args[0], math.Sin(args[0])), nil
 	case "cos":
 		if len(args) != 1 {
 			return 0, calcArityErr(loc, name, 1)
 		}
-		return math.Cos(args[0]), nil
+		return snapTrigZero(args[0], math.Cos(args[0])), nil
 	case "tan":
 		if len(args) != 1 {
 			return 0, calcArityErr(loc, name, 1)
 		}
-		return math.Tan(args[0]), nil
+		return snapTrigZero(args[0], math.Tan(args[0])), nil
 	case "log":
 		switch len(args) {
 		case 1:
@@ -669,6 +669,13 @@ func evalCalcFuncRaw(loc i18n.Locale, name string, args []float64) (float64, err
 	}
 }
 
+func snapTrigZero(arg, res float64) float64 {
+	if math.Abs(arg) >= 1 && math.Abs(res) < 1e-12 {
+		return 0
+	}
+	return res
+}
+
 func evalCalcExpr(raw string) (string, error) {
 	return evalCalcExprLocale(i18n.Zh, raw)
 }
@@ -697,8 +704,8 @@ func evalCalcExprLocale(loc i18n.Locale, raw string) (string, error) {
 		return "", model.ErrBadInput(i18n.ByLocale(loc, "计算结果超出范围或未定义", "Result is out of range or undefined"))
 	}
 
-	if math.Abs(val-math.Round(val)) < 1e-12 && math.Abs(val) < 1e15 {
-		val = math.Round(val)
+	if rounded := math.Round(val); rounded != 0 && math.Abs(val-rounded) < 1e-12 && math.Abs(val) < 1e15 {
+		val = rounded
 	}
 	if val == 0 {
 		val = 0

@@ -22,11 +22,7 @@ var (
 	dnsGoogleResolveURL = "https://dns.google/resolve"
 )
 
-func parseIPCmd(inv dsl.Invocation) (string, bool) {
-	rest, ok := matchWord(inv.Msg, "ip")
-	if !ok {
-		return "", false
-	}
+func parseIPCmd(_ dsl.Invocation, rest string) (string, bool) {
 	fields := strings.Fields(rest)
 	switch len(fields) {
 	case 0:
@@ -60,11 +56,7 @@ func looksLikeIPAttempt(s string) bool {
 	return hasSep
 }
 
-func parseResolveCmd(inv dsl.Invocation) (string, bool) {
-	rest, ok := matchWord(inv.Msg, "resolve")
-	if !ok {
-		return "", false
-	}
+func parseResolveCmd(_ dsl.Invocation, rest string) (string, bool) {
 	fields := strings.Fields(rest)
 	switch len(fields) {
 	case 0:
@@ -118,7 +110,11 @@ func handleIP(ctx context.Context, d *Deps, inv dsl.Invocation, host string) (mo
 		if err != nil {
 			return nil, err
 		}
-		return textResp(out.Data.Location), nil
+		locText := strings.TrimSpace(out.Data.Location)
+		if locText == "" {
+			return nil, model.ErrMissing(i18n.PickF(ctx, "未查到 %s 的归属地信息", "No location found for %s", target))
+		}
+		return textResp(locText), nil
 	}
 
 	ip, err := fetchJSON[struct {

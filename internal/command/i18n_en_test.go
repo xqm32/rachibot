@@ -119,6 +119,7 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 		{"market_nvda", "$NVDA", "NVIDIA Corp"},
 		{"steam_card", "steam cs2", "Free to Play"},
 		{"epic_free", "free", "Free Now on Epic:"},
+		{"bgm_card", "bgm Frieren", "Anime Frieren"},
 		{"todo_add", "todo add Ship v2", "Added:"},
 		{"todo_list", "todo", "Todo List"},
 		{"todo_done", "todo done 1", "#1 Ship v2"},

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -225,12 +226,22 @@ func TestQueryAliyunBalance(t *testing.T) {
 		aliyunBSSEndpoint = srv.URL
 		defer func() { aliyunBSSEndpoint = orig }()
 
-		_, err := queryAliyunBalance(context.Background(), srv.Client(), aliyunCredentials{
+		enCtx := i18n.WithLocale(context.Background(), i18n.En)
+		_, err := queryAliyunBalance(enCtx, srv.Client(), aliyunCredentials{
 			accessKeyID:     "ak",
 			accessKeySecret: "sk",
 		}, fixedNow)
 		if err == nil || !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "empty balance response") {
 			t.Fatalf("expected ErrUnavailable empty balance response error, got %v", err)
+		}
+
+		zhCtx := i18n.WithLocale(context.Background(), i18n.Zh)
+		_, zhErr := queryAliyunBalance(zhCtx, srv.Client(), aliyunCredentials{
+			accessKeyID:     "ak",
+			accessKeySecret: "sk",
+		}, fixedNow)
+		if zhErr == nil || !errors.Is(zhErr, model.ErrUnavailable) || !strings.Contains(zhErr.Error(), "空的余额数据") {
+			t.Fatalf("expected localized zh empty balance error, got %v", zhErr)
 		}
 	})
 }

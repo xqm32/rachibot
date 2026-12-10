@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/xqm32/rachibot/internal/i18n"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
 type steamGameCard struct {
@@ -65,12 +66,12 @@ func formatSteamCardLocale(loc i18n.Locale, c steamGameCard) string {
 	var stats []string
 	if c.ReviewDesc != "" && c.TotalReviews > 0 {
 		pct := float64(c.TotalPositive) / float64(c.TotalReviews) * 100
-		stats = append(stats, fmt.Sprintf(i18n.ByLocale(loc, "👍 %s (%.1f%% · %s 评)", "👍 %s (%.1f%% · %s reviews)"), c.ReviewDesc, pct, formatCompactCountLocale(loc, c.TotalReviews)))
+		stats = append(stats, fmt.Sprintf(i18n.ByLocale(loc, "👍 %s (%.1f%% · %s 评)", "👍 %s (%.1f%% · %s reviews)"), c.ReviewDesc, pct, ui.CompactCount(loc, c.TotalReviews)))
 	} else if c.ReviewDesc != "" {
 		stats = append(stats, "👍 "+c.ReviewDesc)
 	}
 	if c.CurrentPlayers > 0 {
-		stats = append(stats, fmt.Sprintf(i18n.ByLocale(loc, "👥 在线 %s", "👥 %s online"), formatCompactCountLocale(loc, c.CurrentPlayers)))
+		stats = append(stats, fmt.Sprintf(i18n.ByLocale(loc, "👥 在线 %s", "👥 %s online"), ui.CompactCount(loc, c.CurrentPlayers)))
 	}
 	if len(stats) > 0 {
 		lines = append(lines, strings.Join(stats, " · "))

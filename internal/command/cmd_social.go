@@ -45,8 +45,8 @@ func groupScope(inv dsl.Invocation) string {
 // ---------- Personal Market Watchlist (watch / w) ----------
 
 func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	key := store.WatchKey(watchOwner(inv))
 	sub, tail := splitArg(rest)
@@ -75,12 +75,7 @@ func handleWatch(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		if err != nil {
 			return nil, err
 		}
-		loc := i18n.FromContext(ctx)
-		blocks := make([]string, len(quotes))
-		for i, q := range quotes {
-			blocks[i] = formatMarketQuoteLocale(loc, q)
-		}
-		return textResp(strings.Join(blocks, "\n\n")), nil
+		return textResp(formatMarketQuoteLines(i18n.FromContext(ctx), quotes)), nil
 
 	case "list", "ls":
 		list, _, err := store.GetJSON[[]string](ctx, d.KV, key)
@@ -219,8 +214,8 @@ type groupPoll struct {
 }
 
 func handleVote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	key := store.VoteKey(groupScope(inv))
 	trimmed := strings.TrimSpace(rest)
@@ -494,8 +489,8 @@ type groupQuote struct {
 }
 
 func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	key := store.QuoteKey(groupScope(inv))
 	sub, tail := splitArg(rest)

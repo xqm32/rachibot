@@ -739,7 +739,101 @@ func TestCuratedCommandRegressions(t *testing.T) {
 		if got := strings.Count(model.ResponseText(resp), " 👉 "); got != 50 {
 			t.Fatalf("handleLogs #all returned %d entries, want cap 50", got)
 		}
+
+		// Invalid #when:<date> returns ErrInvalidInput.
+		if _, err := handleLogs(t.Context(), d, dsl.Invocation{
+			QQ:   "u1",
+			Tags: dsl.NewTagSetBuilder().AddLabel("when", "not-a-date").Build(),
+		}, "prod"); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for invalid #when, got %v", err)
+		}
 	})
+
+	t.Run("handleUsage preserves integers >= 1M without scientific notation", func(t *testing.T) {
+		kv := newMemKV()
+		_, _ = kv.HSet(t.Context(), store.UsageKey("u1", "g1"), "last", `{"prompt_tokens":1500000,"completion_tokens":250000}`)
+		resp, err := handleUsage(t.Context(), &Deps{KV: kv}, dsl.Invocation{QQ: "u1", Group: "g1"})
+		if err != nil {
+			t.Fatalf("handleUsage failed: %v", err)
+		}
+		txt := model.ResponseText(resp)
+		if !strings.Contains(txt, "prompt_tokens: 1500000") || strings.Contains(txt, "e+06") {
+			t.Fatalf("unexpected handleUsage formatting:\n%s", txt)
+		}
+	})
+
+	t.Run("nil Deps guards and case-insensitive list models", func(t *testing.T) {
+		ctx := t.Context()
+		if _, err := handleMemo(ctx, nil, dsl.Invocation{}, "hi"); !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("handleMemo(nil) err = %v, want ErrUnavailable", err)
+		}
+		if _, err := handleListModels(ctx, nil, dsl.Invocation{}, ""); !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("handleListModels(nil) err = %v, want ErrUnavailable", err)
+		}
+		if _, err := handleListModels(ctx, nil, dsl.Invocation{Tags: dsl.TagSetFromBare("gemini")}, ""); !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("handleListModels(nil gemini) err = %v, want ErrUnavailable", err)
+		}
+		if _, err := handleCredits(ctx, nil, dsl.Invocation{}); !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("handleCredits(nil) err = %v, want ErrUnavailable", err)
+		}
+
+		d := &Deps{OpenRouter: &fakeOpenRouterMeta{
+			models: []model.CatalogEntry{
+				{ID: "openai/gpt-5", PromptPrice: "0.000001", CompletionPrice: "0.000002"},
+				{ID: "anthropic/claude-4", PromptPrice: "0.000003", CompletionPrice: "0.000004"},
+			},
+		}}
+		resp, err := handleListModels(ctx, d, dsl.Invocation{}, "GPT")
+		if err != nil || model.ResponseText(resp) != "openai/gpt-5" {
+			t.Fatalf("case-insensitive list models = (%q, %v)", model.ResponseText(resp), err)
+		}
+	})
+
+	t.Run("handleRooms empty state and raw streaming without blank lines", func(t *testing.T) {
+		emptyRoomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer emptyRoomSrv.Close()
+
+		kv := newMemKV()
+		_ = kv.Set(t.Context(), store.Key("$urls"), "S1: "+emptyRoomSrv.URL)
+		_ = kv.Set(t.Context(), store.Key("#announcement"), "")
+		d := &Deps{KV: kv, HTTPClient: emptyRoomSrv.Client(), PublicHTTPClient: emptyRoomSrv.Client()}
+
+		resp, err := handleRooms(t.Context(), d, dsl.Invocation{})
+		if err != nil {
+			t.Fatalf("handleRooms failed: %v", err)
+		}
+		if got := model.ResponseText(resp); got != "📭 当前暂无在线房间" {
+			t.Fatalf("handleRooms empty = %q, want clean empty message", got)
+		}
+
+		rawResp, err := handleRooms(t.Context(), d, dsl.Invocation{Tags: dsl.TagSetFromBare("raw")})
+		if err != nil || model.ResponseText(rawResp) != `[["S1",[]]]` {
+			t.Fatalf("handleRooms #raw = (%q, %v)", model.ResponseText(rawResp), err)
+		}
+	})
+
+	t.Run("handleEsportsMatches validates dates", func(t *testing.T) {
+		if _, err := handleEsportsMatches(t.Context(), &Deps{}, dsl.Invocation{}, esportsQuery{game: "lol", rest: "not-a-date"}); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for invalid start date, got %v", err)
+		}
+		if _, err := handleEsportsMatches(t.Context(), &Deps{}, dsl.Invocation{}, esportsQuery{game: "lol", rest: "2026-05-01 bad-end"}); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for invalid end date, got %v", err)
+		}
+	})
+}
+
+type fakeOpenRouterMeta struct {
+	models []model.CatalogEntry
+}
+
+func (f *fakeOpenRouterMeta) ListModels(context.Context) ([]model.CatalogEntry, error) {
+	return f.models, nil
+}
+
+func (f *fakeOpenRouterMeta) GetCredits(context.Context) (float64, float64, error) {
+	return 10, 2, nil
 }
 
 type fakeLogsS3 struct {

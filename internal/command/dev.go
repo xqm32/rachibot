@@ -92,14 +92,14 @@ func isSafeSlug(s string) bool {
 	return true
 }
 
-func formatGitHubRepoCard(r githubRepoCard) string {
+func formatGitHubRepoCard(loc i18n.Locale, r githubRepoCard) string {
 	lines := []string{fmt.Sprintf("📦 %s", r.FullName)}
 	if r.Description != "" {
 		lines = append(lines, model.TruncateRunes(r.Description, 200))
 	}
 	stats := []string{
-		fmt.Sprintf("⭐ %s", formatCompactCount(r.Stars)),
-		fmt.Sprintf("🍴 %s", formatCompactCount(r.Forks)),
+		fmt.Sprintf("⭐ %s", ui.CompactMetric(r.Stars)),
+		fmt.Sprintf("🍴 %s", ui.CompactMetric(r.Forks)),
 	}
 	if r.Language != "" {
 		stats = append(stats, "💻 "+r.Language)
@@ -111,7 +111,7 @@ func formatGitHubRepoCard(r githubRepoCard) string {
 
 	meta := ui.Meta(
 		maybePrefix("🏷️ ", r.LatestRelease),
-		maybeIssueCount(r.OpenIssues),
+		maybeIssueCount(loc, r.OpenIssues),
 		maybeDatePrefix("🕒 ", r.UpdatedAt),
 	)
 	if meta != "" {
@@ -130,11 +130,11 @@ func maybePrefix(prefix, val string) string {
 	return prefix + val
 }
 
-func maybeIssueCount(n int) string {
+func maybeIssueCount(loc i18n.Locale, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("🐛 %d issues", n)
+	return fmt.Sprintf(i18n.ByLocale(loc, "🐛 %d 个议题", "🐛 %d issues"), n)
 }
 
 func maybeDatePrefix(prefix, ts string) string {
@@ -142,14 +142,6 @@ func maybeDatePrefix(prefix, ts string) string {
 		return ""
 	}
 	return prefix + ts[:10]
-}
-
-func formatCompactCount(n int) string {
-	return ui.CompactMetric(n)
-}
-
-func formatCompactCountLocale(loc i18n.Locale, n int) string {
-	return ui.CompactCount(loc, n)
 }
 
 func parseArxivID(arg string) (string, bool) {

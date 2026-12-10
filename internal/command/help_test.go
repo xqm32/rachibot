@@ -161,4 +161,42 @@ func TestEnrichHelpModes(t *testing.T) {
 			t.Fatalf("expected ShortCircuitOutcome with helpMarkdownZh for /g help raw, got %#v", outRaw)
 		}
 	})
+
+	t.Run("bare /x help <question> falls back to default route when AliasKey(help) is unset", func(t *testing.T) {
+		kv := newMemKV()
+		d := &Deps{KV: kv}
+		inv, _ := dsl.Parse(model.Request{QQ: "u1", Group: "g1", Msg: "help 怎么用 todo"})
+		out, err := RunEnrichers(ctx, d, inv)
+		if err != nil {
+			t.Fatalf("RunEnrichers(help question) error: %v", err)
+		}
+		cont, ok := out.(ContinueOutcome)
+		if !ok {
+			t.Fatalf("expected ContinueOutcome, got %#v", out)
+		}
+		if cont.Delta.RouteOverride != "" {
+			t.Fatalf("expected RouteOverride=\"\" fallback to default route when /help unset, got %q", cont.Delta.RouteOverride)
+		}
+	})
+
+	t.Run("help docs use valid DSL header placement and document all commands", func(t *testing.T) {
+		for _, doc := range []string{helpMarkdownZh, helpMarkdownEn} {
+			for _, tok := range []string{"/x#random", "/x#pdf", "/x#raw", "/x#reset", "/x#z", "/x#price", "/x#all", "/x#p1#due:", "[<N>|>]"} {
+				if !strings.Contains(doc, tok) {
+					t.Fatalf("help doc missing %q", tok)
+				}
+			}
+			for _, cmdName := range []string{"ping", "echo", "tags", "labels", "snapshot", "guyu", "gy", "yy", "💰💰"} {
+				if !strings.Contains(doc, cmdName) {
+					t.Fatalf("help doc missing command %q", cmdName)
+				}
+			}
+		}
+		for _, loc := range []i18n.Locale{i18n.Zh, i18n.En} {
+			th := todoHelpText(loc)
+			if !strings.Contains(th, "/x#p1#due:2026-12-20 todo add") || !strings.Contains(th, "/x#group todo") {
+				t.Fatalf("todoHelpText(%s) has stale tag placement:\n%s", loc, th)
+			}
+		}
+	})
 }

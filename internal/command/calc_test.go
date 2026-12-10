@@ -31,6 +31,13 @@ func TestEvalCalcExpr(t *testing.T) {
 		{"64 >> 2", "16"},
 		{"1\u00a0+\u00a02", "3"},
 		{"1_000 + 2_000.5", "3000.5"},
+		{"1e-13", "1e-13"},
+		{"1e-16", "1e-16"},
+		{"sin(1e-13)", "1e-13"},
+		{"sin(pi)", "0"},
+		{"cos(pi / 2)", "0"},
+		{"tan(pi)", "0"},
+		{"1.1 + 2.2 - 0.3", "3"},
 	}
 	for _, tc := range cases {
 		got, err := evalCalcExpr(tc.expr)

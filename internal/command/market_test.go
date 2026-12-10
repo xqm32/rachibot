@@ -19,6 +19,12 @@ func TestResolveQuoteSymbolAndAmountGuard(t *testing.T) {
 		wantSecID  string
 	}{
 		{"$NVDA", true, "NVDA", ""},
+		{"$USB", true, "USB", ""},
+		{"$USO", true, "USO", ""},
+		{"$USFD", true, "USFD", ""},
+		{"$USM", true, "USM", ""},
+		{"$us:AAPL", true, "AAPL", ""},
+		{"$us.BRK.B", true, "BRK-B", ""},
 		{"$brk.b", true, "BRK-B", ""},
 		{"$600519", true, "600519.SS", "1.600519"},
 		{"$000001", true, "000001.SZ", "0.000001"},
@@ -27,6 +33,8 @@ func TestResolveQuoteSymbolAndAmountGuard(t *testing.T) {
 		{"$920001", true, "920001.BJ", "0.920001"},
 		{"$00700", true, "0700.HK", "116.00700"},
 		{"$9988.hk", true, "9988.HK", "116.09988"},
+		{"$hk00000", false, "", ""},
+		{"$hk0", false, "", ""},
 		{"$sh601318", true, "601318.SS", "1.601318"},
 		{"$大盘", true, "000001.SS", "1.000001"},
 		{"$纳指", true, "^IXIC", ""},
@@ -50,9 +58,15 @@ func TestResolveQuoteSymbolAndAmountGuard(t *testing.T) {
 		}
 	}
 
-	embedded := extractMarketTokens("compare $NVDA, $00700? it cost $100 today and $NVDA", 4)
-	if len(embedded) != 2 || embedded[0].Symbol != "NVDA" || embedded[1].Symbol != "0700.HK" {
-		t.Fatalf("extractMarketTokens = %+v", embedded)
+	embedded := extractMarketTokens(`compare ($NVDA), "$AAPL", [$MSFT], 「$00700」, （$600519）, 【$btc】, $BRK.B., $9988.hk. and $100.`, 12)
+	wantEmbedded := []string{"NVDA", "AAPL", "MSFT", "0700.HK", "600519.SS", "BTC-USD", "BRK-B", "9988.HK"}
+	if len(embedded) != len(wantEmbedded) {
+		t.Fatalf("extractMarketTokens len = %d (%+v), want %d", len(embedded), embedded, len(wantEmbedded))
+	}
+	for i, want := range wantEmbedded {
+		if embedded[i].Symbol != want {
+			t.Fatalf("extractMarketTokens[%d] = %q, want %q", i, embedded[i].Symbol, want)
+		}
 	}
 }
 

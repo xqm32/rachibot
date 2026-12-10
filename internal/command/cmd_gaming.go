@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -63,9 +62,10 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		} `json:"players"`
 	}
 	type sourceResult struct {
-		label string
-		rooms []roomItem
-		raw   any
+		label  string
+		rooms  []roomItem
+		raw    any
+		hadErr bool
 	}
 
 	rawMode := inv.Tags.Has("raw")
@@ -74,19 +74,19 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	g.SetLimit(8)
 	for i, entry := range entries {
 		g.Go(func() error {
-			bodyBytes, err := fetchBytes(gCtx, d.publicHTTP(), entry.url, nil)
-			if err != nil {
-				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
-				return nil
-			}
-			var rooms []roomItem
-			var rawVal any
-			if err := json.Unmarshal(bodyBytes, &rooms); err != nil {
-				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
-				return nil
-			}
 			if rawMode {
-				_ = json.Unmarshal(bodyBytes, &rawVal)
+				rawVal, err := fetchJSON[any](gCtx, d.publicHTTP(), http.MethodGet, entry.url, nil, nil, maxShortRespBytes)
+				if err != nil {
+					results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}, hadErr: true}
+					return nil
+				}
+				results[i] = sourceResult{label: entry.name, raw: rawVal}
+				return nil
+			}
+			rooms, err := fetchJSON[[]roomItem](gCtx, d.publicHTTP(), http.MethodGet, entry.url, nil, nil, maxShortRespBytes)
+			if err != nil {
+				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), hadErr: true}
+				return nil
 			}
 
 			label := entry.name
@@ -98,7 +98,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 					label = fmt.Sprintf("%s (%d/%d)", entry.name, settings.RegisteredCount, settings.Limit)
 				}
 			}
-			results[i] = sourceResult{label: label, rooms: rooms, raw: rawVal}
+			results[i] = sourceResult{label: label, rooms: rooms}
 			return nil
 		})
 	}
@@ -112,32 +112,37 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		return jsonResp(rawOut), nil
 	}
 
-	var lines []string
+	var sections []string
 	if ann, ok, err := d.KV.Get(ctx, store.TagKey("announcement")); err != nil {
 		slog.WarnContext(ctx, "load rooms announcement failed", "err", err)
-	} else if ok && ann != "🈚️" {
-		lines = append(lines, ann)
+	} else if ok && strings.TrimSpace(ann) != "" && ann != "🈚️" {
+		sections = append(sections, strings.TrimSpace(ann))
 	}
+	hasRoomSection := false
 	for _, r := range results {
-		if len(lines) > 0 {
-			lines = append(lines, "")
+		if len(r.rooms) == 0 && !r.hadErr {
+			continue
 		}
-		lines = append(lines, "🎮 【"+r.label+"】")
+		hasRoomSection = true
+		block := make([]string, 0, 1+len(r.rooms))
+		block = append(block, "🎮 【"+r.label+"】")
 		for _, room := range r.rooms {
 			sides := make([]string, len(room.Players))
 			for j, p := range room.Players {
 				sides[j] = p.Name
 			}
-			lines = append(lines, fmt.Sprintf("%04d 👉 %s", room.ID, strings.Join(sides, " 🆚 ")))
+			block = append(block, fmt.Sprintf("%04d 👉 %s", room.ID, strings.Join(sides, " 🆚 ")))
 		}
+		sections = append(sections, strings.Join(block, "\n"))
 	}
-	if len(lines) == 0 {
-		return textResp(i18n.Pick(ctx, "📭 当前暂无在线房间", "📭 No active rooms right now")), nil
+	if !hasRoomSection {
+		sections = append(sections, i18n.Pick(ctx, "📭 当前暂无在线房间", "📭 No active rooms right now"))
 	}
-	return textResp(strings.Join(lines, "\n")), nil
+	return textResp(strings.Join(sections, "\n\n")), nil
 }
 
 func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq esportsQuery) (model.Response, error) {
+	loc := i18n.FromContext(ctx)
 	fields := strings.Fields(eq.rest)
 	var start, end string
 	if len(fields) > 0 {
@@ -148,9 +153,19 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 	}
 	if start == "" {
 		start = d.now().In(shanghaiLoc).Format("2006-01-02")
+	} else if _, err := time.ParseInLocation("2006-01-02", start, shanghaiLoc); err != nil {
+		return nil, model.ErrBadInput(i18n.ByLocale(loc,
+			"开始日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
+			"Invalid start date format; use YYYY-MM-DD (e.g. 2026-12-10)",
+		))
 	}
 	if end == "" {
 		end = start
+	} else if _, err := time.ParseInLocation("2006-01-02", end, shanghaiLoc); err != nil {
+		return nil, model.ErrBadInput(i18n.ByLocale(loc,
+			"结束日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
+			"Invalid end date format; use YYYY-MM-DD (e.g. 2026-12-10)",
+		))
 	}
 	gid := esportsGID[eq.game]
 	u, err := url.Parse("https://api.bilibili.com/x/esports/matchs/list")
@@ -175,7 +190,9 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 		Position   string `json:"position"`
 	}
 	payload, err := fetchJSON[struct {
-		Data struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
 			List []struct {
 				GameStage string `json:"game_stage"`
 				Stime     int64  `json:"stime"`
@@ -198,6 +215,13 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 	}](ctx, d.http(), http.MethodGet, u.String(), nil, nil, maxShortRespBytes)
 	if err != nil {
 		return nil, err
+	}
+	if payload.Code != 0 {
+		msg := strings.TrimSpace(payload.Message)
+		if msg == "" {
+			msg = i18n.ByLocaleF(loc, "B站赛程接口返回错误 (code %d)", "Bilibili esports API error (code %d)", payload.Code)
+		}
+		return nil, model.ErrServiceUnavailable(msg)
 	}
 
 	out := make([]string, 0, len(payload.Data.List))
@@ -227,7 +251,9 @@ func handleEsportsMatches(ctx context.Context, d *Deps, inv dsl.Invocation, eq e
 
 func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
 	out, err := fetchJSON[struct {
-		Data struct {
+		Retcode int    `json:"retcode"`
+		Message string `json:"message"`
+		Data    struct {
 			List []struct {
 				Nickname string   `json:"nickname"`
 				Title    string   `json:"title"`
@@ -238,6 +264,13 @@ func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response
 	}](ctx, d.http(), http.MethodPost, "https://api-takumi.mihoyo.com/event/cardsquare/index", nil, nil, maxShortRespBytes)
 	if err != nil {
 		return nil, err
+	}
+	if out.Retcode != 0 {
+		msg := strings.TrimSpace(out.Message)
+		if msg == "" {
+			msg = i18n.PickF(ctx, "牌组接口返回错误 (retcode %d)", "Decks API error (retcode %d)", out.Retcode)
+		}
+		return nil, model.ErrServiceUnavailable(msg)
 	}
 	blocks := make([]string, len(out.Data.List))
 	for i, deck := range out.Data.List {
@@ -254,19 +287,12 @@ func handleDecks(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response
 }
 
 func handleGuyu(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-	headers := map[string]string{
-		"Accept":               "application/vnd.github+json",
-		"X-GitHub-Api-Version": "2022-11-28",
-	}
-	if d.GitHubToken != "" {
-		headers["Authorization"] = "Bearer " + d.GitHubToken
-	}
 	pulls, err := fetchJSON[[]struct {
 		Title   string `json:"title"`
 		HTMLURL string `json:"html_url"`
 	}](ctx, d.http(), http.MethodGet,
 		"https://api.github.com/repos/genius-invokation/genius-invokation/pulls?state=all&sort=updated&direction=desc",
-		nil, headers, maxShortRespBytes,
+		nil, githubHeaders(d), maxShortRespBytes,
 	)
 	if err != nil {
 		return nil, err

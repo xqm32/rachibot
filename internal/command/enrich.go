@@ -166,7 +166,7 @@ var defaultEnrichSteps = []enrichStep{
 		return runPrimaryEnricher(ctx, span, d, inv)
 	},
 	func(ctx context.Context, span trace.Span, d *Deps, inv dsl.Invocation, cur PromptDelta) (EnrichOutcome, error) {
-		if !inv.Tags.Has("links") {
+		if inv.Escaped || !inv.Tags.Has("links") {
 			return ContinueOutcome{}, nil
 		}
 		span.SetAttributes(attribute.String("rachibot.enricher", "links"))
@@ -185,13 +185,9 @@ var defaultEnrichSteps = []enrichStep{
 		if len(quotes) == 0 {
 			return ContinueOutcome{}, nil
 		}
-		blocks := make([]string, len(quotes))
-		for i, q := range quotes {
-			blocks[i] = formatMarketQuote(q)
-		}
 		return ContinueOutcome{Delta: PromptDelta{
 			Parts: []model.Part{model.TextPart{
-				Text: "<market-quotes>\n" + strings.Join(blocks, "\n\n") + "\n</market-quotes>",
+				Text: "<market-quotes>\n" + formatMarketQuoteLines(i18n.FromContext(ctx), quotes) + "\n</market-quotes>",
 			}},
 		}}, nil
 	},
@@ -253,12 +249,27 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		if sr != nil {
 			return ShortCircuitOutcome{Response: sr}, nil
 		}
-		return ContinueOutcome{Delta: PromptDelta{
+		var kv store.KVStore
+		if d != nil {
+			kv = d.KV
+		}
+		delta := PromptDelta{
 			MsgOverride:  &tail,
-			ExtraTags:    dsl.TagSetFromBare("xkcd"),
-			ConsumedTags: []string{"random"},
+			ConsumedTags: []string{"random", "image"},
 			Parts:        p,
-		}}, nil
+		}
+		if custom, err := getOptionalKV(ctx, kv, store.TagKey("xkcd")); err != nil {
+			return nil, err
+		} else if strings.TrimSpace(custom) != "" {
+			delta.ExtraTags = dsl.TagSetFromBare("xkcd")
+		} else {
+			delta.InlineInstructions = []string{i18n.Pick(ctx,
+				"请用简洁有趣的中文解释这幅 xkcd 漫画的科学/技术/文化梗，并简要回答用户的提问。",
+				"Briefly explain the science, tech, or cultural joke behind this xkcd comic and answer the user's question.",
+			)}
+			delta.ConsumedTags = append(delta.ConsumedTags, "xkcd")
+		}
+		return ContinueOutcome{Delta: delta}, nil
 	}
 	if rest, ok := matchWord(msg, "arxiv"); ok {
 		span.SetAttributes(attribute.String("rachibot.enricher", "arxiv"))
@@ -305,7 +316,7 @@ func runPrimaryEnricher(ctx context.Context, span trace.Span, d *Deps, inv dsl.I
 		return ContinueOutcome{Delta: PromptDelta{
 			MsgOverride:  &tail,
 			ConsumedTags: []string{"card"},
-			Parts:        []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(v)}},
+			Parts:        []model.Part{model.TextPart{Text: formatBilibiliEnrichPart(i18n.FromContext(ctx), v)}},
 		}}, nil
 	}
 	if rest, ok := matchTodoTrigger(msg); ok {
@@ -362,7 +373,11 @@ func enrichNews(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		var topics []v2exTopic
 		topics, err = fetchV2EXHot(ctx, d)
 		if err == nil {
-			formatted = formatV2EXHot(topics, limit)
+			if len(topics) == 0 {
+				formatted = i18n.Pick(ctx, "📭 暂无 V2EX 热门主题", "📭 No trending V2EX topics right now")
+			} else {
+				formatted = formatV2EXHot(topics, limit)
+			}
 		}
 	case "hn":
 		formatted, err = fetchHNTop(ctx, d, limit)
@@ -483,15 +498,17 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 	}
 
 	perGame := make([][]lolMatch, len(gaming))
+	errs := make([]error, len(gaming))
 	grp, grpCtx := errgroup.WithContext(ctx)
 	grp.SetLimit(4)
 	for i, g := range gaming {
 		grp.Go(func() error {
-			u := fmt.Sprintf("https://lpl.qq.com/web201612/data/LOL_MATCH2_MATCH_HOMEPAGE_BMATCH_LIST_%s.js", g.GameID)
-			out, err := fetchJSON[struct {
+			u := fmt.Sprintf("https://lpl.qq.com/web201612/data/LOL_MATCH2_MATCH_HOMEPAGE_BMATCH_LIST_%s.js", url.PathEscape(g.GameID))
+			out, fetchErr := fetchJSON[struct {
 				Msg []lolMatch `json:"msg"`
 			}](grpCtx, d.http(), http.MethodGet, u, nil, nil, maxEnrichRespBytes)
-			if err == nil {
+			errs[i] = fetchErr
+			if fetchErr == nil {
 				perGame[i] = out.Msg
 			}
 			return nil
@@ -500,8 +517,20 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 	_ = grp.Wait()
 
 	var matches []lolMatch
-	for _, list := range perGame {
+	var firstErr error
+	anyOK := false
+	for i, list := range perGame {
+		if errs[i] != nil {
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
+			continue
+		}
+		anyOK = true
 		matches = append(matches, list...)
+	}
+	if len(gaming) > 0 && !anyOK && firstErr != nil {
+		return nil, nil, firstErr
 	}
 
 	selected := selectLOLMatches(matches, q)
@@ -525,7 +554,7 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 	}
 
 	if inv.Tags.Has("news") {
-		rawNews, err := fetchText(ctx, d.http(), fmt.Sprintf("https://lpl.qq.com/web201612/data/LOL_MATCH_DETAIL_%s.js", last.BMatchID), nil)
+		rawNews, err := fetchText(ctx, d.http(), fmt.Sprintf("https://lpl.qq.com/web201612/data/LOL_MATCH_DETAIL_%s.js", url.PathEscape(last.BMatchID)), nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -563,32 +592,36 @@ func enrichLOL(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([
 	return []model.Part{model.TextPart{Text: detail}}, nil, nil
 }
 
+var (
+	xkcdBaseURL   = "https://xkcd.com"
+	xkcdRandomURL = "https://c.xkcd.com/random/comic"
+)
+
 func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) ([]model.Part, string, model.Response, error) {
-	comic, tail := splitArg(rest)
+	first, restAfterFirst := splitArg(rest)
+	var comic string
+	tail := strings.TrimSpace(rest)
+	if !inv.Tags.Has("random") && isASCIIAlnumDigitsOnly(first) {
+		comic = first
+		tail = restAfterFirst
+	}
 
-	target := "https://xkcd.com"
+	target := xkcdBaseURL
 	if inv.Tags.Has("random") {
-		target = "https://c.xkcd.com/random/comic"
+		target = xkcdRandomURL
 	} else if comic != "" {
-		target = "https://xkcd.com/" + url.PathEscape(comic)
+		target = strings.TrimRight(xkcdBaseURL, "/") + "/" + url.PathEscape(comic)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	var imgURL string
+	var ok bool
+	err := fetchStream(ctx, d.http(), http.MethodGet, target, nil, nil, maxEnrichRespBytes, func(_ *http.Response, body io.Reader) error {
+		imgURL, ok = dsl.ExtractOGImage(body)
+		return nil
+	})
 	if err != nil {
 		return nil, "", nil, err
 	}
-	resp, err := d.http().Do(req)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		return nil, "", nil, newUpstreamHTTPError(resp.StatusCode, target, nil)
-	}
-	imgURL, ok := dsl.ExtractOGImage(io.LimitReader(resp.Body, maxEnrichRespBytes))
 	if !ok {
 		return nil, "", nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未获取到 xkcd 漫画图片", "Failed to extract xkcd comic image"))
 	}
@@ -663,71 +696,58 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 				return nil
 			}
 
-			req, err := http.NewRequestWithContext(linkCtx, http.MethodGet, rawLink, nil)
-			if err != nil {
-				return err
-			}
+			var linkHeaders map[string]string
 			if ua != "" {
-				req.Header.Set("User-Agent", ua)
+				linkHeaders = map[string]string{"User-Agent": ua}
 			}
-			resp, err := d.publicHTTP().Do(req)
-			if err != nil {
-				return err
-			}
-			defer func() {
-				model.DrainBody(resp.Body)
-				_ = resp.Body.Close()
-			}()
-			if resp.StatusCode >= 400 {
-				return newUpstreamHTTPError(resp.StatusCode, rawLink, nil)
-			}
+			return fetchStream(linkCtx, d.publicHTTP(), http.MethodGet, rawLink, nil, linkHeaders, maxEnrichRespBytes, func(resp *http.Response, body io.Reader) error {
+				if model.NormalizeMIME(resp.Header.Get("Content-Type")) == "application/pdf" {
+					linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "pdf"))
+					parts[i] = model.FilePart{URL: rawLink, MediaType: "application/pdf"}
+					return nil
+				}
 
-			if model.NormalizeMIME(resp.Header.Get("Content-Type")) == "application/pdf" {
-				linkSpan.SetAttributes(attribute.String("rachibot.link.mode", "pdf"))
-				parts[i] = model.FilePart{URL: rawLink, MediaType: "application/pdf"}
+				var text string
+				mode := "raw"
+				switch {
+				case parsed.Hostname() == "mp.weixin.qq.com":
+					mode = "weixin_js_content"
+					extracted, err := dsl.ExtractElementTextByID(body, "js_content")
+					if err != nil {
+						return err
+					}
+					text = extracted
+				case parsed.Hostname() == "tc39.es":
+					mode = "compact_html"
+					extracted, err := dsl.ExtractCompactText(body)
+					if err != nil {
+						return err
+					}
+					text = extracted
+				case useCheerio:
+					mode = "cheerio_text"
+					extracted, err := dsl.ExtractText(body)
+					if err != nil {
+						return err
+					}
+					text = extracted
+				default:
+					bodyBytes, err := io.ReadAll(io.LimitReader(body, maxRawLinkBytes))
+					if err != nil {
+						return err
+					}
+					text = string(bodyBytes)
+				}
+				linkSpan.SetAttributes(
+					attribute.String("rachibot.link.mode", mode),
+					attribute.Int("http.response.body.size", len(text)),
+				)
+
+				parts[i] = model.TextPart{
+					Text: fmt.Sprintf("<resource uri=\"%s\">\n%s\n</resource>", rawLink, text),
+				}
 				return nil
-			}
-
-			var text string
-			mode := "raw"
-			switch {
-			case parsed.Hostname() == "mp.weixin.qq.com":
-				mode = "weixin_js_content"
-				extracted, err := dsl.ExtractElementTextByID(io.LimitReader(resp.Body, maxEnrichRespBytes), "js_content")
-				if err != nil {
-					return err
-				}
-				text = extracted
-			case parsed.Hostname() == "tc39.es":
-				mode = "compact_html"
-				extracted, err := dsl.ExtractCompactText(io.LimitReader(resp.Body, maxEnrichRespBytes))
-				if err != nil {
-					return err
-				}
-				text = extracted
-			case useCheerio:
-				mode = "cheerio_text"
-				extracted, err := dsl.ExtractText(io.LimitReader(resp.Body, maxEnrichRespBytes))
-				if err != nil {
-					return err
-				}
-				text = extracted
-			default:
-				bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRawLinkBytes))
-				if err != nil {
-					return err
-				}
-				text = string(bodyBytes)
-			}
-			linkSpan.SetAttributes(
-				attribute.String("rachibot.link.mode", mode),
-				attribute.Int("http.response.body.size", len(text)),
-			)
-
-			parts[i] = model.TextPart{
-				Text: fmt.Sprintf("<resource uri=\"%s\">\n%s\n</resource>", rawLink, text),
-			}
-			return nil
+			})
 		})
 	}
 	if err := g.Wait(); err != nil {

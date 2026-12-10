@@ -1,6 +1,7 @@
 package command
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/store"
 )
 
 func TestParseGitHubRepoAndArxivID(t *testing.T) {
@@ -205,4 +207,96 @@ func TestNewsCommandSourcesAndAI(t *testing.T) {
 	if tp, ok := cont.Parts[0].(model.TextPart); !ok || !strings.Contains(tp.Text, `<news source="hn">`) {
 		t.Fatalf("expected <news source=\"hn\"> part, got %#v", cont.Parts[0])
 	}
+
+	// Empty v2ex topics returns localized empty-state message instead of empty text.
+	emptyV2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer emptyV2Srv.Close()
+	v2exHotURL = emptyV2Srv.URL
+	outEmptyV2, err := RunEnrichers(t.Context(), d, invV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt := model.ResponseText(outEmptyV2.(ShortCircuitOutcome).Response); !strings.Contains(txt, "暂无 V2EX") {
+		t.Fatalf("expected empty-state v2ex message, got %q", txt)
+	}
+}
+
+func TestEnrichXKCDAndEscapedLinks(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(`<html><head><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png" /></head></html>`))
+	}))
+	defer srv.Close()
+
+	origBase, origRand := xkcdBaseURL, xkcdRandomURL
+	xkcdBaseURL = srv.URL + "/base"
+	xkcdRandomURL = srv.URL + "/random"
+	defer func() {
+		xkcdBaseURL, xkcdRandomURL = origBase, origRand
+	}()
+
+	kv := newMemKV()
+	d := &Deps{KV: kv, HTTPClient: srv.Client(), PublicHTTPClient: srv.Client()}
+
+	// Non-numeric first word keeps full prompt and does not fetch /base/explain.
+	invProse, _ := dsl.Parse(model.Request{Msg: "xkcd explain this"})
+	outProse, err := RunEnrichers(t.Context(), d, invProse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contProse := outProse.(ContinueOutcome).Delta
+	if contProse.effectiveMsg("") != "explain this" {
+		t.Fatalf("xkcd prose tail = %q, want 'explain this'", contProse.effectiveMsg(""))
+	}
+	if len(contProse.InlineInstructions) != 1 || contProse.ExtraTags != nil {
+		t.Fatalf("expected default InlineInstructions fallback when rb:v2:prompt:xkcd unset, got %+v", contProse)
+	}
+	if paths[len(paths)-1] != "/base" {
+		t.Fatalf("expected /base path for prose query, got %v", paths)
+	}
+
+	// #random ignores first word as ID and preserves full prompt.
+	invRand, _ := dsl.Parse(model.Request{Msg: "#random xkcd explain this"})
+	outRand, err := RunEnrichers(t.Context(), d, invRand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := outRand.(ContinueOutcome).Delta.effectiveMsg(""); got != "explain this" {
+		t.Fatalf("#random xkcd tail = %q, want 'explain this'", got)
+	}
+	if paths[len(paths)-1] != "/random" {
+		t.Fatalf("expected /random path, got %v", paths)
+	}
+
+	// Numeric comic ID fetches /base/303 and uses ExtraTags when rb:v2:prompt:xkcd exists.
+	_ = kv.Set(t.Context(), store.TagKey("xkcd"), "custom xkcd prompt")
+	invID, _ := dsl.Parse(model.Request{Msg: "xkcd 303 why"})
+	outID, err := RunEnrichers(t.Context(), d, invID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contID := outID.(ContinueOutcome).Delta
+	if contID.effectiveMsg("") != "why" || contID.ExtraTags == nil || !contID.ExtraTags.Has("xkcd") {
+		t.Fatalf("xkcd 303 delta = %+v", contID)
+	}
+	if paths[len(paths)-1] != "/base/303" {
+		t.Fatalf("expected /base/303 path, got %v", paths)
+	}
+
+	// Escaped invocation must skip step 2 (#links) just like steps 1 and 3.
+	invEsc, _ := dsl.Parse(model.Request{Msg: "# #links " + srv.URL + "/bad"})
+	outEsc, err := RunEnrichers(t.Context(), d, invEsc)
+	if err != nil {
+		t.Fatalf("escaped #links err = %v", err)
+	}
+	if contEsc, ok := outEsc.(ContinueOutcome); !ok || len(contEsc.Delta.Parts) != 0 {
+		t.Fatalf("expected escaped #links to produce empty delta, got %#v", outEsc)
+	}
+	if _, err := d.KV.Del(t.Context(), store.TagKey("xkcd")); err != nil {
+		t.Fatal(err)
+	}
+	_ = errors.New("")
 }

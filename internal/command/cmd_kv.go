@@ -37,11 +37,18 @@ func handleLabels(ctx context.Context, _ *Deps, inv dsl.Invocation) (model.Respo
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
-func requireKV(ctx context.Context, d *Deps) error {
-	if d == nil || d.KV == nil {
+func requireKVReader(ctx context.Context, kv store.KVReader) error {
+	if kv == nil {
 		return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
 	}
 	return nil
+}
+
+func requireKV(ctx context.Context, d *Deps) error {
+	if d == nil {
+		return requireKVReader(ctx, nil)
+	}
+	return requireKVReader(ctx, d.KV)
 }
 
 func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
@@ -127,15 +134,13 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 	if err := requireKV(ctx, d); err != nil {
 		return nil, err
 	}
-	key, _ := splitArg(rest)
-	if key == "" {
-		key = inv.Ref
-	}
-	if key == "" {
-		return nil, usageErrorCtx(ctx,
-			"/x get history <键名>（或回复键名）", "/x get history /g",
-			"/x get history <key> (or reply to a key)", "/x get history /g",
-		)
+	first, _ := splitArg(rest)
+	key, err := mustNonEmptyArgCtx(ctx, first, inv.Ref,
+		"/x get history <键名>（或回复键名）", "/x get history /g",
+		"/x get history <key> (or reply to a key)", "/x get history /g",
+	)
+	if err != nil {
+		return nil, err
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
 	if err != nil {
@@ -166,15 +171,13 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	if err := requireKV(ctx, d); err != nil {
 		return nil, err
 	}
-	key, _ := splitArg(rest)
-	if key == "" {
-		key = inv.Ref
-	}
-	if key == "" {
-		return nil, usageErrorCtx(ctx,
-			"/x get <键名>（或回复键名）", "/x get /g",
-			"/x get <key> (or reply to a key)", "/x get /g",
-		)
+	first, _ := splitArg(rest)
+	key, err := mustNonEmptyArgCtx(ctx, first, inv.Ref,
+		"/x get <键名>（或回复键名）", "/x get /g",
+		"/x get <key> (or reply to a key)", "/x get /g",
+	)
+	if err != nil {
+		return nil, err
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
 	if err != nil {

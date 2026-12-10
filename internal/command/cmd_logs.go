@@ -38,10 +38,23 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	}
 
 	now := d.now().UTC()
-	if when, ok := inv.Tags.First("when"); ok && when != "" {
-		if t, err := parseFlexibleTime(when); err == nil {
-			now = t.UTC()
+	if when, ok := inv.Tags.First("when"); ok {
+		trimmedWhen := strings.TrimSpace(when)
+		if trimmedWhen == "" {
+			return nil, model.ErrBadInput(i18n.Pick(ctx,
+				"#when 日期不能为空（支持 YYYY-MM-DD 或 RFC3339）",
+				"#when date cannot be empty (use YYYY-MM-DD or RFC3339)",
+			))
 		}
+		t, err := parseFlexibleTime(trimmedWhen)
+		if err != nil {
+			return nil, model.ErrBadInput(i18n.PickF(ctx,
+				"无效的 #when 日期 %q（支持 YYYY-MM-DD 或 RFC3339）",
+				"Invalid #when date %q (use YYYY-MM-DD or RFC3339)",
+				trimmedWhen,
+			))
+		}
+		now = t.UTC()
 	}
 
 	var todayObjs, yestObjs []store.ObjectInfo

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,10 @@ func TestIPAndResolveCommandsAndFalsePositiveGuards(t *testing.T) {
 		case strings.HasPrefix(r.URL.Path, "/ipapi/"):
 			_, _ = w.Write([]byte(`{"status":"success","query":"1.1.1.1","country":"Australia","countryCode":"AU","regionName":"Queensland","region":"QLD","city":"South Brisbane","zip":"4101","timezone":"Australia/Brisbane","isp":"Cloudflare","org":"APNIC","as":"AS13335 Cloudflare, Inc.","lat":-27.47,"lon":153.02}`))
 		case r.URL.Path == "/ipzx":
+			if r.URL.Query().Get("ip") == "2.2.2.2" {
+				_, _ = w.Write([]byte(`{"data":{"location":"   "}}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"data":{"location":"美国 Cloudflare CDN"}}`))
 		case r.URL.Path == "/dns/resolve":
 			if r.URL.Query().Get("name") == "none.invalid" {
@@ -51,6 +56,10 @@ func TestIPAndResolveCommandsAndFalsePositiveGuards(t *testing.T) {
 	rz, ok, err := RunShortCircuit(t.Context(), d, invZ)
 	if err != nil || !ok || model.ResponseText(rz) != "美国 Cloudflare CDN" {
 		t.Fatalf("#z ip = (%v, %v, %v)", rz, ok, err)
+	}
+	invZEmpty, _ := dsl.Parse(model.Request{Msg: "#z ip 2.2.2.2"})
+	if _, ok, err := RunShortCircuit(t.Context(), d, invZEmpty); !ok || !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("#z empty location = (ok=%v, err=%v), want ErrNotFound", ok, err)
 	}
 
 	// 2. Bare ip and malformed IP -> handled with localized usage error

@@ -34,9 +34,9 @@ func firstNonEmptyArg(rest, ref string) string {
 
 func modelTruncateSingleLine(s string, maxRunes int) string {
 	collapsed := strings.Join(strings.Fields(s), " ")
-	runes := []rune(collapsed)
-	if len(runes) <= maxRunes {
+	truncated := model.TruncateRunes(collapsed, maxRunes)
+	if len(truncated) == len(collapsed) {
 		return collapsed
 	}
-	return string(runes[:maxRunes]) + "…"
+	return truncated + "…"
 }

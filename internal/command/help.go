@@ -93,7 +93,11 @@ func enrichHelp(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 
 	var route string
 	if inv.Name == "" {
-		route = "help"
+		if helpAlias, err := getOptionalKV(ctx, kv, store.AliasKey("help")); err != nil {
+			return nil, err
+		} else if strings.TrimSpace(helpAlias) != "" {
+			route = "help"
+		}
 	}
 	textInstruction := helpTextSystemPrompt(loc)
 	if custom, err := getOptionalKV(ctx, kv, store.TagKey("help")); err != nil {

@@ -20,7 +20,7 @@ import (
 )
 
 func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string) (model.Response, error) {
-	if d.Memos == nil || !d.Memos.Configured() {
+	if d == nil || d.Memos == nil || !d.Memos.Configured() {
 		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Memos 服务", "Memos service is not configured"))
 	}
 	if content == "" && inv.Ref != "" {
@@ -28,14 +28,12 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 			return pollMemoURL(ctx, d, inv, name)
 		}
 	}
-	if content == "" {
-		content = inv.Ref
-	}
-	if content == "" {
-		return nil, usageErrorCtx(ctx,
-			"/x memo <内容>（或回复消息/Memos 链接发 /x memo）", "/x memo 明天记得更新依赖",
-			"/x memo <text> (or reply to a message / Memos link)", "/x memo Upgrade Go dependencies",
-		)
+	content, err := mustNonEmptyArgCtx(ctx, content, inv.Ref,
+		"/x memo <内容>（或回复消息/Memos 链接发 /x memo）", "/x memo 明天记得更新依赖",
+		"/x memo <text> (or reply to a message / Memos link)", "/x memo Upgrade Go dependencies",
+	)
+	if err != nil {
+		return nil, err
 	}
 	name, err := d.Memos.Create(ctx, content)
 	if err != nil {
@@ -54,8 +52,9 @@ func parseMemoRefPath(rawRef, baseURL string) (string, bool) {
 }
 
 func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter string) (model.Response, error) {
+	lowerFilter := strings.ToLower(strings.TrimSpace(filter))
 	if inv.Tags.Has("gemini") {
-		if d.GoogleAPIKey == "" {
+		if d == nil || d.GoogleAPIKey == "" {
 			return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 Gemini 服务（缺少 API Key）", "Gemini service not configured (missing API key)"))
 		}
 		bodyBytes, err := fetchBytes(ctx, d.http(),
@@ -83,7 +82,7 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 		var lines []string
 		for _, gm := range out.Models {
 			id := strings.TrimPrefix(gm.Name, "models/")
-			if strings.Contains(id, filter) {
+			if lowerFilter == "" || strings.Contains(strings.ToLower(id), lowerFilter) {
 				lines = append(lines, id)
 			}
 		}
@@ -93,7 +92,7 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 		return textResp(strings.Join(lines, "\n")), nil
 	}
 
-	if d.OpenRouter == nil {
+	if d == nil || d.OpenRouter == nil {
 		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
 	}
 	models, err := d.OpenRouter.ListModels(ctx)
@@ -116,7 +115,7 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 	}
 	var lines []string
 	for _, mod := range models {
-		if !strings.Contains(mod.ID, filter) {
+		if lowerFilter != "" && !strings.Contains(strings.ToLower(mod.ID), lowerFilter) {
 			continue
 		}
 		if inv.Tags.Has("price") {
@@ -147,8 +146,10 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	if raw == "" {
 		return nil, model.ErrMissing(i18n.Pick(ctx, "当前会话还没有用量记录（请先发起一次模型对话）", "No usage recorded in this session yet (send a model prompt first)"))
 	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil, err
 	}
 	if m == nil {
@@ -193,7 +194,7 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 }
 
 func handleCredits(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Response, error) {
-	if d.OpenRouter == nil {
+	if d == nil || d.OpenRouter == nil {
 		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置 OpenRouter 服务（缺少 API Key）", "OpenRouter service not configured (missing API key)"))
 	}
 	totalCredits, totalUsage, err := d.OpenRouter.GetCredits(ctx)

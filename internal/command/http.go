@@ -68,31 +68,18 @@ func doRequest(ctx context.Context, client *http.Client, method, targetURL strin
 	return client.Do(req)
 }
 
-func fetchBytes(ctx context.Context, client *http.Client, targetURL string, headers map[string]string) ([]byte, error) {
-	resp, err := doRequest(ctx, client, http.MethodGet, targetURL, nil, headers)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxShortRespBytes))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		return nil, newUpstreamHTTPError(resp.StatusCode, targetURL, data)
-	}
-	return data, nil
-}
-
-func fetchJSON[T any](ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string, maxBytes int64) (T, error) {
-	var zero T
+func fetchStream(
+	ctx context.Context,
+	client *http.Client,
+	method, targetURL string,
+	reqBody []byte,
+	headers map[string]string,
+	maxBytes int64,
+	fn func(resp *http.Response, body io.Reader) error,
+) error {
 	resp, err := doRequest(ctx, client, method, targetURL, reqBody, headers)
 	if err != nil {
-		return zero, err
+		return err
 	}
 	defer func() {
 		model.DrainBody(resp.Body)
@@ -102,13 +89,38 @@ func fetchJSON[T any](ctx context.Context, client *http.Client, method, targetUR
 	if resp.StatusCode >= 400 {
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if readErr != nil {
-			return zero, readErr
+			return readErr
 		}
-		return zero, newUpstreamHTTPError(resp.StatusCode, targetURL, data)
+		return newUpstreamHTTPError(resp.StatusCode, targetURL, data)
 	}
 
+	var body io.Reader = resp.Body
+	if maxBytes > 0 {
+		body = io.LimitReader(resp.Body, maxBytes)
+	}
+	return fn(resp, body)
+}
+
+func fetchBytes(ctx context.Context, client *http.Client, targetURL string, headers map[string]string) ([]byte, error) {
+	var data []byte
+	err := fetchStream(ctx, client, http.MethodGet, targetURL, nil, headers, maxShortRespBytes, func(_ *http.Response, body io.Reader) error {
+		var readErr error
+		data, readErr = io.ReadAll(body)
+		return readErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func fetchJSON[T any](ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string, maxBytes int64) (T, error) {
 	var out T
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBytes)).Decode(&out); err != nil {
+	err := fetchStream(ctx, client, method, targetURL, reqBody, headers, maxBytes, func(_ *http.Response, body io.Reader) error {
+		return json.NewDecoder(body).Decode(&out)
+	})
+	if err != nil {
+		var zero T
 		return zero, err
 	}
 	return out, nil

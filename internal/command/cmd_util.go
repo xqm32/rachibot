@@ -44,11 +44,7 @@ func isDateTimeOrTimestamp(s string) bool {
 	return false
 }
 
-func parseTimeCmd(inv dsl.Invocation) (string, bool) {
-	arg, ok := matchWord(inv.Msg, "time")
-	if !ok {
-		return "", false
-	}
+func parseTimeCmd(_ dsl.Invocation, arg string) (string, bool) {
 	trimmed := strings.TrimSpace(arg)
 	if isDateTimeOrTimestamp(trimmed) {
 		return trimmed, true
@@ -74,11 +70,7 @@ func parseTimeCmd(inv dsl.Invocation) (string, bool) {
 	return trimmed, true
 }
 
-func parseRollCmd(inv dsl.Invocation) (string, bool) {
-	expr, ok := matchWord(inv.Msg, "roll")
-	if !ok {
-		return "", false
-	}
+func parseRollCmd(_ dsl.Invocation, expr string) (string, bool) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" || strings.ContainsFunc(trimmed, unicode.IsDigit) {
 		return expr, true
@@ -121,33 +113,58 @@ func handleTime(ctx context.Context, d *Deps, _ dsl.Invocation, arg string) (mod
 		}
 	}
 
-	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=%s&format=json", openMeteoGeoURL, url.QueryEscape(trimmed), i18n.FromContext(ctx).String())
-	geo, err := fetchJSON[struct {
-		Results []struct {
-			Name     string `json:"name"`
-			Country  string `json:"country"`
-			Admin1   string `json:"admin1"`
-			Timezone string `json:"timezone"`
-		} `json:"results"`
-	}](ctx, d.http(), http.MethodGet, geoURL, nil, nil, maxShortRespBytes)
+	place, found, err := geocodePlace(ctx, d, trimmed)
 	if err != nil {
 		return nil, err
 	}
-	if len(geo.Results) == 0 || strings.TrimSpace(geo.Results[0].Timezone) == "" {
+	if !found || strings.TrimSpace(place.Timezone) == "" {
 		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市或时区：", "City or timezone not found: ") + trimmed)
 	}
-	locInfo := geo.Results[0]
-	tz, err := time.LoadLocation(locInfo.Timezone)
+	tz, err := time.LoadLocation(place.Timezone)
 	if err != nil {
 		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市或时区：", "City or timezone not found: ") + trimmed)
 	}
-	place := locInfo.Name
-	if locInfo.Admin1 != "" && locInfo.Admin1 != locInfo.Name {
-		place += ", " + locInfo.Admin1
-	} else if locInfo.Country != "" {
-		place += ", " + locInfo.Country
+	return textResp(fmt.Sprintf("🕒 %s (%s)\n%s", place.Place, place.Timezone, now.In(tz).Format("2006-01-02 15:04:05 Mon MST (Z07:00)"))), nil
+}
+
+type geocodedPlace struct {
+	Place     string
+	Timezone  string
+	Latitude  float64
+	Longitude float64
+}
+
+func geocodePlace(ctx context.Context, d *Deps, query string) (geocodedPlace, bool, error) {
+	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=%s&format=json", openMeteoGeoURL, url.QueryEscape(query), i18n.FromContext(ctx).String())
+	geo, err := fetchJSON[struct {
+		Results []struct {
+			Name      string  `json:"name"`
+			Country   string  `json:"country"`
+			Admin1    string  `json:"admin1"`
+			Timezone  string  `json:"timezone"`
+			Latitude  float64 `json:"latitude"`
+			Longitude float64 `json:"longitude"`
+		} `json:"results"`
+	}](ctx, d.http(), http.MethodGet, geoURL, nil, nil, maxShortRespBytes)
+	if err != nil {
+		return geocodedPlace{}, false, err
 	}
-	return textResp(fmt.Sprintf("🕒 %s (%s)\n%s", place, locInfo.Timezone, now.In(tz).Format("2006-01-02 15:04:05 Mon MST (Z07:00)"))), nil
+	if len(geo.Results) == 0 {
+		return geocodedPlace{}, false, nil
+	}
+	res := geo.Results[0]
+	place := res.Name
+	if res.Admin1 != "" && res.Admin1 != res.Name {
+		place += ", " + res.Admin1
+	} else if res.Country != "" {
+		place += ", " + res.Country
+	}
+	return geocodedPlace{
+		Place:     place,
+		Timezone:  res.Timezone,
+		Latitude:  res.Latitude,
+		Longitude: res.Longitude,
+	}, true, nil
 }
 
 func handleRoll(ctx context.Context, _ *Deps, _ dsl.Invocation, expr string) (model.Response, error) {
@@ -180,48 +197,21 @@ func handlePick(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	return textResp(out), nil
 }
 
-func matchWeatherPrefix(msg string) (city string, ok bool) {
-	for _, prefix := range []string{"weather", "天气"} {
-		if rest, matched := matchWord(msg, prefix); matched {
-			return strings.TrimSpace(rest), true
-		}
-	}
-	return "", false
-}
-
 func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string) (model.Response, error) {
-	if city == "" {
-		city = strings.TrimSpace(inv.Ref)
-	}
-	if city == "" {
-		return nil, usageErrorCtx(ctx,
-			"/x weather <城市名> 或 /x 天气 <城市名>", "/x 天气 上海",
-			"/x weather <city>", "/x weather Tokyo",
-		)
-	}
-
-	geoURL := fmt.Sprintf("%s?name=%s&count=1&language=%s&format=json", openMeteoGeoURL, url.QueryEscape(city), i18n.FromContext(ctx).String())
-	geo, err := fetchJSON[struct {
-		Results []struct {
-			Name      string  `json:"name"`
-			Country   string  `json:"country"`
-			Admin1    string  `json:"admin1"`
-			Latitude  float64 `json:"latitude"`
-			Longitude float64 `json:"longitude"`
-		} `json:"results"`
-	}](ctx, d.http(), http.MethodGet, geoURL, nil, nil, maxShortRespBytes)
+	city, err := mustNonEmptyArgCtx(ctx, city, inv.Ref,
+		"/x weather <城市名> 或 /x 天气 <城市名>", "/x 天气 上海",
+		"/x weather <city>", "/x weather Tokyo",
+	)
 	if err != nil {
 		return nil, err
 	}
-	if len(geo.Results) == 0 {
-		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市：", "City not found: ") + city)
+
+	loc, found, err := geocodePlace(ctx, d, city)
+	if err != nil {
+		return nil, err
 	}
-	loc := geo.Results[0]
-	place := loc.Name
-	if loc.Admin1 != "" && loc.Admin1 != loc.Name {
-		place += ", " + loc.Admin1
-	} else if loc.Country != "" {
-		place += ", " + loc.Country
+	if !found {
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未找到城市：", "City not found: ") + city)
 	}
 
 	fcURL := fmt.Sprintf(
@@ -249,7 +239,7 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 	}
 
 	return textResp(formatWeatherReportLocale(i18n.FromContext(ctx), weatherForecast{
-		Place:           place,
+		Place:           loc.Place,
 		TempC:           fc.Current.Temp,
 		ApparentC:       fc.Current.Apparent,
 		HumidityPct:     fc.Current.Humidity,

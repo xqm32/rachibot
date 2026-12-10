@@ -76,3 +76,32 @@ func TestDecodeLOLNewsTitles(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for empty sExt4, got %v", err)
 	}
 }
+
+func TestLOLOverlapAndInclusiveBoundaries(t *testing.T) {
+	now := time.Date(2026, time.May, 10, 14, 0, 0, 0, shanghaiLoc)
+	q, err := parseLOLQuery("all 2026-05-01 2026-05-15", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	games := []lolGame{
+		{GameID: "contained", SDate: "2026-05-05", EDate: "2026-05-10"},
+		{GameID: "left_overlap", SDate: "2026-04-20", EDate: "2026-05-03"},
+		{GameID: "right_overlap", SDate: "2026-05-12", EDate: "2026-05-25"},
+		{GameID: "disjoint", SDate: "2026-04-01", EDate: "2026-04-30"},
+	}
+	active := filterActiveLOLGames(games, q)
+	if len(active) != 3 {
+		t.Fatalf("expected 3 overlapping games, got %+v", active)
+	}
+
+	matches := []lolMatch{
+		{BMatchID: "midnight", BMatchName: "A vs B", MatchDate: "2026-05-01"},
+		{BMatchID: "endday", BMatchName: "C vs D", MatchDate: "2026-05-15 23:59:59"},
+		{BMatchID: "outside", BMatchName: "E vs F", MatchDate: "2026-05-16 00:00:00"},
+	}
+	selected := selectLOLMatches(matches, q)
+	if len(selected) != 2 || selected[0].BMatchID != "midnight" || selected[1].BMatchID != "endday" {
+		t.Fatalf("expected inclusive date-only and end-of-day matches, got %+v", selected)
+	}
+}

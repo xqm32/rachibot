@@ -128,29 +128,13 @@ type SetTodoDoneAction struct {
 
 func (SetTodoDoneAction) isTodoAction() {}
 
-// Optional models an explicit optional field without nil pointers or boolean flags.
-type Optional[T any] struct {
-	Set   bool
-	Value T
-}
-
-// Some constructs an Optional carrying v.
-func Some[T any](v T) Optional[T] {
-	return Optional[T]{Set: true, Value: v}
-}
-
-// None constructs an unset Optional.
-func None[T any]() Optional[T] {
-	return Optional[T]{}
-}
-
 // EditTodoAction modifies selected fields of an existing task.
 type EditTodoAction struct {
 	ID       int
-	Title    Optional[string]
-	Priority Optional[TodoPriority]
-	Due      Optional[string]
-	Tags     Optional[[]string]
+	Title    *string
+	Priority *TodoPriority
+	Due      *string
+	Tags     *[]string
 }
 
 func (EditTodoAction) isTodoAction() {}
@@ -170,8 +154,8 @@ func (ClearDoneTodosAction) isTodoAction() {}
 type todoAIWireAction struct {
 	Op       string   `json:"op"`
 	ID       int      `json:"id,omitempty"`
-	Title    string   `json:"title,omitempty"`
-	Priority string   `json:"priority,omitempty"`
+	Title    *string  `json:"title,omitempty"`
+	Priority *string  `json:"priority,omitempty"`
 	Due      *string  `json:"due,omitempty"`
 	Tags     []string `json:"tags,omitempty"`
 }
@@ -355,28 +339,28 @@ func (b *TodoBoard) Remove(id int) (TodoItem, bool) {
 // Edit updates selected fields on the item matching id.
 func (b *TodoBoard) Edit(
 	id int,
-	title Optional[string],
-	prio Optional[TodoPriority],
-	due Optional[string],
-	tags Optional[[]string],
+	title *string,
+	prio *TodoPriority,
+	due *string,
+	tags *[]string,
 ) (TodoItem, bool) {
 	for i := range b.items {
 		if b.items[i].ID != id {
 			continue
 		}
-		if title.Set {
-			if cleaned := normalizeTodoTitle(title.Value); cleaned != "" {
+		if title != nil {
+			if cleaned := normalizeTodoTitle(*title); cleaned != "" {
 				b.items[i].Title = cleaned
 			}
 		}
-		if prio.Set {
-			b.items[i].Priority = prio.Value
+		if prio != nil {
+			b.items[i].Priority = *prio
 		}
-		if due.Set {
-			b.items[i].Due = normalizeTodoDue(due.Value)
+		if due != nil {
+			b.items[i].Due = normalizeTodoDue(*due)
 		}
-		if tags.Set {
-			b.items[i].Tags = cleanTodoTags(tags.Value)
+		if tags != nil {
+			b.items[i].Tags = cleanTodoTags(*tags)
 		}
 		return b.items[i], true
 	}
@@ -753,23 +737,22 @@ func extractJSONObject(raw string) (string, bool) {
 
 	search := trimmed
 	for {
-		start := strings.Index(search, "```")
-		if start < 0 {
+		_, rest, ok := strings.Cut(search, "```")
+		if !ok {
 			break
 		}
-		rest := search[start+3:]
-		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-			rest = rest[nl+1:]
-		}
-		end := strings.Index(rest, "```")
-		if end < 0 {
+		block, afterEnd, ok := strings.Cut(rest, "```")
+		if !ok {
 			break
 		}
-		candidate := strings.TrimSpace(rest[:end])
+		if nl := strings.IndexByte(block, '\n'); nl >= 0 && !strings.HasPrefix(strings.TrimSpace(block[:nl]), "{") {
+			block = block[nl+1:]
+		}
+		candidate := strings.TrimSpace(block)
 		if strings.HasPrefix(candidate, "{") && json.Valid([]byte(candidate)) {
 			return candidate, true
 		}
-		search = rest[end+3:]
+		search = afterEnd
 	}
 
 	// Single-pass O(N) bracket scanner: validates top-level balanced objects immediately and,
@@ -833,17 +816,24 @@ func extractJSONObject(raw string) (string, bool) {
 	return "", false
 }
 
-func parseTodoWireAction(act todoAIWireAction) (TodoAction, string) {
+func parseTodoWireAction(loc i18n.Locale, act todoAIWireAction) (TodoAction, string) {
 	op := strings.ToLower(strings.TrimSpace(act.Op))
 	switch op {
 	case "add":
-		prio, _ := parseTodoPriority(act.Priority)
+		var prio TodoPriority
+		if act.Priority != nil {
+			prio, _ = parseTodoPriority(*act.Priority)
+		}
+		title := ""
+		if act.Title != nil {
+			title = *act.Title
+		}
 		due := ""
 		if act.Due != nil {
 			due = *act.Due
 		}
 		return AddTodoAction{
-			Title:    act.Title,
+			Title:    title,
 			Priority: prio,
 			Due:      due,
 			Tags:     act.Tags,
@@ -853,30 +843,32 @@ func parseTodoWireAction(act todoAIWireAction) (TodoAction, string) {
 	case "undone":
 		return SetTodoDoneAction{ID: act.ID, Done: false}, ""
 	case "edit":
-		var titleOpt Optional[string]
-		if strings.TrimSpace(act.Title) != "" {
-			titleOpt = Some(act.Title)
+		var titlePtr *string
+		if act.Title != nil && strings.TrimSpace(*act.Title) != "" {
+			t := *act.Title
+			titlePtr = &t
 		}
-		var prioOpt Optional[TodoPriority]
-		if act.Priority != "" {
-			if p, ok := parseTodoPriority(act.Priority); ok {
-				prioOpt = Some(p)
+		var prioPtr *TodoPriority
+		if act.Priority != nil {
+			rawPrio := strings.TrimSpace(*act.Priority)
+			if rawPrio == "" {
+				var cleared TodoPriority
+				prioPtr = &cleared
+			} else if p, ok := parseTodoPriority(rawPrio); ok {
+				prioPtr = &p
 			}
 		}
-		var dueOpt Optional[string]
-		if act.Due != nil {
-			dueOpt = Some(*act.Due)
-		}
-		var tagsOpt Optional[[]string]
+		var tagsPtr *[]string
 		if act.Tags != nil {
-			tagsOpt = Some(act.Tags)
+			t := act.Tags
+			tagsPtr = &t
 		}
 		return EditTodoAction{
 			ID:       act.ID,
-			Title:    titleOpt,
-			Priority: prioOpt,
-			Due:      dueOpt,
-			Tags:     tagsOpt,
+			Title:    titlePtr,
+			Priority: prioPtr,
+			Due:      act.Due,
+			Tags:     tagsPtr,
 		}, ""
 	case "remove", "delete", "rm":
 		return RemoveTodoAction{ID: act.ID}, ""
@@ -886,11 +878,11 @@ func parseTodoWireAction(act todoAIWireAction) (TodoAction, string) {
 		if op == "" {
 			return nil, ""
 		}
-		return nil, fmt.Sprintf("ignored unknown action: %s", op)
+		return nil, fmt.Sprintf(i18n.ByLocale(loc, "已忽略未知动作：%s", "ignored unknown action: %s"), op)
 	}
 }
 
-func parseTodoAIResponse(raw string) (todoAIResponse, bool) {
+func parseTodoAIResponse(loc i18n.Locale, raw string) (todoAIResponse, bool) {
 	obj, ok := extractJSONObject(raw)
 	if !ok {
 		return todoAIResponse{}, false
@@ -905,7 +897,7 @@ func parseTodoAIResponse(raw string) (todoAIResponse, bool) {
 	actions := make([]TodoAction, 0, len(wire.Actions))
 	var warnings []string
 	for _, w := range wire.Actions {
-		act, warn := parseTodoWireAction(w)
+		act, warn := parseTodoWireAction(loc, w)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}

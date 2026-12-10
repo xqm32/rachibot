@@ -9,6 +9,7 @@ import (
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/i18n"
+	"github.com/xqm32/rachibot/internal/ui"
 )
 
 func isHanRune(r rune) bool { return unicode.Is(unicode.Han, r) }
@@ -38,7 +39,7 @@ func isBVIDChar(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func findBVID(s string) (string, bool) {
+func findBVIDSpan(s string) (id string, start, end int, ok bool) {
 	for i := 0; i+12 <= len(s); i++ {
 		if (s[i] == 'B' || s[i] == 'b') && (s[i+1] == 'V' || s[i+1] == 'v') && s[i+2] == '1' {
 			valid := true
@@ -49,35 +50,63 @@ func findBVID(s string) (string, bool) {
 				}
 			}
 			if valid && (i+12 == len(s) || !isBVIDChar(s[i+12])) {
-				return "BV" + s[i+2:i+12], true
+				return "BV" + s[i+2:i+12], i, i + 12, true
 			}
 		}
 	}
-	return "", false
+	return "", 0, 0, false
+}
+
+func stripMatchedBVSpan(s string, bvStart, bvEnd int) string {
+	tokStart := bvStart
+	for tokStart > 0 && !unicode.IsSpace(rune(s[tokStart-1])) {
+		tokStart--
+	}
+	tokEnd := bvEnd
+	for tokEnd < len(s) && !unicode.IsSpace(rune(s[tokEnd])) {
+		tokEnd++
+	}
+	tok := s[tokStart:tokEnd]
+	lowerTok := strings.ToLower(tok)
+
+	stripStart, stripEnd := bvStart, bvEnd
+	switch {
+	case strings.Contains(lowerTok, "https://"):
+		if idx := strings.Index(lowerTok, "https://"); idx >= 0 && tokStart+idx <= bvStart {
+			stripStart, stripEnd = tokStart+idx, tokEnd
+		}
+	case strings.Contains(lowerTok, "http://"):
+		if idx := strings.Index(lowerTok, "http://"); idx >= 0 && tokStart+idx <= bvStart {
+			stripStart, stripEnd = tokStart+idx, tokEnd
+		}
+	case strings.Contains(lowerTok, "bilibili.com/") || (bvStart == tokStart && bvEnd == tokEnd):
+		stripStart, stripEnd = tokStart, tokEnd
+	}
+
+	left := strings.TrimSpace(s[:stripStart])
+	right := strings.TrimSpace(s[stripEnd:])
+	switch {
+	case left != "" && right != "":
+		return left + " " + right
+	case left != "":
+		return left
+	default:
+		return right
+	}
 }
 
 func resolveBVIDFromArgs(rest, ref string) (bvid, prompt string, ok bool) {
 	first, tail := splitArg(rest)
-	if id, valid := findBVID(first); valid {
+	if id, _, _, valid := findBVIDSpan(first); valid {
 		return id, tail, true
 	}
-	if id, valid := findBVID(rest); valid {
-		return id, "", true
+	if id, start, end, valid := findBVIDSpan(rest); valid {
+		return id, stripMatchedBVSpan(rest, start, end), true
 	}
-	if id, valid := findBVID(ref); valid {
+	if id, _, _, valid := findBVIDSpan(ref); valid {
 		return id, strings.TrimSpace(rest), true
 	}
 	return "", "", false
-}
-
-func formatCNCount(n int) string {
-	if n >= 100_000_000 {
-		return fmt.Sprintf("%.1f亿", float64(n)/100_000_000)
-	}
-	if n >= 10_000 {
-		return fmt.Sprintf("%.1f万", float64(n)/10_000)
-	}
-	return fmt.Sprintf("%d", n)
 }
 
 func formatDurationClock(sec int) string {
@@ -98,11 +127,11 @@ func formatBilibiliCardLocale(loc i18n.Locale, v bilibiliVideo) string {
 		fmt.Sprintf("📺 %s (%s)", v.Title, v.BVID),
 		fmt.Sprintf("👤 UP: %s · 🏷️ %s · ⏱️ %s", v.Owner.Name, v.TName, formatDurationClock(v.Duration)),
 		fmt.Sprintf("▶️ %s · 💬 %s · 👍 %s · 🪙 %s · ⭐ %s",
-			formatCompactCountLocale(loc, v.Stat.View),
-			formatCompactCountLocale(loc, v.Stat.Danmaku),
-			formatCompactCountLocale(loc, v.Stat.Like),
-			formatCompactCountLocale(loc, v.Stat.Coin),
-			formatCompactCountLocale(loc, v.Stat.Favorite),
+			ui.CompactCount(loc, v.Stat.View),
+			ui.CompactCount(loc, v.Stat.Danmaku),
+			ui.CompactCount(loc, v.Stat.Like),
+			ui.CompactCount(loc, v.Stat.Coin),
+			ui.CompactCount(loc, v.Stat.Favorite),
 		),
 	}
 	if desc := strings.TrimSpace(v.Desc); desc != "" && desc != "-" {
@@ -112,12 +141,12 @@ func formatBilibiliCardLocale(loc i18n.Locale, v bilibiliVideo) string {
 	return strings.Join(lines, "\n")
 }
 
-func formatBilibiliEnrichPart(v bilibiliVideo) string {
+func formatBilibiliEnrichPart(loc i18n.Locale, v bilibiliVideo) string {
 	return fmt.Sprintf(
 		"<bilibili-video bvid=\"%s\">\nTitle: %s\nUP: %s\nCategory: %s\nDuration: %s\nStats: views=%s danmaku=%s likes=%s coins=%s favorites=%s\nDescription: %s\n</bilibili-video>",
 		v.BVID, v.Title, v.Owner.Name, v.TName, formatDurationClock(v.Duration),
-		formatCNCount(v.Stat.View), formatCNCount(v.Stat.Danmaku), formatCNCount(v.Stat.Like),
-		formatCNCount(v.Stat.Coin), formatCNCount(v.Stat.Favorite),
+		ui.CompactCount(loc, v.Stat.View), ui.CompactCount(loc, v.Stat.Danmaku), ui.CompactCount(loc, v.Stat.Like),
+		ui.CompactCount(loc, v.Stat.Coin), ui.CompactCount(loc, v.Stat.Favorite),
 		strings.TrimSpace(v.Desc),
 	)
 }
@@ -290,9 +319,6 @@ func formatBangumiResultsLocale(loc i18n.Locale, items []bgmSubject) string {
 	}
 	if loc == i18n.En && top.Name != "" {
 		title = top.Name
-		if top.NameCN != "" && top.NameCN != top.Name {
-			title += " (" + top.NameCN + ")"
-		}
 	}
 	lines := []string{
 		fmt.Sprintf("%s %s", bgmTypeLabel(loc, top.Type), title),

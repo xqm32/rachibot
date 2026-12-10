@@ -6,13 +6,13 @@
 • /x/g 帮我总结今天的新闻 — 问指定模型（默认路由可用 /x 正文）
 • /x/g> 接着上一句继续聊 — 带 > 自动接上对话记忆
 • /x/g#vs:c 对比这两种架构 — #vs:模型 同题 PK（可加 #judge:模型 评审）
-• /x todo add 买牛奶 — 添加个人待办（支持 #p1/#due:2026-12-20）
+• /x#p1#due:2026-12-20 todo add 交房租 — 添加高优待办并设截止日（普通待办用 /x todo add 买牛奶）
 • /x 天气 上海 — 查实时天气与未来 3 天预报
 
 💡 发 /x help 查看本指南 · 发 /x help <问题> 或 /x/g help <问题> 直接让 AI 解答用法
 
 【一、AI 对话与消息语法】
-消息结构：/x[/模型名][#标签][<N>][>] 正文（Header 内不能有空格，第一个空白字符后全是正文）
+消息结构：/x[/模型名][#标签][<N>|>] 正文（Header 内不能有空格，第一个空白字符后全是正文）
 
 1. 模型路由与多模型
 • /x 正文内容 — 使用默认模型（/）对话，例如：/x 今天天气怎么样
@@ -28,19 +28,19 @@
 2. 识图、生图、PDF 与联网解析
 • 生图与参数 — 指定图像模型（/x/nb 画只橘猫），支持 #search、#ratio:16:9、#size:2K、#bg:transparent
 • 网页抓正文 — 消息或引用带链接时加 #links 自动抓取网页/PDF（如 /x/g#links），搭配 #cheerio 或 /x enable cheerio 提取纯净正文
-• 学术论文 / B站 / Wiki 混合直达 — /x arxiv <ID|链接>（加 #pdf 可附带 PDF）、/x bv <BV号|链接>、/x wiki <词条> 直接查摘要与信息；加 /模型 前缀（如 /x/g arxiv ...）由 AI 结合详情解析
-• 漫画识图 — /x xkcd [编号|#random] [提问] 抓取漫画交由 AI 解读（加 #image 直接返回原图链接）
+• 学术论文 / B站 / Wiki 混合直达 — /x arxiv <ID|链接>（可用 /x#pdf arxiv <ID> 附带 PDF）、/x bv <BV号|链接>、/x wiki <词条> 直接查摘要与信息；加 /模型 前缀（如 /x/g arxiv ...）由 AI 结合详情解析
+• 漫画识图 — /x xkcd [编号] [提问]（或 /x#random xkcd [提问]）抓取漫画交由 AI 解读（/x#image xkcd 直接返回原图链接）
 
 3. 上下文与语言切换
 • /x clear — 清空当前会话记忆
-• /x context — 查看当前会话记忆摘要（加 #raw 看 JSON）
+• /x context — 查看当前会话记忆摘要（/x#raw context 看 JSON）
 • /x lang [zh|en|reset] — 切换会话默认语言（默认 zh）；单次消息可用 /x#en / /x#zh 覆盖
 • /x enable / /x disable <context|cheerio> — 开关自动上下文或链接抓取
-• /x features — 查看当前生效偏好（加 #reset 重置）
+• /x features — 查看当前生效偏好（/x#reset features 重置，/x#raw features 看 JSON）
 
 【二、待办与群组协作】
-• /x todo / /x td / /x 待办 — 查看或管理个人待办；前面加 group 切为群共同待办（如 /x todo group）
-• /x todo add <内容> — 新增待办（可用 #p1/#p2/#p3 #due:YYYY-MM-DD）
+• /x todo / /x td / /x 待办 — 查看或管理个人待办；前面加 group 或用 /x#group todo 切为群共同待办
+• /x todo add <内容> — 新增待办（前缀标签：/x#p1#due:2026-12-20 todo add <内容>，支持 #p1/#p2/#p3）
 • /x todo done / undone / rm / clear [all] — 完成、重开、删除或清理已完成；单发 /x todo done 看已完成，/x todo all 看全部
 • /x todo edit / prio / due — 修改标题（edit <编号> <新内容>）、优先级（high/med/low/none）或截止日（YYYY-MM-DD/clear）
 • /x todo ai / plan / split / extract / review / ask — AI 规划、拆解、提取、复盘与问答（可用 /x set /todo 配专用模型，未设回退 /）
@@ -54,18 +54,20 @@
 • /x <金额> <币种> [to <目标>] — 实时汇率换算（例：/x 100 usd to jpy）
 • /x 天气 <城市> / /x weather <city> — 实时天气、体感与未来 3 天预报
 • /x time [城市|时区|时间戳|RFC3339] — 世界时钟、当地时区与时间戳互转
-• /x ip <IP> / /x resolve <域名|URL> — 查 IP 归属地（加 #z 用国内库）与 DNS 解析（加 #raw 看 JSON）
+• /x ip <IP> / /x resolve <域名|URL> — 查 IP 归属地（/x#z ip <IP> 用国内库）与 DNS 解析（/x#raw resolve <域名> 看 JSON）
 • /x news [v2ex|hn|gh] [提示词] — 热门榜单；附提示词并带 /模型 可由 AI 提炼看点（例：/x news hn、/x/g news v2ex 关注 AI）
 • /x gh <owner/repo> — GitHub 仓库星标、语言、协议与最近更新
 • /x calc <表达式> — 数学表达式计算（例：/x calc (2^10 + 15) / 3）
 • /x pick / /x roll / /x jrrp — 随机抽签（/x pick 火锅 烧烤）、掷骰子（/x roll 2d20）、今日人品
+• /x ping / /x echo <内容> — 连通性测试（返回 pong）与原文回显（支持 /x#ref echo、/x#image echo）
+• /x tags / /x labels / /x snapshot — 调试查看当前消息解析出的标签键名、标签键值与请求快照 JSON
 
 【四、游戏、二次元与开发配置】
 • /x hoyo / /x mhy / /x 米游日历 — 原神/星铁/绝区零等近期活动倒计时
 • /7s [卡牌] / /card [card] — 原神七圣召唤卡牌模糊搜索与高清卡图
-• /x decks / /x 牌组 · /x rooms — 七圣召唤推荐牌组码 · 查看预设在线房间
+• /x decks / /x 牌组 · /x rooms · /x guyu（或 /x gy）— 七圣召唤推荐牌组码 · 查看预设在线房间 · 谷雨项目最新 PR
 • /x free / /x 喜加一 · /x steam <游戏|AppID> · /x bgm <关键词> — Epic 本周免费、Steam 实时折扣与玩家数、Bangumi 条目搜索
 • /x match [lol|cs|val] [日期|队名] — 赛程查询；带 /模型 + 队名（如 /x/g match BLG）触发 LOL AI 战报复盘
 • /x set / /x get / /x get history — 读写别名（/x set /g ...）、提示词标签（/x set #tag ...）与历史版本
-• /x list models / /x usage / /x credits / /x ly — 查看可用模型（#price/#gemini）、Token 统计与余额
-• /x logs <环境名> / /x log <序号> — 查看近两日对局日志列表（支持 #all、#when:<日期>）并获取下载链接
+• /x list models / /x usage / /x credits / /x ly（或 /x yy、/x 💰💰）— 查看可用模型（/x#price list models、/x#gemini list models）、Token 统计与余额
+• /x logs <环境名> / /x log <序号> — 查看近两日对局日志列表（如 /x#all logs <环境名>、/x#when:<日期> logs <环境名>）并获取下载链接

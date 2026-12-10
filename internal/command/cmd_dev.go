@@ -52,9 +52,9 @@ type ghRepoPayload struct {
 }
 
 func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	arg, _ := splitArg(rest)
-	if arg == "" {
-		arg = strings.TrimSpace(inv.Ref)
+	arg := firstNonEmptyArg(rest, inv.Ref)
+	if first, _ := splitArg(arg); first != "" {
+		arg = first
 	}
 	owner, repo, ok := parseGitHubRepo(arg)
 	if !ok {
@@ -113,7 +113,7 @@ func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 		UpdatedAt:     repoPayload.PushedAt,
 		HTMLURL:       repoPayload.HTMLURL,
 	}
-	return textResp(formatGitHubRepoCard(card)), nil
+	return textResp(formatGitHubRepoCard(i18n.FromContext(ctx), card)), nil
 }
 
 func resolveArxivIDFromArgs(rest, ref string) (paperID, prompt string, ok bool) {

@@ -74,6 +74,11 @@ func TestRollAndPick(t *testing.T) {
 	if _, err := parseAndRollDice("1d6+999999", nil); err == nil || !strings.Contains(err.Error(), "-100000~100000") {
 		t.Fatalf("expected -100000~100000 modifier error, got %v", err)
 	}
+	for _, bad := range []string{"1d20--5", "1d20+-5", "1d20++5", "1d20-+5", "1d20+", "1d20-", "1d20+5-3"} {
+		if _, err := parseAndRollDice(bad, nil); err == nil {
+			t.Fatalf("expected error for malformed dice modifier %q", bad)
+		}
+	}
 
 	kv := newMemKV()
 	_ = kv.Set(t.Context(), store.Key("lunch"), "火锅 | 烧烤 | 日料")

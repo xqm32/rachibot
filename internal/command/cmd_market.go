@@ -27,12 +27,7 @@ func handleMarketQuotes(ctx context.Context, d *Deps, _ dsl.Invocation, queries 
 	if err != nil {
 		return nil, err
 	}
-	loc := i18n.FromContext(ctx)
-	blocks := make([]string, len(quotes))
-	for i, q := range quotes {
-		blocks[i] = formatMarketQuoteLocale(loc, q)
-	}
-	return textResp(strings.Join(blocks, "\n\n")), nil
+	return textResp(formatMarketQuoteLines(i18n.FromContext(ctx), quotes)), nil
 }
 
 func fetchMarketQuotes(ctx context.Context, d *Deps, queries []quoteQuery, strict bool) ([]marketQuote, error) {

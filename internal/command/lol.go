@@ -102,8 +102,8 @@ func decodeLOLBriefGames(rawBrief string) ([]lolGame, error) {
 }
 
 func filterActiveLOLGames(games []lolGame, q lolQuery) []lolGame {
-	sEnd := startOfDay(q.StartTime).Add(24*time.Hour - time.Nanosecond)
-	eStart := startOfDay(q.EndTime)
+	qStart := startOfDay(q.StartTime)
+	qEnd := endOfDay(q.EndTime)
 	var active []lolGame
 	for _, g := range games {
 		sd, err1 := time.ParseInLocation("2006-01-02", g.SDate, shanghaiLoc)
@@ -112,8 +112,8 @@ func filterActiveLOLGames(games []lolGame, q lolQuery) []lolGame {
 			continue
 		}
 		sDate := startOfDay(sd)
-		eDate := startOfDay(ed).Add(24*time.Hour - time.Nanosecond)
-		if sDate.Before(sEnd) && eDate.After(eStart) {
+		eDate := endOfDay(ed)
+		if sDate.Before(qEnd) && eDate.After(qStart) {
 			active = append(active, g)
 		}
 	}
@@ -122,7 +122,7 @@ func filterActiveLOLGames(games []lolGame, q lolQuery) []lolGame {
 
 func selectLOLMatches(matches []lolMatch, q lolQuery) []lolMatch {
 	sDayStart := startOfDay(q.StartTime)
-	eDayEnd := startOfDay(q.EndTime).Add(24*time.Hour - time.Nanosecond)
+	eDayEnd := endOfDay(q.EndTime)
 	if q.Filter == "all" {
 		var matched []lolMatch
 		for _, mt := range matches {
@@ -130,7 +130,7 @@ func selectLOLMatches(matches []lolMatch, q lolQuery) []lolMatch {
 			if err != nil {
 				continue
 			}
-			if mDate.After(sDayStart) && mDate.Before(eDayEnd) {
+			if !mDate.Before(sDayStart) && !mDate.After(eDayEnd) {
 				matched = append(matched, mt)
 			}
 		}
@@ -151,7 +151,7 @@ func selectLOLMatches(matches []lolMatch, q lolQuery) []lolMatch {
 			if mDate.Before(q.EndTime) {
 				last = mt
 			}
-		} else if mDate.After(sDayStart) && mDate.Before(eDayEnd) {
+		} else if !mDate.Before(sDayStart) && !mDate.After(eDayEnd) {
 			last = mt
 		}
 	}
@@ -201,6 +201,10 @@ func decodeLOLNewsTitlesLocale(loc i18n.Locale, rawNews string) ([]string, error
 func startOfDay(t time.Time) time.Time {
 	y, m, d := t.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+}
+
+func endOfDay(t time.Time) time.Time {
+	return startOfDay(t).Add(24*time.Hour - time.Nanosecond)
 }
 
 func parseShanghaiDateTime(s string) (time.Time, error) {

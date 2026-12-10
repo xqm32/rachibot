@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -37,11 +38,18 @@ type aliyunBalanceResponse struct {
 }
 
 func validateAliyunCredentials(creds aliyunCredentials) (aliyunCredentials, error) {
+	return validateAliyunCredentialsLocale(i18n.Zh, creds)
+}
+
+func validateAliyunCredentialsLocale(loc i18n.Locale, creds aliyunCredentials) (aliyunCredentials, error) {
 	creds.accessKeyID = strings.TrimSpace(creds.accessKeyID)
 	creds.accessKeySecret = strings.TrimSpace(creds.accessKeySecret)
 	creds.securityToken = strings.TrimSpace(creds.securityToken)
 	if creds.accessKeyID == "" || creds.accessKeySecret == "" {
-		return aliyunCredentials{}, model.ErrServiceUnavailable("alibaba cloud credentials are not configured")
+		return aliyunCredentials{}, model.ErrServiceUnavailable(i18n.ByLocale(loc,
+			"未配置阿里云账号凭证",
+			"Alibaba Cloud credentials are not configured",
+		))
 	}
 	return creds, nil
 }
@@ -92,7 +100,7 @@ func newAliyunNonce() string {
 }
 
 func queryAliyunBalance(ctx context.Context, client *http.Client, rawCreds aliyunCredentials, now time.Time) (string, error) {
-	creds, err := validateAliyunCredentials(rawCreds)
+	creds, err := validateAliyunCredentialsLocale(i18n.FromContext(ctx), rawCreds)
 	if err != nil {
 		return "", err
 	}
@@ -136,12 +144,12 @@ func queryAliyunBalance(ctx context.Context, client *http.Client, rawCreds aliyu
 			msg = strings.TrimSpace(resp.Code)
 		}
 		if msg == "" {
-			msg = "query account balance failed"
+			msg = i18n.Pick(ctx, "查询阿里云余额失败", "Failed to query Alibaba Cloud balance")
 		}
 		return "", model.ErrServiceUnavailable(msg)
 	}
 	if resp.Data == nil || resp.Data.AvailableAmount == "" {
-		return "", model.ErrServiceUnavailable("empty balance response")
+		return "", model.ErrServiceUnavailable(i18n.Pick(ctx, "阿里云返回了空的余额数据", "Alibaba Cloud returned an empty balance response"))
 	}
 	return resp.Data.AvailableAmount, nil
 }

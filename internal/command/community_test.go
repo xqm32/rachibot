@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 )
 
@@ -107,5 +108,22 @@ func TestCommunityCommandsAndEnrichers(t *testing.T) {
 	wikiER := wikiOutcome.(ContinueOutcome).Delta
 	if len(wikiER.Parts) != 1 || wikiER.effectiveMsg("") != "用一句话概括" || len(wikiER.ConsumedTags) != 3 {
 		t.Fatalf("unexpected wiki enrich result: %#v", wikiER)
+	}
+
+	// BV URL/token mid-sentence preserves surrounding prompt text and uses CompactCount in En.
+	bvMidInv, err := dsl.Parse(model.Request{Msg: "bv 总结一下 https://www.bilibili.com/video/BV1xx411c7mD/?spm=1 核心观点"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bvMidOut, err := RunEnrichers(i18n.WithLocale(t.Context(), i18n.En), d, bvMidInv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bvMidDelta := bvMidOut.(ContinueOutcome).Delta
+	if bvMidDelta.effectiveMsg("") != "总结一下 核心观点" {
+		t.Fatalf("resolveBVIDFromArgs dropped surrounding prompt: %q", bvMidDelta.effectiveMsg(""))
+	}
+	if tp, ok := bvMidDelta.Parts[0].(model.TextPart); !ok || !strings.Contains(tp.Text, "views=125.0k") {
+		t.Fatalf("expected English CompactCount in bilibili enrich part, got %#v", bvMidDelta.Parts[0])
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/i18n"
@@ -22,9 +21,7 @@ var (
 )
 
 func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if strings.TrimSpace(rest) == "" {
-		rest = strings.TrimSpace(inv.Ref)
-	}
+	rest = firstNonEmptyArg(rest, inv.Ref)
 	loc := i18n.FromContext(ctx)
 	steamLang := "schinese"
 	steamCC := "CN"

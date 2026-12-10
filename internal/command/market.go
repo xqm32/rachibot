@@ -203,9 +203,12 @@ func resolvePrefixedQuote(raw, body, lower string) (quoteQuery, bool) {
 			return quoteQuery{}, false
 		}
 		padded := fmt.Sprintf("%05s", code)
+		if padded == "00000" {
+			return quoteQuery{}, false
+		}
 		return quoteQuery{Raw: raw, Symbol: formatHKYahoo(padded), EastMoneySecID: "116." + padded}, true
-	case strings.HasPrefix(lower, "us") && len(body) >= 3 && len(body) <= 7:
-		ticker := strings.ToUpper(body[2:])
+	case (strings.HasPrefix(lower, "us:") || strings.HasPrefix(lower, "us.")) && len(body) >= 4:
+		ticker := strings.ToUpper(body[3:])
 		if isValidUSTicker(ticker) {
 			return quoteQuery{Raw: raw, Symbol: strings.ReplaceAll(ticker, ".", "-")}, true
 		}
@@ -417,10 +420,11 @@ func extractMarketTokens(msg string, limit int) []quoteQuery {
 	seen := make(map[string]struct{})
 	var out []quoteQuery
 	for f := range strings.FieldsSeq(cleaned) {
-		if !strings.HasPrefix(f, "$") {
+		lead := strings.TrimLeft(f, "([\"'「（【")
+		if !strings.HasPrefix(lead, "$") {
 			continue
 		}
-		tok := strings.TrimRight(f, ",;!?，。！？）)】")
+		tok := strings.TrimRight(lead, ",;!?，。！？）)】」]\"'.")
 		body := strings.TrimSpace(tok[1:])
 		if body == "" || strings.ContainsRune(body, '_') {
 			continue
@@ -459,8 +463,12 @@ var enQuoteDisplayNames = map[string]string{
 	"CL=F":      "WTI Crude",
 }
 
-func formatMarketQuote(q marketQuote) string {
-	return formatMarketQuoteLocale(i18n.Zh, q)
+func formatMarketQuoteLines(loc i18n.Locale, quotes []marketQuote) string {
+	blocks := make([]string, len(quotes))
+	for i, q := range quotes {
+		blocks[i] = formatMarketQuoteLocale(loc, q)
+	}
+	return strings.Join(blocks, "\n\n")
 }
 
 func formatMarketQuoteLocale(loc i18n.Locale, q marketQuote) string {
