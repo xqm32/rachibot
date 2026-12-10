@@ -2,11 +2,15 @@
 package netguard
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"syscall"
 )
+
+// ErrSSRFBlocked indicates an outbound connection or redirect targeted a blocked private or reserved IP.
+var ErrSSRFBlocked = errors.New("ssrf blocked")
 
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this network" (routes to loopback on Linux)
@@ -62,7 +66,7 @@ func Control(_, address string, _ syscall.RawConn) error {
 		return fmt.Errorf("invalid dial ip %q: %w", host, err)
 	}
 	if IsBlockedIP(addr) {
-		return fmt.Errorf("ssrf blocked: target ip %s is not allowed", addr.Unmap().String())
+		return fmt.Errorf("%w: target ip %s is not allowed", ErrSSRFBlocked, addr.Unmap().String())
 	}
 	return nil
 }

@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 )
 
@@ -78,5 +81,19 @@ func TestGenerate(t *testing.T) {
 	}
 	if len(steps) != 4 {
 		t.Fatalf("expected 4 HTTP calls, got %d: %v", len(steps), steps)
+	}
+}
+
+func TestOpenCodeDoJSONRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", maxOpenCodeResponseBytes+10)))
+	}))
+	defer srv.Close()
+
+	p := NewProvider(srv.URL, "secret123", srv.Client())
+	var out map[string]any
+	err := p.doJSON(t.Context(), http.MethodGet, "/api/test", nil, &out)
+	if !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized doJSON err = %v, want ErrUnavailable size-limit error", err)
 	}
 }

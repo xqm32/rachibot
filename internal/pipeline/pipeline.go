@@ -240,9 +240,9 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		}
 	}
 
-	if !inv.Escaped {
-		switch {
-		case inv.Msg == "clear" && inv.Name == "":
+	if !inv.Escaped && tagRoute == "" && inv.Name == "" {
+		switch inv.Msg {
+		case "clear":
 			n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
 			if err != nil {
 				return nil, "error", "", err
@@ -251,18 +251,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 				return textResp(i18n.T(ctx, i18n.KeyClearEmpty)), "builtin", "", nil
 			}
 			return textResp(i18n.T(ctx, i18n.KeyClearDone)), "builtin", "", nil
-		case (inv.Msg == "context" && inv.Name == "") || (inv.Msg == "" && inv.Ref == "" && inv.Attachment == nil && inv.Context.Enabled()):
-			convContext, _, _, err := p.loadContext(ctx, inv, true)
-			if err != nil {
-				return nil, "error", "", err
-			}
-			if inv.Tags.Has("raw") {
-				return model.JSONResponse{Value: convContext}, "builtin", "", nil
-			}
-			if len(convContext) == 0 {
-				return textResp(i18n.T(ctx, i18n.KeyContextEmpty)), "builtin", "", nil
-			}
-			return textResp(formatContextSummary(convContext)), "builtin", "", nil
+		case "context":
+			return p.inspectContext(ctx, inv)
 		}
 	}
 
@@ -276,6 +266,11 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		return o.Response, "enricher_short", "", nil
 	case command.ContinueOutcome:
 		delta = o.Delta
+	}
+
+	if !inv.Escaped && tagRoute == "" && inv.Msg == "" && inv.Ref == "" && inv.Attachment == nil && inv.Context.Enabled() &&
+		len(delta.Parts) == 0 && delta.MsgOverride == nil && delta.RouteOverride == "" {
+		return p.inspectContext(ctx, inv)
 	}
 
 	if delta.RouteOverride != "" {
@@ -713,6 +708,20 @@ func (p *Pipeline) loadInstructions(
 		instructions = append(instructions, vals[i])
 	}
 	return instructions, nil
+}
+
+func (p *Pipeline) inspectContext(ctx context.Context, inv dsl.Invocation) (model.Response, string, string, error) {
+	convContext, _, _, err := p.loadContext(ctx, inv, true)
+	if err != nil {
+		return nil, "error", "", err
+	}
+	if inv.Tags.Has("raw") {
+		return model.JSONResponse{Value: convContext}, "builtin", "", nil
+	}
+	if len(convContext) == 0 {
+		return textResp(i18n.T(ctx, i18n.KeyContextEmpty)), "builtin", "", nil
+	}
+	return textResp(formatContextSummary(convContext)), "builtin", "", nil
 }
 
 func textResp(s string) model.Response {

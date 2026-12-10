@@ -88,11 +88,11 @@ func ClassifyError(err error) ErrorSpec {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ErrorSpec{Kind: ErrorKindUnavailable, HTTPStatus: http.StatusGatewayTimeout, Retryable: false}
 	}
-	if he, ok := errors.AsType[*HTTPError](err); ok {
-		return classifyHTTPStatus(he.Code)
-	}
 	if de, ok := errors.AsType[*DomainError](err); ok && !de.Kind.IsZero() {
 		return classifyErrorKind(de.Kind.code)
+	}
+	if he, ok := errors.AsType[*HTTPError](err); ok {
+		return classifyHTTPStatus(he.Code)
 	}
 	switch {
 	case errors.Is(err, ErrInvalidInput):

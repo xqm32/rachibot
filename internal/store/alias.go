@@ -46,7 +46,13 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 				last, FormatAliasChain(chain), last,
 			))
 		}
-		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
+		trimmed := strings.TrimSpace(val)
+		var next string
+		if trimmed == "/" {
+			next = "default"
+		} else {
+			next = strings.TrimPrefix(trimmed, "/")
+		}
 		if next == "" {
 			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
 				"模型别名 /%s 的配置为空，请用 /x set 重新设置",

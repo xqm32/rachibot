@@ -3,9 +3,13 @@ package memos
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/xqm32/rachibot/internal/model"
 )
 
 func TestMemosClient(t *testing.T) {
@@ -57,5 +61,18 @@ func TestMemosClient(t *testing.T) {
 	}
 	if err := c.CreateComment(ctx, name, "hi"); err != nil {
 		t.Fatalf("CreateComment error: %v", err)
+	}
+}
+
+func TestMemosDoJSONRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("a", maxMemosResponseBytes+10)))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", srv.Client())
+	_, err := c.GetContent(t.Context(), "memos/1")
+	if !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized GetContent err = %v, want ErrUnavailable size-limit error", err)
 	}
 }

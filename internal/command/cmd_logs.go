@@ -17,8 +17,11 @@ import (
 )
 
 func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d.LogsS3 == nil {
+	if d == nil || d.LogsS3 == nil {
 		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置日志对象存储（Logs S3）", "Logs S3 storage is not configured"))
+	}
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	env, _ := splitArg(rest)
 	if env == "" {
@@ -79,7 +82,7 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	if err != nil {
 		return nil, err
 	}
-	if err := d.KV.SetEX(ctx, store.LogsKey(inv.Group), string(keysJSON), time.Hour); err != nil {
+	if err := d.KV.SetEX(ctx, store.LogsKey(groupScope(inv)), string(keysJSON), time.Hour); err != nil {
 		return nil, err
 	}
 
@@ -121,8 +124,11 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 }
 
 func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d.LogsS3 == nil {
+	if d == nil || d.LogsS3 == nil {
 		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置日志对象存储（Logs S3）", "Logs S3 storage is not configured"))
+	}
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	rawIdx, _ := splitArg(rest)
 	idx, err := strconv.Atoi(rawIdx)
@@ -132,7 +138,7 @@ func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 			"/x log <index> (run /x logs <env> first)", "/x log 1",
 		)
 	}
-	raw, ok, err := d.KV.Get(ctx, store.LogsKey(inv.Group))
+	raw, ok, err := d.KV.Get(ctx, store.LogsKey(groupScope(inv)))
 	if err != nil {
 		return nil, err
 	}

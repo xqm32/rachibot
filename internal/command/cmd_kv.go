@@ -37,6 +37,13 @@ func handleLabels(ctx context.Context, _ *Deps, inv dsl.Invocation) (model.Respo
 	return textResp(strings.Join(lines, "\n")), nil
 }
 
+func requireKV(ctx context.Context, d *Deps) error {
+	if d == nil || d.KV == nil {
+		return model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	}
+	return nil
+}
+
 func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	arg := strings.ToLower(strings.TrimSpace(rest))
 	if arg == "" {
@@ -47,8 +54,8 @@ func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			cur.String(),
 		)), nil
 	}
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	prefKey := store.PrefKey(inv.QQ, inv.Group)
 	if arg == "reset" || arg == "clear" || arg == "default" {
@@ -85,6 +92,9 @@ func handleSnapshot(_ context.Context, _ *Deps, inv dsl.Invocation) (model.Respo
 }
 
 func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	key, value := splitArg(rest)
 	if value == "" {
 		value = inv.Ref
@@ -114,6 +124,9 @@ func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 }
 
 func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	key, _ := splitArg(rest)
 	if key == "" {
 		key = inv.Ref
@@ -150,6 +163,9 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 }
 
 func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	key, _ := splitArg(rest)
 	if key == "" {
 		key = inv.Ref
@@ -187,6 +203,9 @@ func handleEcho(ctx context.Context, _ *Deps, inv dsl.Invocation, rest string) (
 }
 
 func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest string, enable bool) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	val := "false"
 	verbZh, verbEn := "关闭", "Disabled"
 	if enable {
@@ -216,6 +235,9 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest 
 }
 
 func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	key := store.PrefKey(inv.QQ, inv.Group)
 	if inv.Tags.Has("reset") {
 		if _, err := d.KV.Del(ctx, key); err != nil {
@@ -251,8 +273,8 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 }
 
 func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
-	if d == nil || d.KV == nil {
-		return nil, model.ErrServiceUnavailable(i18n.Pick(ctx, "未配置存储服务（Redis/KV）", "Storage backend (Redis/KV) is not configured"))
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
 	}
 	arg := strings.ToLower(strings.TrimSpace(rest))
 	dryRun := inv.Tags.Has("dry") || inv.Tags.Has("dry-run")

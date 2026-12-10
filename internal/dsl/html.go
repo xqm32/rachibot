@@ -54,7 +54,10 @@ func ExtractCompactText(r io.Reader) (string, error) {
 	}
 }
 
-const maxHTMLStackDepth = 256
+const (
+	maxHTMLStackDepth    = 256
+	maxHTMLOverflowDepth = 1024
+)
 
 // ExtractElementTextByID streams HTML from r and concatenates text inside the first
 // element with matching id using a bounded tag-name pushdown stack so stray closing tags
@@ -63,6 +66,7 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 	z := html.NewTokenizer(r)
 	var sb strings.Builder
 	stack := make([]string, 0, 16)
+	var overflow []string
 	overflowDepth := 0
 	for {
 		switch z.Next() {
@@ -97,16 +101,24 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 				overflowDepth++
 				continue
 			}
-			// Auto-close implicit HTML siblings inside the captured subtree without touching root stack[0].
-			if len(stack) > 1 {
+			if len(overflow) > 0 {
+				top := overflow[len(overflow)-1]
+				if (top == "p" && isBlockClosableForP(name)) || (top == "li" && name == "li") {
+					overflow = overflow[:len(overflow)-1]
+				}
+			} else if len(stack) > 1 {
+				// Auto-close implicit HTML siblings inside the captured subtree without touching root stack[0].
 				top := stack[len(stack)-1]
 				if (top == "p" && isBlockClosableForP(name)) || (top == "li" && name == "li") {
 					stack = stack[:len(stack)-1]
 				}
 			}
-			if len(stack) < maxHTMLStackDepth {
+			switch {
+			case len(stack) < maxHTMLStackDepth:
 				stack = append(stack, name)
-			} else {
+			case len(overflow) < maxHTMLOverflowDepth:
+				overflow = append(overflow, name)
+			default:
 				overflowDepth++
 			}
 		case html.EndTagToken:
@@ -118,9 +130,22 @@ func ExtractElementTextByID(r io.Reader, id string) (string, error) {
 				continue
 			}
 			tagName, _ := z.TagName()
+			endName := string(tagName)
+			matchedOverflow := false
+			for idx, openTag := range slices.Backward(overflow) {
+				if openTag == endName {
+					overflow = overflow[:idx]
+					matchedOverflow = true
+					break
+				}
+			}
+			if matchedOverflow {
+				continue
+			}
 			for idx, openTag := range slices.Backward(stack) {
-				if openTag == string(tagName) {
+				if openTag == endName {
 					stack = stack[:idx]
+					overflow = overflow[:0]
 					if len(stack) == 0 {
 						return sb.String(), nil
 					}

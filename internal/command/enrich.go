@@ -586,7 +586,7 @@ func enrichXKCD(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode >= 400 {
-		return nil, "", nil, fmt.Errorf("fetch %s: status %d", target, resp.StatusCode)
+		return nil, "", nil, newUpstreamHTTPError(resp.StatusCode, target, nil)
 	}
 	imgURL, ok := dsl.ExtractOGImage(io.LimitReader(resp.Body, maxEnrichRespBytes))
 	if !ok {
@@ -604,23 +604,30 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
 
-	ua, _, uaErr := d.KV.Get(ctx, store.Key("$user-agent"))
-	if uaErr != nil {
-		slog.WarnContext(ctx, "load $user-agent failed", "err", uaErr)
-	}
-	featureCheerio, hasCheerio, chErr := d.KV.HGet(ctx, store.PrefKey(inv.QQ, inv.Group), "cheerio")
-	if chErr != nil {
-		slog.WarnContext(ctx, "load cheerio feature failed", "qq", inv.QQ, "err", chErr)
-	} else if !hasCheerio && inv.Group != "" {
-		featureCheerio, _, chErr = d.KV.HGet(ctx, store.PrefGlobalKey(inv.QQ), "cheerio")
+	var ua string
+	var featureCheerio string
+	if d != nil && d.KV != nil {
+		var uaErr error
+		ua, _, uaErr = d.KV.Get(ctx, store.Key("$user-agent"))
+		if uaErr != nil {
+			slog.WarnContext(ctx, "load $user-agent failed", "err", uaErr)
+		}
+		var hasCheerio bool
+		var chErr error
+		featureCheerio, hasCheerio, chErr = d.KV.HGet(ctx, store.PrefKey(inv.QQ, inv.Group), "cheerio")
 		if chErr != nil {
-			slog.WarnContext(ctx, "load global cheerio feature failed", "qq", inv.QQ, "err", chErr)
+			slog.WarnContext(ctx, "load cheerio feature failed", "qq", inv.QQ, "err", chErr)
+		} else if !hasCheerio && inv.Group != "" {
+			featureCheerio, _, chErr = d.KV.HGet(ctx, store.PrefGlobalKey(inv.QQ), "cheerio")
+			if chErr != nil {
+				slog.WarnContext(ctx, "load global cheerio feature failed", "qq", inv.QQ, "err", chErr)
+			}
 		}
 	}
 	useCheerio := featureCheerio == "true" || inv.Tags.Has("cheerio")
 
 	var memosHost string
-	if d.Memos != nil && d.Memos.Configured() {
+	if d != nil && d.Memos != nil && d.Memos.Configured() {
 		if u, err := url.Parse(d.Memos.BaseURL()); err == nil {
 			memosHost = u.Hostname()
 		}
@@ -672,7 +679,7 @@ func fetchLinks(ctx context.Context, d *Deps, inv dsl.Invocation, links []string
 				_ = resp.Body.Close()
 			}()
 			if resp.StatusCode >= 400 {
-				return fmt.Errorf("fetch %s: status %d", rawLink, resp.StatusCode)
+				return newUpstreamHTTPError(resp.StatusCode, rawLink, nil)
 			}
 
 			if model.NormalizeMIME(resp.Header.Get("Content-Type")) == "application/pdf" {

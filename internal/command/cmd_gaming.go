@@ -26,6 +26,9 @@ type esportsQuery struct {
 }
 
 func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	rawURLs, ok, err := d.KV.Get(ctx, store.Key("$urls"))
 	if err != nil {
 		return nil, err

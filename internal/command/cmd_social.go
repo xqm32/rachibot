@@ -586,6 +586,11 @@ func handleQuote(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 		return textResp(strings.Join(lines, "\n"+ui.Divider+"\n")), nil
 	}
 
+	if subLower == "random" || subLower == "rand" || subLower == "随机" {
+		picked := quotes[rand.IntN(len(quotes))] //nolint:gosec // Non-cryptographic random quote pick
+		return textResp(formatSingleQuote(picked)), nil
+	}
+
 	if kw := strings.TrimSpace(rest); kw != "" {
 		lowerKW := strings.ToLower(kw)
 		var matched []string

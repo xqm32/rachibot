@@ -213,8 +213,8 @@ func TestQueryAliyunBalance(t *testing.T) {
 		defer func() { aliyunBSSEndpoint = orig }()
 
 		_, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
-		if err == nil || !strings.Contains(err.Error(), "account invalid") {
-			t.Fatalf("expected account invalid error, got %v", err)
+		if err == nil || !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "account invalid") {
+			t.Fatalf("expected ErrUnavailable account invalid error, got %v", err)
 		}
 	})
 
@@ -254,8 +254,8 @@ func TestQueryAliyunBalance(t *testing.T) {
 		defer func() { aliyunBSSEndpoint = orig }()
 
 		_, err := queryAliyunBalance(context.Background(), srv.Client(), fixedNow)
-		if err == nil || !strings.Contains(err.Error(), "empty balance response") {
-			t.Fatalf("expected empty balance response error, got %v", err)
+		if err == nil || !errors.Is(err, model.ErrUnavailable) || !strings.Contains(err.Error(), "empty balance response") {
+			t.Fatalf("expected ErrUnavailable empty balance response error, got %v", err)
 		}
 	})
 }

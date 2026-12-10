@@ -15,13 +15,31 @@ func TestParseGitHubRepoAndArxivID(t *testing.T) {
 	if !ok || owner != "golang" || repo != "go" {
 		t.Fatalf("parseGitHubRepo URL = (%q, %q, %v)", owner, repo, ok)
 	}
-	if _, _, ok := parseGitHubRepo("bad"); ok {
-		t.Fatal("single segment should not parse as GitHub repo")
+	for _, raw := range []string{"github.com/golang/go", "www.github.com/golang/go"} {
+		if o, r, ok := parseGitHubRepo(raw); !ok || o != "golang" || r != "go" {
+			t.Fatalf("parseGitHubRepo(%q) = (%q, %q, %v)", raw, o, r, ok)
+		}
+	}
+	for _, bad := range []string{"bad", "https://evil.com/github.com/golang/go", "evil.com/github.com/golang/go"} {
+		if _, _, ok := parseGitHubRepo(bad); ok {
+			t.Fatalf("parseGitHubRepo(%q) should reject non-GitHub host", bad)
+		}
 	}
 
-	for _, raw := range []string{"2401.00001", "https://arxiv.org/abs/1706.03762v5", "https://arxiv.org/pdf/hep-th/9901001.pdf"} {
+	for _, raw := range []string{
+		"2401.00001",
+		"https://arxiv.org/abs/1706.03762v5",
+		"https://arxiv.org/pdf/hep-th/9901001.pdf",
+		"arxiv.org/abs/2401.00001",
+		"www.arxiv.org/pdf/2401.00001.pdf",
+	} {
 		if id, ok := parseArxivID(raw); !ok || id == "" {
 			t.Fatalf("parseArxivID(%q) failed", raw)
+		}
+	}
+	for _, bad := range []string{"https://evil.com/arxiv.org/abs/2401.00001", "evil.com/arxiv.org/abs/2401.00001"} {
+		if _, ok := parseArxivID(bad); ok {
+			t.Fatalf("parseArxivID(%q) should reject non-arXiv host", bad)
 		}
 	}
 }

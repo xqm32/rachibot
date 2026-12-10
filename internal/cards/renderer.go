@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/model"
@@ -74,15 +75,22 @@ func (r *Renderer) RenderCard(ctx context.Context, query string, isCHS bool) (im
 	}
 	if !fuzzy.Matched {
 		if len(fuzzy.Fallback) == 0 {
-			return nil, nil, fmt.Errorf("%s not found", query)
+			return nil, nil, model.ErrMissing(fmt.Sprintf("%s not found", query))
 		}
 		out := make([]string, 0, len(fuzzy.Fallback))
 		for _, pair := range fuzzy.Fallback {
+			var name string
 			if isCHS && len(pair) > 0 {
-				out = append(out, pair[0])
+				name = strings.TrimSpace(pair[0])
 			} else if !isCHS && len(pair) > 1 {
-				out = append(out, pair[1])
+				name = strings.TrimSpace(pair[1])
 			}
+			if name != "" {
+				out = append(out, name)
+			}
+		}
+		if len(out) == 0 {
+			return nil, nil, model.ErrMissing(fmt.Sprintf("%s not found", query))
 		}
 		return nil, out, nil
 	}
@@ -205,6 +213,9 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 	if err := json.NewDecoder(io.LimitReader(renderResp.Body, maxCardRespBytes)).Decode(&rendered); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(rendered.URL) == "" {
+		return nil, fmt.Errorf("render response missing image url")
+	}
 
 	imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rendered.URL, nil)
 	if err != nil {
@@ -221,5 +232,12 @@ func (r *Renderer) renderCardImage(ctx context.Context, id int, isCHS bool) (img
 	if imgResp.StatusCode >= 400 {
 		return nil, fmt.Errorf("fetch rendered image failed: status %d", imgResp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(imgResp.Body, maxCardRespBytes))
+	imgBytes, err = io.ReadAll(io.LimitReader(imgResp.Body, maxCardRespBytes))
+	if err != nil {
+		return nil, err
+	}
+	if len(imgBytes) == 0 {
+		return nil, fmt.Errorf("rendered image body is empty")
+	}
+	return imgBytes, nil
 }

@@ -281,7 +281,7 @@ func decodeDataURL(rawURL, fallbackMIME string) ([]byte, string, error) {
 func (p *Provider) downloadURL(ctx context.Context, targetURL, fallbackMIME string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "附件链接无效", "Attachment URL is invalid"), err)
 	}
 	client := p.downloadClient
 	if client == nil {
@@ -289,7 +289,11 @@ func (p *Provider) downloadURL(ctx context.Context, targetURL, fallbackMIME stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", provider.ClassifyDownloadError(
+			err,
+			i18n.Pick(ctx, "附件链接无效或被安全策略拦截", "Attachment URL is invalid or blocked"),
+			i18n.Pick(ctx, "下载附件失败", "Failed to download attachment"),
+		)
 	}
 	defer func() {
 		model.DrainBody(resp.Body)

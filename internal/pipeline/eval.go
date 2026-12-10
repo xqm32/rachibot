@@ -28,8 +28,9 @@ const (
 )
 
 type raceOutcome struct {
-	resp model.Response
-	err  error
+	resp     model.Response
+	memoBody string
+	err      error
 }
 
 type abortFlag struct {
@@ -83,7 +84,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 			defer cancelGen()
 			abort.attach(cancelGen)
 
-			resp, memoBody, execErr := p.respond(genCtx, bgCtx, plan, hasMemos, sender.IsDetached)
+			resp, memoBody, execErr := p.respond(genCtx, bgCtx, plan)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), execErr)
 			if execErr != nil {
 				if !sender.Deliver(raceOutcome{err: execErr}) {
@@ -95,7 +96,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 				return
 			}
 
-			if sender.Deliver(raceOutcome{resp: resp}) {
+			if sender.Deliver(raceOutcome{resp: resp, memoBody: memoBody}) {
 				if hasMemos && !plan.WantMemo && memoBody != "" {
 					if memoName := p.createMemoBestEffort(bgCtx, memoBody); memoName != "" {
 						span := trace.SpanFromContext(bgCtx)
@@ -137,12 +138,10 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 	select {
 	case <-receiver.Done():
 		out, _ := receiver.Value()
-		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
-		return out.resp, "ai", out.err
+		return p.finalizeRaceOutcome(ctx, handleSpan, plan, hasMemos, out)
 	case <-timer.C:
 		if out, delivered := receiver.Detach(); delivered {
-			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
-			return out.resp, "ai", out.err
+			return p.finalizeRaceOutcome(ctx, handleSpan, plan, hasMemos, out)
 		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		handleSpan.AddEvent("race.timeout_detached")
@@ -163,8 +162,7 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		return nil, "error", model.ErrServiceUnavailable(i18n.ByLocaleKey(loc, i18n.KeyTimeoutUnavailable))
 	case <-ctx.Done():
 		if out, delivered := receiver.Detach(); delivered {
-			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
-			return out.resp, "ai", out.err
+			return p.finalizeRaceOutcome(ctx, handleSpan, plan, hasMemos, out)
 		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		close(detachedMemoCh)
@@ -173,7 +171,31 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 	}
 }
 
-func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan, hasMemos bool, isDetached func() bool) (model.Response, string, error) {
+func (p *Pipeline) finalizeRaceOutcome(
+	ctx context.Context,
+	handleSpan trace.Span,
+	plan ResolvedAIPlan,
+	hasMemos bool,
+	out raceOutcome,
+) (model.Response, string, error) {
+	handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
+	if out.err != nil {
+		return out.resp, "ai", out.err
+	}
+	resp := out.resp
+	if plan.WantMemo && hasMemos && out.memoBody != "" {
+		if memoName := p.createMemoBestEffort(ctx, out.memoBody); memoName != "" {
+			handleSpan.SetAttributes(attribute.String("rachibot.memo", memoName))
+			handleSpan.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", memoName)))
+			if tr, ok := resp.(model.TextResponse); ok {
+				resp = textResp("📝 " + p.memos.MemoURL(memoName) + "\n\n" + tr.Text)
+			}
+		}
+	}
+	return resp, "ai", nil
+}
+
+func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	var res provider.GenerateResult
 	var err error
 	switch mode := plan.Mode.(type) {
@@ -200,16 +222,6 @@ func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan, h
 	resp, memoBody, ppErr := p.postProcessCore(bgCtx, res, plan)
 	if ppErr != nil {
 		return nil, "", ppErr
-	}
-	if plan.WantMemo && hasMemos && memoBody != "" && (isDetached == nil || !isDetached()) {
-		if memoName := p.createMemoBestEffort(bgCtx, memoBody); memoName != "" {
-			span := trace.SpanFromContext(bgCtx)
-			span.SetAttributes(attribute.String("rachibot.memo", memoName))
-			span.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", memoName)))
-			if tr, ok := resp.(model.TextResponse); ok {
-				resp = textResp("📝 " + p.memos.MemoURL(memoName) + "\n\n" + tr.Text)
-			}
-		}
 	}
 	return resp, memoBody, nil
 }
@@ -336,6 +348,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 		}
 		return provider.GenerateResult{}, acquireErr
 	}
+	defer lease.Ignore()
 
 	startedAt := time.Now()
 	res, err := p.dispatchCall(ctx, plan.QQ, plan.Call)
@@ -464,7 +477,10 @@ func (p *Pipeline) postProcessCore(
 		}
 	}
 
-	if len(res.Images) > 0 && p.mainS3 != nil {
+	if len(res.Images) > 0 {
+		if p.mainS3 == nil {
+			return nil, "", store.ErrS3NotConfigured
+		}
 		urls := make([]string, 0, len(res.Images))
 		for _, img := range res.Images {
 			ext := imageExt(img.MediaType)

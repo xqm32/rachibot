@@ -136,6 +136,9 @@ func handleListModels(ctx context.Context, d *Deps, inv dsl.Invocation, filter s
 }
 
 func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Response, error) {
+	if err := requireKV(ctx, d); err != nil {
+		return nil, err
+	}
 	fields, err := d.KV.HGetAll(ctx, store.UsageKey(inv.QQ, inv.Group))
 	if err != nil {
 		return nil, err
@@ -147,6 +150,9 @@ func handleUsage(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return nil, err
+	}
+	if m == nil {
+		m = make(map[string]any)
 	}
 	if inv.Tags.Has("raw") {
 		if totalCalls := fields["total_calls"]; totalCalls != "" {

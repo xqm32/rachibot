@@ -301,3 +301,90 @@ func TestGenerateDoesNotPoisonOpenRouterOnUnconfiguredJev(t *testing.T) {
 		t.Fatalf("OpenRouter AIMD limit poisoned by unconfigured Jev: %d -> %d", initLimit, afterLimit)
 	}
 }
+
+func TestGeneratePanicReleasesAdaptiveLimiter(t *testing.T) {
+	p := New(Options{
+		Gemini: panicGeminiProvider{},
+	})
+	defer func() {
+		p.Close()
+		p.Wait()
+	}()
+
+	lim := p.poolLimiters[poolGemini]
+	plan := ResolvedAIPlan{
+		QQ: "u1",
+		Call: GeminiCall{
+			TargetVal: provider.GeminiTarget{Raw: "gemini/gemini-2.5-flash", Model: "gemini-2.5-flash"},
+		},
+		Mode: singleMode{},
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from panicGeminiProvider")
+			}
+		}()
+		_, _ = p.generate(t.Context(), plan)
+	}()
+	if inFlight, _ := lim.Stats(); inFlight != 0 {
+		t.Fatalf("AdaptiveLimiter inFlight = %d after panic, want 0", inFlight)
+	}
+}
+
+func TestPostProcessCoreImagesWithoutS3ReturnsErrS3NotConfigured(t *testing.T) {
+	p := New(Options{})
+	defer func() {
+		p.Close()
+		p.Wait()
+	}()
+
+	_, _, err := p.postProcessCore(t.Context(), provider.GenerateResult{
+		Text: "here is an image",
+		Images: []model.ImageFile{
+			{MediaType: "image/png", Data: []byte("png")},
+		},
+	}, ResolvedAIPlan{QQ: "u1", SkipContext: true})
+	if !errors.Is(err, store.ErrS3NotConfigured) {
+		t.Fatalf("postProcessCore err = %v, want store.ErrS3NotConfigured", err)
+	}
+}
+
+func TestEvalAIPlanWantMemoFastPathCreatesSingleMemoSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		kv := newFakeKV()
+		_ = kv.Set(t.Context(), store.AliasKey("g"), "gemini/gemini-2.5-flash")
+
+		memos := &virtualMemoClient{}
+		gem := &fakeGemini{
+			delay: 100 * time.Millisecond,
+			reply: "fast memo body",
+		}
+		p := New(Options{
+			BaseContext: t.Context(),
+			Deps:        &command.Deps{KV: kv},
+			KV:          kv,
+			Memos:       memos,
+			Gemini:      gem,
+			RaceTimeout: 90 * time.Second,
+		})
+
+		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "grp1", Msg: "/g#memo write"})
+		if err != nil {
+			t.Fatalf("Handle failed: %v", err)
+		}
+		want := "📝 https://memos.example/memos/virtual-90s\n\nfast memo body"
+		if got := model.ResponseText(resp); got != want {
+			t.Fatalf("response = %q, want %q", got, want)
+		}
+		p.Close()
+		p.Wait()
+
+		if got := memos.createCalls.Load(); got != 1 {
+			t.Fatalf("Memos.Create calls = %d, want 1", got)
+		}
+		if got := memos.patchCalls.Load(); got != 0 {
+			t.Fatalf("Memos.PatchContent calls = %d, want 0", got)
+		}
+	})
+}

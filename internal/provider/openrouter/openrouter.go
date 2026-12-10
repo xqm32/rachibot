@@ -379,7 +379,7 @@ func toSDKMessage(m model.Message) components.ChatMessages {
 			if pt.URL == "" {
 				continue
 			}
-			if pt.MediaType == "application/pdf" {
+			if model.NormalizeMIME(pt.MediaType) == "application/pdf" {
 				dataURL := pt.URL
 				name := filenameFromURL(pt.URL, "document.pdf")
 				items = append(items, components.CreateChatContentItemsFile(components.ChatContentFile{
@@ -492,7 +492,7 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
-		return model.ImageFile{}, err
+		return model.ImageFile{}, model.WrapDomainError(model.ErrInvalidInput, i18n.Pick(ctx, "生成图片链接无效", "Generated image URL is invalid"), err)
 	}
 	client := p.downloadClient
 	if client == nil {
@@ -500,7 +500,11 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return model.ImageFile{}, err
+		return model.ImageFile{}, provider.ClassifyDownloadError(
+			err,
+			i18n.Pick(ctx, "生成图片链接无效或被安全策略拦截", "Generated image URL is invalid or blocked"),
+			i18n.Pick(ctx, "拉取生成图片失败", "Failed to fetch generated image"),
+		)
 	}
 	defer func() {
 		model.DrainBody(resp.Body)

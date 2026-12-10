@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -587,4 +588,116 @@ func TestShortCommandIndexDisjointness(t *testing.T) {
 	if len(getRules) < 2 || getRules[0].prefix != "get history" || getRules[1].prefix != "get" {
 		t.Fatalf("unexpected get bucket ordering: %+v", getRules)
 	}
+}
+
+func TestCuratedCommandRegressions(t *testing.T) {
+	t.Run("nil KV guards and fetchLinks nil Deps", func(t *testing.T) {
+		ctx := t.Context()
+		inv := dsl.Invocation{QQ: "u1", Group: "g1"}
+		for _, fn := range []func() error{
+			func() error { _, err := handleSet(ctx, nil, inv, "k v"); return err },
+			func() error { _, err := handleGet(ctx, nil, inv, "k"); return err },
+			func() error { _, err := handleGetHistory(ctx, nil, inv, "k"); return err },
+			func() error { _, err := handleToggleFeature(ctx, nil, inv, "context", true); return err },
+			func() error { _, err := handleFeatures(ctx, nil, inv); return err },
+			func() error { _, err := handleRooms(ctx, nil, inv); return err },
+			func() error { _, err := handleUsage(ctx, nil, inv); return err },
+			func() error {
+				_, err := handleLogs(ctx, &Deps{LogsS3: &fakeLogsS3{}}, inv, "prod")
+				return err
+			},
+			func() error {
+				_, err := handleLog(ctx, &Deps{LogsS3: &fakeLogsS3{}}, inv, "1")
+				return err
+			},
+		} {
+			if err := fn(); !errors.Is(err, model.ErrUnavailable) {
+				t.Fatalf("expected ErrUnavailable for nil KV, got %v", err)
+			}
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ok":
+				_, _ = w.Write([]byte("hello page"))
+			default:
+				w.WriteHeader(http.StatusBadGateway)
+			}
+		}))
+		defer srv.Close()
+
+		// fetchLinks with nil Deps must not panic, and nil KV skips KV prefs cleanly.
+		_, nilDepsErr := fetchLinks(ctx, nil, inv, []string{srv.URL + "/ok"})
+		if nilDepsErr == nil || !strings.Contains(nilDepsErr.Error(), "ssrf blocked") {
+			t.Fatalf("fetchLinks(nil Deps) err = %v, want ssrf blocked (without panic)", nilDepsErr)
+		}
+		parts, err := fetchLinks(ctx, &Deps{PublicHTTPClient: srv.Client()}, inv, []string{srv.URL + "/ok"})
+		if err != nil || len(parts) != 1 {
+			t.Fatalf("fetchLinks(nil KV) = (%+v, %v)", parts, err)
+		}
+		// fetchLinks >=400 returns ErrUnavailable without leaking raw URL in UserErrorMessage.
+		_, err = fetchLinks(ctx, &Deps{PublicHTTPClient: srv.Client()}, inv, []string{srv.URL + "/secret-token-path"})
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("fetchLinks 502 err = %v, want ErrUnavailable", err)
+		}
+		if msg := model.UserErrorMessage(err); strings.Contains(msg, "secret-token-path") {
+			t.Fatalf("fetchLinks leaked raw URL in user message: %q", msg)
+		}
+	})
+
+	t.Run("handleUsage with null last JSON and #raw", func(t *testing.T) {
+		kv := newMemKV()
+		_, _ = kv.HSet(t.Context(), store.UsageKey("u1", "g1"), "last", "null")
+		_, _ = kv.HSet(t.Context(), store.UsageKey("u1", "g1"), "total_calls", "3")
+		resp, err := handleUsage(t.Context(), &Deps{KV: kv}, dsl.Invocation{
+			QQ:    "u1",
+			Group: "g1",
+			Tags:  dsl.TagSetFromBare("raw"),
+		})
+		if err != nil {
+			t.Fatalf("handleUsage(null #raw) failed: %v", err)
+		}
+		if !strings.Contains(model.ResponseText(resp), `"totalCalls":"3"`) {
+			t.Fatalf("unexpected usage #raw response: %s", model.ResponseText(resp))
+		}
+	})
+
+	t.Run("handleLogs in DM scopes LogsKey per QQ", func(t *testing.T) {
+		kv := newMemKV()
+		s3 := &fakeLogsS3{
+			objs: []store.ObjectInfo{{Key: "prod/logs/2026-06-01/1.json", Size: 100, LastModified: time.Now()}},
+			docs: map[string]string{"prod/logs/2026-06-01/1.json": `{"m":{"roomId":7,"players":[{"name":"A"}]}}`},
+		}
+		d := &Deps{KV: kv, LogsS3: s3}
+		if _, err := handleLogs(t.Context(), d, dsl.Invocation{QQ: "alice"}, "prod"); err != nil {
+			t.Fatalf("handleLogs DM alice failed: %v", err)
+		}
+		if _, ok, _ := kv.Get(t.Context(), store.LogsKey("alice")); !ok {
+			t.Fatal("expected DM logs cached under alice scope")
+		}
+		if _, err := handleLog(t.Context(), d, dsl.Invocation{QQ: "bob"}, "1"); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("bob DM log should not see alice DM logs, got err=%v", err)
+		}
+	})
+}
+
+type fakeLogsS3 struct {
+	objs []store.ObjectInfo
+	docs map[string]string
+}
+
+func (f *fakeLogsS3) List(_ context.Context, _ string) ([]store.ObjectInfo, error) {
+	return f.objs, nil
+}
+func (f *fakeLogsS3) Exists(_ context.Context, _ string) (bool, error) { return false, nil }
+func (f *fakeLogsS3) GetJSON(_ context.Context, key string, dst any) error {
+	raw, ok := f.docs[key]
+	if !ok {
+		return model.ErrMissing("not found")
+	}
+	return json.Unmarshal([]byte(raw), dst)
+}
+func (f *fakeLogsS3) Put(_ context.Context, _ string, _ []byte, _ string) error { return nil }
+func (f *fakeLogsS3) PresignGet(_ context.Context, key string, _ time.Duration) (string, error) {
+	return "https://s3.example/" + key, nil
 }

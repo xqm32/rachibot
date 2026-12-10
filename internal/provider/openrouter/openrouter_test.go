@@ -11,6 +11,7 @@ import (
 	"github.com/OpenRouterTeam/go-sdk/models/components"
 	"github.com/OpenRouterTeam/go-sdk/models/sdkerrors"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 )
 
 func TestToSDKMessage(t *testing.T) {
@@ -142,5 +143,55 @@ func TestNormalizeOpenRouterError(t *testing.T) {
 	}
 	if err.Error() != "rate limited" {
 		t.Fatalf("Error() = %q, want %q", err.Error(), "rate limited")
+	}
+}
+
+func TestToSDKMessageNormalizesFilePartPDFMIME(t *testing.T) {
+	msg := toSDKMessage(model.Message{
+		Role: model.RoleUser,
+		Parts: []model.Part{
+			model.FilePart{MediaType: "Application/PDF; charset=utf-8", URL: "https://example.com/paper.pdf"},
+		},
+	})
+	if msg.ChatUserMessage == nil || msg.ChatUserMessage.Content.ArrayOfChatContentItems == nil {
+		t.Fatalf("expected user content array, got %+v", msg)
+	}
+	items := msg.ChatUserMessage.Content.ArrayOfChatContentItems
+	if len(items) != 1 || items[0].ChatContentFile == nil {
+		t.Fatalf("expected FilePart with Application/PDF; charset=utf-8 to dispatch as ChatContentFile, got %+v", items)
+	}
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestResolveImageURLTransportErrorClassification(t *testing.T) {
+	ctx := t.Context()
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	pCancel := NewProvider("k", &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, r.Context().Err()
+	})})
+	if _, err := pCancel.resolveImageURL(cctx, "https://example.com/img.png"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel err = %v, want context.Canceled", err)
+	}
+
+	pSSRF := NewProvider("k", &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+		return nil, netguard.ErrSSRFBlocked
+	})})
+	if _, err := pSSRF.resolveImageURL(ctx, "https://127.0.0.1/img.png"); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("SSRF err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := pSSRF.resolveImageURL(ctx, "://bad-url"); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("invalid URL err = %v, want ErrInvalidInput", err)
+	}
+
+	pDown := NewProvider("k", &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	})})
+	if _, err := pDown.resolveImageURL(ctx, "https://example.com/img.png"); !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("transport err = %v, want ErrUnavailable", err)
 	}
 }

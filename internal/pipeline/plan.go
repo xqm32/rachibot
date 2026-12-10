@@ -432,7 +432,7 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 	}
 	parsed, err := strconv.Atoi(raw)
 	if err != nil || parsed < 0 || parsed > maxContextLength {
-		return fallback, true
+		return fallback, false
 	}
 	return parsed, true
 }

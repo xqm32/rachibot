@@ -783,3 +783,83 @@ func TestCachedBotUsernameCoalescesAndSurvivesCallerCancel(t *testing.T) {
 		}
 	}
 }
+
+func TestCuratedTelegramRegressions(t *testing.T) {
+	t.Run("postFormattedText does not overwrite on message is not modified", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Bad Request: message is not modified"}`))
+		}))
+		defer srv.Close()
+
+		bot := NewBot(Config{BotToken: "tok"}, stubHandler{}, srv.Client())
+		bot.apiBase = srv.URL
+
+		err := bot.editMessageText(t.Context(), replyTarget{ChatID: 1, MessageID: 2}, "**bold**", nil)
+		if !isTelegramMessageNotModified(err) {
+			t.Fatalf("editMessageText err = %v, want message is not modified", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 editMessageText call (no plain-text retry), got %d", got)
+		}
+	})
+
+	t.Run("parseInlineLink handles CJK UTF-8 URLs with 0x85/0xA0 bytes", func(t *testing.T) {
+		// "内" = E5 86 85 (contains 0x85), "码" = E7 A0 81 (contains 0xA0).
+		got := markdownToTelegramHTML("请看 [中文文档](https://example.com/内容/编码)")
+		want := `请看 <a href="https://example.com/内容/编码">中文文档</a>`
+		if got != want {
+			t.Fatalf("markdownToTelegramHTML = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("handleCallbackQuery c:zh: error replies to user", func(t *testing.T) {
+		var sent []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/sendMessage" {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if txt, ok := body["text"].(string); ok {
+					sent = append(sent, txt)
+				}
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		bot := NewBot(Config{BotToken: "tok", Cards: errStubCards{}}, stubHandler{}, srv.Client())
+		bot.apiBase = srv.URL
+
+		bot.handleCallbackQuery(t.Context(), callbackCommand{
+			QueryID: "cq1",
+			Target:  replyTarget{ChatID: 10, MessageID: 20},
+			Data:    "c:zh:badcard",
+		})
+		if len(sent) != 1 || !strings.Contains(sent[0], "card lookup failed") {
+			t.Fatalf("expected user-facing error message for failed card callback, got %v", sent)
+		}
+	})
+
+	t.Run("compact x/ strips @botUsername without breaking @openai", func(t *testing.T) {
+		cmd, ok := parseBotCommandWithBot(Update{
+			Message: &Message{Chat: Chat{ID: -1, Type: "group"}, Text: "/x/g@MyBot hello"},
+		}, "mybot")
+		if !ok || cmd.(xCommand).Req.Msg != "/g hello" {
+			t.Fatalf("compact /x/g@MyBot => (%v, %#v), want \"/g hello\"", ok, cmd)
+		}
+		cmd2, ok2 := parseBotCommandWithBot(Update{
+			Message: &Message{Chat: Chat{ID: -1, Type: "group"}, Text: "/x/agent/openai/gpt-5@openai query"},
+		}, "mybot")
+		if !ok2 || cmd2.(xCommand).Req.Msg != "/agent/openai/gpt-5@openai query" {
+			t.Fatalf("compact @openai => (%v, %#v)", ok2, cmd2)
+		}
+	})
+}
+
+type errStubCards struct{}
+
+func (errStubCards) RenderCard(context.Context, string, bool) ([]byte, []string, error) {
+	return nil, nil, model.ErrMissing("card lookup failed")
+}

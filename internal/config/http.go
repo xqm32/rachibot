@@ -58,7 +58,7 @@ func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
 				return errors.New("disallowed redirect with empty host")
 			}
 			if ip, err := netip.ParseAddr(host); err == nil && netguard.IsBlockedIP(ip) {
-				return fmt.Errorf("ssrf blocked: redirect target ip %s is not allowed", ip.Unmap().String())
+				return fmt.Errorf("%w: redirect target ip %s is not allowed", netguard.ErrSSRFBlocked, ip.Unmap().String())
 			}
 			return nil
 		},

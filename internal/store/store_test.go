@@ -21,6 +21,9 @@ func TestKeyBuilders(t *testing.T) {
 	if got := AliasKey("g").String(); got != "rb:v2:alias:g" {
 		t.Fatalf("AliasKey = %q", got)
 	}
+	if got := AliasKey("//").String(); got != "rb:v2:alias:default" {
+		t.Fatalf("AliasKey(\"//\") = %q", got)
+	}
 	if got := AliasKey("").String(); got != "rb:v2:alias:default" {
 		t.Fatalf("AliasKey(\"\") = %q", got)
 	}
@@ -181,5 +184,22 @@ func TestS3StoreExists(t *testing.T) {
 	ok, err = s3.Exists(t.Context(), "cache/help/err")
 	if err == nil || ok {
 		t.Fatalf("500 Exists = (%v, %v), want (false, err)", ok, err)
+	}
+}
+
+func TestResolveAliasChainSlashMapsToDefault(t *testing.T) {
+	kv := newMemMigrateKV()
+	kv.kv[AliasKey("g").String()] = "/"
+	kv.kv[AliasKey("default").String()] = "gemini/gemini-2.5-flash"
+
+	name, chain, err := ResolveAliasChain(t.Context(), kv, []string{"g"}, 42)
+	if err != nil {
+		t.Fatalf("ResolveAliasChain failed: %v", err)
+	}
+	if name != "gemini/gemini-2.5-flash" {
+		t.Fatalf("name = %q, want gemini/gemini-2.5-flash", name)
+	}
+	if want := "/g -> /default -> /gemini/gemini-2.5-flash"; FormatAliasChain(chain) != want {
+		t.Fatalf("chain = %q, want %q", FormatAliasChain(chain), want)
 	}
 }

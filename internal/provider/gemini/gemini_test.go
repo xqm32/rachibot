@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 	"github.com/xqm32/rachibot/internal/provider"
 	"google.golang.org/genai"
 )
@@ -398,6 +399,46 @@ func TestExtractCandidateOutput(t *testing.T) {
 		}
 		if len(imgs) != 1 || imgs[0].MediaType != "image/png" || string(imgs[0].Data) != string(genPNG) {
 			t.Fatalf("unexpected image output: %+v", imgs)
+		}
+	})
+}
+
+func TestDownloadURLTransportErrorClassification(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("preserves context cancellation", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		p := NewProvider("k", &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, r.Context().Err()
+		})})
+		_, _, err := p.downloadURL(cctx, "https://example.com/a.png", "image/png")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("classifies SSRF and invalid URL as ErrInvalidInput", func(t *testing.T) {
+		p := NewProvider("k", &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, netguard.ErrSSRFBlocked
+		})})
+		_, _, err := p.downloadURL(ctx, "https://127.0.0.1/secret", "image/png")
+		if !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("SSRF err = %v, want ErrInvalidInput", err)
+		}
+		_, _, badURLErr := p.downloadURL(ctx, "://bad-url", "image/png")
+		if !errors.Is(badURLErr, model.ErrInvalidInput) {
+			t.Fatalf("bad URL err = %v, want ErrInvalidInput", badURLErr)
+		}
+	})
+
+	t.Run("classifies generic transport failure as ErrUnavailable", func(t *testing.T) {
+		p := NewProvider("k", &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})})
+		_, _, err := p.downloadURL(ctx, "https://example.com/a.png", "image/png")
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("transport err = %v, want ErrUnavailable", err)
 		}
 	})
 }

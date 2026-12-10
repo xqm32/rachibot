@@ -40,9 +40,20 @@ func parseGitHubRepo(arg string) (owner, repo string, ok bool) {
 	if s == "" {
 		return "", "", false
 	}
-	if strings.Contains(s, "github.com/") {
-		u, err := url.Parse(s)
+	if strings.Contains(s, "://") || strings.Contains(strings.ToLower(s), "github.com/") {
+		rawURL := s
+		if !strings.Contains(s, "://") {
+			rawURL = "https://" + s
+		}
+		u, err := url.Parse(rawURL)
 		if err != nil {
+			return "", "", false
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return "", "", false
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != "github.com" && host != "www.github.com" {
 			return "", "", false
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -149,9 +160,20 @@ func parseArxivID(arg string) (string, bool) {
 	if strings.HasPrefix(strings.ToLower(s), "arxiv:") {
 		s = s[len("arxiv:"):]
 	}
-	if strings.Contains(s, "arxiv.org/") {
-		u, err := url.Parse(s)
+	if strings.Contains(s, "://") || strings.Contains(strings.ToLower(s), "arxiv.org/") {
+		rawURL := s
+		if !strings.Contains(s, "://") {
+			rawURL = "https://" + s
+		}
+		u, err := url.Parse(rawURL)
 		if err != nil {
+			return "", false
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return "", false
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != "arxiv.org" && host != "www.arxiv.org" {
 			return "", false
 		}
 		path := strings.Trim(u.Path, "/")

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -451,5 +452,53 @@ func TestMigrateDMusageCanonicalPriorityHistoryMergeAndI18n(t *testing.T) {
 				t.Fatalf("ResolveAliasChain(En) error contains Han rune %q: %s", r, aErr.Error())
 			}
 		}
+	}
+}
+
+type failSeqHSetKV struct {
+	*memMigrateKV
+	failSeq atomic.Bool
+}
+
+func (f *failSeqHSetKV) HSet(ctx context.Context, key HashKey, field, value string) (int64, error) {
+	if field == "_seq" && f.failSeq.Load() {
+		return 0, errors.New("injected _seq write error")
+	}
+	return f.memMigrateKV.HSet(ctx, key, field, value)
+}
+
+func TestMigrateQuotesPartialRetryAndCleanupGuard(t *testing.T) {
+	base := newMemMigrateKV()
+	base.lists["quotes:g1"] = []string{`{"text":"q1"}`, `{"text":"q2"}`}
+	kv := &failSeqHSetKV{memMigrateKV: base}
+	kv.failSeq.Store(true)
+
+	ctx := t.Context()
+	if _, err := MigrateV1ToV2(ctx, kv, MigrateOptions{Cleanup: true}); err == nil {
+		t.Fatal("expected _seq HSet error")
+	}
+	// v1 quotes:g1 MUST NOT be deleted because _seq failed, and field "1"/"2" exist without "_seq".
+	if _, exists := base.lists["quotes:g1"]; !exists {
+		t.Fatal("cleanup deleted quotes:g1 despite incomplete migration")
+	}
+	if _, hasSeq := base.hashes[QuoteKey("g1").String()]["_seq"]; hasSeq {
+		t.Fatal("unexpected _seq present after failure")
+	}
+
+	// Retry after transient failure must NOT skip partial hash; must write _seq and then clean v1.
+	kv.failSeq.Store(false)
+	rep, err := MigrateV1ToV2(ctx, kv, MigrateOptions{Cleanup: true})
+	if err != nil {
+		t.Fatalf("retry Migrate failed: %v", err)
+	}
+	if rep.Migrated != 1 || rep.Cleaned != 1 {
+		t.Fatalf("unexpected retry report: %+v", rep)
+	}
+	gotHash := base.hashes[QuoteKey("g1").String()]
+	if gotHash["1"] != `{"text":"q1"}` || gotHash["2"] != `{"text":"q2"}` || gotHash["_seq"] != "2" {
+		t.Fatalf("unexpected migrated quote hash: %+v", gotHash)
+	}
+	if _, exists := base.lists["quotes:g1"]; exists {
+		t.Fatal("expected quotes:g1 cleaned up after complete retry")
 	}
 }

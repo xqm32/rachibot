@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -146,10 +145,10 @@ func queryAliyunBalance(ctx context.Context, client *http.Client, now time.Time)
 		if msg == "" {
 			msg = "query account balance failed"
 		}
-		return "", errors.New(msg)
+		return "", model.ErrServiceUnavailable(msg)
 	}
 	if resp.Data == nil || resp.Data.AvailableAmount == "" {
-		return "", errors.New("empty balance response")
+		return "", model.ErrServiceUnavailable("empty balance response")
 	}
 	return resp.Data.AvailableAmount, nil
 }

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
+	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/store"
 )
@@ -130,6 +132,32 @@ func TestWeatherCommand(t *testing.T) {
 	text := model.ResponseText(r)
 	if !strings.Contains(text, "上海, 上海市") || !strings.Contains(text, "23.5°C") || !strings.Contains(text, "☔80%") {
 		t.Fatalf("unexpected weather output:\n%s", text)
+	}
+
+	// Long city query (>= 42 runes) must still match weather prefix command via PrefixWords.
+	longCity := strings.Repeat("a", 50)
+	invLong, _ := dsl.Parse(model.Request{Msg: "weather " + longCity})
+	if rLong, okLong, errLong := RunShortCircuit(t.Context(), d, invLong); errLong != nil || !okLong || !strings.Contains(model.ResponseText(rLong), "上海") {
+		t.Fatalf("long weather command bypassed short-circuit: (%v, %v, %v)", rLong, okLong, errLong)
+	}
+}
+
+func TestFormatRelativeTimeLocaleAndMinInt64(t *testing.T) {
+	if got := formatRelativeTime(i18n.Zh, 0); got != "刚刚" {
+		t.Fatalf("Zh(0) = %q, want 刚刚", got)
+	}
+	if got := formatRelativeTime(i18n.En, 0); got != "just now" {
+		t.Fatalf("En(0) = %q, want just now", got)
+	}
+	if got := formatRelativeTime(i18n.Zh, 5*time.Second); got != "5s前" {
+		t.Fatalf("Zh(5s) = %q, want 5s前", got)
+	}
+	if got := formatRelativeTime(i18n.En, -5*time.Second); got != "in 5s" {
+		t.Fatalf("En(-5s) = %q, want in 5s", got)
+	}
+	minGot := formatRelativeTime(i18n.En, math.MinInt64)
+	if !strings.HasPrefix(minGot, "in ") || strings.Contains(minGot, "-") {
+		t.Fatalf("MinInt64 overflowed: %q", minGot)
 	}
 }
 

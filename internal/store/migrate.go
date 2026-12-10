@@ -320,14 +320,18 @@ func migrateSingleV1Key(
 		if hErr != nil {
 			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v1Key: v1}, hErr
 		}
-		if len(existing) > 0 {
+		if _, hasSeq := existing["_seq"]; hasSeq {
 			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v2Exists: true, v1Key: v1}, nil
 		}
 		if writer == nil {
 			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), migrated: true, v2Exists: true, v1Key: v1}, nil
 		}
 		for i, raw := range items {
-			if _, err := writer.HSet(ctx, dst, strconv.Itoa(i+1), raw); err != nil {
+			field := strconv.Itoa(i + 1)
+			if _, ok := existing[field]; ok {
+				continue
+			}
+			if _, err := writer.HSet(ctx, dst, field, raw); err != nil {
 				return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v1Key: v1}, err
 			}
 		}

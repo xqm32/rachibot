@@ -305,4 +305,8 @@ func TestDomainErrorLatticeInvariants(t *testing.T) {
 	if sp := ClassifyError(ErrTooManyRequests("429")); !sp.IsClient || !sp.Retryable || sp.HTTPStatus != http.StatusTooManyRequests {
 		t.Fatalf("ClassifyError(ErrTooManyRequests) = %+v", sp)
 	}
+	wrapped := WrapDomainError(ErrInvalidInput, "bad input", &HTTPError{Code: http.StatusInternalServerError, Message: "upstream 500"})
+	if sp := ClassifyError(wrapped); sp.Kind != ErrorKindInvalidInput || sp.HTTPStatus != http.StatusBadRequest || !sp.IsClient || sp.Retryable {
+		t.Fatalf("ClassifyError(WrapDomainError(ErrInvalidInput, HTTPError500)) = %+v, want InvalidInput/400", sp)
+	}
 }

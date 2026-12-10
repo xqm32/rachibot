@@ -57,7 +57,7 @@ func rawListKey(raw string) ListKey     { return ListKey{raw: raw} }
 func rawHashKey(raw string) HashKey     { return HashKey{raw: raw} }
 
 func normalizeAliasName(alias string) string {
-	cleaned := strings.TrimPrefix(alias, "/")
+	cleaned := strings.TrimLeft(alias, "/")
 	if cleaned == "" {
 		return "default"
 	}

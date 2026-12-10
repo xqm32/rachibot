@@ -1571,3 +1571,80 @@ func TestPipelineLocaleAndLang(t *testing.T) {
 		t.Fatalf("expected lang reset confirmation, got %q", got)
 	}
 }
+
+func TestParseContextLengthAndTagRouteBuiltinGuards(t *testing.T) {
+	if n, ok := parseContextLength("abc", 7); ok || n != 7 {
+		t.Fatalf("parseContextLength(abc) = (%d, %v), want (7, false)", n, ok)
+	}
+	if n, ok := parseContextLength("100", 7); ok || n != 7 {
+		t.Fatalf("parseContextLength(100) = (%d, %v), want (7, false)", n, ok)
+	}
+	if n, ok := parseContextLength("-1", 10); ok || n != 10 {
+		t.Fatalf("parseContextLength(-1, 10) = (%d, %v), want (10, false)", n, ok)
+	}
+
+	kv := newFakeKV()
+	ctx := t.Context()
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.AliasKey("#code"), "/g")
+	_ = kv.Set(ctx, store.TagKey("code"), "be concise")
+	_ = kv.Set(ctx, store.AliasKey(""), "/g")
+	_, _ = kv.HSet(ctx, store.PrefKey("u1", "g1"), "length", "12")
+	_ = kv.AppendCappedList(ctx, store.ContextKey("u1", "g1"), 42, time.Hour, `[{"role":"user","parts":[{"type":"text","text":"prior turn"}]}]`)
+
+	xkcdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<html><head><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png" /></head></html>`))
+	}))
+	defer xkcdSrv.Close()
+
+	gem := &fakeGemini{reply: "code-route-ok"}
+	p := New(Options{
+		Deps:   &command.Deps{KV: kv, PublicHTTPClient: xkcdSrv.Client()},
+		KV:     kv,
+		Gemini: gem,
+	})
+	defer func() {
+		p.Close()
+		p.Wait()
+	}()
+
+	// Invalid persisted length must not overwrite existing saved length=12, and runtime invalid #context:<N> shouldn't overwrite.
+	if got, found, _ := kv.HGet(ctx, store.PrefKey("u1", "g1"), "length"); !found || got != "12" {
+		t.Fatalf("initial PrefKey length = (%q, %v), want (\"12\", true)", got, found)
+	}
+
+	// #code clear and #code context must route to #code instead of running builtins.
+	for _, msg := range []string{"#code clear", "#code context"} {
+		resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: msg})
+		if err != nil || model.ResponseText(resp) != "code-route-ok" {
+			t.Fatalf("Handle(%q) = (%+v, %v), want code-route-ok", msg, resp, err)
+		}
+	}
+	// #code> must NOT hijack to context inspection; empty userParts prints the #code alias chain.
+	respCodeChain, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "#code>"})
+	if err != nil || model.ResponseText(respCodeChain) != "/#code -> /g -> /gemini/gemini-2.5-flash" {
+		t.Fatalf("Handle(#code>) = (%+v, %v), want #code alias chain", respCodeChain, err)
+	}
+
+	// Context must remain intact after #code clear.
+	turns, _ := kv.LRange(ctx, store.ContextKey("u1", "g1"), 0, -1)
+	if len(turns) < 1 {
+		t.Fatalf("expected context preserved after #code clear, got %d turns", len(turns))
+	}
+
+	// /x> and /x/g> (empty body) still inspect context.
+	for _, msg := range []string{">", "/g>"} {
+		resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: msg})
+		if err != nil || !strings.Contains(model.ResponseText(resp), "prior turn") {
+			t.Fatalf("Handle(%q) = (%+v, %v), want context summary", msg, resp, err)
+		}
+	}
+
+	// Enricher with empty body + > (e.g. #links>) must NOT hijack to context inspect.
+	_ = kv.Set(ctx, store.TagKey("xkcd"), "explain xkcd")
+	_ = kv.Set(ctx, store.TagKey("links"), "summarize links")
+	linkResp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "#links>", Ref: xkcdSrv.URL})
+	if err != nil || model.ResponseText(linkResp) != "code-route-ok" {
+		t.Fatalf("Handle(#links> with ref) = (%+v, %v), want AI reply", linkResp, err)
+	}
+}

@@ -284,7 +284,7 @@ func (b *TodoBoard) AddLocale(loc i18n.Locale, title string, prio TodoPriority, 
 	}
 	if len(b.items) >= maxTodoItems {
 		return TodoItem{}, model.ErrBadInput(fmt.Sprintf(
-			i18n.ByLocale(loc, "待办列表已达上限（最多 %d 条），请先清理已完成条目：todo clear", "Todo list is full (max %d items); run todo clear first"),
+			i18n.ByLocale(loc, "待办列表已达上限（最多 %d 条），请先清理已完成条目：/x todo clear", "Todo list is full (max %d items); run /x todo clear first"),
 			maxTodoItems,
 		))
 	}

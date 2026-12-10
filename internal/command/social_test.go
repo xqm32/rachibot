@@ -267,3 +267,22 @@ func TestVoteEpochReplacementKeepsMetaPresentAndPrunesOnlyStaleVotes(t *testing.
 		t.Fatal("expected _meta to remain present")
 	}
 }
+
+func TestHandleQuoteRandomKeywords(t *testing.T) {
+	kv := newMemKV()
+	d := &Deps{KV: kv, Clock: func() time.Time { return time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC) }}
+	inv := dsl.Invocation{QQ: "u1", Group: "g1", Ref: "first saved quote", RefAuthor: "Alice"}
+	if _, err := handleQuote(t.Context(), d, inv, "add"); err != nil {
+		t.Fatalf("add quote failed: %v", err)
+	}
+
+	for _, arg := range []string{"random", "rand", "随机", "RANDOM"} {
+		resp, err := handleQuote(t.Context(), d, dsl.Invocation{QQ: "u1", Group: "g1"}, arg)
+		if err != nil {
+			t.Fatalf("handleQuote(%q) failed: %v", arg, err)
+		}
+		if !strings.Contains(model.ResponseText(resp), "first saved quote") {
+			t.Fatalf("handleQuote(%q) = %q, want saved quote", arg, model.ResponseText(resp))
+		}
+	}
+}

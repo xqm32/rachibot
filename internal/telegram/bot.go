@@ -273,6 +273,12 @@ func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
 		if strings.HasPrefix(rawCmd, "x/") || strings.HasPrefix(rawCmd, "x#") ||
 			strings.HasPrefix(rawCmd, "x>") || strings.HasPrefix(rawCmd, "x<") ||
 			strings.HasPrefix(rawCmd, "x$") || strings.HasPrefix(rawCmd, "x\\") {
+			if botUsername != "" {
+				suffix := "@" + botUsername
+				if len(rawCmd) > len(suffix) && strings.EqualFold(rawCmd[len(rawCmd)-len(suffix):], suffix) {
+					rawCmd = rawCmd[:len(rawCmd)-len(suffix)]
+				}
+			}
 			forwarded := rawCmd[1:]
 			if tail != "" {
 				forwarded += " " + tail
@@ -1009,7 +1015,7 @@ func (b *Bot) postFormattedText(ctx context.Context, method string, basePayload 
 		htmlPayload["text"] = htmlChunk
 		htmlPayload["parse_mode"] = "HTML"
 		err := b.postJSON(ctx, method, htmlPayload)
-		if err == nil || !isTelegramBadRequest(err) {
+		if err == nil || !isTelegramBadRequest(err) || isTelegramMessageNotModified(err) {
 			return err
 		}
 		slog.WarnContext(ctx, "telegram HTML send rejected with 400; retrying plain text", "method", method, "err", err)
@@ -1040,8 +1046,13 @@ func (b *Bot) handleCallbackQuery(ctx context.Context, cmd callbackCommand) {
 
 	switch {
 	case strings.HasPrefix(cmd.Data, "c:zh:"), strings.HasPrefix(cmd.Data, "c:en:"):
-		isCHS := strings.HasPrefix(cmd.Data, "c:zh:")
-		cardName := strings.TrimPrefix(strings.TrimPrefix(cmd.Data, "c:zh:"), "c:en:")
+		isCHS := false
+		cardName, ok := strings.CutPrefix(cmd.Data, "c:zh:")
+		if ok {
+			isCHS = true
+		} else {
+			cardName, _ = strings.CutPrefix(cmd.Data, "c:en:")
+		}
 		if err := b.answerCallbackQuery(ctx, cmd.QueryID, ""); err != nil {
 			slog.WarnContext(ctx, "answerCallbackQuery failed", "err", err)
 		}
@@ -1051,6 +1062,9 @@ func (b *Bot) handleCallbackQuery(ctx context.Context, cmd callbackCommand) {
 			MessageID: cmd.Target.MessageID,
 		}, isCHS, cardName); err != nil {
 			slog.ErrorContext(ctx, "card callback failed", "card", cardName, "err", err)
+			if sendErr := b.sendMessage(ctx, cmd.Target, model.UserErrorMessage(err)); sendErr != nil {
+				slog.ErrorContext(ctx, "telegram send card callback error failed", "chat_id", cmd.Target.ChatID, "err", sendErr)
+			}
 		}
 
 	case strings.HasPrefix(cmd.Data, "v:"):

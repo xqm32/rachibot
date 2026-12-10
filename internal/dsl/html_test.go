@@ -62,6 +62,16 @@ func TestExtractElementTextByID(t *testing.T) {
 		t.Fatalf("deep ExtractElementTextByID = %q, want %q", gotDeep, "DeepCoreAfterDeep")
 	}
 
+	// Unclosed <p>, unclosed <span> inside <div>, and stray </bogus> at >256 nesting depth.
+	deepComplex := `<div id="js_content">` + deepOpen + `<p>P1<p>P2<span><b>Inner</span></bogus></div>` + strings.Repeat("</div>", 299) + `<span>AfterComplex</span></div><div>Outside</div>`
+	gotComplex, err := ExtractElementTextByID(strings.NewReader(deepComplex), "js_content")
+	if err != nil {
+		t.Fatalf("unexpected deep complex html error: %v", err)
+	}
+	if gotComplex != "P1P2InnerAfterComplex" {
+		t.Fatalf("deep complex ExtractElementTextByID = %q, want %q", gotComplex, "P1P2InnerAfterComplex")
+	}
+
 	gotSelfClosing, err := ExtractElementTextByID(strings.NewReader(`<div id="js_content"/><div>After</div>`), "js_content")
 	if err != nil || gotSelfClosing != "" {
 		t.Fatalf("self-closing ExtractElementTextByID = (%q, %v), want (\"\", nil)", gotSelfClosing, err)

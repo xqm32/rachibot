@@ -3,6 +3,7 @@ package telegram
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 func escapeTelegramHTML(s string) string {
@@ -282,21 +283,23 @@ func parseInlineLink(s string, start int) (label, href string, next int, ok bool
 	}
 	parenDepth := 1
 	closeParen := -1
-	for i := closeBracket + 2; i < len(s); i++ {
+	for i := closeBracket + 2; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
-		case s[i] == '(':
+		case r == '(':
 			parenDepth++
-		case s[i] == ')':
+		case r == ')':
 			parenDepth--
 			if parenDepth == 0 {
 				closeParen = i
 			}
-		case unicode.IsSpace(rune(s[i])):
+		case unicode.IsSpace(r):
 			return "", "", 0, false
 		}
 		if closeParen >= 0 {
 			break
 		}
+		i += size
 	}
 	if closeParen < 0 {
 		return "", "", 0, false

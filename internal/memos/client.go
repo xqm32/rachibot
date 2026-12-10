@@ -176,9 +176,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, o
 		model.DrainBody(resp.Body)
 		_ = resp.Body.Close()
 	}()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxMemosResponseBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxMemosResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(respBytes)) > maxMemosResponseBytes {
+		return model.ErrServiceUnavailable(fmt.Sprintf("memos response exceeds %d bytes limit", maxMemosResponseBytes))
 	}
 	if resp.StatusCode >= 400 {
 		raw := strings.TrimSpace(string(respBytes))

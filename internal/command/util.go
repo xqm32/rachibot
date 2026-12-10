@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -103,7 +104,7 @@ func formatTimestampQueryLocale(loc i18n.Locale, arg string, now time.Time) (str
 		} else {
 			t = time.Unix(val, 0)
 		}
-		rel := formatRelativeTime(now.Sub(t))
+		rel := formatRelativeTime(loc, now.Sub(t))
 		return strings.Join([]string{
 			fmt.Sprintf("⏱️ %d (%s, %s)", val, unit, rel),
 			"🇨🇳 " + t.In(shanghaiLoc).Format("2006-01-02 15:04:05 MST"),
@@ -127,35 +128,38 @@ func formatTimestampQueryLocale(loc i18n.Locale, arg string, now time.Time) (str
 	)
 }
 
-func formatRelativeTime(d time.Duration) string {
+func formatRelativeTime(loc i18n.Locale, d time.Duration) string {
 	future := d < 0
 	if future {
-		d = -d
+		if d == math.MinInt64 {
+			d = math.MaxInt64
+		} else {
+			d = -d
+		}
 	}
-	d = d.Round(time.Second)
-	if d < time.Minute {
+	if d <= math.MaxInt64-time.Second {
+		d = d.Round(time.Second)
+	} else {
+		d = d.Truncate(time.Second)
+	}
+	var span string
+	switch {
+	case d < time.Minute:
 		if d == 0 {
-			return "just now"
+			return i18n.ByLocale(loc, "刚刚", "just now")
 		}
-		if future {
-			return "in " + d.String()
-		}
-		return d.String() + " ago"
-	}
-	if d >= 24*time.Hour {
+		span = d.String()
+	case d >= 24*time.Hour:
 		days := int(d / (24 * time.Hour))
 		rem := (d % (24 * time.Hour)).Truncate(time.Minute)
-		s := fmt.Sprintf("%dd%s", days, rem.String())
-		if future {
-			return "in " + s
-		}
-		return s + " ago"
+		span = fmt.Sprintf("%dd%s", days, rem.String())
+	default:
+		span = d.Truncate(time.Minute).String()
 	}
-	d = d.Truncate(time.Minute)
 	if future {
-		return "in " + d.String()
+		return i18n.ByLocaleF(loc, "%s后", "in %s", span)
 	}
-	return d.String() + " ago"
+	return i18n.ByLocaleF(loc, "%s前", "%s ago", span)
 }
 
 func formatWorldClockLocale(loc i18n.Locale, arg string, now time.Time) (string, error) {

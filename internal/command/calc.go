@@ -159,7 +159,7 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 				}
 				i += 2
 			} else {
-				return nil, fmt.Errorf("unexpected character %q", ch)
+				return nil, model.ErrBadInput(i18n.ByLocaleF(loc, "存在意外字符 %q", "unexpected character %q", ch))
 			}
 		case '>':
 			if i+1 < len(src) && src[i+1] == '>' {
@@ -168,7 +168,7 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 				}
 				i += 2
 			} else {
-				return nil, fmt.Errorf("unexpected character %q", ch)
+				return nil, model.ErrBadInput(i18n.ByLocaleF(loc, "存在意外字符 %q", "unexpected character %q", ch))
 			}
 		case ',':
 			if err := push(calcToken{kind: tokComma}); err != nil {
@@ -188,7 +188,7 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 		default:
 			switch {
 			case isCalcDigit(ch) || (ch == '.' && i+1 < len(src) && isCalcDigit(src[i+1])):
-				val, nextIdx, err := scanCalcNumber(src, i)
+				val, nextIdx, err := scanCalcNumber(loc, src, i)
 				if err != nil {
 					return nil, err
 				}
@@ -218,7 +218,7 @@ func tokenizeCalc(loc i18n.Locale, src string) ([]calcToken, error) {
 					return nil, err
 				}
 			default:
-				return nil, fmt.Errorf("unexpected character %q", r)
+				return nil, model.ErrBadInput(i18n.ByLocaleF(loc, "存在意外字符 %q", "unexpected character %q", r))
 			}
 		}
 	}
@@ -238,7 +238,7 @@ func isIdentChar(b byte) bool {
 	return isIdentStart(b) || isCalcDigit(b)
 }
 
-func scanCalcNumber(src string, start int) (float64, int, error) {
+func scanCalcNumber(loc i18n.Locale, src string, start int) (float64, int, error) {
 	if start+2 <= len(src) && src[start] == '0' {
 		switch src[start+1] {
 		case 'x', 'X', 'b', 'B', 'o', 'O':
@@ -253,7 +253,7 @@ func scanCalcNumber(src string, start int) (float64, int, error) {
 			}
 			n, err := strconv.ParseInt(src[start:end], 0, 64)
 			if err != nil {
-				return 0, 0, fmt.Errorf("invalid integer literal %q", src[start:end])
+				return 0, 0, model.ErrBadInput(i18n.ByLocaleF(loc, "无效的整数文本 %q", "invalid integer literal %q", src[start:end]))
 			}
 			return float64(n), end, nil
 		}
@@ -278,24 +278,24 @@ func scanCalcNumber(src string, start int) (float64, int, error) {
 					end++
 				}
 			} else {
-				return finishFloatToken(src, start, end)
+				return finishFloatToken(loc, src, start, end)
 			}
 		default:
-			return finishFloatToken(src, start, end)
+			return finishFloatToken(loc, src, start, end)
 		}
 	}
-	return finishFloatToken(src, start, end)
+	return finishFloatToken(loc, src, start, end)
 }
 
-func finishFloatToken(src string, start, end int) (float64, int, error) {
+func finishFloatToken(loc i18n.Locale, src string, start, end int) (float64, int, error) {
 	lit := src[start:end]
 	if !validCalcUnderscores(lit) {
-		return 0, 0, fmt.Errorf("invalid number %q", lit)
+		return 0, 0, model.ErrBadInput(i18n.ByLocaleF(loc, "无效的数字 %q", "invalid number %q", lit))
 	}
 	raw := strings.ReplaceAll(lit, "_", "")
 	v, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return 0, 0, fmt.Errorf("invalid number %q", lit)
+		return 0, 0, model.ErrBadInput(i18n.ByLocaleF(loc, "无效的数字 %q", "invalid number %q", lit))
 	}
 	return v, end, nil
 }

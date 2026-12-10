@@ -78,7 +78,7 @@ type Deps struct {
 }
 
 func (d *Deps) http() *http.Client {
-	if d.HTTPClient != nil {
+	if d != nil && d.HTTPClient != nil {
 		return d.HTTPClient
 	}
 	return defaultCommandHTTPClient()
@@ -116,14 +116,14 @@ var defaultPublicHTTPClient = sync.OnceValue(func() *http.Client {
 })
 
 func (d *Deps) publicHTTP() *http.Client {
-	if d.PublicHTTPClient != nil {
+	if d != nil && d.PublicHTTPClient != nil {
 		return d.PublicHTTPClient
 	}
 	return defaultPublicHTTPClient()
 }
 
 func (d *Deps) now() time.Time {
-	if d.Clock != nil {
+	if d != nil && d.Clock != nil {
 		return d.Clock()
 	}
 	return time.Now()
@@ -232,7 +232,7 @@ var (
 		{Name: "fx", Bind: bindParsed(func(inv dsl.Invocation) (fxQuery, bool) {
 			return parseFXQuery(inv.Msg)
 		}, handleFX)},
-		{Name: "weather", Bind: bindParsed(func(inv dsl.Invocation) (string, bool) {
+		{Name: "weather", PrefixWords: []string{"weather", "天气"}, Bind: bindParsed(func(inv dsl.Invocation) (string, bool) {
 			return matchWeatherPrefix(inv.Msg)
 		}, handleWeather)},
 		{Name: "time", PrefixWords: []string{"time"}, Bind: bindParsed(parseTimeCmd, handleTime)},

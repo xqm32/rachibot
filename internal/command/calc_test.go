@@ -76,6 +76,14 @@ func TestEvalCalcExpr(t *testing.T) {
 			t.Errorf("expected error for %q", bad)
 		}
 	}
+
+	// Tokenization errors respect locale.
+	if _, err := tokenizeCalc(i18n.Zh, "1 @ 2"); err == nil || !strings.Contains(err.Error(), "意外字符") {
+		t.Fatalf("tokenizeCalc(Zh) err = %v, want localized Chinese error", err)
+	}
+	if _, err := tokenizeCalc(i18n.En, "1 @ 2"); err == nil || !strings.Contains(err.Error(), "unexpected character") {
+		t.Fatalf("tokenizeCalc(En) err = %v, want English error", err)
+	}
 }
 
 func FuzzCalc(f *testing.F) {

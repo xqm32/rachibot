@@ -218,9 +218,12 @@ func (p *Provider) doJSON(ctx context.Context, method, path string, reqBody any,
 		model.DrainBody(resp.Body)
 		_ = resp.Body.Close()
 	}()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenCodeResponseBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenCodeResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(respBytes)) > maxOpenCodeResponseBytes {
+		return model.ErrServiceUnavailable(fmt.Sprintf("opencode response exceeds %d bytes limit", maxOpenCodeResponseBytes))
 	}
 	if resp.StatusCode >= 400 {
 		raw := strings.TrimSpace(string(respBytes))

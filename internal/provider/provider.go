@@ -3,6 +3,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -10,11 +11,37 @@ import (
 
 	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 )
 
 var defaultProviderHTTPClient = sync.OnceValue(func() *http.Client {
 	return &http.Client{Timeout: 10 * time.Minute}
 })
+
+// ClassifyDownloadError maps transport and URL errors from untrusted attachment/image
+// downloads into DomainErrors while preserving context cancellation and deadlines.
+func ClassifyDownloadError(err error, invalidMsg, unavailableMsg string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, netguard.ErrSSRFBlocked) {
+		return model.WrapDomainError(model.ErrInvalidInput, invalidMsg, err)
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "ssrf blocked") ||
+		strings.Contains(msg, "invalid dial") ||
+		strings.Contains(msg, "disallowed redirect") ||
+		strings.Contains(msg, "unsupported protocol scheme") ||
+		strings.Contains(msg, "missing protocol scheme") ||
+		strings.Contains(msg, "no host in request url") ||
+		strings.Contains(msg, "invalid url") {
+		return model.WrapDomainError(model.ErrInvalidInput, invalidMsg, err)
+	}
+	return model.WrapDomainError(model.ErrUnavailable, unavailableMsg, err)
+}
 
 // DefaultHTTPClient returns a shared bounded HTTP client for provider adapters constructed without an explicit client.
 func DefaultHTTPClient() *http.Client {
