@@ -319,13 +319,13 @@ func (s *RedisStore) UpdateScalar(
 }
 
 func nextCASJitterDelay(baseDelay, maxDelay, prev time.Duration) time.Duration {
-	span := prev*3 - baseDelay
+	hi := min(prev*3, maxDelay)
+	span := hi - baseDelay
 	if span <= 0 {
 		return baseDelay
 	}
 	//nolint:gosec // Non-cryptographic jitter for optimistic CAS contention avoidance.
-	next := baseDelay + rand.N(span)
-	return min(next, maxDelay)
+	return baseDelay + rand.N(span)
 }
 
 // Del removes key and returns the number of keys deleted.

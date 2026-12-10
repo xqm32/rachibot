@@ -10,50 +10,49 @@ import (
 )
 
 // ErrAdaptiveShed is returned when the adaptive concurrency limiter sheds a request
-// due to excessive queuing delay (CoDel sojourn timeout).
+// due to excessive queuing delay.
 var ErrAdaptiveShed = errors.New("adaptive concurrency shed")
 
-// AdaptiveConfig configures a Gradient2 + AIMD + CoDel concurrency limiter.
+// AdaptiveConfig configures a congestion-driven AIMD concurrency limiter.
 type AdaptiveConfig struct {
 	MinLimit     int
 	MaxLimit     int
 	InitialLimit int
 	MaxQueueWait time.Duration
-	MinRTTWindow time.Duration
 }
 
 type adaptiveWaiter struct {
-	ch       chan struct{}
+	prev     *adaptiveWaiter
+	next     *adaptiveWaiter
+	queued   bool
 	granted  bool
 	canceled bool
+	ch       chan struct{}
 }
 
-// AdaptiveLimiter protects downstream AI providers from metastable overload using
-// Gradient2 latency-gradient tracking (Little's Law), AIMD multiplicative decrease on
-// upstream 429/5xx drops, and CoDel bounded queue sojourn admission control.
+// AdaptiveLimiter protects downstream AI providers from overload using explicit congestion-signal
+// AIMD (+1 per full window on Success, multiplicative cut on 429/5xx Drop) and O(1) FIFO waiter queueing.
+// End-to-end RTT is intentionally ignored because heterogeneous LLM token lengths create 50x-100x natural variance.
 type AdaptiveLimiter struct {
 	minLimit     int
 	maxLimit     int
 	maxQueueWait time.Duration
-	minRTTWindow time.Duration
 	nowFn        func() time.Time
 
-	mu          sync.Mutex
-	limit       int
-	fracLimit   float64
-	inFlight    int
-	minRTT      time.Duration
-	minRTTUntil time.Time
-	shortRTT    float64
-	lastDropAt  time.Time
-	waiters     []*adaptiveWaiter
+	mu         sync.Mutex
+	limit      int
+	fracLimit  float64
+	inFlight   int
+	lastDropAt time.Time
+	head       *adaptiveWaiter
+	tail       *adaptiveWaiter
+	waiterLen  int
 }
 
 // AdaptiveLease is an affine single-use lease returned by AdaptiveLimiter.Acquire.
 type AdaptiveLease struct {
-	limiter   *AdaptiveLimiter
-	startedAt time.Time
-	released  atomic.Bool
+	limiter  *AdaptiveLimiter
+	released atomic.Bool
 }
 
 // NewAdaptiveLimiter constructs an AdaptiveLimiter with sane defaults for zero-value config fields.
@@ -76,16 +75,11 @@ func NewAdaptiveLimiter(cfg AdaptiveConfig) *AdaptiveLimiter {
 	if maxWait <= 0 {
 		maxWait = 5 * time.Second
 	}
-	rttWin := cfg.MinRTTWindow
-	if rttWin <= 0 {
-		rttWin = 30 * time.Second
-	}
 
 	return &AdaptiveLimiter{
 		minLimit:     minLim,
 		maxLimit:     maxLim,
 		maxQueueWait: maxWait,
-		minRTTWindow: rttWin,
 		nowFn:        time.Now,
 		limit:        initLim,
 		fracLimit:    float64(initLim),
@@ -104,7 +98,7 @@ func (l *AdaptiveLimiter) Stats() (inFlight, limit int) {
 }
 
 // Acquire waits up to min(ctx deadline, MaxQueueWait) for a concurrency slot, failing fast
-// with ErrAdaptiveShed if queue sojourn exceeds MaxQueueWait.
+// with ErrAdaptiveShed if queue wait exceeds MaxQueueWait.
 func (l *AdaptiveLimiter) Acquire(ctx context.Context) (*AdaptiveLease, error) {
 	if l == nil {
 		return &AdaptiveLease{}, nil
@@ -117,14 +111,13 @@ func (l *AdaptiveLimiter) Acquire(ctx context.Context) (*AdaptiveLease, error) {
 	}
 
 	l.mu.Lock()
-	now := l.nowFn()
-	if l.inFlight < l.limit && len(l.waiters) == 0 {
+	if l.inFlight < l.limit && l.waiterLen == 0 {
 		l.inFlight++
 		l.mu.Unlock()
-		return &AdaptiveLease{limiter: l, startedAt: now}, nil
+		return &AdaptiveLease{limiter: l}, nil
 	}
 	w := &adaptiveWaiter{ch: make(chan struct{}, 1)}
-	l.waiters = append(l.waiters, w)
+	l.pushWaiterLocked(w)
 	l.mu.Unlock()
 
 	timer := time.NewTimer(l.maxQueueWait)
@@ -132,7 +125,7 @@ func (l *AdaptiveLimiter) Acquire(ctx context.Context) (*AdaptiveLease, error) {
 
 	select {
 	case <-w.ch:
-		return &AdaptiveLease{limiter: l, startedAt: l.nowFn()}, nil
+		return &AdaptiveLease{limiter: l}, nil
 	case <-timer.C:
 		l.cancelWaiter(w)
 		return nil, ErrAdaptiveShed
@@ -142,13 +135,57 @@ func (l *AdaptiveLimiter) Acquire(ctx context.Context) (*AdaptiveLease, error) {
 	}
 }
 
+func (l *AdaptiveLimiter) pushWaiterLocked(w *adaptiveWaiter) {
+	w.prev = l.tail
+	w.next = nil
+	w.queued = true
+	if l.tail != nil {
+		l.tail.next = w
+	} else {
+		l.head = w
+	}
+	l.tail = w
+	l.waiterLen++
+}
+
+func (l *AdaptiveLimiter) unlinkWaiterLocked(w *adaptiveWaiter) {
+	if !w.queued {
+		return
+	}
+	if w.prev != nil {
+		w.prev.next = w.next
+	} else {
+		l.head = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	} else {
+		l.tail = w.prev
+	}
+	w.prev = nil
+	w.next = nil
+	w.queued = false
+	l.waiterLen--
+}
+
+func (l *AdaptiveLimiter) popWaiterLocked() *adaptiveWaiter {
+	w := l.head
+	if w == nil {
+		return nil
+	}
+	l.unlinkWaiterLocked(w)
+	return w
+}
+
 func (l *AdaptiveLimiter) cancelWaiter(w *adaptiveWaiter) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	w.canceled = true
-	wasGranted := w.granted
-	l.mu.Unlock()
-	if wasGranted {
-		l.releaseSlotLockedSafe()
+	if w.queued {
+		l.unlinkWaiterLocked(w)
+	}
+	if w.granted {
+		l.releaseLocked()
 	}
 }
 
@@ -162,11 +199,8 @@ func (l *AdaptiveLimiter) releaseLocked() {
 	if l.inFlight > 0 {
 		l.inFlight--
 	}
-	for l.inFlight < l.limit && len(l.waiters) > 0 {
-		w := l.waiters[0]
-		copy(l.waiters, l.waiters[1:])
-		l.waiters[len(l.waiters)-1] = nil
-		l.waiters = l.waiters[:len(l.waiters)-1]
+	for l.inFlight < l.limit && l.head != nil {
+		w := l.popWaiterLocked()
 		if w.canceled {
 			continue
 		}
@@ -176,64 +210,46 @@ func (l *AdaptiveLimiter) releaseLocked() {
 	}
 }
 
-// Success records a clean completion, updating Gradient2 RTT estimates and probing capacity up.
-func (lease *AdaptiveLease) Success() {
-	if lease == nil || lease.limiter == nil || !lease.released.CompareAndSwap(false, true) {
+// Success records a clean completion, applying classical AIMD additive increase (+1 per window).
+func (l *AdaptiveLease) Success() {
+	if l == nil || l.limiter == nil || !l.released.CompareAndSwap(false, true) {
 		return
 	}
-	l := lease.limiter
-	now := l.nowFn()
-	rtt := max(now.Sub(lease.startedAt), time.Microsecond)
+	lim := l.limiter
+	lim.mu.Lock()
+	defer lim.mu.Unlock()
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if l.minRTT == 0 || !now.Before(l.minRTTUntil) || rtt < l.minRTT {
-		l.minRTT = rtt
-		l.minRTTUntil = now.Add(l.minRTTWindow)
-	}
-	rttNs := float64(rtt)
-	if l.shortRTT == 0 {
-		l.shortRTT = rttNs
-	} else {
-		l.shortRTT = 0.75*l.shortRTT + 0.25*rttNs
-	}
-
-	grad := clampFloat(float64(l.minRTT)/l.shortRTT, 0.5, 1.0)
-	target := clampFloat(l.fracLimit*grad+1.0, float64(l.minLimit), float64(l.maxLimit))
-	l.fracLimit = clampFloat(0.9*l.fracLimit+0.1*target, float64(l.minLimit), float64(l.maxLimit))
-	l.limit = clampInt(int(math.Floor(l.fracLimit+0.5)), l.minLimit, l.maxLimit)
-
-	l.releaseLocked()
+	lim.fracLimit = clampFloat(lim.fracLimit+1.0/max(lim.fracLimit, 1.0), float64(lim.minLimit), float64(lim.maxLimit))
+	lim.limit = clampInt(int(math.Floor(lim.fracLimit)), lim.minLimit, lim.maxLimit)
+	lim.releaseLocked()
 }
 
 // Drop records an upstream overload signal (429 / 5xx), applying AIMD multiplicative decrease.
-func (lease *AdaptiveLease) Drop() {
-	if lease == nil || lease.limiter == nil || !lease.released.CompareAndSwap(false, true) {
+func (l *AdaptiveLease) Drop() {
+	if l == nil || l.limiter == nil || !l.released.CompareAndSwap(false, true) {
 		return
 	}
-	l := lease.limiter
-	now := l.nowFn()
+	lim := l.limiter
+	now := lim.nowFn()
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	lim.mu.Lock()
+	defer lim.mu.Unlock()
 
 	// Debounce multiplicative cuts within a 200ms burst window so concurrent failures cut once.
-	if l.lastDropAt.IsZero() || now.Sub(l.lastDropAt) >= 200*time.Millisecond {
-		l.lastDropAt = now
-		l.fracLimit = clampFloat(l.fracLimit*0.7, float64(l.minLimit), float64(l.maxLimit))
-		l.limit = clampInt(int(math.Floor(l.fracLimit)), l.minLimit, l.maxLimit)
+	if lim.lastDropAt.IsZero() || now.Sub(lim.lastDropAt) >= 200*time.Millisecond {
+		lim.lastDropAt = now
+		lim.fracLimit = clampFloat(lim.fracLimit*0.7, float64(lim.minLimit), float64(lim.maxLimit))
+		lim.limit = clampInt(int(math.Floor(lim.fracLimit)), lim.minLimit, lim.maxLimit)
 	}
-
-	l.releaseLocked()
+	lim.releaseLocked()
 }
 
-// Ignore releases the lease without altering RTT or limit (for client errors or caller cancellations).
-func (lease *AdaptiveLease) Ignore() {
-	if lease == nil || lease.limiter == nil || !lease.released.CompareAndSwap(false, true) {
+// Ignore releases the lease without altering limit (for client errors or caller cancellations).
+func (l *AdaptiveLease) Ignore() {
+	if l == nil || l.limiter == nil || !l.released.CompareAndSwap(false, true) {
 		return
 	}
-	lease.limiter.releaseSlotLockedSafe()
+	l.limiter.releaseSlotLockedSafe()
 }
 
 func clampFloat(v, lo, hi float64) float64 {

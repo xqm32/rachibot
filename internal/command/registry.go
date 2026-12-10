@@ -4,15 +4,20 @@ package command
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telemetry"
 	"go.opentelemetry.io/otel"
@@ -77,11 +82,42 @@ func (d *Deps) http() *http.Client {
 	return http.DefaultClient
 }
 
+var defaultPublicHTTPClient = sync.OnceValue(func() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   netguard.Control,
+	}
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          8,
+			MaxIdleConnsPerHost:   2,
+			MaxConnsPerHost:       16,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+})
+
 func (d *Deps) publicHTTP() *http.Client {
 	if d.PublicHTTPClient != nil {
 		return d.PublicHTTPClient
 	}
-	return d.http()
+	return defaultPublicHTTPClient()
 }
 
 func (d *Deps) now() time.Time {

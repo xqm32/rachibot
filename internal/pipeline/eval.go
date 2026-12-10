@@ -411,11 +411,18 @@ func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode p
 	}, nil
 }
 
-func (p *Pipeline) limiterFor(backend string) *bg.AdaptiveLimiter {
-	if p.backendLimiters == nil {
+func (p *Pipeline) limiterForCall(call ProviderCall) *bg.AdaptiveLimiter {
+	switch call.(type) {
+	case nil:
 		return nil
+	case GeminiCall:
+		return p.poolLimiters[poolGemini]
+	case OpenRouterCall, JevCall:
+		return p.poolLimiters[poolOpenRouter]
+	case OpenCodeCall:
+		return p.poolLimiters[poolOpenCode]
 	}
-	return p.backendLimiters[backend]
+	return nil
 }
 
 func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.GenerateResult, error) {
@@ -425,7 +432,7 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 
 	backend := plan.Call.Backend()
 	modelName := plan.Call.ModelID()
-	limiter := p.limiterFor(backend)
+	limiter := p.limiterForCall(plan.Call)
 	if span := trace.SpanFromContext(ctx); span.IsRecording() && limiter != nil {
 		inFlight, limit := limiter.Stats()
 		span.SetAttributes(

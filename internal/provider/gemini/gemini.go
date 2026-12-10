@@ -295,11 +295,18 @@ func (p *Provider) downloadURL(ctx context.Context, targetURL, fallbackMIME stri
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("download %s: status %d", targetURL, resp.StatusCode)
+		cause := fmt.Errorf("download %s: status %d", targetURL, resp.StatusCode)
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
+			return nil, "", model.WrapDomainError(model.ErrInvalidInput, "附件链接无效或已过期", cause)
+		}
+		return nil, "", model.WrapDomainError(model.ErrUnavailable, "下载附件失败", cause)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if int64(len(data)) > maxDownloadBytes {
+		return nil, "", model.ErrBadInput("附件体积超过 25 MiB 限制")
 	}
 
 	mimeType := resolveMIMEType(resp.Header.Get("Content-Type"), fallbackMIME, data)

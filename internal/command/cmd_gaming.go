@@ -79,7 +79,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 	g.SetLimit(8)
 	for i, entry := range entries {
 		g.Go(func() error {
-			bodyBytes, err := fetchBytes(gCtx, d.http(), http.MethodGet, entry.url, nil, nil)
+			bodyBytes, err := fetchBytes(gCtx, d.publicHTTP(), http.MethodGet, entry.url, nil, nil)
 			if err != nil {
 				results[i] = sourceResult{label: fmt.Sprintf("%s (%v)", entry.name, err), raw: []any{}}
 				return nil

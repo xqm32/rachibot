@@ -611,7 +611,7 @@ func TestPipelineEmitsSpans(t *testing.T) {
 }
 
 func TestSanitizeHistoryAndRetryWithBackoff(t *testing.T) {
-	bigDataURL := "data:image/png;base64," + strings.Repeat("A", maxHistoryDataURLLen+10)
+	bigDataURL := "data:image/png;base64," + strings.Repeat("A", (64<<10)+10)
 	msgs := []model.Message{
 		{
 			Role: model.RoleUser,
@@ -624,13 +624,13 @@ func TestSanitizeHistoryAndRetryWithBackoff(t *testing.T) {
 		},
 	}
 	got := sanitizeHistoryMessages(msgs)
-	if tp, ok := got[0].Parts[0].(model.TextPart); !ok || tp.Text != "[image omitted from history]" {
+	if tp, ok := got[0].Parts[0].(model.TextPart); !ok || tp.Text != "[attachment omitted from history]" {
 		t.Fatalf("oversized data URL not sanitized: %+v", got[0].Parts[0])
 	}
-	if fp, ok := got[0].Parts[1].(model.FilePart); !ok || fp.URL != "https://example.com/a.png" {
-		t.Fatalf("normal URL modified unexpectedly: %+v", got[0].Parts[1])
+	if tp, ok := got[0].Parts[1].(model.TextPart); !ok || tp.Text != "[attachment omitted from history]" {
+		t.Fatalf("historical remote FilePart must be omitted to prevent OOM/expiry lock: %+v", got[0].Parts[1])
 	}
-	if tp, ok := got[0].Parts[2].(model.TextPart); !ok || tp.Text != "[image omitted from history]" {
+	if tp, ok := got[0].Parts[2].(model.TextPart); !ok || tp.Text != "[attachment omitted from history]" {
 		t.Fatalf("inline binary not sanitized: %+v", got[0].Parts[2])
 	}
 	if tp, ok := got[0].Parts[3].(model.TextPart); !ok || tp.Text != "hi" {

@@ -175,13 +175,34 @@ func EndServerSpan(span trace.Span, err error) {
 	span.End()
 }
 
+type idleConnCloser interface {
+	CloseIdleConnections()
+}
+
+type instrumentedTransport struct {
+	rt     http.RoundTripper
+	closer idleConnCloser
+}
+
+func (t instrumentedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.rt.RoundTrip(req)
+}
+
+func (t instrumentedTransport) CloseIdleConnections() {
+	if t.closer != nil {
+		t.closer.CloseIdleConnections()
+	}
+}
+
 // WrapTransport wraps base with OpenTelemetry HTTP client instrumentation using low-cardinality
-// `HTTP <METHOD> <HOST>` span names while skipping Telegram Bot API requests whose URLs carry tokens.
+// `HTTP <METHOD> <HOST>` span names while skipping Telegram Bot API requests whose URLs carry tokens,
+// and forwards CloseIdleConnections to the underlying transport.
 func WrapTransport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return otelhttp.NewTransport(
+	closer, _ := base.(idleConnCloser)
+	rt := otelhttp.NewTransport(
 		base,
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return r != nil && r.URL != nil && r.URL.Host != "api.telegram.org"
@@ -199,4 +220,5 @@ func WrapTransport(base http.RoundTripper) http.RoundTripper {
 			return "HTTP " + r.Method + " " + r.URL.Host
 		}),
 	)
+	return instrumentedTransport{rt: rt, closer: closer}
 }

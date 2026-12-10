@@ -400,17 +400,28 @@ func toSDKMessage(m model.Message) components.ChatMessages {
 			if len(pt.Data) == 0 {
 				continue
 			}
-			mediaType := pt.MediaType
+			mediaType := model.NormalizeMIME(pt.MediaType)
 			if mediaType == "" {
 				mediaType = http.DetectContentType(pt.Data)
 			}
 			dataURL := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(pt.Data)
-			items = append(items, components.CreateChatContentItemsImageURL(components.ChatContentImage{
-				Type: components.ChatContentImageTypeImageURL,
-				ImageURL: components.ChatContentImageImageURL{
-					URL: dataURL,
-				},
-			}))
+			if mediaType == "application/pdf" {
+				name := "document.pdf"
+				items = append(items, components.CreateChatContentItemsFile(components.ChatContentFile{
+					Type: components.ChatContentFileTypeFile,
+					File: components.ChatContentFileFile{
+						FileData: &dataURL,
+						Filename: &name,
+					},
+				}))
+			} else {
+				items = append(items, components.CreateChatContentItemsImageURL(components.ChatContentImage{
+					Type: components.ChatContentImageTypeImageURL,
+					ImageURL: components.ChatContentImageImageURL{
+						URL: dataURL,
+					},
+				}))
+			}
 		}
 	}
 	return components.CreateChatMessagesUser(components.ChatUserMessage{
@@ -495,11 +506,18 @@ func (p *Provider) resolveImageURL(ctx context.Context, raw string) (img model.I
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode >= 400 {
-		return model.ImageFile{}, fmt.Errorf("fetch image %s: status %d", raw, resp.StatusCode)
+		cause := fmt.Errorf("fetch image %s: status %d", raw, resp.StatusCode)
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
+			return model.ImageFile{}, model.WrapDomainError(model.ErrInvalidInput, "生成图片链接无效或已过期", cause)
+		}
+		return model.ImageFile{}, model.WrapDomainError(model.ErrUnavailable, "拉取生成图片失败", cause)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageDownloadBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageDownloadBytes+1))
 	if err != nil {
 		return model.ImageFile{}, err
+	}
+	if int64(len(data)) > maxImageDownloadBytes {
+		return model.ImageFile{}, model.ErrBadInput("生成图片体积超过 25 MiB 限制")
 	}
 	mediaType := "image/png"
 	if ct := model.NormalizeMIME(resp.Header.Get("Content-Type")); ct != "" {

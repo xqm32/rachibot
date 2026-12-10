@@ -43,6 +43,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			name:      "bg must not depend on internal packages",
 			forbidden: []string{moduleInternalPrefix},
 		},
+		"internal/netguard": {
+			name:      "netguard must remain pure stdlib SSRF leaf package",
+			forbidden: []string{moduleInternalPrefix, "regexp"},
+		},
 		"internal/cards": {
 			name: "cards adapter must not depend on config, store, memos, command, pipeline, server, telegram, or provider",
 			forbidden: []string{
@@ -137,6 +141,9 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			impPath := strings.Trim(imp.Path.Value, `"`)
 			if dir == "internal/dsl" && strings.HasPrefix(impPath, moduleInternalPrefix) && impPath != moduleInternalPrefix+"model" {
 				t.Errorf("%s imports %q: %s", p, impPath, r.name)
+				continue
+			}
+			if dir == "internal/config" && impPath == moduleInternalPrefix+"netguard" {
 				continue
 			}
 			for _, forbid := range r.forbidden {

@@ -471,24 +471,16 @@ func buildUserParts(inv dsl.Invocation, enrichedParts []model.Part, msg, ref str
 	return userParts
 }
 
-const maxHistoryDataURLLen = 64 << 10 // 64 KiB
-
 func sanitizeHistoryMessages(msgs []model.Message) []model.Message {
 	sanitized := make([]model.Message, len(msgs))
 	for i, m := range msgs {
 		parts := make([]model.Part, len(m.Parts))
 		for j, pt := range m.Parts {
-			switch v := pt.(type) {
-			case model.InlineFilePart:
-				parts[j] = model.TextPart{Text: "[image omitted from history]"}
-			case model.FilePart:
-				if len(v.URL) > maxHistoryDataURLLen && len(v.URL) >= 5 && strings.EqualFold(v.URL[:5], "data:") {
-					parts[j] = model.TextPart{Text: "[image omitted from history]"}
-				} else {
-					parts[j] = v
-				}
-			case model.TextPart:
-				parts[j] = v
+			switch pt.(type) {
+			case model.InlineFilePart, model.FilePart:
+				parts[j] = model.TextPart{Text: "[attachment omitted from history]"}
+			case model.TextPart, nil:
+				parts[j] = pt
 			}
 		}
 		sanitized[i] = model.Message{Role: m.Role, Parts: parts}

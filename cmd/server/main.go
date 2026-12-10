@@ -28,11 +28,21 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	application, err := app.New(ctx, "rachibot-server")
+	application, err := app.NewServer(ctx)
 	if err != nil {
 		return err
 	}
 	defer application.Close()
+
+	if application.Cfg.BotToken != "" && application.Bot != nil {
+		go func() {
+			menuCtx, menuCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer menuCancel()
+			if menuErr := application.Bot.SetMyCommands(menuCtx); menuErr != nil && !errors.Is(menuErr, context.Canceled) {
+				slog.Warn("telegram setMyCommands failed", "err", menuErr)
+			}
+		}()
+	}
 
 	httpServer := &http.Server{
 		Addr:              ":" + application.Cfg.Port,
@@ -60,12 +70,12 @@ func run() error {
 	}
 
 	slog.Info("shutting down rachibot server")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		slog.Error("http shutdown failed", "err", err)
 	}
-	application.Drain(20 * time.Second)
+	application.Drain(15 * time.Second)
 	slog.Info("shutdown complete")
 	return nil
 }

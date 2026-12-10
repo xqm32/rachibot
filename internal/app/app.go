@@ -23,7 +23,7 @@ import (
 	"github.com/xqm32/rachibot/internal/telemetry"
 )
 
-// App holds the initialized runtime components shared by server and bot commands.
+// App holds the initialized runtime components shared by server and bot entrypoints.
 type App struct {
 	Cfg          config.Config
 	KV           *store.RedisStore
@@ -33,12 +33,12 @@ type App struct {
 	Pipeline     *pipeline.Pipeline
 	Bot          *telegram.Bot
 	Server       *server.Server
+	bgCtx        context.Context
 	cancelBG     context.CancelFunc
 	shutdownOTel func(context.Context) error
 }
 
-// New loads configuration and constructs all stores, HTTP clients, AI providers, and handlers.
-func New(ctx context.Context, serviceName string) (*App, error) {
+func newCore(ctx context.Context, serviceName string) (*App, error) {
 	cfg := config.Load()
 
 	shutdownOTel, err := telemetry.SetupOTel(ctx, serviceName)
@@ -108,17 +108,6 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 		Cards:       cardRenderer,
 		BaseContext: bgCtx,
 	}, pipe, tgHTTPClient)
-	srv := server.New(server.Options{
-		BotToken:              cfg.BotToken,
-		APIToken:              cfg.APIToken,
-		TelegramWebhookSecret: cfg.TelegramWebhookSecret,
-		MemosWebhookSecret:    cfg.MemosWebhookSecret,
-		Pinger:                kv,
-		Memos:                 memosClient,
-		Pipeline:              pipe,
-		Bot:                   bot,
-		BaseContext:           bgCtx,
-	})
 
 	return &App{
 		Cfg:          cfg,
@@ -128,47 +117,118 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 		Memos:        memosClient,
 		Pipeline:     pipe,
 		Bot:          bot,
-		Server:       srv,
+		bgCtx:        bgCtx,
 		cancelBG:     cancelBG,
 		shutdownOTel: shutdownOTel,
 	}, nil
 }
 
-// Drain stops new background task admissions, then waits up to grace for in-flight
-// background work to finish before canceling any remaining detached jobs.
+// NewServer constructs the full HTTP server runtime (including Telegram & Memos webhook handling).
+func NewServer(ctx context.Context) (*App, error) {
+	a, err := newCore(ctx, "rachibot-server")
+	if err != nil {
+		return nil, err
+	}
+	a.Server = server.New(server.Options{
+		BotToken:              a.Cfg.BotToken,
+		APIToken:              a.Cfg.APIToken,
+		TelegramWebhookSecret: a.Cfg.TelegramWebhookSecret,
+		MemosWebhookSecret:    a.Cfg.MemosWebhookSecret,
+		Pinger:                a.KV,
+		Memos:                 a.Memos,
+		Pipeline:              a.Pipeline,
+		Bot:                   a.Bot,
+		BaseContext:           a.bgCtx,
+	})
+	return a, nil
+}
+
+// NewBot constructs the Telegram long-polling worker runtime without allocating an HTTP webhook server.
+func NewBot(ctx context.Context) (*App, error) {
+	return newCore(ctx, "rachibot-bot")
+}
+
+// Drain stops admitting new work and drains worker pools in topological DAG order:
+// first upstream edge pools (Server / Bot), then downstream Pipeline pool, sharing one grace deadline.
 func (a *App) Drain(grace time.Duration) {
-	a.Server.Close()
-	a.Bot.Close()
-	a.Pipeline.Close()
+	if a.Server != nil {
+		a.Server.Close()
+	}
+	if a.Bot != nil {
+		a.Bot.Close()
+	}
 
 	if grace <= 0 {
+		if a.Pipeline != nil {
+			a.Pipeline.Close()
+		}
 		a.cancelBG()
 		return
 	}
-	var wg sync.WaitGroup
-	wg.Go(a.Server.Wait)
-	wg.Go(a.Bot.Wait)
-	wg.Go(a.Pipeline.Wait)
 
+	deadline := time.Now().Add(grace)
+	edgeCompleted := waitGroupDeadline(func() {
+		var edgeWG sync.WaitGroup
+		if a.Server != nil {
+			edgeWG.Go(a.Server.Wait)
+		}
+		if a.Bot != nil {
+			edgeWG.Go(a.Bot.Wait)
+		}
+		edgeWG.Wait()
+	}, deadline)
+
+	// Close downstream Pipeline only after upstream edge tasks have entered or completed,
+	// avoiding bg.ErrPoolClosed on in-flight Telegram/Memos webhook tasks.
+	if a.Pipeline != nil {
+		a.Pipeline.Close()
+	}
+
+	pipeCompleted := false
+	if edgeCompleted {
+		pipeCompleted = waitGroupDeadline(func() {
+			if a.Pipeline != nil {
+				a.Pipeline.Wait()
+			}
+		}, deadline)
+	}
+
+	if !edgeCompleted || !pipeCompleted {
+		slog.Warn("drain timeout exceeded; canceling remaining background tasks", "grace", grace.String())
+		a.cancelBG()
+		_ = waitGroupDeadline(func() {
+			var allWG sync.WaitGroup
+			if a.Server != nil {
+				allWG.Go(a.Server.Wait)
+			}
+			if a.Bot != nil {
+				allWG.Go(a.Bot.Wait)
+			}
+			if a.Pipeline != nil {
+				allWG.Go(a.Pipeline.Wait)
+			}
+			allWG.Wait()
+		}, time.Now().Add(2*time.Second))
+	}
+}
+
+func waitGroupDeadline(waitFn func(), deadline time.Time) bool {
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
 	done := make(chan struct{})
 	go func() {
-		wg.Wait()
+		waitFn()
 		close(done)
 	}()
-
-	timer := time.NewTimer(grace)
+	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
-		slog.Warn("drain timeout exceeded; canceling remaining background tasks", "grace", grace.String())
-		a.cancelBG()
-		finalWait := time.NewTimer(2 * time.Second)
-		defer finalWait.Stop()
-		select {
-		case <-done:
-		case <-finalWait.C:
-		}
+		return false
 	}
 }
 

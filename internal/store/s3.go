@@ -99,7 +99,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, er
 		Bucket: aws.String(s.bucket),
 		Prefix: aws.String(prefix),
 	})
-	for paginator.HasMorePages() {
+	for paginator.HasMorePages() && len(out) < maxListObjects {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
 			return nil, err
@@ -118,12 +118,18 @@ func (s *S3Store) List(ctx context.Context, prefix string) (out []ObjectInfo, er
 				LastModified: lm,
 				Size:         size,
 			})
+			if len(out) >= maxListObjects {
+				break
+			}
 		}
 	}
 	return out, nil
 }
 
-const maxS3JSONBytes = 16 << 20 // 16 MiB
+const (
+	maxListObjects = 1000
+	maxS3JSONBytes = 16 << 20 // 16 MiB
+)
 
 // Exists reports whether key is stored in the bucket without downloading its body.
 func (s *S3Store) Exists(ctx context.Context, key string) (exists bool, err error) {

@@ -239,6 +239,7 @@ func TestShortCircuitCommands(t *testing.T) {
 	}))
 	defer roomSrv.Close()
 	d.HTTPClient = roomSrv.Client()
+	d.PublicHTTPClient = roomSrv.Client()
 	kv.kv["key:$urls"] = "S1: " + roomSrv.URL
 	kv.kv["key:#announcement"] = "🈚️"
 	r, ok, err = run(model.Request{Msg: "r"})

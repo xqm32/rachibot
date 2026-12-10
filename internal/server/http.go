@@ -122,7 +122,7 @@ func (s *Server) Handler() http.Handler {
 			if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/readyz") {
 				return false
 			}
-			if s.botToken != "" && r.URL.Path == "/"+s.botToken {
+			if s.botToken != "" && strings.Contains(r.URL.Path, s.botToken) {
 				return false
 			}
 			return true
@@ -131,7 +131,7 @@ func (s *Server) Handler() http.Handler {
 			if r.Pattern != "" {
 				return r.Pattern
 			}
-			return r.Method + " " + r.URL.Path
+			return r.Method
 		}),
 	)
 }

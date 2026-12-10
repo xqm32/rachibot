@@ -12,6 +12,38 @@ import (
 	"github.com/xqm32/rachibot/internal/model"
 )
 
+type upstreamHTTPError struct {
+	status int
+	domain error
+	cause  error
+}
+
+func (e *upstreamHTTPError) Error() string { return e.domain.Error() }
+
+func (e *upstreamHTTPError) Unwrap() []error { return []error{e.domain, e.cause} }
+
+func (e *upstreamHTTPError) HTTPStatusCode() int { return e.status }
+
+func newUpstreamHTTPError(status int, targetURL string, rawBody []byte) error {
+	raw := strings.TrimSpace(string(rawBody))
+	cause := fmt.Errorf("request %s failed with status %d: %s", targetURL, status, raw)
+	msg := model.ExtractErrorMessage(raw)
+	if msg == "" {
+		msg = fmt.Sprintf("upstream request failed (status %d)", status)
+	}
+	var domain error
+	switch status {
+	case http.StatusTooManyRequests:
+		domain = model.ErrTooManyRequests(msg)
+	case http.StatusNotFound:
+		domain = model.ErrMissing(msg)
+	default:
+		// Upstream 400/401/403/5xx are integration or upstream errors, never downstream client errors.
+		domain = model.ErrServiceUnavailable(msg)
+	}
+	return &upstreamHTTPError{status: status, domain: domain, cause: cause}
+}
+
 func doRequest(ctx context.Context, client *http.Client, method, targetURL string, reqBody []byte, headers map[string]string) (*http.Response, error) {
 	if client == nil {
 		client = http.DefaultClient
@@ -45,13 +77,7 @@ func fetchBytes(ctx context.Context, client *http.Client, method, targetURL stri
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		raw := strings.TrimSpace(string(data))
-		cause := fmt.Errorf("request %s failed with status %d: %s", targetURL, resp.StatusCode, raw)
-		msg := model.ExtractErrorMessage(raw)
-		if msg == "" {
-			msg = fmt.Sprintf("upstream request failed (status %d)", resp.StatusCode)
-		}
-		return nil, model.NewHTTPErrorWithCause(resp.StatusCode, msg, cause)
+		return nil, newUpstreamHTTPError(resp.StatusCode, targetURL, data)
 	}
 	return data, nil
 }
@@ -72,13 +98,7 @@ func fetchJSON[T any](ctx context.Context, client *http.Client, method, targetUR
 		if readErr != nil {
 			return zero, readErr
 		}
-		raw := strings.TrimSpace(string(data))
-		cause := fmt.Errorf("request %s failed with status %d: %s", targetURL, resp.StatusCode, raw)
-		msg := model.ExtractErrorMessage(raw)
-		if msg == "" {
-			msg = fmt.Sprintf("upstream request failed (status %d)", resp.StatusCode)
-		}
-		return zero, model.NewHTTPErrorWithCause(resp.StatusCode, msg, cause)
+		return zero, newUpstreamHTTPError(resp.StatusCode, targetURL, data)
 	}
 
 	var out T

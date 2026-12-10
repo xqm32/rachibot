@@ -165,6 +165,26 @@ func TestWrapTransportSkipsTelegramHost(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)
 	}
+
+	stub := &stubIdleTransport{base: srv.Client().Transport}
+	wrapped := &http.Client{Transport: WrapTransport(stub)}
+	wrapped.CloseIdleConnections()
+	if !stub.closedIdle {
+		t.Fatal("expected CloseIdleConnections to propagate through WrapTransport")
+	}
+}
+
+type stubIdleTransport struct {
+	base       http.RoundTripper
+	closedIdle bool
+}
+
+func (s *stubIdleTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return s.base.RoundTrip(r)
+}
+
+func (s *stubIdleTransport) CloseIdleConnections() {
+	s.closedIdle = true
 }
 
 func TestEndSpanAndServerSpanErrors(t *testing.T) {

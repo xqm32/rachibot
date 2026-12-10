@@ -9,11 +9,8 @@ import (
 	"net/url"
 	"syscall"
 	"time"
-)
 
-var (
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	benchPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	"github.com/xqm32/rachibot/internal/netguard"
 )
 
 // NewHTTPClient returns an *http.Client configured with a compact HTTP/2
@@ -39,7 +36,7 @@ func NewHTTPClientWithTransport(timeout time.Duration, rt http.RoundTripper) *ht
 func NewSafePublicHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: newTransport(nil, blockPrivateNetworkControl, 8, 2, 16, 30*time.Second),
+		Transport: newTransport(nil, netguard.Control, 8, 2, 16, 30*time.Second),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("stopped after 5 redirects")
@@ -59,22 +56,9 @@ func NewBaseTransport() *http.Transport {
 }
 
 // IsBlockedIP reports whether addr is a loopback, private, link-local, CGNAT,
-// multicast, unspecified, or invalid address that must not be reached by untrusted fetches.
+// NAT64, multicast, unspecified, reserved, or invalid address that must not be reached by untrusted fetches.
 func IsBlockedIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	return cgnatPrefix.Contains(addr) || benchPrefix.Contains(addr)
+	return netguard.IsBlockedIP(addr)
 }
 
 func newTransport(
@@ -99,20 +83,4 @@ func newTransport(
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
-}
-
-func blockPrivateNetworkControl(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("invalid dial address %q: %w", address, err)
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("invalid dial ip %q: %w", host, err)
-	}
-	addr = addr.Unmap()
-	if IsBlockedIP(addr) {
-		return fmt.Errorf("ssrf blocked: target ip %s is not allowed", addr.String())
-	}
-	return nil
 }

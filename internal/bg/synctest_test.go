@@ -177,7 +177,6 @@ func TestAdaptiveLimiterAIMDSynctest(t *testing.T) {
 			MaxLimit:     16,
 			InitialLimit: 4,
 			MaxQueueWait: 200 * time.Millisecond,
-			MinRTTWindow: 10 * time.Second,
 		})
 
 		// 1. Acquire 4 slots and trigger AIMD Drop -> limit shrinks from 4 to 2 (floor(4*0.7)=2).
@@ -198,7 +197,7 @@ func TestAdaptiveLimiterAIMDSynctest(t *testing.T) {
 			lease.Ignore()
 		}
 
-		// 2. Occupy both remaining slots -> 3rd waiter hits CoDel ErrAdaptiveShed at 200ms virtual time.
+		// 2. Occupy both remaining slots -> 3rd waiter hits ErrAdaptiveShed at 200ms and unlinks immediately in O(1).
 		l1, err := l.Acquire(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -210,21 +209,31 @@ func TestAdaptiveLimiterAIMDSynctest(t *testing.T) {
 		if _, err := l.Acquire(t.Context()); !errors.Is(err, ErrAdaptiveShed) {
 			t.Fatalf("3rd Acquire err = %v, want ErrAdaptiveShed", err)
 		}
+		l.mu.Lock()
+		waiters := l.waiterLen
+		l.mu.Unlock()
+		if waiters != 0 {
+			t.Fatalf("canceled waiter leaked in queue: waiterLen=%d", waiters)
+		}
 		l1.Ignore()
 		l2.Ignore()
 
-		// 3. Steady fast Success samples probe capacity smoothly upward via Gradient2 + AIMD.
-		for range 30 {
+		// 3. Mixed fast (10ms) and slow (2s) healthy Success samples probe upward without RTT collapse.
+		for i := range 20 {
 			lease, err := l.Acquire(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(10 * time.Millisecond)
+			if i == 0 {
+				time.Sleep(10 * time.Millisecond)
+			} else {
+				time.Sleep(2 * time.Second)
+			}
 			lease.Success()
 		}
 		inFlight, limRecovered := l.Stats()
-		if inFlight != 0 || limRecovered <= 2 {
-			t.Fatalf("expected recovery above 2 and zero inFlight, got inFlight=%d limit=%d", inFlight, limRecovered)
+		if inFlight != 0 || limRecovered < 5 {
+			t.Fatalf("expected healthy heterogeneous AIMD growth without RTT collapse, got inFlight=%d limit=%d", inFlight, limRecovered)
 		}
 	})
 }

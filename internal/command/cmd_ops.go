@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/dsl"
 	"github.com/xqm32/rachibot/internal/model"
+	"github.com/xqm32/rachibot/internal/netguard"
 )
 
 var (
@@ -45,7 +44,7 @@ func inspectPublicTLSCert(ctx context.Context, host, addr string) (tlsCertInfo, 
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{
 			Timeout: 8 * time.Second,
-			Control: blockPrivateNetworkAddr,
+			Control: netguard.Control,
 		},
 		Config: &tls.Config{
 			ServerName: host,
@@ -77,30 +76,6 @@ func inspectPublicTLSCert(ctx context.Context, host, addr string) (tlsCertInfo, 
 		TLSVersion:  state.Version,
 		CipherSuite: state.CipherSuite,
 	}, nil
-}
-
-var (
-	opsCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	opsBenchPrefix = netip.MustParsePrefix("198.18.0.0/15")
-)
-
-func blockPrivateNetworkAddr(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("invalid dial address %q: %w", address, err)
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("invalid dial ip %q: %w", host, err)
-	}
-	addr = addr.Unmap()
-	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
-		opsCGNATPrefix.Contains(addr) || opsBenchPrefix.Contains(addr) {
-		return fmt.Errorf("ssrf blocked: target ip %s is not allowed", addr.String())
-	}
-	return nil
 }
 
 func handlePkg(ctx context.Context, d *Deps, _ dsl.Invocation, rest string) (model.Response, error) {

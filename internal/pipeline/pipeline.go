@@ -66,6 +66,14 @@ type Options struct {
 	RateLimitPerMin int
 }
 
+type upstreamPool uint8
+
+const (
+	poolGemini upstreamPool = iota
+	poolOpenRouter
+	poolOpenCode
+)
+
 // Pipeline orchestrates the multi-pass request lifecycle:
 // Parse -> TagRoute -> ShortCircuit -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval.
 type Pipeline struct {
@@ -81,7 +89,7 @@ type Pipeline struct {
 	raceTimeout     time.Duration
 	pool            *bg.Pool
 	limiter         *bg.RateLimiter
-	backendLimiters map[string]*bg.AdaptiveLimiter
+	poolLimiters    [3]*bg.AdaptiveLimiter
 	memoRetryBudget *bg.RetryBudget
 	imgCacheSF      singleflight.Group
 }
@@ -117,11 +125,10 @@ func New(opts Options) *Pipeline {
 		raceTimeout: race,
 		pool:        bg.New(opts.BaseContext, maxBG, bgTimeout),
 		limiter:     bg.NewRateLimiter(opts.RateLimitPerMin),
-		backendLimiters: map[string]*bg.AdaptiveLimiter{
-			"gemini":     bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
-			"openrouter": bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
-			"opencode":   bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
-			"jev":        bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+		poolLimiters: [3]*bg.AdaptiveLimiter{
+			poolGemini:     bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+			poolOpenRouter: bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
+			poolOpenCode:   bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
 		},
 		memoRetryBudget: bg.NewRetryBudget(10, 0.2),
 	}

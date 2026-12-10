@@ -27,7 +27,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	application, err := app.New(ctx, "rachibot-bot")
+	application, err := app.NewBot(ctx)
 	if err != nil {
 		return err
 	}

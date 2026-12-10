@@ -19,6 +19,9 @@ import (
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/telegram"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type stubPinger struct {
@@ -385,5 +388,40 @@ func TestMemosWebhookIdempotentDeduplication(t *testing.T) {
 
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("pipeline Handle calls = %d, want 2 (duplicate memos/101 suppressed)", got)
+	}
+}
+
+func TestServerOTelFilterAndLowCardinalitySpans(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prevTP)
+		_ = tp.Shutdown(context.Background())
+	}()
+
+	bot := telegram.NewBot(telegram.Config{BotToken: "123456:SECRET_BOT_TOKEN"}, &stubPipeline{}, http.DefaultClient)
+	srv := New(Options{
+		BotToken: "123456:SECRET_BOT_TOKEN",
+		Pipeline: &stubPipeline{},
+		Bot:      bot,
+	})
+	h := srv.Handler()
+
+	// Near-miss bot token path must NOT create any OTel span or leak token.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/123456:SECRET_BOT_TOKEN/extra", nil))
+
+	// Arbitrary unmatched 404 probe path must use low-cardinality method-only span name.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/wp-login.php", nil))
+
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected exactly 1 recorded span (token path filtered), got %d", len(spans))
+	}
+	if spans[0].Name != http.MethodGet {
+		t.Fatalf("span name = %q, want %q (no raw path cardinality)", spans[0].Name, http.MethodGet)
 	}
 }
