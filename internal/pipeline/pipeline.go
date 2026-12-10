@@ -77,6 +77,7 @@ const (
 // Pipeline orchestrates the multi-pass request lifecycle:
 // Parse -> TagRoute -> ShortCircuit -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval.
 type Pipeline struct {
+	baseCtx         context.Context
 	deps            *command.Deps
 	kv              store.KVStore
 	mainS3          ObjectStore
@@ -96,6 +97,10 @@ type Pipeline struct {
 
 // New constructs a Pipeline from opts.
 func New(opts Options) *Pipeline {
+	baseCtx := opts.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	tracer := opts.Tracer
 	if tracer == nil {
 		tracer = defaultTracer
@@ -113,6 +118,7 @@ func New(opts Options) *Pipeline {
 		maxBG = defaultMaxBGJobs
 	}
 	return &Pipeline{
+		baseCtx:     baseCtx,
 		deps:        opts.Deps,
 		kv:          opts.KV,
 		mainS3:      opts.MainS3,
@@ -123,7 +129,7 @@ func New(opts Options) *Pipeline {
 		openCode:    opts.OpenCode,
 		tracer:      tracer,
 		raceTimeout: race,
-		pool:        bg.New(opts.BaseContext, maxBG, bgTimeout),
+		pool:        bg.New(baseCtx, maxBG, bgTimeout),
 		limiter:     bg.NewRateLimiter(opts.RateLimitPerMin),
 		poolLimiters: [3]*bg.AdaptiveLimiter{
 			poolGemini:     bg.NewAdaptiveLimiter(bg.AdaptiveConfig{}),
@@ -225,8 +231,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	}
 
 	if !inv.Escaped {
-		switch inv.Msg {
-		case "clear":
+		switch {
+		case inv.Msg == "clear" && inv.Name == "":
 			n, err := p.kv.Del(ctx, store.ContextKey(inv.QQ, inv.Group))
 			if err != nil {
 				return nil, "error", "", err
@@ -235,8 +241,8 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 				return textResp("📭 当前没有需要清空的会话记忆"), "builtin", "", nil
 			}
 			return textResp("🧹 已清空当前会话记忆"), "builtin", "", nil
-		case "context":
-			convContext, err := p.loadContext(ctx, inv, true)
+		case (inv.Msg == "context" && inv.Name == "") || (inv.Msg == "" && inv.Ref == "" && inv.Attachment == nil && inv.Context.Enabled()):
+			convContext, _, _, err := p.loadContext(ctx, inv, true)
 			if err != nil {
 				return nil, "error", "", err
 			}
@@ -293,8 +299,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 
 	skipCtx := delta.SkipContext && !inv.Context.Enabled() && !inv.Tags.Has("context")
 	var convContext []model.Message
+	var explicitLen int
+	var hasExplicitLen bool
 	if !skipCtx {
-		convContext, err = p.loadContext(ctx, inv, false)
+		convContext, explicitLen, hasExplicitLen, err = p.loadContext(ctx, inv, false)
 		if err != nil {
 			return nil, "error", target.Backend(), err
 		}
@@ -310,11 +318,6 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		combined = append(combined, delta.InlineInstructions...)
 		combined = append(combined, instructions...)
 		instructions = combined
-	}
-
-	mode, err := p.resolveEvalMode(ctx, target, inv.Tags)
-	if err != nil {
-		return nil, "error", target.Backend(), err
 	}
 
 	ref := inv.Ref
@@ -333,10 +336,22 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	}
 	turnMessages := []model.Message{{Role: model.RoleUser, Parts: userParts}}
 	allMessages := append(append([]model.Message(nil), convContext...), turnMessages...)
+	enrichedText := extractTextParts(delta.Parts)
 
-	call, err := buildProviderCall(target, instructions, allMessages, imageOpts, msg, ref)
+	call, err := buildProviderCall(target, instructions, allMessages, imageOpts, enrichedText, msg, ref)
 	if err != nil {
 		return nil, "error", target.Backend(), err
+	}
+
+	mode, err := p.resolveEvalMode(ctx, target, inv.Tags, instructions, allMessages, enrichedText, msg, ref)
+	if err != nil {
+		return nil, "error", target.Backend(), err
+	}
+
+	if !skipCtx && hasExplicitLen {
+		if _, saveErr := p.kv.HSet(ctx, store.PrefKey(inv.QQ, inv.Group), "length", strconv.Itoa(explicitLen)); saveErr != nil {
+			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "group", inv.Group, "err", saveErr)
+		}
 	}
 
 	plan := ResolvedAIPlan{
@@ -349,6 +364,7 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 		TurnMessages:      turnMessages,
 		RawMsg:            msg,
 		RawRef:            ref,
+		JudgeQuestion:     buildJudgeQuestion(enrichedText, ref, msg),
 		WantMemo:          inv.Tags.Has("memo"),
 		SkipContext:       skipCtx,
 		ImageCacheKey:     computeImageCacheKey(delta.ImageCache.Namespace, call),
@@ -367,9 +383,10 @@ func (p *Pipeline) handle(ctx context.Context, req model.Request) (model.Respons
 	return resp, outcome, call.Backend(), err
 }
 
-type cachedImageOutcome struct {
-	resp    model.Response
-	outcome string
+type cachedImageArtifact struct {
+	keys         []string
+	fallbackText string
+	preExisting  bool
 }
 
 func (p *Pipeline) tryImageCacheHit(ctx context.Context, key string) (model.Response, bool) {
@@ -394,7 +411,10 @@ func (p *Pipeline) tryImageCacheHit(ctx context.Context, key string) (model.Resp
 func (p *Pipeline) evalWithImageCache(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	switch plan.Mode.(type) {
 	case nil, singleMode:
-	case versusMode, debateMode, pipeMode:
+	case versusMode:
+		return p.evalAIPlan(ctx, plan)
+	}
+	if plan.PostProcess != nil || plan.WantMemo {
 		return p.evalAIPlan(ctx, plan)
 	}
 
@@ -409,18 +429,49 @@ func (p *Pipeline) evalWithImageCache(ctx context.Context, plan ResolvedAIPlan) 
 	if plan.ImageCacheRefresh {
 		sfKey = "refresh:" + plan.ImageCacheKey
 	}
-	flightCtx := context.WithoutCancel(ctx)
 	ch := p.imgCacheSF.DoChan(sfKey, func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(p.baseCtx, p.raceTimeout)
+		defer cancel()
+
 		if !plan.ImageCacheRefresh {
-			if cached, hit := p.tryImageCacheHit(flightCtx, plan.ImageCacheKey); hit {
-				return cachedImageOutcome{resp: cached, outcome: "cache_hit"}, nil
+			exists, existsErr := p.mainS3.Exists(flightCtx, plan.ImageCacheKey)
+			if existsErr == nil && exists {
+				return cachedImageArtifact{
+					keys:        []string{plan.ImageCacheKey},
+					preExisting: true,
+				}, nil
 			}
 		}
-		resp, out, evalErr := p.evalAIPlan(flightCtx, plan)
-		if evalErr != nil {
-			return nil, evalErr
+
+		res, genErr := p.generate(flightCtx, plan)
+		if genErr != nil {
+			return nil, genErr
 		}
-		return cachedImageOutcome{resp: resp, outcome: out}, nil
+		p.recordUsage(flightCtx, plan.QQ, plan.Group, res.ModelID, res.Usage)
+		if len(res.Images) == 0 {
+			return cachedImageArtifact{
+				fallbackText: res.Text,
+			}, nil
+		}
+
+		keys := make([]string, 0, len(res.Images))
+		for _, img := range res.Images {
+			key := plan.ImageCacheKey
+			if len(res.Images) != 1 {
+				id, idErr := model.UUIDv7()
+				if idErr != nil {
+					return nil, idErr
+				}
+				key = id + "." + imageExt(img.MediaType)
+			}
+			if putErr := p.mainS3.Put(flightCtx, key, img.Data, img.MediaType); putErr != nil {
+				return nil, putErr
+			}
+			keys = append(keys, key)
+		}
+		return cachedImageArtifact{
+			keys: keys,
+		}, nil
 	})
 
 	select {
@@ -430,88 +481,76 @@ func (p *Pipeline) evalWithImageCache(ctx context.Context, plan ResolvedAIPlan) 
 		if res.Err != nil {
 			return nil, "error", res.Err
 		}
-		out := res.Val.(cachedImageOutcome)
+		art := res.Val.(cachedImageArtifact)
 		cacheStatus := "miss"
 		switch {
 		case plan.ImageCacheRefresh:
 			cacheStatus = "refresh"
-		case out.outcome == "cache_hit" || res.Shared:
+		case res.Shared || art.preExisting:
 			cacheStatus = "hit"
 		}
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String("rachibot.image_cache", cacheStatus))
-		if ir, ok := out.resp.(model.ImagesResponse); ok {
-			return model.ImagesResponse{URLs: slices.Clone(ir.URLs)}, out.outcome, nil
+
+		if len(art.keys) == 0 {
+			return textResp(art.fallbackText), "ai", nil
 		}
-		return out.resp, out.outcome, nil
+
+		urls := make([]string, 0, len(art.keys))
+		for _, key := range art.keys {
+			presigned, presignErr := p.mainS3.PresignGet(ctx, key, time.Hour)
+			if presignErr != nil {
+				return nil, "error", presignErr
+			}
+			urls = append(urls, presigned)
+		}
+		outcome := "ai"
+		if cacheStatus == "hit" {
+			outcome = "cache_hit"
+		}
+		return model.ImagesResponse{URLs: urls}, outcome, nil
 	}
 }
 
-func (p *Pipeline) resolveEvalMode(ctx context.Context, primary provider.Target, tags *dsl.TagSet) (evalMode, error) {
-	if pipeSpecs := tags.Values("pipe"); len(pipeSpecs) > 0 {
-		var stages []provider.Target
-		for _, spec := range pipeSpecs {
-			if len(stages) >= 3 {
-				break
-			}
-			if strings.TrimSpace(spec) == "" {
-				continue
-			}
-			t, err := p.resolveTargetSpec(ctx, spec)
-			if err != nil {
-				return nil, err
-			}
-			stages = append(stages, t)
-		}
-		if len(stages) > 0 {
-			return pipeMode{Stages: stages}, nil
-		}
-	}
-
-	if rawOpponent, ok := tags.First("debate"); ok && strings.TrimSpace(rawOpponent) != "" {
-		opp, err := p.resolveTargetSpec(ctx, rawOpponent)
-		if err != nil {
-			return nil, err
-		}
-		rounds := 2
-		if rawRounds, hasRounds := tags.First("rounds"); hasRounds {
-			if n, convErr := strconv.Atoi(strings.TrimSpace(rawRounds)); convErr == nil {
-				rounds = min(max(n, 1), 3)
-			}
-		}
-		var judgeTarget provider.Target
-		if rawJudge, hasJudge := tags.First("judge"); hasJudge && strings.TrimSpace(rawJudge) != "" {
-			jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
-			if jErr != nil {
-				return nil, jErr
-			}
-			judgeTarget = jt
-		}
-		return debateMode{
-			Opponent: opp,
-			Rounds:   rounds,
-			Judge:    judgeTarget,
-		}, nil
-	}
-
+func (p *Pipeline) resolveEvalMode(
+	ctx context.Context,
+	primary provider.Target,
+	tags *dsl.TagSet,
+	instructions []string,
+	allMessages []model.Message,
+	enrichedText, rawMsg, rawRef string,
+) (evalMode, error) {
 	versusTargets, err := p.resolveVersusTargets(ctx, primary, tags.Values("vs"))
 	if err != nil {
 		return nil, err
 	}
-	if len(versusTargets) > 0 {
-		var judgeTarget provider.Target
-		if rawJudge, ok := tags.First("judge"); ok && strings.TrimSpace(rawJudge) != "" {
-			jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
-			if jErr != nil {
-				return nil, jErr
-			}
-			judgeTarget = jt
-		}
-		return versusMode{
-			Opponents: versusTargets,
-			Judge:     judgeTarget,
-		}, nil
+	if len(versusTargets) == 0 {
+		return singleMode{}, nil
 	}
-	return singleMode{}, nil
+
+	opponents := make([]ProviderCall, 0, len(versusTargets))
+	for _, t := range versusTargets {
+		call, callErr := buildProviderCall(t, instructions, allMessages, nil, enrichedText, rawMsg, rawRef)
+		if callErr != nil {
+			return nil, callErr
+		}
+		opponents = append(opponents, call)
+	}
+
+	var judgeTarget provider.Target
+	if rawJudge, ok := tags.First("judge"); ok && strings.TrimSpace(rawJudge) != "" {
+		jt, jErr := p.resolveTargetSpec(ctx, rawJudge)
+		if jErr != nil {
+			return nil, jErr
+		}
+		if _, isJev := jt.(provider.JevTarget); isJev {
+			return nil, model.ErrBadInput("裁判模型不支持决策模型（jev）")
+		}
+		judgeTarget = jt
+	}
+	return versusMode{
+		Opponents: opponents,
+		Judge:     judgeTarget,
+	}, nil
 }
 
 func (p *Pipeline) resolveTargetSpec(ctx context.Context, spec string) (provider.Target, error) {
@@ -592,7 +631,7 @@ func (p *Pipeline) resolveChain(ctx context.Context, start []string) (name strin
 	return store.ResolveAliasChain(ctx, p.kv, start, maxContextLength)
 }
 
-func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceInspect bool) (out []model.Message, err error) {
+func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceInspect bool) (out []model.Message, explicitLen int, hasExplicitLen bool, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.load_context")
 	defer func() {
 		span.SetAttributes(attribute.Int("rachibot.context_messages", len(out)))
@@ -605,54 +644,50 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 	if !hasExplicit {
 		featCtx, found, err := p.kv.HGet(ctx, prefKey, "context")
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		if !found && inv.Group != "" {
 			featCtx, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "context")
 			if err != nil {
-				return nil, err
+				return nil, 0, false, err
 			}
 		}
 		if featCtx != "true" {
-			return out, nil
+			return out, 0, false, nil
 		}
 	}
 
 	var length int
-	var hasExplicitLen bool
 	if n, ok := inv.Context.Length(); ok {
 		length = n
+		explicitLen = n
 		hasExplicitLen = true
 	} else if v, ok := inv.Tags.First("context"); ok {
 		length, hasExplicitLen = parseContextLength(v, defaultContext)
-	} else {
-		length = defaultContext
-	}
-	if hasExplicitLen {
-		if _, err := p.kv.HSet(ctx, prefKey, "length", strconv.Itoa(length)); err != nil {
-			slog.WarnContext(ctx, "save context length failed", "qq", inv.QQ, "group", inv.Group, "err", err)
+		if hasExplicitLen {
+			explicitLen = length
 		}
 	} else {
 		featLen, found, err := p.kv.HGet(ctx, prefKey, "length")
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
 		if !found && inv.Group != "" {
 			featLen, _, err = p.kv.HGet(ctx, store.PrefGlobalKey(inv.QQ), "length")
 			if err != nil {
-				return nil, err
+				return nil, 0, false, err
 			}
 		}
 		length, _ = parseContextLength(featLen, defaultContext)
 	}
 
 	if length <= 0 {
-		return out, nil
+		return out, explicitLen, hasExplicitLen, nil
 	}
 
 	rawItems, err := p.kv.LRange(ctx, store.ContextKey(inv.QQ, inv.Group), -int64(length), -1)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	for _, item := range rawItems {
 		var turn []model.Message
@@ -662,7 +697,7 @@ func (p *Pipeline) loadContext(ctx context.Context, inv dsl.Invocation, forceIns
 		}
 		out = append(out, turn...)
 	}
-	return out, nil
+	return out, explicitLen, hasExplicitLen, nil
 }
 
 func (p *Pipeline) loadInstructions(

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/bg"
@@ -30,65 +31,37 @@ type raceOutcome struct {
 	err  error
 }
 
-type memoFuture struct {
-	done chan struct{}
-	name string
+type abortFlag struct {
+	mu      sync.Mutex
+	aborted bool
+	cancel  context.CancelFunc
 }
 
-func (m *memoFuture) wait(ctx context.Context) string {
-	if m == nil {
-		return ""
-	}
-	select {
-	case <-m.done:
-		return m.name
-	case <-ctx.Done():
-		return ""
-	}
-}
-
-func (m *memoFuture) tryName() string {
-	if m == nil {
-		return ""
-	}
-	select {
-	case <-m.done:
-		return m.name
-	default:
-		return ""
+func (a *abortFlag) attach(cancel context.CancelFunc) {
+	a.mu.Lock()
+	alreadyAborted := a.aborted
+	a.cancel = cancel
+	a.mu.Unlock()
+	if alreadyAborted && cancel != nil {
+		cancel()
 	}
 }
 
-func startMemoFuture(ctx context.Context, memos MemoStore) *memoFuture {
-	if memos == nil || !memos.Configured() {
-		return nil
+func (a *abortFlag) abort() {
+	a.mu.Lock()
+	a.aborted = true
+	cancel := a.cancel
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	fut := &memoFuture{done: make(chan struct{})}
-	go func() {
-		defer close(fut.done)
-		defer func() {
-			if r := recover(); r != nil {
-				slog.ErrorContext(ctx, "create placeholder memo panic", "panic", r)
-			}
-		}()
-		createCtx, cancel := context.WithTimeout(ctx, memoCreateTimeout)
-		defer cancel()
-		if created, createErr := memos.Create(createCtx, "少女祈祷中..."); createErr == nil {
-			fut.name = created
-			span := trace.SpanFromContext(ctx)
-			span.SetAttributes(attribute.String("rachibot.memo", created))
-			span.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", created)))
-		} else {
-			slog.WarnContext(ctx, "create placeholder memo failed", "err", createErr)
-		}
-	}()
-	return fut
 }
 
 func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.Response, string, error) {
 	hasMemos := p.memos != nil && p.memos.Configured()
 	sender, receiver := bg.NewOneShot[raceOutcome]()
-	memoReady := make(chan *memoFuture, 1)
+	detachedMemoCh := make(chan string, 1)
+	var abort abortFlag
 
 	attrs := []attribute.KeyValue{
 		attribute.String("rachibot.provider", plan.Call.Backend()),
@@ -100,29 +73,44 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		"pipeline.respond",
 		attrs,
 		func(bgCtx context.Context) {
-			memoCtx, cancelMemo := context.WithCancel(bgCtx)
-			mf := startMemoFuture(memoCtx, p.memos)
-			memoReady <- mf
-			// Wait on mf.done before cancelMemo runs so LIFO defer cancels first if needed.
-			if mf != nil {
-				defer func() { <-mf.done }()
-			}
-			defer cancelMemo()
+			genCtx, cancelGen := context.WithCancel(bgCtx)
+			defer cancelGen()
+			abort.attach(cancelGen)
 
-			resp, genErr := p.respond(bgCtx, plan, mf, cancelMemo)
-			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), genErr)
-			if !sender.Deliver(raceOutcome{resp: resp, err: genErr}) && genErr != nil {
-				slog.ErrorContext(bgCtx, "detached respond failed", "memo", mf.tryName(), "err", genErr)
+			resp, memoBody, execErr := p.respond(genCtx, bgCtx, plan, hasMemos)
+			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), execErr)
+			if execErr != nil {
+				if !sender.Deliver(raceOutcome{err: execErr}) {
+					if hasMemos {
+						p.patchDetachedMemo(bgCtx, detachedMemoCh, "❌ "+model.UserErrorMessage(execErr))
+					}
+					slog.ErrorContext(bgCtx, "detached respond failed", "err", execErr)
+				}
+				return
+			}
+
+			if sender.Deliver(raceOutcome{resp: resp}) {
+				if hasMemos && !plan.WantMemo && memoBody != "" {
+					if memoName := p.createMemoBestEffort(bgCtx, memoBody); memoName != "" {
+						span := trace.SpanFromContext(bgCtx)
+						span.SetAttributes(attribute.String("rachibot.memo", memoName))
+						span.AddEvent("memo.archived", trace.WithAttributes(attribute.String("rachibot.memo", memoName)))
+					}
+				}
+				return
+			}
+
+			if hasMemos {
+				p.patchDetachedMemo(bgCtx, detachedMemoCh, memoBody)
 			}
 		},
 		func(bgCtx context.Context, r any) {
-			select {
-			case memoReady <- nil:
-			default:
-			}
 			panicErr := fmt.Errorf("pipeline panic: %v", r)
 			telemetry.RecordSpanError(trace.SpanFromContext(bgCtx), panicErr)
 			if !sender.Deliver(raceOutcome{err: panicErr}) {
+				if hasMemos {
+					p.patchDetachedMemo(bgCtx, detachedMemoCh, "❌ "+model.UserErrorMessage(panicErr))
+				}
 				slog.ErrorContext(bgCtx, "detached respond panic", "panic", r)
 			}
 		},
@@ -148,42 +136,44 @@ func (p *Pipeline) evalAIPlan(ctx context.Context, plan ResolvedAIPlan) (model.R
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
 		handleSpan.AddEvent("race.timeout_detached")
 		if hasMemos {
-			waitCtx, cancel := context.WithTimeout(ctx, memoDetachWaitTimeout)
-			defer cancel()
-			var mf *memoFuture
-			select {
-			case mf = <-memoReady:
-			case <-waitCtx.Done():
+			createCtx, cancel := context.WithTimeout(ctx, memoDetachWaitTimeout)
+			memoName, createErr := p.memos.Create(createCtx, "少女祈祷中...")
+			cancel()
+			if createErr == nil && memoName != "" {
+				detachedMemoCh <- memoName
+				close(detachedMemoCh)
+				handleSpan.SetAttributes(attribute.String("rachibot.memo", memoName))
+				return textResp(p.memos.MemoURL(memoName)), "ai_detached", nil
 			}
-			return textResp(p.memos.MemoURL(mf.wait(waitCtx))), "ai_detached", nil
+			slog.WarnContext(ctx, "create detached placeholder memo failed", "err", createErr)
 		}
-		return textResp(""), "ai_detached", nil
+		close(detachedMemoCh)
+		abort.abort()
+		return nil, "error", model.ErrServiceUnavailable("请求处理超时，请稍后重试")
 	case <-ctx.Done():
 		if out, delivered := receiver.Detach(); delivered {
 			handleSpan.SetAttributes(attribute.Bool("rachibot.detached", false))
 			return out.resp, "ai", out.err
 		}
 		handleSpan.SetAttributes(attribute.Bool("rachibot.detached", true))
+		close(detachedMemoCh)
+		abort.abort()
 		return nil, "error", ctx.Err()
 	}
 }
 
-func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *memoFuture, cancelMemo context.CancelFunc) (model.Response, error) {
+func (p *Pipeline) respond(genCtx, bgCtx context.Context, plan ResolvedAIPlan, hasMemos bool) (model.Response, string, error) {
 	var res provider.GenerateResult
 	var err error
 	switch mode := plan.Mode.(type) {
 	case nil, singleMode:
-		res, err = p.generate(ctx, plan)
+		res, err = p.generate(genCtx, plan)
 	case versusMode:
-		res, err = p.generateVersus(ctx, plan, mode)
-	case debateMode:
-		res, err = p.generateDebate(ctx, plan, mode)
-	case pipeMode:
-		res, err = p.generatePipe(ctx, plan, mode)
+		res, err = p.generateVersus(genCtx, plan, mode)
 	}
 	if err == nil && plan.PostProcess != nil {
 		var formatted string
-		formatted, err = plan.PostProcess.Apply(ctx, res.Text, plan.Call.RawSpec())
+		formatted, err = plan.PostProcess.Apply(genCtx, res.Text, plan.Call.RawSpec())
 		if err == nil {
 			res.Text = formatted
 			res.Messages = []model.Message{{
@@ -193,21 +183,24 @@ func (p *Pipeline) respond(ctx context.Context, plan ResolvedAIPlan, memoFut *me
 		}
 	}
 	if err != nil {
-		if memoFut != nil {
-			patchCtx, cancelPatch := context.WithTimeout(ctx, 100*time.Millisecond)
-			memoName := memoFut.wait(patchCtx)
-			cancelPatch()
-			if memoName != "" {
-				p.patchMemoBestEffort(ctx, memoName, "❌ "+model.UserErrorMessage(err))
-			} else if cancelMemo != nil {
-				cancelMemo()
-			}
-		}
-		return nil, err
+		return nil, "", err
 	}
 
-	memoName := memoFut.wait(ctx)
-	return p.postProcess(ctx, res, plan, memoName)
+	resp, memoBody, ppErr := p.postProcessCore(bgCtx, res, plan)
+	if ppErr != nil {
+		return nil, "", ppErr
+	}
+	if plan.WantMemo && hasMemos && memoBody != "" {
+		if memoName := p.createMemoBestEffort(bgCtx, memoBody); memoName != "" {
+			span := trace.SpanFromContext(bgCtx)
+			span.SetAttributes(attribute.String("rachibot.memo", memoName))
+			span.AddEvent("memo.created", trace.WithAttributes(attribute.String("rachibot.memo", memoName)))
+			if tr, ok := resp.(model.TextResponse); ok {
+				resp = textResp("📝 " + p.memos.MemoURL(memoName) + "\n\n" + tr.Text)
+			}
+		}
+	}
+	return resp, memoBody, nil
 }
 
 func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode versusMode) (provider.GenerateResult, error) {
@@ -216,34 +209,29 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	)
 	defer span.End()
 
-	contenders := make([]provider.Target, 0, 1+len(mode.Opponents))
-	contenders = append(contenders, plan.Call.Target())
-	contenders = append(contenders, mode.Opponents...)
+	calls := make([]ProviderCall, 0, 1+len(mode.Opponents))
+	calls = append(calls, plan.Call)
+	calls = append(calls, mode.Opponents...)
 
-	entries := make([]versusEntry, len(contenders))
+	entries := make([]versusEntry, len(calls))
 	grp, grpCtx := errgroup.WithContext(ctx)
 	grp.SetLimit(4)
-	for i, contender := range contenders {
+	for i, call := range calls {
 		grp.Go(func() error {
 			started := time.Now()
-			var (
-				subPlan ResolvedAIPlan
-				out     provider.GenerateResult
-				genErr  error
-			)
+			var subPlan ResolvedAIPlan
 			if i == 0 {
 				subPlan = plan
 				subPlan.Mode = singleMode{}
 				subPlan.PostProcess = nil
 			} else {
-				subPlan, genErr = plan.withSingleSubCall(contender, plan.Instructions, plan.AllMessages, plan.RawMsg, plan.RawRef)
+				subPlan = plan.withSingleCall(call)
 			}
-			if genErr == nil {
-				out, genErr = p.generate(grpCtx, subPlan)
-			}
+			out, genErr := p.generate(grpCtx, subPlan)
 			entries[i] = versusEntry{
-				Label:   formatContenderLabel(i, contender),
+				Label:   formatContenderLabel(i, call.Target()),
 				Text:    out.Text,
+				Usage:   out.Usage,
 				Latency: time.Since(started),
 				Err:     genErr,
 			}
@@ -254,9 +242,9 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 
 	var succeeded int
 	var firstErr error
-	modelIDs := make([]string, len(contenders))
+	modelIDs := make([]string, len(calls))
 	for i, e := range entries {
-		modelIDs[i] = contenders[i].RawSpec()
+		modelIDs[i] = calls[i].RawSpec()
 		if e.Err == nil {
 			succeeded++
 		} else if firstErr == nil {
@@ -268,18 +256,20 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	}
 
 	var judgeLabel, judgeVerdict string
+	var judgeUsage map[string]any
 	if mode.Judge != nil && succeeded >= 2 {
 		judgeLabel = mode.Judge.RawSpec()
-		judgePrompt := buildJudgePrompt(plan.RawMsg, entries)
-		judgePlan, jErr := plan.withSingleSubCall(mode.Judge, nil, []model.Message{{
+		judgePrompt := buildJudgePrompt(plan.JudgeQuestion, entries)
+		judgeCall, jErr := buildProviderCall(mode.Judge, nil, []model.Message{{
 			Role:  model.RoleUser,
 			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
-		}}, judgePrompt, "")
+		}}, nil, "", judgePrompt, "")
 		if jErr == nil {
 			var jRes provider.GenerateResult
-			jRes, jErr = p.generate(ctx, judgePlan)
+			jRes, jErr = p.generate(ctx, plan.withSingleCall(judgeCall))
 			if jErr == nil {
 				judgeVerdict = jRes.Text
+				judgeUsage = jRes.Usage
 			}
 		}
 		if jErr != nil {
@@ -290,123 +280,8 @@ func (p *Pipeline) generateVersus(ctx context.Context, plan ResolvedAIPlan, mode
 	combined := formatVersusResult(entries, judgeLabel, judgeVerdict)
 	return provider.GenerateResult{
 		Text:     combined,
+		Usage:    aggregateVersusUsage(entries, judgeUsage),
 		ModelID:  "arena:" + strings.Join(modelIDs, "+"),
-		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
-	}, nil
-}
-
-func (p *Pipeline) generateDebate(ctx context.Context, plan ResolvedAIPlan, mode debateMode) (provider.GenerateResult, error) {
-	ctx, span := p.tracer.Start(ctx, "pipeline.debate",
-		trace.WithAttributes(attribute.Int("rachibot.debate_rounds", mode.Rounds)),
-	)
-	defer span.End()
-
-	sides := []struct {
-		side   string
-		target provider.Target
-	}{
-		{side: "正方", target: plan.Call.Target()},
-		{side: "反方", target: mode.Opponent},
-	}
-
-	turns := make([]debateTurn, 0, mode.Rounds*2)
-	for round := 1; round <= mode.Rounds; round++ {
-		for _, s := range sides {
-			prompt := buildDebateTurnPrompt(plan.RawMsg, s.side, round, mode.Rounds, turns)
-			turnPlan, err := plan.withSingleSubCall(s.target, nil, []model.Message{{
-				Role:  model.RoleUser,
-				Parts: []model.Part{model.TextPart{Text: prompt}},
-			}}, prompt, "")
-			if err != nil {
-				return provider.GenerateResult{}, fmt.Errorf("debate round %d (%s %s): %w", round, s.side, s.target.RawSpec(), err)
-			}
-
-			started := time.Now()
-			out, genErr := p.generate(ctx, turnPlan)
-			if genErr != nil {
-				return provider.GenerateResult{}, fmt.Errorf("debate round %d (%s %s): %w", round, s.side, s.target.RawSpec(), genErr)
-			}
-			turns = append(turns, debateTurn{
-				Round:   round,
-				Side:    s.side,
-				Model:   s.target.RawSpec(),
-				Text:    out.Text,
-				Latency: time.Since(started),
-			})
-		}
-	}
-
-	var judgeLabel, judgeVerdict string
-	if mode.Judge != nil {
-		judgeLabel = mode.Judge.RawSpec()
-		judgePrompt := buildDebateJudgePrompt(plan.RawMsg, turns)
-		judgePlan, jErr := plan.withSingleSubCall(mode.Judge, nil, []model.Message{{
-			Role:  model.RoleUser,
-			Parts: []model.Part{model.TextPart{Text: judgePrompt}},
-		}}, judgePrompt, "")
-		if jErr == nil {
-			var jRes provider.GenerateResult
-			jRes, jErr = p.generate(ctx, judgePlan)
-			if jErr == nil {
-				judgeVerdict = jRes.Text
-			}
-		}
-		if jErr != nil {
-			slog.WarnContext(ctx, "debate judge failed", "judge", judgeLabel, "err", jErr)
-		}
-	}
-
-	combined := formatDebateResult(turns, judgeLabel, judgeVerdict)
-	return provider.GenerateResult{
-		Text:     combined,
-		ModelID:  "debate:" + plan.Call.RawSpec() + "+vs+" + mode.Opponent.RawSpec(),
-		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
-	}, nil
-}
-
-func (p *Pipeline) generatePipe(ctx context.Context, plan ResolvedAIPlan, mode pipeMode) (provider.GenerateResult, error) {
-	ctx, span := p.tracer.Start(ctx, "pipeline.pipe",
-		trace.WithAttributes(attribute.Int("rachibot.pipe_stages", 1+len(mode.Stages))),
-	)
-	defer span.End()
-
-	started := time.Now()
-	firstPlan := plan
-	firstPlan.Mode = singleMode{}
-	firstPlan.PostProcess = nil
-	res, err := p.generate(ctx, firstPlan)
-	if err != nil {
-		return provider.GenerateResult{}, fmt.Errorf("pipe stage 1 (%s): %w", plan.Call.RawSpec(), err)
-	}
-
-	labels := make([]string, 0, 1+len(mode.Stages))
-	labels = append(labels, plan.Call.RawSpec())
-	prevModel := plan.Call.RawSpec()
-	totalStages := 1 + len(mode.Stages)
-
-	for i, stageTarget := range mode.Stages {
-		stagePrompt := buildPipeStagePrompt(plan.RawMsg, prevModel, res.Text, i+2, totalStages)
-		stagePlan, buildErr := plan.withSingleSubCall(stageTarget, nil, []model.Message{{
-			Role:  model.RoleUser,
-			Parts: []model.Part{model.TextPart{Text: stagePrompt}},
-		}}, stagePrompt, "")
-		if buildErr != nil {
-			return provider.GenerateResult{}, fmt.Errorf("pipe stage %d (%s): %w", i+2, stageTarget.RawSpec(), buildErr)
-		}
-
-		res, err = p.generate(ctx, stagePlan)
-		if err != nil {
-			return provider.GenerateResult{}, fmt.Errorf("pipe stage %d (%s): %w", i+2, stageTarget.RawSpec(), err)
-		}
-		prevModel = stageTarget.RawSpec()
-		labels = append(labels, prevModel)
-	}
-
-	combined := formatPipeResult(labels, time.Since(started), res.Text)
-	return provider.GenerateResult{
-		Text:     combined,
-		Usage:    res.Usage,
-		ModelID:  "pipe:" + strings.Join(labels, "+"),
 		Messages: []model.Message{{Role: model.RoleAssistant, Parts: []model.Part{model.TextPart{Text: combined}}}},
 	}, nil
 }
@@ -469,36 +344,6 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 	return provider.GenerateResult{}, err
 }
 
-func extractGenAITokens(usage map[string]any) (inputTokens, outputTokens, reasoningTokens int64) {
-	if len(usage) == 0 {
-		return 0, 0, 0
-	}
-	inputTokens = firstUsageInt64(usage, "promptTokenCount", "prompt_tokens")
-	outputTokens = firstUsageInt64(usage, "candidatesTokenCount", "completion_tokens")
-	reasoningTokens = firstUsageInt64(usage, "thoughtsTokenCount")
-	return inputTokens, outputTokens, reasoningTokens
-}
-
-func firstUsageInt64(usage map[string]any, keys ...string) int64 {
-	for _, k := range keys {
-		raw, ok := usage[k]
-		if !ok || raw == nil {
-			continue
-		}
-		switch v := raw.(type) {
-		case int:
-			return int64(v)
-		case int32:
-			return int64(v)
-		case int64:
-			return v
-		case float64:
-			return int64(v)
-		}
-	}
-	return 0
-}
-
 func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderCall) (provider.GenerateResult, error) {
 	switch c := call.(type) {
 	case nil:
@@ -546,52 +391,35 @@ func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderC
 	return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
 }
 
-func (p *Pipeline) postProcess(
+func (p *Pipeline) postProcessCore(
 	ctx context.Context,
 	res provider.GenerateResult,
 	plan ResolvedAIPlan,
-	memoName string,
-) (out model.Response, err error) {
+) (out model.Response, memoBody string, err error) {
 	ctx, span := p.tracer.Start(ctx, "pipeline.post_process")
 	var imagesUploaded int
-	var memoPatched bool
 	defer func() {
-		span.SetAttributes(
-			attribute.Int("rachibot.images_uploaded", imagesUploaded),
-			attribute.Bool("rachibot.memo_patched", memoPatched),
-		)
+		span.SetAttributes(attribute.Int("rachibot.images_uploaded", imagesUploaded))
 		telemetry.EndSpan(span, err)
 	}()
 
-	usagePayload := map[string]any{"modelId": res.ModelID}
-	maps.Copy(usagePayload, res.Usage)
-	usageKey := store.UsageKey(plan.QQ, plan.Group)
-	if usageJSON, err := json.Marshal(usagePayload); err != nil {
-		slog.WarnContext(ctx, "marshal usage payload failed", "qq", plan.QQ, "group", plan.Group, "err", err)
-	} else {
-		if _, err := p.kv.HSet(ctx, usageKey, "last", string(usageJSON)); err != nil {
-			slog.WarnContext(ctx, "save usage failed", "qq", plan.QQ, "group", plan.Group, "err", err)
-		} else {
-			_, _ = p.kv.HIncrBy(ctx, usageKey, "total_calls", 1)
-			inTok, outTok, _ := extractGenAITokens(res.Usage)
-			if inTok > 0 {
-				_, _ = p.kv.HIncrBy(ctx, usageKey, "total_in", inTok)
-			}
-			if outTok > 0 {
-				_, _ = p.kv.HIncrBy(ctx, usageKey, "total_out", outTok)
-			}
-			_ = p.kv.Expire(ctx, usageKey, 30*24*time.Hour)
-		}
-	}
+	p.recordUsage(ctx, plan.QQ, plan.Group, res.ModelID, res.Usage)
 
 	if !plan.SkipContext {
-		turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), res.Messages...))
-		if ctxJSON, err := json.Marshal(turnToSave); err != nil {
-			slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+		assistantMsgs := res.Messages
+		if len(assistantMsgs) == 0 && strings.TrimSpace(res.Text) != "" {
+			assistantMsgs = []model.Message{{
+				Role:  model.RoleAssistant,
+				Parts: []model.Part{model.TextPart{Text: res.Text}},
+			}}
+		}
+		turnToSave := sanitizeHistoryMessages(append(append([]model.Message(nil), plan.TurnMessages...), assistantMsgs...))
+		if ctxJSON, marshalErr := json.Marshal(turnToSave); marshalErr != nil {
+			slog.WarnContext(ctx, "marshal context turn failed", "qq", plan.QQ, "group", plan.Group, "err", marshalErr)
 		} else {
 			ctxKey := store.ContextKey(plan.QQ, plan.Group)
-			if err := p.kv.AppendCappedList(ctx, ctxKey, 42, 2*time.Hour, string(ctxJSON)); err != nil {
-				slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", err)
+			if saveErr := p.kv.AppendCappedList(ctx, ctxKey, 42, 2*time.Hour, string(ctxJSON)); saveErr != nil {
+				slog.WarnContext(ctx, "save context pipeline failed", "qq", plan.QQ, "group", plan.Group, "err", saveErr)
 			}
 		}
 	}
@@ -602,40 +430,98 @@ func (p *Pipeline) postProcess(
 			key := plan.ImageCacheKey
 			if key == "" || len(res.Images) != 1 {
 				ext := imageExt(img.MediaType)
-				id, err := model.UUIDv7()
-				if err != nil {
-					return nil, err
+				id, idErr := model.UUIDv7()
+				if idErr != nil {
+					return nil, "", idErr
 				}
 				key = id + "." + ext
 			}
-			if err := p.mainS3.Put(ctx, key, img.Data, img.MediaType); err != nil {
-				return nil, err
+			if putErr := p.mainS3.Put(ctx, key, img.Data, img.MediaType); putErr != nil {
+				return nil, "", putErr
 			}
-			presigned, err := p.mainS3.PresignGet(ctx, key, time.Hour)
-			if err != nil {
-				return nil, err
+			presigned, presignErr := p.mainS3.PresignGet(ctx, key, time.Hour)
+			if presignErr != nil {
+				return nil, "", presignErr
 			}
 			urls = append(urls, presigned)
 		}
 		imagesUploaded = len(urls)
-		memoBody := strings.Join(urls, "\n")
+		memoBody = strings.Join(urls, "\n")
 		if res.Text != "" {
 			memoBody += "\n\n" + res.Text
 		}
-		memoPatched = p.patchMemoBestEffort(ctx, memoName, memoBody)
-		return model.ImagesResponse{URLs: urls}, nil
+		return model.ImagesResponse{URLs: urls}, memoBody, nil
 	}
 
-	memoPatched = p.patchMemoBestEffort(ctx, memoName, res.Text)
+	return textResp(res.Text), res.Text, nil
+}
 
-	if plan.WantMemo && p.memos != nil {
-		memoURL := p.memos.MemoURL(memoName)
-		if memoURL != "" {
-			return textResp("📝 " + memoURL + "\n\n" + res.Text), nil
+func (p *Pipeline) recordUsage(ctx context.Context, qq, group, modelID string, usage map[string]any) {
+	if p.kv == nil {
+		return
+	}
+	usagePayload := map[string]any{"modelId": modelID}
+	maps.Copy(usagePayload, usage)
+	usageKey := store.UsageKey(qq, group)
+	usageJSON, err := json.Marshal(usagePayload)
+	if err != nil {
+		slog.WarnContext(ctx, "marshal usage payload failed", "qq", qq, "group", group, "err", err)
+		return
+	}
+	if _, err := p.kv.HSet(ctx, usageKey, "last", string(usageJSON)); err != nil {
+		slog.WarnContext(ctx, "save usage failed", "qq", qq, "group", group, "err", err)
+		return
+	}
+	_, _ = p.kv.HIncrBy(ctx, usageKey, "total_calls", 1)
+	inTok, outTok, _ := extractGenAITokens(usage)
+	if inTok > 0 {
+		_, _ = p.kv.HIncrBy(ctx, usageKey, "total_in", inTok)
+	}
+	if outTok > 0 {
+		_, _ = p.kv.HIncrBy(ctx, usageKey, "total_out", outTok)
+	}
+	_ = p.kv.Expire(ctx, usageKey, 30*24*time.Hour)
+}
+
+func (p *Pipeline) createMemoBestEffort(ctx context.Context, content string) string {
+	if p.memos == nil || !p.memos.Configured() || strings.TrimSpace(content) == "" {
+		return ""
+	}
+	createCtx, cancel := context.WithTimeout(ctx, memoCreateTimeout)
+	defer cancel()
+	var memoName string
+	if err := retryWithBackoffBudget(createCtx, p.memoRetryBudget, 200*time.Millisecond, func() error {
+		var err error
+		memoName, err = p.memos.Create(createCtx, content)
+		return err
+	}); err != nil {
+		slog.WarnContext(ctx, "create archive memo failed", "err", err)
+		return ""
+	}
+	return memoName
+}
+
+func (p *Pipeline) patchDetachedMemo(ctx context.Context, ch <-chan string, content string) {
+	if p.memos == nil || !p.memos.Configured() {
+		return
+	}
+	var memoName string
+	select {
+	case name, ok := <-ch:
+		if !ok || name == "" {
+			return
 		}
+		memoName = name
+	case <-ctx.Done():
+		return
 	}
-
-	return textResp(res.Text), nil
+	patchCtx, cancel := context.WithTimeout(ctx, memoCreateTimeout)
+	defer cancel()
+	if p.patchMemoBestEffort(patchCtx, memoName, content) {
+		span := trace.SpanFromContext(ctx)
+		span.SetAttributes(attribute.String("rachibot.memo", memoName))
+		span.AddEvent("memo.patched", trace.WithAttributes(attribute.String("rachibot.memo", memoName)))
+	}
 }
 
 func (p *Pipeline) patchMemoBestEffort(ctx context.Context, memoName, content string) bool {

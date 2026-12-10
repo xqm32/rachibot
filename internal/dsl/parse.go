@@ -315,9 +315,6 @@ func Parse(req model.Request) (Invocation, error) {
 		} else {
 			inv.Context = ContextDefault()
 			head = head[:len(head)-1]
-			if tail == "" {
-				tail = "context"
-			}
 		}
 	}
 
@@ -452,7 +449,11 @@ func isHeaderToken(head string) bool {
 	case '>':
 		return head == ">"
 	case '<':
-		return len(head) >= 2 && strings.HasSuffix(head, ">")
+		if len(head) < 3 || !strings.HasSuffix(head, ">") {
+			return false
+		}
+		_, ok := parseNonNegDigits(head[1 : len(head)-1])
+		return ok
 	default:
 		return false
 	}

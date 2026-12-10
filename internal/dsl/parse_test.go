@@ -55,7 +55,7 @@ func TestParse(t *testing.T) {
 		{
 			name:        "gt context bare",
 			req:         model.Request{Msg: ">"},
-			wantMsg:     "context",
+			wantMsg:     "",
 			wantTags:    []string{},
 			wantContext: ContextDefault(),
 		},
@@ -63,7 +63,7 @@ func TestParse(t *testing.T) {
 			name:        "slash gt context bare",
 			req:         model.Request{Msg: "/g>"},
 			wantName:    "g",
-			wantMsg:     "context",
+			wantMsg:     "",
 			wantTags:    []string{},
 			wantContext: ContextDefault(),
 		},
@@ -107,8 +107,26 @@ func TestParse(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "invalid lt syntax standalone",
-			req:     model.Request{Msg: "<abc> hello"},
+			name:     "non-numeric angle bracket standalone preserved as plain text",
+			req:      model.Request{Msg: "<abc> hello"},
+			wantMsg:  "<abc> hello",
+			wantTags: []string{},
+		},
+		{
+			name:     "url in angle brackets preserved as plain text",
+			req:      model.Request{Msg: "<https://example.com> check"},
+			wantMsg:  "<https://example.com> check",
+			wantTags: []string{},
+		},
+		{
+			name:     "html tag standalone preserved as plain text",
+			req:      model.Request{Msg: "<div>hi</div>"},
+			wantMsg:  "<div>hi</div>",
+			wantTags: []string{},
+		},
+		{
+			name:    "context length above max returns error",
+			req:     model.Request{Msg: "<43> hi"},
 			wantErr: true,
 		},
 		{

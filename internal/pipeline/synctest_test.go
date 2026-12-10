@@ -125,13 +125,10 @@ func TestEvalAIPlanHungMemoDetachWaitTimeoutSynctest(t *testing.T) {
 		})
 
 		start := time.Now()
-		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "grp1", Msg: "/g slow"})
+		_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "grp1", Msg: "/g slow"})
 		elapsed := time.Since(start)
-		if err != nil {
-			t.Fatalf("Handle failed: %v", err)
-		}
-		if got := model.ResponseText(resp); got != "" {
-			t.Fatalf("expected empty fallback URL when memo hangs past 5s wait, got %q", got)
+		if !errors.Is(err, model.ErrUnavailable) {
+			t.Fatalf("Handle err = %v, want model.ErrUnavailable", err)
 		}
 		if elapsed != 15*time.Second {
 			t.Fatalf("elapsed = %v, want exact 15s (10s race + 5s memo detach wait)", elapsed)

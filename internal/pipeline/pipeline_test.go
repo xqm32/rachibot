@@ -741,21 +741,19 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	kv := newFakeKV()
 	s3 := &fakeS3{}
 	var mu sync.Mutex
-	var patchedMemo string
+	var createdMemo string
 	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/memos":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"name":"memos/img1"}`))
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/memos/img1":
 			var body struct {
 				Content string `json:"content"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
-			patchedMemo = body.Content
+			createdMemo = body.Content
 			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"memos/img1"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -785,6 +783,7 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Handle error: %v", err)
 	}
+	p.Wait()
 	if gem.lastReq.Image == nil ||
 		gem.lastReq.Image.AspectRatio != "16:9" ||
 		gem.lastReq.Image.ImageSize != "2K" ||
@@ -802,38 +801,33 @@ func TestPipelineGeminiImageLabelsAndMultiUpload(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !strings.Contains(patchedMemo, imgResp.URLs[0]) || !strings.Contains(patchedMemo, "generated two layers") {
-		t.Fatalf("unexpected memo patch: %q", patchedMemo)
+	if !strings.Contains(createdMemo, imgResp.URLs[0]) || !strings.Contains(createdMemo, "generated two layers") {
+		t.Fatalf("unexpected async archive memo: %q", createdMemo)
 	}
 }
 
-type failingOpenRouter struct{ err error }
+type failingOpenRouter struct {
+	delay time.Duration
+	err   error
+}
 
-func (f failingOpenRouter) Generate(context.Context, provider.OpenRouterRequest) (provider.GenerateResult, error) {
+func (f failingOpenRouter) Generate(ctx context.Context, _ provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return provider.GenerateResult{}, ctx.Err()
+		}
+	}
 	return provider.GenerateResult{}, f.err
 }
 
-func TestPipelineGenerationErrorPatchesMemo(t *testing.T) {
+func TestPipelineFastErrorSkipsMemo(t *testing.T) {
 	kv := newFakeKV()
-	var mu sync.Mutex
-	var patchedContent string
+	var memoPosts atomic.Int32
 	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/memos":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"name":"memos/err1"}`))
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/memos/err1":
-			var body struct {
-				Content string `json:"content"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			patchedContent = body.Content
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
+		memoPosts.Add(1)
+		w.WriteHeader(http.StatusOK)
 	}))
 	defer memosSrv.Close()
 
@@ -847,6 +841,59 @@ func TestPipelineGenerationErrorPatchesMemo(t *testing.T) {
 	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 fail me"})
 	if err == nil || !strings.Contains(err.Error(), "upstream rate limit") {
 		t.Fatalf("Handle err = %v, want upstream rate limit", err)
+	}
+	p.Wait()
+	if memoPosts.Load() != 0 {
+		t.Fatalf("fast error created %d memos, want 0", memoPosts.Load())
+	}
+}
+
+func TestPipelineDetachedErrorPatchesMemo(t *testing.T) {
+	kv := newFakeKV()
+	var mu sync.Mutex
+	var patchedContent string
+	doneCh := make(chan struct{})
+	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/memos":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"memos/err1"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/memos/err1":
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			patchedContent = body.Content
+			mu.Unlock()
+			close(doneCh)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer memosSrv.Close()
+
+	p := New(Options{
+		Deps:        &command.Deps{KV: kv},
+		KV:          kv,
+		Memos:       memos.NewClient(memosSrv.URL, "tok", memosSrv.Client()),
+		OpenRouter:  failingOpenRouter{delay: 50 * time.Millisecond, err: model.ErrServiceUnavailable("upstream rate limit")},
+		RaceTimeout: 10 * time.Millisecond,
+		BGTimeout:   2 * time.Second,
+	})
+
+	resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 slow fail"})
+	if err != nil {
+		t.Fatalf("detached Handle err = %v, want memo placeholder", err)
+	}
+	if wantURL := memosSrv.URL + "/memos/err1"; model.ResponseText(resp) != wantURL {
+		t.Fatalf("detached resp = %q, want %q", model.ResponseText(resp), wantURL)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for detached error PATCH")
 	}
 	p.Wait()
 
@@ -949,44 +996,121 @@ func TestEvalAIPlanDetachedErrorAndBoundedHungMemo(t *testing.T) {
 		RaceTimeout: 10 * time.Millisecond,
 	})
 
-	// Request cancels at 30ms while memos.Create is blocked on gate:
-	// timer detaches at 10ms and waitCtx unblocks cleanly at 30ms instead of stalling indefinitely.
+	// Request cancels at 30ms while lazy detached memos.Create is blocked on gate:
+	// timer fires at 10ms, create blocks until reqCtx cancels at 30ms, generation aborts cleanly, and ErrUnavailable is returned.
 	reqCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
-	resp, err := p.Handle(reqCtx, model.Request{QQ: "u1", Msg: "/openai/gpt-5 slow"})
+	_, err := p.Handle(reqCtx, model.Request{QQ: "u1", Msg: "/openai/gpt-5 slow"})
 	elapsed := time.Since(start)
 	close(gate)
 	p.Wait()
 
-	if err != nil {
-		t.Fatalf("expected clean detached fallback when memo hangs until reqCtx cancels, got err=%v", err)
-	}
-	if model.ResponseText(resp) != "https://memos.test/" {
-		t.Fatalf("detached empty memo url = %q", model.ResponseText(resp))
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("expected ErrUnavailable when hung memo aborts detach, got err=%v", err)
 	}
 	if elapsed > 200*time.Millisecond {
 		t.Fatalf("hung memo stalled detach for %v", elapsed)
 	}
 }
 
-type arenaOpenRouter struct{}
+func TestPipelineWantMemoTagReturnsMemoURL(t *testing.T) {
+	kv := newFakeKV()
+	var postCalls, patchCalls atomic.Int32
+	memosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/memos":
+			postCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"memos/tag1"}`))
+		case r.Method == http.MethodPatch:
+			patchCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer memosSrv.Close()
 
-func (arenaOpenRouter) Generate(_ context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	p := New(Options{
+		Deps:       &command.Deps{KV: kv},
+		KV:         kv,
+		Memos:      memos.NewClient(memosSrv.URL, "tok", memosSrv.Client()),
+		OpenRouter: &fakeOpenRouter{reply: "memo body"},
+	})
+	resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5#memo write note"})
+	if err != nil {
+		t.Fatalf("Handle(#memo) failed: %v", err)
+	}
+	p.Wait()
+
+	want := "📝 " + memosSrv.URL + "/memos/tag1\n\nmemo body"
+	if model.ResponseText(resp) != want {
+		t.Fatalf("resp = %q, want %q", model.ResponseText(resp), want)
+	}
+	if postCalls.Load() != 1 || patchCalls.Load() != 0 {
+		t.Fatalf("memos calls post=%d patch=%d, want 1 and 0", postCalls.Load(), patchCalls.Load())
+	}
+}
+
+func TestPipelineTimeoutWithoutMemosReturnsError(t *testing.T) {
+	kv := newFakeKV()
+	p := New(Options{
+		Deps:        &command.Deps{KV: kv},
+		KV:          kv,
+		OpenRouter:  &fakeOpenRouter{delay: 200 * time.Millisecond, reply: "never"},
+		RaceTimeout: 15 * time.Millisecond,
+	})
+
+	start := time.Now()
+	_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "/openai/gpt-5 slow"})
+	p.Wait()
+	if !errors.Is(err, model.ErrUnavailable) {
+		t.Fatalf("Handle err = %v, want model.ErrUnavailable", err)
+	}
+	if time.Since(start) > 150*time.Millisecond {
+		t.Fatalf("expected aborted generation to stop quickly, took %v", time.Since(start))
+	}
+}
+
+type arenaOpenRouter struct {
+	mu              sync.Mutex
+	calls           atomic.Int32
+	lastJudgePrompt string
+}
+
+func (a *arenaOpenRouter) Generate(_ context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
+	a.calls.Add(1)
 	if req.Target.Model == "bad/fail" {
 		return provider.GenerateResult{}, model.ErrServiceUnavailable("contender down")
 	}
 	if req.Target.Model == "judge/referee" {
-		return provider.GenerateResult{Text: "Gemini 胜出，覆盖更完整。"}, nil
+		a.mu.Lock()
+		if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
+			if tp, ok := req.Messages[0].Parts[0].(model.TextPart); ok {
+				a.lastJudgePrompt = tp.Text
+			}
+		}
+		a.mu.Unlock()
+		return provider.GenerateResult{
+			Text:  "Gemini 胜出，覆盖更完整。",
+			Usage: map[string]any{"prompt_tokens": 30, "completion_tokens": 12},
+		}, nil
 	}
-	return provider.GenerateResult{Text: "Answer from " + req.Target.Model}, nil
+	return provider.GenerateResult{
+		Text:  "Answer from " + req.Target.Model,
+		Usage: map[string]any{"prompt_tokens": 20, "completion_tokens": 15},
+	}, nil
 }
 
 type arenaGemini struct{}
 
 func (arenaGemini) Generate(_ context.Context, req provider.GeminiRequest) (provider.GenerateResult, error) {
-	return provider.GenerateResult{Text: "Gemini answer via " + req.Target.Model}, nil
+	return provider.GenerateResult{
+		Text:  "Gemini answer via " + req.Target.Model,
+		Usage: map[string]any{"promptTokenCount": 10, "candidatesTokenCount": 8, "thoughtsTokenCount": 5},
+	}, nil
 }
 
 func TestPipelineVersusArenaWithJudge(t *testing.T) {
@@ -996,17 +1120,20 @@ func TestPipelineVersusArenaWithJudge(t *testing.T) {
 	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
 	_ = kv.Set(ctx, store.AliasKey("fail"), "bad/fail")
 	_ = kv.Set(ctx, store.AliasKey("ref"), "judge/referee")
+	_ = kv.Set(ctx, store.AliasKey("j"), "jev/openai/gpt-5")
 
+	orMock := &arenaOpenRouter{}
 	p := New(Options{
 		Deps:       &command.Deps{KV: kv},
 		KV:         kv,
 		Gemini:     arenaGemini{},
-		OpenRouter: arenaOpenRouter{},
+		OpenRouter: orMock,
 	})
 
 	resp, err := p.Handle(ctx, model.Request{
 		QQ:    "u1",
 		Group: "g1",
+		Ref:   "Go 1.27 mutex vs channel benchmarks",
 		Msg:   "/g#vs:c#vs:fail#judge:ref Which concurrency primitive fits best?",
 	})
 	if err != nil {
@@ -1027,84 +1154,96 @@ func TestPipelineVersusArenaWithJudge(t *testing.T) {
 			t.Fatalf("missing %q in arena output:\n%s", want, out)
 		}
 	}
+
+	orMock.mu.Lock()
+	judgePrompt := orMock.lastJudgePrompt
+	orMock.mu.Unlock()
+	if !strings.Contains(judgePrompt, "Go 1.27 mutex vs channel benchmarks") {
+		t.Fatalf("expected Ref forwarded in judge prompt, got:\n%s", judgePrompt)
+	}
+
+	usageAll, err := kv.HGetAll(ctx, store.UsageKey("u1", "g1"))
+	if err != nil {
+		t.Fatalf("HGetAll usage failed: %v", err)
+	}
+	// g (10+8+5) + c (20+15) + judge (30+12) = 60 in, 35 out
+	if usageAll["total_in"] != "60" || usageAll["total_out"] != "35" {
+		t.Fatalf("aggregated versus usage = %+v, want total_in=60 total_out=35", usageAll)
+	}
+
+	// Upfront Jev validation must fail BEFORE calling any contender.
+	orMock.calls.Store(0)
+	_, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g#vs:j hi"})
+	if !errors.Is(err, model.ErrInvalidInput) || orMock.calls.Load() != 0 {
+		t.Fatalf("expected fast ErrInvalidInput for jev opponent without paid calls, got err=%v calls=%d", err, orMock.calls.Load())
+	}
+	_, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: "/g#vs:c#judge:j hi"})
+	if !errors.Is(err, model.ErrInvalidInput) || orMock.calls.Load() != 0 {
+		t.Fatalf("expected fast ErrInvalidInput for jev judge without paid calls, got err=%v calls=%d", err, orMock.calls.Load())
+	}
 }
 
-type scriptOpenRouter struct{}
-
-func (scriptOpenRouter) Generate(_ context.Context, req provider.OpenRouterRequest) (provider.GenerateResult, error) {
-	if req.Target.Model == "judge/referee" {
-		return provider.GenerateResult{Text: "正方论证更充分，判正方胜。"}, nil
-	}
-	var lastText string
-	if len(req.Messages) > 0 && len(req.Messages[0].Parts) > 0 {
-		if tp, ok := req.Messages[0].Parts[0].(model.TextPart); ok {
-			lastText = tp.Text
-		}
-	}
-	if strings.Contains(lastText, "<previous_output>") {
-		return provider.GenerateResult{Text: "REFINED[" + req.Target.Model + "]: " + lastText}, nil
-	}
-	return provider.GenerateResult{Text: "CRITIQUE(" + req.Target.Model + ")"}, nil
-}
-
-func TestPipelineDebateAndPipeModes(t *testing.T) {
+func TestPipelineContextIsolationAndHistoryNormalization(t *testing.T) {
 	kv := newFakeKV()
 	ctx := t.Context()
-	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-3-flash")
-	_ = kv.Set(ctx, store.AliasKey("c"), "anthropic/claude-sonnet-4")
-	_ = kv.Set(ctx, store.AliasKey("r"), "openai/gpt-5")
-	_ = kv.Set(ctx, store.AliasKey("ref"), "judge/referee")
+	_ = kv.Set(ctx, store.AliasKey("g"), "gemini/gemini-2.5-flash")
+	_ = kv.Set(ctx, store.AliasKey("judge"), "jev/openai/gpt-5")
+	_ = kv.Set(ctx, store.TagKey("judge"), "q1: {type: bool}")
+	_ = kv.AppendCappedList(ctx, store.ContextKey("u1", "g1"), 42, time.Hour, `[{"role":"user","parts":[{"type":"text","text":"prior q"}]},{"role":"assistant","parts":[{"type":"text","text":"prior a"}]}]`)
 
+	gem := &fakeGemini{reply: "gem-reply"}
+	dec := &fakeDecider{}
 	p := New(Options{
-		Deps:       &command.Deps{KV: kv},
-		KV:         kv,
-		Gemini:     arenaGemini{},
-		OpenRouter: scriptOpenRouter{},
+		Deps:    &command.Deps{KV: kv},
+		KV:      kv,
+		Gemini:  gem,
+		Decider: dec,
 	})
 
-	// Multi-round debate with judge
-	debateResp, err := p.Handle(ctx, model.Request{
-		QQ:    "u1",
-		Group: "g1",
-		Msg:   "/g#debate:c#rounds:2#judge:ref Monolith vs Microservices",
-	})
-	if err != nil {
-		t.Fatalf("debate Handle failed: %v", err)
-	}
-	debateOut := model.ResponseText(debateResp)
-	for _, want := range []string{
-		"🟦 第1轮 · 正方 (gemini/gemini-3-flash)",
-		"🟥 第1轮 · 反方 (anthropic/claude-sonnet-4)",
-		"🟦 第2轮 · 正方 (gemini/gemini-3-flash)",
-		"🟥 第2轮 · 反方 (anthropic/claude-sonnet-4)",
-		"⚖️ 裁判 judge/referee",
-		"判正方胜",
-	} {
-		if !strings.Contains(debateOut, want) {
-			t.Fatalf("missing %q in debate output:\n%s", want, debateOut)
+	// /g clear and /g context must route to /g instead of running bare context builtins.
+	for _, msg := range []string{"/g clear", "/g context"} {
+		resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: msg})
+		if err != nil || model.ResponseText(resp) != "gem-reply" {
+			t.Fatalf("Handle(%q) = (%+v, %v), want gem-reply", msg, resp, err)
 		}
 	}
 
-	// Sequential 3-stage pipe
-	pipeResp, err := p.Handle(ctx, model.Request{
-		QQ:    "u1",
-		Group: "g1",
-		Msg:   "/g#pipe:c#pipe:r Draft a launch plan",
-	})
-	if err != nil {
-		t.Fatalf("pipe Handle failed: %v", err)
+	// Bare /g> with quote sends quote to AI instead of dumping context.
+	resp, err := p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Ref: "quoted question", Msg: "/g>"})
+	if err != nil || model.ResponseText(resp) != "gem-reply" {
+		t.Fatalf("Handle(/g> with quote) = (%+v, %v)", resp, err)
 	}
-	pipeOut := model.ResponseText(pipeResp)
-	for _, want := range []string{
-		"🔗 gemini/gemini-3-flash → anthropic/claude-sonnet-4 → openai/gpt-5",
-		"REFINED[openai/gpt-5]",
-		"REFINED[anthropic/claude-sonnet-4]",
-		"Gemini answer via gemini-3-flash",
-		"<original_task>\nDraft a launch plan",
-	} {
-		if !strings.Contains(pipeOut, want) {
-			t.Fatalf("missing %q in pipe output:\n%s", want, pipeOut)
-		}
+	if len(gem.lastReq.Messages) < 2 {
+		t.Fatalf("expected context + quote turn passed to Gemini, got %d messages", len(gem.lastReq.Messages))
+	}
+
+	// Bare > inspects context (without injecting synthetic "context" into Msg).
+	resp, err = p.Handle(ctx, model.Request{QQ: "u1", Group: "g1", Msg: ">"})
+	if err != nil || !strings.Contains(model.ResponseText(resp), "prior q") {
+		t.Fatalf("bare > context inspect = (%+v, %v)", resp, err)
+	}
+
+	// Invalid plan (/unknown<10>) must NOT mutate PrefKey length; valid /g<10> DOES persist length=10.
+	if _, err := p.Handle(ctx, model.Request{QQ: "u2", Group: "g2", Msg: "/unknown<10> hi"}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown alias, got %v", err)
+	}
+	if _, found, _ := kv.HGet(ctx, store.PrefKey("u2", "g2"), "length"); found {
+		t.Fatal("failed plan mutated PrefKey length")
+	}
+	if _, err := p.Handle(ctx, model.Request{QQ: "u2", Group: "g2", Msg: "/g<10> hi"}); err != nil {
+		t.Fatalf("valid /g<10> failed: %v", err)
+	}
+	if gotLen, found, _ := kv.HGet(ctx, store.PrefKey("u2", "g2"), "length"); !found || gotLen != "10" {
+		t.Fatalf("PrefKey length = (%q, %v), want (\"10\", true)", gotLen, found)
+	}
+
+	// Provider returning empty Messages (fakeDecider) still stores assistant turn in Redis context.
+	if _, err := p.Handle(ctx, model.Request{QQ: "u3", Group: "g3", Msg: "/judge#judge<5> check this"}); err != nil {
+		t.Fatalf("jev failed: %v", err)
+	}
+	rawTurns, _ := kv.LRange(ctx, store.ContextKey("u3", "g3"), 0, -1)
+	if len(rawTurns) != 1 || !strings.Contains(rawTurns[0], `"role":"assistant"`) {
+		t.Fatalf("expected normalized assistant turn in Redis context, got %v", rawTurns)
 	}
 }
 
@@ -1516,10 +1655,17 @@ func TestPipelineHelpImageCacheLifecycle(t *testing.T) {
 		if gem.calls.Load() != 1 {
 			t.Fatalf("singleflight expected 1 Gemini call, got %d", gem.calls.Load())
 		}
+		var usageCallers int
 		for i := range workers {
 			if errs[i] != nil || !strings.Contains(urls[i], "/cache/help/") || urls[i] != urls[0] {
 				t.Fatalf("worker %d got (%q, %v), want %q", i, urls[i], errs[i], urls[0])
 			}
+			if _, found, _ := kv.HGet(t.Context(), store.UsageKey(fmt.Sprintf("user-%d", i), "g1"), "total_calls"); found {
+				usageCallers++
+			}
+		}
+		if usageCallers != 1 {
+			t.Fatalf("expected usage recorded for exactly 1 singleflight leader, got %d", usageCallers)
 		}
 	})
 }

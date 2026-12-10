@@ -128,7 +128,7 @@ func buildProviderCall(
 	instructions []string,
 	messages []model.Message,
 	imageOpts *provider.ImageOptions,
-	rawMsg, rawRef string,
+	enrichedText, rawMsg, rawRef string,
 ) (ProviderCall, error) {
 	switch t := target.(type) {
 	case nil:
@@ -143,20 +143,16 @@ func buildProviderCall(
 	case provider.OpenCodeTarget:
 		return OpenCodeCall{
 			TargetVal: t,
-			RawMsg:    rawMsg,
+			RawMsg:    joinNonEmpty(enrichedText, rawMsg),
 			RawRef:    rawRef,
 		}, nil
 	case provider.JevTarget:
 		if len(instructions) == 0 || strings.TrimSpace(instructions[0]) == "" {
 			return nil, model.ErrBadInput("该决策模型需要通过 #标签 指定 YAML 规则\n示例：/x/jev/openai/gpt-5#judge 待评估内容")
 		}
-		state := rawMsg
-		if rawRef != "" {
-			state = rawRef
-		}
 		return JevCall{
 			TargetVal: t,
-			State:     state,
+			State:     buildJevState(enrichedText, rawRef, rawMsg),
 			RuleYAML:  instructions[0],
 		}, nil
 	case provider.OpenRouterTarget:
@@ -180,6 +176,7 @@ type ResolvedAIPlan struct {
 	TurnMessages      []model.Message
 	RawMsg            string
 	RawRef            string
+	JudgeQuestion     string
 	WantMemo          bool
 	SkipContext       bool
 	ImageCacheKey     string
@@ -187,28 +184,15 @@ type ResolvedAIPlan struct {
 	PostProcess       command.PostProcessor
 }
 
-func (p ResolvedAIPlan) withSingleSubCall(
-	target provider.Target,
-	instructions []string,
-	messages []model.Message,
-	rawMsg, rawRef string,
-) (ResolvedAIPlan, error) {
-	call, err := buildProviderCall(target, instructions, messages, nil, rawMsg, rawRef)
-	if err != nil {
-		return ResolvedAIPlan{}, err
-	}
+func (p ResolvedAIPlan) withSingleCall(call ProviderCall) ResolvedAIPlan {
 	sub := p
 	sub.Call = call
 	sub.Mode = singleMode{}
-	sub.Instructions = instructions
-	sub.AllMessages = messages
-	sub.RawMsg = rawMsg
-	sub.RawRef = rawRef
 	sub.SkipContext = false
 	sub.ImageCacheKey = ""
 	sub.ImageCacheRefresh = false
 	sub.PostProcess = nil
-	return sub, nil
+	return sub
 }
 
 type evalMode interface{ isEvalMode() }
@@ -218,29 +202,16 @@ type singleMode struct{}
 func (singleMode) isEvalMode() {}
 
 type versusMode struct {
-	Opponents []provider.Target
+	Opponents []ProviderCall
 	Judge     provider.Target
 }
 
 func (versusMode) isEvalMode() {}
 
-type debateMode struct {
-	Opponent provider.Target
-	Rounds   int
-	Judge    provider.Target
-}
-
-func (debateMode) isEvalMode() {}
-
-type pipeMode struct {
-	Stages []provider.Target
-}
-
-func (pipeMode) isEvalMode() {}
-
 type versusEntry struct {
 	Label   string
 	Text    string
+	Usage   map[string]any
 	Latency time.Duration
 	Err     error
 }
@@ -270,82 +241,105 @@ func formatVersusResult(entries []versusEntry, judgeLabel, judgeVerdict string) 
 	return strings.Join(blocks, "\n\n")
 }
 
-type debateTurn struct {
-	Round   int
-	Side    string
-	Model   string
-	Text    string
-	Latency time.Duration
-}
-
-func buildDebateTurnPrompt(topic, side string, round, totalRounds int, history []debateTurn) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "你正在参加一场结构化技术/观点辩论（第 %d/%d 轮，你的立场：%s）。请紧扣议题，给出有理有据、逻辑锋利且简洁的陈述；如有前序发言，请针对性反驳对方论点。\n\n",
-		round, totalRounds, side)
-	if strings.TrimSpace(topic) != "" {
-		b.WriteString("<topic>\n")
-		b.WriteString(topic)
-		b.WriteString("\n</topic>\n\n")
-	}
-	if len(history) > 0 {
-		b.WriteString("<transcript>\n")
-		for _, t := range history {
-			fmt.Fprintf(&b, "[第%d轮 · %s · %s]\n%s\n\n", t.Round, t.Side, t.Model, strings.TrimSpace(t.Text))
+func aggregateVersusUsage(entries []versusEntry, judgeUsage map[string]any) map[string]any {
+	var totalIn, totalOut, totalReason int64
+	for _, e := range entries {
+		if e.Err != nil {
+			continue
 		}
-		b.WriteString("</transcript>\n")
+		inTok, outTok, reasonTok := extractGenAITokens(e.Usage)
+		totalIn += inTok
+		totalOut += outTok
+		totalReason += reasonTok
 	}
-	return b.String()
+	if len(judgeUsage) > 0 {
+		inTok, outTok, reasonTok := extractGenAITokens(judgeUsage)
+		totalIn += inTok
+		totalOut += outTok
+		totalReason += reasonTok
+	}
+	if totalIn+totalOut+totalReason == 0 {
+		return nil
+	}
+	usage := map[string]any{
+		"prompt_tokens":     totalIn,
+		"completion_tokens": totalOut,
+		"total_tokens":      totalIn + totalOut,
+	}
+	if totalReason > 0 {
+		usage["thoughtsTokenCount"] = totalReason
+	}
+	return usage
 }
 
-func buildDebateJudgePrompt(topic string, turns []debateTurn) string {
-	var b strings.Builder
-	b.WriteString("请作为客观中立的辩论裁判，综合全部轮次的攻防交锋，从论点穿透力、证据扎实度与逻辑严密性进行简明点评，并给出最终胜方。\n\n")
-	if strings.TrimSpace(topic) != "" {
-		b.WriteString("<topic>\n")
-		b.WriteString(topic)
-		b.WriteString("\n</topic>\n\n")
+func extractGenAITokens(usage map[string]any) (inputTokens, outputTokens, reasoningTokens int64) {
+	if len(usage) == 0 {
+		return 0, 0, 0
 	}
-	for _, t := range turns {
-		fmt.Fprintf(&b, "<turn round=\"%d\" side=\"%s\" model=\"%s\">\n%s\n</turn>\n\n",
-			t.Round, t.Side, t.Model, strings.TrimSpace(t.Text))
-	}
-	return b.String()
+	inputTokens = firstUsageInt64(usage, "promptTokenCount", "prompt_tokens")
+	outputTokens = firstUsageInt64(usage, "candidatesTokenCount", "completion_tokens")
+	reasoningTokens = firstUsageInt64(usage, "thoughtsTokenCount")
+	return inputTokens, outputTokens, reasoningTokens
 }
 
-func formatDebateResult(turns []debateTurn, judgeLabel, judgeVerdict string) string {
-	blocks := make([]string, 0, len(turns)+1)
-	for _, t := range turns {
-		icon := "🟦"
-		if t.Side == "反方" {
-			icon = "🟥"
+func firstUsageInt64(usage map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		raw, ok := usage[k]
+		if !ok || raw == nil {
+			continue
 		}
-		hdr := fmt.Sprintf("━━ %s 第%d轮 · %s (%s) · %.2fs ━━", icon, t.Round, t.Side, t.Model, t.Latency.Seconds())
-		blocks = append(blocks, hdr+"\n"+strings.TrimSpace(t.Text))
+		switch v := raw.(type) {
+		case int:
+			return int64(v)
+		case int32:
+			return int64(v)
+		case int64:
+			return v
+		case float64:
+			return int64(v)
+		}
 	}
-	if judgeVerdict != "" {
-		blocks = append(blocks, fmt.Sprintf("━━ ⚖️ 裁判 %s ━━\n%s", judgeLabel, strings.TrimSpace(judgeVerdict)))
-	}
-	return strings.Join(blocks, "\n\n")
+	return 0
 }
 
-func buildPipeStagePrompt(originalMsg, prevModel, prevOutput string, stageIdx, totalStages int) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "你处于多模型接力管道的第 %d/%d 阶段。请基于上一阶段模型（%s）的输出继续审查、深化、提炼或完成原始任务，直接输出高质量结果。\n\n",
-		stageIdx, totalStages, prevModel)
-	if strings.TrimSpace(originalMsg) != "" {
-		b.WriteString("<original_task>\n")
-		b.WriteString(originalMsg)
-		b.WriteString("\n</original_task>\n\n")
+func extractTextParts(parts []model.Part) string {
+	var out []string
+	for _, pt := range parts {
+		if tp, ok := pt.(model.TextPart); ok {
+			if trimmed := strings.TrimSpace(tp.Text); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
 	}
-	b.WriteString("<previous_output>\n")
-	b.WriteString(strings.TrimSpace(prevOutput))
-	b.WriteString("\n</previous_output>\n")
-	return b.String()
+	return strings.Join(out, "\n\n")
 }
 
-func formatPipeResult(stageLabels []string, totalLatency time.Duration, finalText string) string {
-	hdr := fmt.Sprintf("━━ 🔗 %s · %.2fs ━━", strings.Join(stageLabels, " → "), totalLatency.Seconds())
-	return hdr + "\n" + strings.TrimSpace(finalText)
+func joinNonEmpty(sections ...string) string {
+	out := make([]string, 0, len(sections))
+	for _, s := range sections {
+		if strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
+func buildJudgeQuestion(enrichedText, rawRef, rawMsg string) string {
+	var quoted string
+	if rawRef != "" {
+		quoted = "<quote>\n" + rawRef + "\n</quote>"
+	}
+	return joinNonEmpty(enrichedText, quoted, rawMsg)
+}
+
+func buildJevState(enrichedText, rawRef, rawMsg string) string {
+	if enrichedText == "" && rawRef == "" {
+		return rawMsg
+	}
+	if enrichedText == "" && rawMsg == "" {
+		return rawRef
+	}
+	return buildJudgeQuestion(enrichedText, rawRef, rawMsg)
 }
 
 func buildJudgePrompt(question string, entries []versusEntry) string {
@@ -435,7 +429,7 @@ func parseContextLength(raw string, fallback int) (int, bool) {
 	return parsed, true
 }
 
-var reservedInstructionTags = []string{"", "memo", "context", "pipe", "debate", "vs", "rounds"}
+var reservedInstructionTags = []string{"", "memo", "context", "vs"}
 
 // planInstructionTags computes deduplicated, insertion-ordered Redis instruction keys
 // by subtracting reserved and enricher-consumed tags from the effective tag set.
