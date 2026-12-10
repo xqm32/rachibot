@@ -111,7 +111,7 @@ arch_test.go          Architectural & sealed Sum Type exhaustiveness fitness tes
 
 The multi-target [Dockerfile](Dockerfile) builds a static `CGO_ENABLED=0` binary into `gcr.io/distroless/static-debian12:nonroot`:
 
-- **Targets**: Final default stage is `server` (`cmd/server`), with optional `--target bot` (`cmd/bot`) and `--target migrate` (`cmd/migrate`), built reproducibly with multi-arch BuildKit support.
+- **Targets**: Final default stage is `server` (`cmd/server`), with optional `--target bot` (`cmd/bot`) and `--target migrate` (`cmd/migrate`), built reproducibly with standard Docker layer caching.
 - **Networking & probes**: Listens dual-stack on `:$PORT` (default `3000`), exposes `/readyz` for readiness checks, and supports private-network Redis URLs (`REDIS_PRIVATE_URL`, IPv6, `?family=0|4|6`).
 - **Runtime footprint**: Runs as unprivileged `nonroot:nonroot` user with embedded `time/tzdata`, defaults to `GOGC=50 GOMEMLIMIT=96MiB`, and emits single-line JSON logs.
 
