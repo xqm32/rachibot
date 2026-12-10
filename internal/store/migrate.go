@@ -32,6 +32,8 @@ type MigrateReport struct {
 	Skipped    int
 	Cleaned    int
 	ByCategory map[string]int
+	Unmatched  []string
+	Collisions []string
 	Warnings   []string
 }
 
@@ -59,6 +61,30 @@ func (r MigrateReport) Format() string {
 	}
 	for _, w := range r.Warnings {
 		fmt.Fprintf(&b, "⚠️ %s\n", w)
+	}
+	if len(r.Unmatched) > 0 {
+		const maxShow = 50
+		shown := r.Unmatched
+		suffix := ""
+		if len(shown) > maxShow {
+			suffix = fmt.Sprintf(" ... (+%d)", len(shown)-maxShow)
+			shown = shown[:maxShow]
+		}
+		fmt.Fprintf(&b, "• 未匹配旧键（%d，不会清理）：%s%s\n", len(r.Unmatched), strings.Join(shown, ", "), suffix)
+	}
+	if len(r.Collisions) > 0 {
+		const maxShow = 50
+		shown := r.Collisions
+		if len(shown) > maxShow {
+			shown = shown[:maxShow]
+		}
+		fmt.Fprintf(&b, "• 重名冲突键（%d，映射到同一 v2 键）：\n", len(r.Collisions))
+		for _, entry := range shown {
+			fmt.Fprintf(&b, "  - %s\n", entry)
+		}
+		if len(r.Collisions) > maxShow {
+			fmt.Fprintf(&b, "  - ... (+%d)\n", len(r.Collisions)-maxShow)
+		}
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -106,24 +132,36 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 	report.Scanned = len(legacyKeys)
 
 	var cleanupKeys []RedisKey
+	dstSources := make(map[string][]string)
 	for _, rawKey := range legacyKeys {
-		cat, migrated, v2Exists, v1TypedKey, warn, err := migrateSingleV1Key(ctx, kv, rawKey, opts.DryRun)
+		res, err := migrateSingleV1Key(ctx, kv, rawKey, opts.DryRun)
 		if err != nil {
 			return report, fmt.Errorf("migrate key %q: %w", rawKey, err)
 		}
-		if warn != "" {
-			report.Warnings = append(report.Warnings, warn)
+		if res.warning != "" {
+			report.Warnings = append(report.Warnings, res.warning)
 		}
-		if cat != "" {
-			if migrated {
+		if res.cat == "" {
+			report.Unmatched = append(report.Unmatched, rawKey)
+		} else {
+			if res.dstSlot != "" {
+				dstSources[res.dstSlot] = append(dstSources[res.dstSlot], rawKey)
+			}
+			if res.migrated {
 				report.Migrated++
-				report.ByCategory[cat]++
+				report.ByCategory[res.cat]++
 			} else {
 				report.Skipped++
 			}
 		}
-		if v1TypedKey != nil && v2Exists {
-			cleanupKeys = append(cleanupKeys, v1TypedKey)
+		if res.v1Key != nil && res.v2Exists {
+			cleanupKeys = append(cleanupKeys, res.v1Key)
+		}
+	}
+	for _, dstSlot := range slices.Sorted(maps.Keys(dstSources)) {
+		srcs := dstSources[dstSlot]
+		if len(srcs) > 1 {
+			report.Collisions = append(report.Collisions, fmt.Sprintf("%s <= %s", dstSlot, strings.Join(srcs, ", ")))
 		}
 	}
 
@@ -156,19 +194,28 @@ func MigrateV1ToV2(ctx context.Context, kv KVStore, opts MigrateOptions) (Migrat
 	return report, nil
 }
 
+type migrateKeyResult struct {
+	cat      string
+	dstSlot  string
+	migrated bool
+	v2Exists bool
+	v1Key    RedisKey
+	warning  string
+}
+
 func migrateSingleV1Key(
 	ctx context.Context,
 	kv KVStore,
 	rawKey string,
 	dryRun bool,
-) (cat string, migrated bool, v2Exists bool, v1Key RedisKey, warning string, err error) {
+) (migrateKeyResult, error) {
 	switch {
 	case strings.HasPrefix(rawKey, "key:") && strings.HasSuffix(rawKey, ":history") && len(rawKey) > len("key::history"):
 		name := strings.TrimSuffix(strings.TrimPrefix(rawKey, "key:"), ":history")
 		_, _, dst := ParseConfigKey(name)
 		v1 := rawListKey(rawKey)
 		mig, exists, mErr := migrateListKey(ctx, kv, v1, dst, 42, 0, dryRun)
-		return "audit", mig, exists, v1, "", mErr
+		return migrateKeyResult{cat: "audit", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "key:"):
 		name := strings.TrimPrefix(rawKey, "key:")
@@ -179,138 +226,146 @@ func migrateSingleV1Key(
 		}
 		v1 := rawScalarKey(rawKey)
 		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, dst, 0, dryRun)
-		return kind, mig, exists, v1, warn, mErr
+		return migrateKeyResult{cat: kind, dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1, warning: warn}, mErr
 
 	case strings.HasPrefix(rawKey, "feature:"):
 		qq := strings.TrimPrefix(rawKey, "feature:")
 		v1 := rawHashKey(rawKey)
-		mig, exists, mErr := migrateHashFields(ctx, kv, v1, PrefGlobalKey(qq), "", 0, dryRun)
-		return "pref", mig, exists, v1, "", mErr
+		dst := PrefGlobalKey(qq)
+		mig, exists, mErr := migrateHashFields(ctx, kv, v1, dst, "", 0, dryRun)
+		return migrateKeyResult{cat: "pref", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "context:"):
 		rest := strings.TrimPrefix(rawKey, "context:")
 		qq, group, ok := strings.Cut(rest, ":")
 		if !ok {
-			return "", false, false, nil, "", nil
+			return migrateKeyResult{}, nil
 		}
 		v1 := rawListKey(rawKey)
-		mig, exists, mErr := migrateListKey(ctx, kv, v1, ContextKey(qq, group), 42, contextDefaultTTL, dryRun)
-		return "context", mig, exists, v1, "", mErr
+		dst := ContextKey(qq, group)
+		mig, exists, mErr := migrateListKey(ctx, kv, v1, dst, 42, contextDefaultTTL, dryRun)
+		return migrateKeyResult{cat: "context", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "usage:") && strings.HasSuffix(rawKey, ":last"):
 		rest := strings.TrimSuffix(strings.TrimPrefix(rawKey, "usage:"), ":last")
 		qq, group, ok := strings.Cut(rest, ":")
 		if !ok {
-			return "", false, false, nil, "", nil
+			return migrateKeyResult{}, nil
 		}
 		v1 := rawScalarKey(rawKey)
 		val, found, getErr := kv.Get(ctx, v1)
 		if getErr != nil || !found {
-			return "usage", false, false, v1, "", getErr
+			return migrateKeyResult{cat: "usage", dstSlot: UsageKey(qq, group).String(), v1Key: v1}, getErr
 		}
 		dst := UsageKey(qq, group)
 		_, hasLast, hErr := kv.HGet(ctx, dst, "last")
 		if hErr != nil {
-			return "usage", false, false, v1, "", hErr
+			return migrateKeyResult{cat: "usage", dstSlot: dst.String(), v1Key: v1}, hErr
 		}
 		if hasLast {
-			return "usage", false, true, v1, "", nil
+			return migrateKeyResult{cat: "usage", dstSlot: dst.String(), v2Exists: true, v1Key: v1}, nil
 		}
 		if dryRun {
-			return "usage", true, true, v1, "", nil
+			return migrateKeyResult{cat: "usage", dstSlot: dst.String(), migrated: true, v2Exists: true, v1Key: v1}, nil
 		}
 		ttl := resolveTTL(ctx, kv, v1, usageDefaultTTL)
 		if _, setErr := kv.HSet(ctx, dst, "last", val); setErr != nil {
-			return "usage", false, false, v1, "", setErr
+			return migrateKeyResult{cat: "usage", dstSlot: dst.String(), v1Key: v1}, setErr
 		}
 		_ = kv.Expire(ctx, dst, ttl)
-		return "usage", true, true, v1, "", nil
+		return migrateKeyResult{cat: "usage", dstSlot: dst.String(), migrated: true, v2Exists: true, v1Key: v1}, nil
 
 	case strings.HasPrefix(rawKey, "watch:"):
 		qq := strings.TrimPrefix(rawKey, "watch:")
 		v1 := rawScalarKey(rawKey)
-		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, WatchKey(qq), 0, dryRun)
-		return "watch", mig, exists, v1, "", mErr
+		dst := WatchKey(qq)
+		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, dst, 0, dryRun)
+		return migrateKeyResult{cat: "watch", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "quotes:"):
 		group := strings.TrimPrefix(rawKey, "quotes:")
 		v1 := rawListKey(rawKey)
+		dst := QuoteKey(group)
 		items, lErr := kv.LRange(ctx, v1, 0, -1)
 		if lErr != nil || len(items) == 0 {
-			return "quote", false, false, v1, "", lErr
+			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v1Key: v1}, lErr
 		}
-		dst := QuoteKey(group)
 		existing, hErr := kv.HGetAll(ctx, dst)
 		if hErr != nil {
-			return "quote", false, false, v1, "", hErr
+			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v1Key: v1}, hErr
 		}
 		if len(existing) > 0 {
-			return "quote", false, true, v1, "", nil
+			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v2Exists: true, v1Key: v1}, nil
 		}
 		if dryRun {
-			return "quote", true, true, v1, "", nil
+			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), migrated: true, v2Exists: true, v1Key: v1}, nil
 		}
 		for i, raw := range items {
 			if _, err := kv.HSet(ctx, dst, strconv.Itoa(i+1), raw); err != nil {
-				return "quote", false, false, v1, "", err
+				return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v1Key: v1}, err
 			}
 		}
 		if _, err := kv.HSet(ctx, dst, "_seq", strconv.Itoa(len(items))); err != nil {
-			return "quote", false, false, v1, "", err
+			return migrateKeyResult{cat: "quote", dstSlot: dst.String(), v1Key: v1}, err
 		}
-		return "quote", true, true, v1, "", nil
+		return migrateKeyResult{cat: "quote", dstSlot: dst.String(), migrated: true, v2Exists: true, v1Key: v1}, nil
 
 	case strings.HasPrefix(rawKey, "vote:") && strings.HasSuffix(rawKey, ":votes"):
 		group := strings.TrimSuffix(strings.TrimPrefix(rawKey, "vote:"), ":votes")
 		v1 := rawHashKey(rawKey)
-		mig, exists, mErr := migrateHashFields(ctx, kv, v1, VoteKey(group), "v:", voteDefaultTTL, dryRun)
-		return "vote_choices", mig, exists, v1, "", mErr
+		dst := VoteKey(group)
+		mig, exists, mErr := migrateHashFields(ctx, kv, v1, dst, "v:", voteDefaultTTL, dryRun)
+		return migrateKeyResult{cat: "vote_choices", dstSlot: dst.String() + "#votes", migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "vote:"):
 		group := strings.TrimPrefix(rawKey, "vote:")
 		v1 := rawScalarKey(rawKey)
+		dst := VoteKey(group)
+		slot := dst.String() + "#meta"
 		metaJSON, found, getErr := kv.Get(ctx, v1)
 		if getErr != nil || !found {
-			return "vote", false, false, v1, "", getErr
+			return migrateKeyResult{cat: "vote", dstSlot: slot, v1Key: v1}, getErr
 		}
-		dst := VoteKey(group)
 		_, hasMeta, hErr := kv.HGet(ctx, dst, "_meta")
 		if hErr != nil {
-			return "vote", false, false, v1, "", hErr
+			return migrateKeyResult{cat: "vote", dstSlot: slot, v1Key: v1}, hErr
 		}
 		if hasMeta {
-			return "vote", false, true, v1, "", nil
+			return migrateKeyResult{cat: "vote", dstSlot: slot, v2Exists: true, v1Key: v1}, nil
 		}
 		if dryRun {
-			return "vote", true, true, v1, "", nil
+			return migrateKeyResult{cat: "vote", dstSlot: slot, migrated: true, v2Exists: true, v1Key: v1}, nil
 		}
 		ttl := resolveTTL(ctx, kv, v1, voteDefaultTTL)
 		if _, err := kv.HSet(ctx, dst, "_meta", metaJSON); err != nil {
-			return "vote", false, false, v1, "", err
+			return migrateKeyResult{cat: "vote", dstSlot: slot, v1Key: v1}, err
 		}
 		_ = kv.Expire(ctx, dst, ttl)
-		return "vote", true, true, v1, "", nil
+		return migrateKeyResult{cat: "vote", dstSlot: slot, migrated: true, v2Exists: true, v1Key: v1}, nil
 
 	case strings.HasPrefix(rawKey, "todo:model:"):
 		scope := strings.TrimPrefix(rawKey, "todo:model:")
 		v1 := rawScalarKey(rawKey)
-		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, TodoModelKey(scope), 0, dryRun)
-		return "todo_model", mig, exists, v1, "", mErr
+		dst := TodoModelKey(scope)
+		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, dst, 0, dryRun)
+		return migrateKeyResult{cat: "todo_model", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "todo:"):
 		scope := strings.TrimPrefix(rawKey, "todo:")
 		v1 := rawScalarKey(rawKey)
-		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, TodoKey(scope), 0, dryRun)
-		return "todo", mig, exists, v1, "", mErr
+		dst := TodoKey(scope)
+		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, dst, 0, dryRun)
+		return migrateKeyResult{cat: "todo", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	case strings.HasPrefix(rawKey, "logs:"):
 		group := strings.TrimPrefix(rawKey, "logs:")
 		v1 := rawScalarKey(rawKey)
-		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, LogsKey(group), logsDefaultTTL, dryRun)
-		return "logs", mig, exists, v1, "", mErr
+		dst := LogsKey(group)
+		mig, exists, mErr := migrateScalarKey(ctx, kv, v1, dst, logsDefaultTTL, dryRun)
+		return migrateKeyResult{cat: "logs", dstSlot: dst.String(), migrated: mig, v2Exists: exists, v1Key: v1}, mErr
 
 	default:
-		return "", false, false, nil, "", nil
+		return migrateKeyResult{}, nil
 	}
 }
 

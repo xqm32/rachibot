@@ -336,3 +336,49 @@ func TestMigrateV1ToV2DryRunIdempotentAndCleanup(t *testing.T) {
 		t.Fatalf("v2 key must survive cleanup, got (%q, %v)", got, ok)
 	}
 }
+
+func TestMigrateReportUnmatchedAndCollisionsKeyOnly(t *testing.T) {
+	kv := newMemMigrateKV()
+	kv.kv["usage:u1:g1:total"] = "SECRET_UNMATCHED_VAL"
+	kv.lists["context:orphan"] = []string{"SECRET_ORPHAN_VAL"}
+	kv.kv["key:/"] = "SECRET_ROOT_VAL"
+	kv.kv["key:/default"] = "SECRET_DEFAULT_VAL"
+	kv.kv["key:/g"] = "SECRET_G_VAL"
+	kv.kv["key://g"] = "SECRET_GG_VAL"
+	kv.lists["key:/g:history"] = []string{`{"value":"SECRET_HIST_1"}`}
+	kv.lists["key://g:history"] = []string{`{"value":"SECRET_HIST_2"}`}
+	kv.kv["vote:g1"] = `{"id":"p1","topic":"eat","options":["a","b"]}`
+	kv.hashes["vote:g1:votes"] = map[string]string{"u1": "p1:0"}
+
+	rep, err := MigrateV1ToV2(t.Context(), kv, MigrateOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("DryRun failed: %v", err)
+	}
+	if !slices.Equal(rep.Unmatched, []string{"context:orphan", "usage:u1:g1:total"}) {
+		t.Fatalf("Unmatched = %v, want [context:orphan usage:u1:g1:total]", rep.Unmatched)
+	}
+	if len(rep.Collisions) != 3 {
+		t.Fatalf("expected 3 collisions (without vote:g1), got %v", rep.Collisions)
+	}
+	formatted := rep.Format()
+	for _, want := range []string{"context:orphan", "usage:u1:g1:total", "rb:v2:alias:default", "rb:v2:alias:g", "rb:v2:audit:alias:g", "未匹配旧键（2，不会清理）", "重名冲突键（3，映射到同一 v2 键）"} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("Format() missing %q in:\n%s", want, formatted)
+		}
+	}
+	for _, secret := range []string{"SECRET_UNMATCHED_VAL", "SECRET_ORPHAN_VAL", "SECRET_ROOT_VAL", "SECRET_DEFAULT_VAL", "SECRET_G_VAL", "SECRET_GG_VAL", "SECRET_HIST_1", "SECRET_HIST_2"} {
+		if strings.Contains(formatted, secret) {
+			t.Fatalf("Format() leaked secret value %q:\n%s", secret, formatted)
+		}
+	}
+
+	if _, err := MigrateV1ToV2(t.Context(), kv, MigrateOptions{Cleanup: true}); err != nil {
+		t.Fatalf("Cleanup failed: %v", err)
+	}
+	if _, ok := kv.kv["usage:u1:g1:total"]; !ok {
+		t.Fatal("unmatched usage key must never be deleted by cleanup")
+	}
+	if _, ok := kv.lists["context:orphan"]; !ok {
+		t.Fatal("unmatched context key must never be deleted by cleanup")
+	}
+}
