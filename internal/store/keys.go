@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// RedisKey is a sealed interface implemented by opaque, phantom-typed Redis key wrappers
-// so scalar, list, and hash keys cannot be forged or mixed across incompatible Redis commands.
+// RedisKey is a sealed interface implemented by typed Redis key wrappers
+// so scalar, list, and hash keys cannot be mixed across incompatible Redis commands.
 type RedisKey interface {
 	isRedisKey()
 	String() string

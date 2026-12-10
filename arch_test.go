@@ -22,6 +22,10 @@ import (
 	"sync"
 	"testing"
 	"unicode"
+
+	"github.com/xqm32/rachibot/internal/command"
+	"github.com/xqm32/rachibot/internal/pipeline"
+	"github.com/xqm32/rachibot/internal/telegram"
 )
 
 const moduleInternalPrefix = "github.com/xqm32/rachibot/internal/"
@@ -316,9 +320,12 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			"internal/command/market.go",
 			"internal/command/ops.go",
 			"internal/command/todo.go",
+			"internal/command/todo_ai.go",
 			"internal/command/util.go",
 			"internal/pipeline/plan.go",
-			"internal/telegram/html.go":
+			"internal/telegram/format.go",
+			"internal/telegram/html.go",
+			"internal/telegram/parse.go":
 			for _, imp := range f.Imports {
 				impPath := strings.Trim(imp.Path.Value, `"`)
 				if impPath == "net/http" || impPath == "regexp" {
@@ -1066,4 +1073,64 @@ func mapsEqualSlots(a, b map[int]string) bool {
 		}
 	}
 	return true
+}
+
+func isASCIICompactCommand(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func TestTelegramCompactCommandsSync(t *testing.T) {
+	seen := make(map[string]struct{})
+	for _, trig := range command.Triggers() {
+		if isASCIICompactCommand(trig) {
+			seen[trig] = struct{}{}
+		}
+	}
+	for _, trig := range pipeline.BuiltinCommandNames() {
+		if isASCIICompactCommand(trig) {
+			seen[trig] = struct{}{}
+		}
+	}
+
+	want := make([]string, 0, len(seen))
+	for k := range seen {
+		want = append(want, k)
+	}
+	slices.Sort(want)
+
+	got := telegram.CompactCommands()
+	if slices.Equal(want, got) {
+		return
+	}
+
+	wantSet := make(map[string]struct{}, len(want))
+	for _, k := range want {
+		wantSet[k] = struct{}{}
+	}
+	gotSet := make(map[string]struct{}, len(got))
+	for _, k := range got {
+		gotSet[k] = struct{}{}
+	}
+
+	var missing, extra []string
+	for _, k := range want {
+		if _, ok := gotSet[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	for _, k := range got {
+		if _, ok := wantSet[k]; !ok {
+			extra = append(extra, k)
+		}
+	}
+	t.Fatalf("telegram.CompactCommands() out of sync with command/pipeline triggers:\n  missing in telegram: %v\n  extra in telegram:   %v", missing, extra)
 }

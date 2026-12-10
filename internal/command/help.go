@@ -44,7 +44,7 @@ func parseHelpArgs(inv dsl.Invocation, rest string) (forceRaw bool, question str
 		return forceRaw, ""
 	}
 
-	first, tail := splitFirstWord(trimmed)
+	first, tail := splitArg(trimmed)
 	switch strings.ToLower(first) {
 	case "raw":
 		return true, strings.TrimSpace(tail)
@@ -53,14 +53,6 @@ func parseHelpArgs(inv dsl.Invocation, rest string) (forceRaw bool, question str
 	default:
 		return forceRaw, trimmed
 	}
-}
-
-func splitFirstWord(s string) (first, rest string) {
-	idx := strings.IndexAny(s, " \t\r\n")
-	if idx < 0 {
-		return s, ""
-	}
-	return s[:idx], s[idx:]
 }
 
 func getOptionalKV(ctx context.Context, kv store.KVStore, key store.ScalarKey) (string, error) {

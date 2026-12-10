@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/xqm32/rachibot/internal/config"
@@ -118,9 +117,6 @@ func TestUnconfiguredS3Store(t *testing.T) {
 	if _, err := s3.List(t.Context(), "p/"); !errors.Is(err, ErrS3NotConfigured) || !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("List err = %v, want ErrS3NotConfigured + ErrUnavailable", err)
 	}
-	if _, err := s3.Exists(t.Context(), "k"); !errors.Is(err, ErrS3NotConfigured) {
-		t.Fatalf("Exists err = %v, want ErrS3NotConfigured", err)
-	}
 	var dst any
 	if err := s3.GetJSON(t.Context(), "k", &dst); !errors.Is(err, ErrS3NotConfigured) {
 		t.Fatalf("GetJSON err = %v, want ErrS3NotConfigured", err)
@@ -166,44 +162,6 @@ func TestParseRedisOptionsFamily(t *testing.T) {
 
 	if _, err := parseRedisOptions("redis://localhost:6379?family=9"); err == nil {
 		t.Fatal("expected error for invalid family=9")
-	}
-}
-
-func TestS3StoreExists(t *testing.T) {
-	var status atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodHead {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.WriteHeader(int(status.Load()))
-	}))
-	defer srv.Close()
-
-	s3 := NewS3StoreWithHTTPClient(config.S3Config{
-		AccessKeyID:     "test-ak",
-		SecretAccessKey: "test-sk",
-		Bucket:          "test-bucket",
-		Endpoint:        srv.URL,
-		Region:          "us-east-1",
-	}, srv.Client())
-
-	status.Store(http.StatusOK)
-	ok, err := s3.Exists(t.Context(), "cache/help/abc")
-	if err != nil || !ok {
-		t.Fatalf("200 Exists = (%v, %v), want (true, nil)", ok, err)
-	}
-
-	status.Store(http.StatusNotFound)
-	ok, err = s3.Exists(t.Context(), "cache/help/missing")
-	if err != nil || ok {
-		t.Fatalf("404 Exists = (%v, %v), want (false, nil)", ok, err)
-	}
-
-	status.Store(http.StatusInternalServerError)
-	ok, err = s3.Exists(t.Context(), "cache/help/err")
-	if err == nil || ok {
-		t.Fatalf("500 Exists = (%v, %v), want (false, err)", ok, err)
 	}
 }
 

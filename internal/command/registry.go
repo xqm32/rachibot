@@ -104,7 +104,7 @@ func (d *Deps) now() time.Time {
 }
 
 // ShortCommand defines a declarative Stage 1 command entry in the indexed dispatch table.
-// ExactKeys and PrefixWords enable O(1) relational projection before checking pattern fallbacks.
+// ExactKeys and PrefixWords enable O(1) exact and first-word lookup before checking pattern fallbacks.
 type ShortCommand struct {
 	Name        string
 	AllowLong   bool
@@ -282,7 +282,7 @@ var (
 		wordsCommand("jwt", handleJWT, "jwt"),
 		wordsCommand("tldr", handleTLDR, "tldr"),
 		wordsCommand("watchlist", handleWatch, "watch", "w"),
-		parsedWordsCommand("todo", parseTodoShortCmd, handleTodoShort, "todo", "td", "待办"),
+		parsedWordsCommand("todo", parseTodoShortCmd, handleTodoShort, todoTriggers...),
 		wordsCommand("vote", handleVote, "vote"),
 		wordsCommand("quote", handleQuote, "quote"),
 		exactCommand("epic_free", handleEpicFree, "free", "喜加一"),
@@ -302,6 +302,10 @@ var (
 	}
 
 	defaultCommandIndex = compileCommandIndex(defaultShortCommands)
+
+	// extraCompactTriggers lists fallback-matched single-word command prefixes
+	// (such as "fx" handled by parseFXQuery) that also support compact /x<cmd> syntax.
+	extraCompactTriggers = []string{"fx"}
 )
 
 func compileCommandIndex(cmds []ShortCommand) commandIndex {
@@ -370,8 +374,8 @@ func splitArg(s string) (first, rest string) {
 	return s, ""
 }
 
-// RunShortCircuit executes Stage 1 commands via O(1) relational projection before
-// falling back to pattern-matched commands. If handled is false, Stage 2 proceeds.
+// RunShortCircuit executes Stage 1 commands via indexed exact-key and first-word lookup
+// before falling back to pattern-matched commands. If handled is false, Stage 2 proceeds.
 func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp model.Response, handled bool, err error) {
 	if inv.Escaped || inv.Name != "" {
 		return nil, false, nil
@@ -412,6 +416,38 @@ func RunShortCircuit(ctx context.Context, d *Deps, inv dsl.Invocation) (resp mod
 		}
 	}
 	return nil, false, nil
+}
+
+// Triggers returns the sorted, deduplicated set of single-word Stage 1 and Stage 2 command triggers.
+func Triggers() []string {
+	seen := make(map[string]struct{})
+	addSingleWord := func(s string) {
+		if s != "" && !strings.ContainsAny(s, " \t\r\n") {
+			seen[s] = struct{}{}
+		}
+	}
+	for _, cmd := range defaultShortCommands {
+		for _, k := range cmd.ExactKeys {
+			addSingleWord(k)
+		}
+		for _, p := range cmd.PrefixWords {
+			addSingleWord(p)
+		}
+	}
+	for _, trig := range extraCompactTriggers {
+		addSingleWord(trig)
+	}
+	for _, rule := range primaryEnrichers {
+		for _, trig := range rule.triggers {
+			addSingleWord(trig)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func textResp(s string) model.Response {

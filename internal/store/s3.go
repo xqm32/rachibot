@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,7 +13,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/xqm32/rachibot/internal/config"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/telemetry"
@@ -146,42 +144,6 @@ const (
 	maxListObjects = 1000
 	maxS3JSONBytes = 16 << 20 // 16 MiB
 )
-
-// Exists reports whether key is stored in the bucket without downloading its body.
-func (s *S3Store) Exists(ctx context.Context, key string) (exists bool, err error) {
-	if err := s.ready(); err != nil {
-		return false, err
-	}
-	ctx, span := s3Tracer.Start(ctx, "s3 HeadObject",
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(
-			attribute.String("aws.s3.bucket", s.bucket),
-			attribute.String("aws.s3.key", key),
-		),
-	)
-	defer func() {
-		span.SetAttributes(attribute.Bool("aws.s3.exists", exists))
-		telemetry.EndSpan(span, err)
-	}()
-
-	_, headErr := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
-	if headErr == nil {
-		return true, nil
-	}
-	if _, ok := errors.AsType[*s3types.NotFound](headErr); ok {
-		return false, nil
-	}
-	if statusErr, ok := errors.AsType[interface {
-		error
-		HTTPStatusCode() int
-	}](headErr); ok && statusErr.HTTPStatusCode() == http.StatusNotFound {
-		return false, nil
-	}
-	return false, headErr
-}
 
 // GetJSON fetches the JSON object at key and decodes it into dst.
 func (s *S3Store) GetJSON(ctx context.Context, key string, dst any) (err error) {

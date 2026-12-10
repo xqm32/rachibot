@@ -39,8 +39,8 @@ func (c *monotonicClock) now() time.Time {
 	return now
 }
 
-// Deduper is an O(1)-amortized, bounded-memory, ABA-safe TTL idempotency set
-// implementing CALM-safe monotonic duplicate suppression for webhooks and polling.
+// Deduper is a bounded-memory, ABA-safe TTL idempotency set providing
+// TTL-bounded duplicate suppression for webhooks and polling.
 //
 // Invariants maintained under mu:
 //   - len(entries) <= maxEntries

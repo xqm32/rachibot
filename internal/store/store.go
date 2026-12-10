@@ -37,7 +37,7 @@ type KVReadScanner interface {
 	Scan(ctx context.Context, match string, count int64) ([]string, error)
 }
 
-// ScalarOp specifies the atomic outcome of a Redis CAS read-modify-write without boolean blindness.
+// ScalarOp specifies the atomic outcome of a Redis CAS read-modify-write.
 type ScalarOp uint8
 
 // Atomic scalar CAS update actions.
@@ -66,7 +66,6 @@ type KVStore interface {
 // ObjectStore defines the object storage operations needed by rachibot.
 type ObjectStore interface {
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
-	Exists(ctx context.Context, key string) (bool, error)
 	GetJSON(ctx context.Context, key string, dst any) error
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 	PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error)

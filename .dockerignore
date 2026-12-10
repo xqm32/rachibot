@@ -4,8 +4,12 @@
 .env.*
 README.md
 AGENTS.md
+LICENSE
+.golangci.yml
+mise.toml
 /bin
 /dist
+*_test.go
 *.test
 *.out
 .DS_Store

@@ -208,6 +208,9 @@ func TestParseBotCommand(t *testing.T) {
 		{"/xcsm", "csm"},
 		{"/xvalm", "valm"},
 		{"/xlol BLG", "lol BLG"},
+		{"/xchain", "chain"},
+		{"/xname", "name"},
+		{"/xfx usd", "fx usd"},
 	} {
 		parsed, ok := parseBotCommand(Update{
 			Message: &Message{

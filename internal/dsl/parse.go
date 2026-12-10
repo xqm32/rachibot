@@ -84,8 +84,8 @@ func (b *TagSetBuilder) Build() *TagSet {
 	return out
 }
 
-// Merge returns a new TagSet forming the associative monoid product of t and other.
-// Neither receiver nor argument is mutated; a nil or empty TagSet acts as the identity element.
+// Merge returns a new TagSet formed by an associative, immutable merge of t and other.
+// Neither receiver nor argument is mutated; a nil or empty TagSet is a no-op.
 func (t *TagSet) Merge(other *TagSet) *TagSet {
 	b := NewTagSetBuilder()
 	appendAll := func(src *TagSet) {
