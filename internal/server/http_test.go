@@ -18,21 +18,14 @@ import (
 
 	"github.com/xqm32/rachibot/internal/memos"
 	"github.com/xqm32/rachibot/internal/model"
-	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telegram"
 )
 
-type stubKV struct {
-	vals    map[string]string
+type stubPinger struct {
 	pingErr error
 }
 
-func (s *stubKV) Ping(context.Context) error { return s.pingErr }
-
-func (s *stubKV) Get(_ context.Context, key store.ScalarKey) (string, bool, error) {
-	v, ok := s.vals[key.String()]
-	return v, ok, nil
-}
+func (s *stubPinger) Ping(context.Context) error { return s.pingErr }
 
 type stubPipeline struct {
 	fn func(ctx context.Context, req model.Request) (model.Response, error)
@@ -64,7 +57,7 @@ func TestServerRoutes(t *testing.T) {
 	}))
 	defer memosSrv.Close()
 
-	kv := &stubKV{vals: map[string]string{"key:$/api/v1/chat/completions": "false"}}
+	pinger := &stubPinger{}
 	mc := memos.NewClient(memosSrv.URL, "tok", memosSrv.Client())
 	pipe := &stubPipeline{
 		fn: func(_ context.Context, req model.Request) (model.Response, error) {
@@ -82,13 +75,11 @@ func TestServerRoutes(t *testing.T) {
 	}
 	bot := telegram.NewBot(telegram.Config{BotToken: "123456:ABC-token"}, pipe, http.DefaultClient)
 	srv := New(Options{
-		BotToken:   "123456:ABC-token",
-		KV:         kv,
-		Pinger:     kv,
-		Memos:      mc,
-		Pipeline:   pipe,
-		Bot:        bot,
-		HTTPClient: http.DefaultClient,
+		BotToken: "123456:ABC-token",
+		Pinger:   pinger,
+		Memos:    mc,
+		Pipeline: pipe,
+		Bot:      bot,
 	})
 	h := srv.Handler()
 
@@ -118,21 +109,6 @@ func TestServerRoutes(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"json-err"}`)))
 	if rec.Code != 503 || rec.Body.String() != "upstream busy" || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
 		t.Fatalf("POST / json-err = (%d, ct=%q, body=%q)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
-	}
-
-	// POST /api/v1/chat/completions disabled
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/chat/completions", strings.NewReader(`{}`)))
-	if rec.Code != 403 {
-		t.Fatalf("proxy disabled = %d, want 403", rec.Code)
-	}
-
-	// POST /api/v1/chat/completions enabled but unconfigured OpenRouter key -> 503
-	delete(kv.vals, "key:$/api/v1/chat/completions")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/chat/completions", strings.NewReader(`{}`)))
-	if rec.Code != 503 {
-		t.Fatalf("proxy missing api key = %d, want 503", rec.Code)
 	}
 
 	// POST /<BOT_TOKEN> with colon in path
@@ -176,9 +152,7 @@ func TestServerCommandBodyFormats(t *testing.T) {
 		},
 	}
 	srv := New(Options{
-		KV:         &stubKV{},
-		Pipeline:   pipe,
-		HTTPClient: http.DefaultClient,
+		Pipeline: pipe,
 	})
 	h := srv.Handler()
 
@@ -303,7 +277,6 @@ func TestServerOptionalAuth(t *testing.T) {
 		APIToken:              "secret-api",
 		TelegramWebhookSecret: "secret-tg",
 		MemosWebhookSecret:    "secret-memo",
-		KV:                    &stubKV{},
 		Pipeline:              pipe,
 		Bot:                   bot,
 	})
@@ -340,13 +313,11 @@ func TestServerOptionalAuth(t *testing.T) {
 }
 
 func TestServerReadyz(t *testing.T) {
-	kv := &stubKV{}
+	pinger := &stubPinger{}
 	pipe := &stubPipeline{}
 	srv := New(Options{
-		KV:         kv,
-		Pinger:     kv,
-		Pipeline:   pipe,
-		HTTPClient: http.DefaultClient,
+		Pinger:   pinger,
+		Pipeline: pipe,
 	})
 	h := srv.Handler()
 
@@ -356,7 +327,7 @@ func TestServerReadyz(t *testing.T) {
 		t.Fatalf("healthy /readyz = (%d, %q), want 200 ok", rec.Code, rec.Body.String())
 	}
 
-	kv.pingErr = errors.New("connection refused")
+	pinger.pingErr = errors.New("connection refused")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
 	if rec.Code != http.StatusServiceUnavailable {

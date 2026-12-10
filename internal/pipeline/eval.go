@@ -423,18 +423,33 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 		return provider.GenerateResult{}, model.ErrBadInput("不支持的模型目标格式")
 	}
 
-	limiter := p.limiterFor(plan.Call.Backend())
+	backend := plan.Call.Backend()
+	modelName := plan.Call.ModelID()
+	limiter := p.limiterFor(backend)
+	if span := trace.SpanFromContext(ctx); span.IsRecording() && limiter != nil {
+		inFlight, limit := limiter.Stats()
+		span.SetAttributes(
+			attribute.Int("rachibot.aimd.inflight", inFlight),
+			attribute.Int("rachibot.aimd.limit", limit),
+		)
+	}
 	lease, acquireErr := limiter.Acquire(ctx)
 	if acquireErr != nil {
 		if errors.Is(acquireErr, bg.ErrAdaptiveShed) {
+			telemetry.RecordAdaptiveShed(ctx, backend)
+			telemetry.RecordGenAICall(ctx, backend, modelName, "adaptive_shed", 0, 0, 0, 0)
 			return provider.GenerateResult{}, model.ErrTooManyRequests("当前模型队列繁忙，请稍后再试")
 		}
 		return provider.GenerateResult{}, acquireErr
 	}
 
+	startedAt := time.Now()
 	res, err := p.dispatchCall(ctx, plan.QQ, plan.Call)
+	elapsed := time.Since(startedAt)
 	if err == nil {
 		lease.Success()
+		inTok, outTok, reasonTok := extractGenAITokens(res.Usage)
+		telemetry.RecordGenAICall(ctx, backend, modelName, "", elapsed, inTok, outTok, reasonTok)
 		return res, nil
 	}
 	spec := model.ClassifyError(err)
@@ -443,7 +458,38 @@ func (p *Pipeline) generate(ctx context.Context, plan ResolvedAIPlan) (provider.
 	} else {
 		lease.Ignore()
 	}
+	telemetry.RecordGenAICall(ctx, backend, modelName, telemetry.ErrorType(err), elapsed, 0, 0, 0)
 	return provider.GenerateResult{}, err
+}
+
+func extractGenAITokens(usage map[string]any) (inputTokens, outputTokens, reasoningTokens int64) {
+	if len(usage) == 0 {
+		return 0, 0, 0
+	}
+	inputTokens = firstUsageInt64(usage, "promptTokenCount", "prompt_tokens")
+	outputTokens = firstUsageInt64(usage, "candidatesTokenCount", "completion_tokens")
+	reasoningTokens = firstUsageInt64(usage, "thoughtsTokenCount")
+	return inputTokens, outputTokens, reasoningTokens
+}
+
+func firstUsageInt64(usage map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		raw, ok := usage[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case int:
+			return int64(v)
+		case int32:
+			return int64(v)
+		case int64:
+			return v
+		case float64:
+			return int64(v)
+		}
+	}
+	return 0
 }
 
 func (p *Pipeline) dispatchCall(ctx context.Context, user string, call ProviderCall) (provider.GenerateResult, error) {

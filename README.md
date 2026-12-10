@@ -88,7 +88,7 @@ arch_test.go          Architectural fitness tests enforcing internal package dep
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Google AI Studio API key (also falls back to `GEMINI_API_KEY` / `GOOGLE_API_KEY`) |
 | `OPENCODE_URL` | Base URL of OpenCode v2 server |
 | `OPENCODE_SERVER_PASSWORD` | Password for OpenCode Basic Auth (`opencode:<password>`) |
-| `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` and `POST /api/v1/chat/completions` |
+| `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check for Telegram webhook |
 | `MEMOS_WEBHOOK_SECRET` | Optional `Authorization: Bearer` / `X-Memos-Secret` check for `POST /memos` |
 | `RATE_LIMIT_PER_MIN` | Optional per-user requests-per-minute token bucket limit (`0` = disabled) |

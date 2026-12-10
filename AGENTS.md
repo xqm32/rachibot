@@ -8,7 +8,7 @@ Engineering guide for AI coding agents working on `rachibot`.
 - **Lint & CI**: Strict `golangci-lint` v2 rules in `.golangci.yml`; GitHub Actions workflow in `.github/workflows/ci.yml` (`test` including fuzz smoke tests, `lint`, `security` via `govulncheck`).
 - **Container**: Google Distroless multi-stage/multi-target build in `Dockerfile` (`server` final stage and `--target bot`, `golang:1.27-bookworm` -> `gcr.io/distroless/static-debian12:nonroot`, `CGO_ENABLED=0`, embedded `time/tzdata`, default `GOGC=50 GOMEMLIMIT=96MiB`).
 - **Entrypoints**:
-  - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /api/v1/chat/completions`, `POST /<BOT_TOKEN>`, `POST /memos`)
+  - `cmd/server` — HTTP server (`GET /`, `GET /readyz`, `POST /`, `POST /<BOT_TOKEN>`, `POST /memos`)
   - `cmd/bot` — Telegram Bot long-polling runner (`getUpdates`)
 
 ## Dependency Policy
@@ -42,10 +42,10 @@ Only use **Go stdlib** and **official vendor / authoritative organization SDKs**
 
 1. **Make Illegal States Unrepresentable (ADT / Sum Types)** — Incoming `model.Request` parses upfront into typed `dsl.Invocation`, `provider.Target`, `model.Part`, `model.Response`, and `telegram.botCommand` sealed Sum Types so cross-provider or mutually-exclusive fields cannot exist.
 2. **Algebraic Monoids & Multi-Pass Immutable IR** — `TagSet.Merge`/`Without`, `ImageOptions.Merge`, and `EnrichResult.Merge` obey monoid laws; `pipeline` lowers immutably through `Parse -> TagRoute -> ShortCircuit (no /model) -> Builtins -> Enrich -> ResolveChain -> Context/Instructions -> Eval (concurrent Memos archival) -> PostProcess` while enforcing `O(cycle)` alias guards and `[0, 42]` context bounds.
-3. **Hexagonal Architecture & Deep Modules** — Consumers define minimal typed ports (`store.KVStore`, `server.KVGetter`, `telegram.CardRenderer`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.GeminiProvider`, `provider.OpenRouterProvider`, `provider.OpenCodeProvider`, `provider.Decider`), verified by `arch_test.go`, avoiding shallow pass-through wrappers.
+3. **Hexagonal Architecture & Deep Modules** — Consumers define minimal typed ports (`store.KVStore`, `telegram.CardRenderer`, `command.MemoClient`, `command.OpenRouterMeta`, `provider.GeminiProvider`, `provider.OpenRouterProvider`, `provider.OpenCodeProvider`, `provider.Decider`), verified by `arch_test.go`, avoiding shallow pass-through wrappers.
 4. **Functional Core, Imperative Shell** — Keep `internal/dsl`, `internal/command/lol.go`, `internal/pipeline/plan.go`, `parseBotCommand`, formatting, and model-spec splitting pure (`net/http`-free) with algebraic, table-driven, and fuzz tests.
 5. **CALM Idempotence & Structured Concurrency** — Webhook/polling retries are suppressed monotonically by `bg.Deduper`; detached background work uses `internal/bg.Pool` (`64` slots, `panic` recovery, `sync.WaitGroup` tracking, and lifecycle `BaseContext` drained with a grace timeout on shutdown).
-6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly through `html.NewTokenizer` / `json.NewDecoder`, share one compact `config.NewBaseTransport` across trusted HTTP/S3 clients, cap fan-out concurrency with `errgroup.SetLimit(8)`, pool SSE proxy buffers with `sync.Pool`, and reuse cached SDK/HTTP clients.
+6. **Low-Allocation & Bounded I/O** — Use `model.TruncateRunes` (zero-alloc), drain bounded HTTP response bodies (`model.DrainBody`) for keep-alive reuse, stream bounded `io.LimitReader` bodies directly through `html.NewTokenizer` / `json.NewDecoder`, share one compact `config.NewBaseTransport` across trusted HTTP/S3 clients, cap fan-out concurrency with `errgroup.SetLimit(8)`, and reuse cached SDK/HTTP clients.
 
 ## Compatibility Invariants
 

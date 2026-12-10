@@ -89,10 +89,11 @@ func (p *Provider) getClient(ctx context.Context) (*genai.Client, error) {
 
 // Generate sends a generation request to the Gemini Developer API.
 func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (out provider.GenerateResult, err error) {
-	ctx, span := geminiTracer.Start(ctx, "gen_ai.generate gemini",
+	ctx, span := geminiTracer.Start(ctx, "gen_ai.generate_content gemini",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("gen_ai.system", "gcp.gemini"),
+			attribute.String("gen_ai.provider.name", "gcp.gemini"),
+			attribute.String("gen_ai.operation.name", "generate_content"),
 			attribute.String("gen_ai.request.model", req.Target.Model),
 			attribute.String("rachibot.variant", req.Target.Variant),
 			attribute.Bool("rachibot.gemini.image_model", provider.IsGeminiImageModel(req.Target.Model)),
@@ -126,7 +127,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.GeminiRequest) (ou
 	text, images := extractCandidateOutput(resp, provider.IsGeminiImageModel(req.Target.Model))
 
 	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].FinishReason != "" {
-		span.SetAttributes(attribute.String("gen_ai.response.finish_reason", string(resp.Candidates[0].FinishReason)))
+		span.SetAttributes(attribute.StringSlice("gen_ai.response.finish_reasons", []string{string(resp.Candidates[0].FinishReason)}))
 	}
 	if text == "" && len(images) == 0 && len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
 		if fr := resp.Candidates[0].FinishReason; fr != "" && fr != genai.FinishReasonStop {

@@ -101,9 +101,10 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			},
 		},
 		"internal/server": {
-			name: "http server must not depend on config, memos, command, pipeline, or provider",
+			name: "http server must not depend on config, store, memos, command, pipeline, or provider",
 			forbidden: []string{
 				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "store",
 				moduleInternalPrefix + "memos",
 				moduleInternalPrefix + "command",
 				moduleInternalPrefix + "pipeline",

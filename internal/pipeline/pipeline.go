@@ -141,7 +141,7 @@ func (p *Pipeline) Handle(ctx context.Context, req model.Request) (out model.Res
 			attribute.String("rachibot.group", req.Group),
 		),
 	)
-	defer func() { telemetry.EndSpan(span, err) }()
+	defer func() { telemetry.EndServerSpan(span, err) }()
 
 	slog.InfoContext(ctx, "handle request",
 		"qq", req.QQ,

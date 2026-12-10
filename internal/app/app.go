@@ -110,16 +110,13 @@ func New(ctx context.Context, serviceName string) (*App, error) {
 	}, pipe, tgHTTPClient)
 	srv := server.New(server.Options{
 		BotToken:              cfg.BotToken,
-		OpenRouterAPIKey:      cfg.OpenRouterAPIKey,
 		APIToken:              cfg.APIToken,
 		TelegramWebhookSecret: cfg.TelegramWebhookSecret,
 		MemosWebhookSecret:    cfg.MemosWebhookSecret,
-		KV:                    kv,
 		Pinger:                kv,
 		Memos:                 memosClient,
 		Pipeline:              pipe,
 		Bot:                   bot,
-		HTTPClient:            aiHTTPClient,
 		BaseContext:           bgCtx,
 	})
 

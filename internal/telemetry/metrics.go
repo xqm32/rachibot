@@ -2,8 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"math"
 	"os"
-	"runtime"
+	"runtime/metrics"
 	"strings"
 	"sync"
 	"time"
@@ -16,45 +17,143 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
-var (
-	metricsOnce sync.Once
-	reqCounter  metric.Int64Counter
-	reqDuration metric.Float64Histogram
-)
-
-func initAppInstruments() {
-	metricsOnce.Do(func() {
-		m := otel.Meter("rachibot")
-		reqCounter, _ = m.Int64Counter(
-			"rachibot.requests",
-			metric.WithDescription("Total pipeline requests processed"),
-			metric.WithUnit("{request}"),
-		)
-		reqDuration, _ = m.Float64Histogram(
-			"rachibot.request.duration",
-			metric.WithDescription("Pipeline request duration in milliseconds"),
-			metric.WithUnit("ms"),
-		)
-	})
+type appInstruments struct {
+	reqCounter    metric.Int64Counter
+	reqDuration   metric.Float64Histogram
+	genAIDuration metric.Float64Histogram
+	genAITokens   metric.Int64Counter
+	adaptiveSheds metric.Int64Counter
 }
 
-// RecordPipelineRequest records request count and latency metrics via the global OTel MeterProvider.
-// It is a zero-cost no-op when metrics export is disabled.
+var (
+	instMu     sync.RWMutex
+	cachedMP   metric.MeterProvider
+	cachedInst *appInstruments
+)
+
+func getAppInstruments() *appInstruments {
+	mp := otel.GetMeterProvider()
+	instMu.RLock()
+	if cachedInst != nil && cachedMP == mp {
+		inst := cachedInst
+		instMu.RUnlock()
+		return inst
+	}
+	instMu.RUnlock()
+
+	instMu.Lock()
+	defer instMu.Unlock()
+	if cachedInst != nil && cachedMP == mp {
+		return cachedInst
+	}
+	inst := newAppInstruments(mp.Meter("rachibot"))
+	cachedMP = mp
+	cachedInst = inst
+	return inst
+}
+
+func newAppInstruments(m metric.Meter) *appInstruments {
+	reqCounter, _ := m.Int64Counter(
+		"rachibot.requests",
+		metric.WithDescription("Total pipeline requests processed"),
+		metric.WithUnit("{request}"),
+	)
+	reqDuration, _ := m.Float64Histogram(
+		"rachibot.request.duration",
+		metric.WithDescription("Pipeline request duration in milliseconds"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(50, 250, 1000, 2500, 5000, 10000, 20000, 45000, 90000, 180000),
+	)
+	genAIDuration, _ := m.Float64Histogram(
+		"gen_ai.client.operation.duration",
+		metric.WithDescription("GenAI provider operation duration in seconds"),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.1, 0.5, 1, 2.5, 5, 10, 20, 45, 90, 180),
+	)
+	genAITokens, _ := m.Int64Counter(
+		"gen_ai.client.token.usage",
+		metric.WithDescription("GenAI tokens consumed per operation"),
+		metric.WithUnit("{token}"),
+	)
+	adaptiveSheds, _ := m.Int64Counter(
+		"rachibot.adaptive.sheds",
+		metric.WithDescription("Requests shed by per-provider CoDel/AIMD concurrency limiters"),
+		metric.WithUnit("{request}"),
+	)
+	return &appInstruments{
+		reqCounter:    reqCounter,
+		reqDuration:   reqDuration,
+		genAIDuration: genAIDuration,
+		genAITokens:   genAITokens,
+		adaptiveSheds: adaptiveSheds,
+	}
+}
+
+// RecordPipelineRequest records request count and latency metrics via the active OTel MeterProvider.
 func RecordPipelineRequest(ctx context.Context, outcome, providerName string, duration time.Duration) {
-	initAppInstruments()
+	inst := getAppInstruments()
 	attrs := metric.WithAttributes(
 		attribute.String("rachibot.outcome", outcome),
 		attribute.String("rachibot.provider", providerName),
 	)
-	if reqCounter != nil {
-		reqCounter.Add(ctx, 1, attrs)
+	if inst.reqCounter != nil {
+		inst.reqCounter.Add(ctx, 1, attrs)
 	}
-	if reqDuration != nil {
-		reqDuration.Record(ctx, float64(duration.Microseconds())/1000.0, attrs)
+	if inst.reqDuration != nil {
+		inst.reqDuration.Record(ctx, float64(duration.Microseconds())/1000.0, attrs)
+	}
+}
+
+// RecordGenAICall records upstream GenAI client duration and token usage following OTel SemConv v1.37+.
+func RecordGenAICall(
+	ctx context.Context,
+	providerName, modelName, errorType string,
+	duration time.Duration,
+	inputTokens, outputTokens, reasoningTokens int64,
+) {
+	inst := getAppInstruments()
+	baseAttrs := []attribute.KeyValue{
+		attribute.String("gen_ai.provider.name", providerName),
+		attribute.String("gen_ai.request.model", modelName),
+	}
+	if inst.genAIDuration != nil {
+		durAttrs := baseAttrs
+		if errorType != "" {
+			durAttrs = append(durAttrs, attribute.String("error.type", errorType))
+		}
+		inst.genAIDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(durAttrs...))
+	}
+	if inst.genAITokens != nil {
+		if inputTokens > 0 {
+			inst.genAITokens.Add(ctx, inputTokens, metric.WithAttributes(
+				append(baseAttrs, attribute.String("gen_ai.token.type", "input"))...,
+			))
+		}
+		if outputTokens > 0 {
+			inst.genAITokens.Add(ctx, outputTokens, metric.WithAttributes(
+				append(baseAttrs, attribute.String("gen_ai.token.type", "output"))...,
+			))
+		}
+		if reasoningTokens > 0 {
+			inst.genAITokens.Add(ctx, reasoningTokens, metric.WithAttributes(
+				append(baseAttrs, attribute.String("gen_ai.token.type", "reasoning"))...,
+			))
+		}
+	}
+}
+
+// RecordAdaptiveShed increments the per-provider overload shedding counter.
+func RecordAdaptiveShed(ctx context.Context, providerName string) {
+	inst := getAppInstruments()
+	if inst.adaptiveSheds != nil {
+		inst.adaptiveSheds.Add(ctx, 1, metric.WithAttributes(attribute.String("rachibot.provider", providerName)))
 	}
 }
 
 func metricsEnabled() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_METRICS_EXPORTER")), "none") {
+		return false
+	}
 	if os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") != "" {
 		return true
 	}
@@ -79,7 +178,7 @@ func setupMetrics(ctx context.Context, res *resource.Resource) (func(context.Con
 		return nil, err
 	}
 	otel.SetMeterProvider(mp)
-	initAppInstruments()
+	_ = getAppInstruments()
 	return mp.Shutdown, nil
 }
 
@@ -104,6 +203,11 @@ func registerRuntimeMetrics(m metric.Meter) error {
 	if err != nil {
 		return err
 	}
+	goMemLimit, err := m.Int64ObservableGauge("process.runtime.go.mem.gomemlimit",
+		metric.WithDescription("Configured Go runtime soft memory limit (GOMEMLIMIT)"), metric.WithUnit("By"))
+	if err != nil {
+		return err
+	}
 	gcCount, err := m.Int64ObservableCounter("process.runtime.go.gc.count",
 		metric.WithDescription("Number of completed GC cycles"), metric.WithUnit("{gc}"))
 	if err != nil {
@@ -115,16 +219,50 @@ func registerRuntimeMetrics(m metric.Meter) error {
 		return err
 	}
 
+	var mu sync.Mutex
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/gc/gomemlimit:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/sched/goroutines:goroutines"},
+	}
+
 	_, err = m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		o.ObserveInt64(heapAlloc, int64(ms.HeapAlloc)) //nolint:gosec // memory bytes fit comfortably in int64
-		o.ObserveInt64(heapInuse, int64(ms.HeapInuse)) //nolint:gosec // memory bytes fit comfortably in int64
-		o.ObserveInt64(heapIdle, int64(ms.HeapIdle))   //nolint:gosec // memory bytes fit comfortably in int64
-		o.ObserveInt64(memSys, int64(ms.Sys))          //nolint:gosec // memory bytes fit comfortably in int64
-		o.ObserveInt64(gcCount, int64(ms.NumGC))       //nolint:gosec // GC count fits in int64
-		o.ObserveInt64(goroutines, int64(runtime.NumGoroutine()))
+		mu.Lock()
+		metrics.Read(samples)
+		objects := sampleInt64(samples[0])
+		unused := sampleInt64(samples[1])
+		free := sampleInt64(samples[2])
+		released := sampleInt64(samples[3])
+		totalSys := sampleInt64(samples[4])
+		softLimit := sampleInt64(samples[5])
+		cycles := sampleInt64(samples[6])
+		goros := sampleInt64(samples[7])
+		mu.Unlock()
+
+		o.ObserveInt64(heapAlloc, objects)
+		o.ObserveInt64(heapInuse, objects+unused)
+		o.ObserveInt64(heapIdle, free+released)
+		o.ObserveInt64(memSys, totalSys)
+		o.ObserveInt64(goMemLimit, softLimit)
+		o.ObserveInt64(gcCount, cycles)
+		o.ObserveInt64(goroutines, goros)
 		return nil
-	}, heapAlloc, heapInuse, heapIdle, memSys, gcCount, goroutines)
+	}, heapAlloc, heapInuse, heapIdle, memSys, goMemLimit, gcCount, goroutines)
 	return err
+}
+
+func sampleInt64(s metrics.Sample) int64 {
+	if s.Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	v := s.Value.Uint64()
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }

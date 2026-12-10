@@ -79,7 +79,8 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenRouterRequest)
 	ctx, span := openrouterTracer.Start(ctx, "gen_ai.chat openrouter",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("gen_ai.system", "openrouter"),
+			attribute.String("gen_ai.provider.name", "openrouter"),
+			attribute.String("gen_ai.operation.name", "chat"),
 			attribute.String("gen_ai.request.model", req.Target.Model),
 			attribute.Bool("rachibot.agent_mode", req.Target.AgentMode),
 			attribute.String("rachibot.provider_only", req.Target.Provider),
@@ -157,7 +158,7 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenRouterRequest)
 	var images []model.ImageFile
 	if len(result.Choices) > 0 {
 		if result.Choices[0].FinishReason != nil && *result.Choices[0].FinishReason != "" {
-			span.SetAttributes(attribute.String("gen_ai.response.finish_reason", string(*result.Choices[0].FinishReason)))
+			span.SetAttributes(attribute.StringSlice("gen_ai.response.finish_reasons", []string{string(*result.Choices[0].FinishReason)}))
 		}
 		msg := result.Choices[0].Message
 		text = extractAssistantText(msg.Content)
@@ -217,7 +218,8 @@ func (p *Provider) Decide(ctx context.Context, target provider.JevTarget, state,
 	ctx, span := openrouterTracer.Start(ctx, "gen_ai.decide openrouter",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("gen_ai.system", "openrouter"),
+			attribute.String("gen_ai.provider.name", "openrouter"),
+			attribute.String("gen_ai.operation.name", "decide"),
 			attribute.String("gen_ai.request.model", target.Model),
 		),
 	)

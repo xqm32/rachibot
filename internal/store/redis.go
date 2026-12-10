@@ -18,18 +18,30 @@ import (
 
 var redisTracer = otel.Tracer("rachibot/store/redis")
 
+func redisKeyPrefix(key string) string {
+	prefix, rest, ok := strings.Cut(key, ":")
+	if !ok {
+		return key
+	}
+	if prefix == "key" && len(rest) > 0 && (rest[0] == '/' || rest[0] == '#') {
+		return key[:len("key:")+1]
+	}
+	return prefix
+}
+
 func startRedisSpan(ctx context.Context, op, key string, extra ...attribute.KeyValue) (context.Context, trace.Span) {
-	attrs := make([]attribute.KeyValue, 0, 3+len(extra))
-	attrs = append(attrs,
-		attribute.String("db.system.name", "redis"),
-		attribute.String("db.operation.name", op),
-		attribute.String("redis.key", key),
-	)
-	attrs = append(attrs, extra...)
-	return redisTracer.Start(ctx, "redis "+op,
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attrs...),
-	)
+	ctx, span := redisTracer.Start(ctx, "redis "+op, trace.WithSpanKind(trace.SpanKindClient))
+	if span.IsRecording() {
+		attrs := make([]attribute.KeyValue, 0, 3+len(extra))
+		attrs = append(attrs,
+			attribute.String("db.system.name", "redis"),
+			attribute.String("db.operation.name", op),
+			attribute.String("redis.key_prefix", redisKeyPrefix(key)),
+		)
+		attrs = append(attrs, extra...)
+		span.SetAttributes(attrs...)
+	}
+	return ctx, span
 }
 
 // RedisStore implements KVStore using the official go-redis/v9 client.

@@ -14,12 +14,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/model"
-	"github.com/xqm32/rachibot/internal/store"
 	"github.com/xqm32/rachibot/internal/telegram"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -31,27 +29,14 @@ var serverTracer = otel.Tracer("rachibot/server")
 
 const (
 	maxRequestBodyBytes = 12 << 20 // 12 MiB
-	proxyBufSize        = 32 * 1024
 	maxServerBGJobs     = 64
 	webhookDedupTTL     = 10 * time.Minute
 	webhookDedupMaxKeys = 4096
 )
 
-var proxyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, proxyBufSize)
-		return &b
-	},
-}
-
 // PipelineHandler evaluates a rachibot Request.
 type PipelineHandler interface {
 	Handle(ctx context.Context, req model.Request) (model.Response, error)
-}
-
-// KVGetter defines the minimal KV lookup needed by HTTP handlers.
-type KVGetter interface {
-	Get(ctx context.Context, key store.ScalarKey) (string, bool, error)
 }
 
 // HealthPinger checks dependency readiness.
@@ -72,62 +57,41 @@ type TelegramWebhookHandler interface {
 // Options configures an HTTP Server.
 type Options struct {
 	BotToken              string
-	OpenRouterAPIKey      string
 	APIToken              string
 	TelegramWebhookSecret string
 	MemosWebhookSecret    string
-	KV                    KVGetter
 	Pinger                HealthPinger
 	Memos                 MemoCommenter
 	Pipeline              PipelineHandler
 	Bot                   TelegramWebhookHandler
-	HTTPClient            *http.Client
 	BaseContext           context.Context
 }
 
 // Server exposes the HTTP endpoints for rachibot using stdlib net/http.
 type Server struct {
 	botToken              string
-	openRouterAPIKey      string
 	apiToken              string
 	telegramWebhookSecret string
 	memosWebhookSecret    string
-	kv                    KVGetter
 	pinger                HealthPinger
 	memos                 MemoCommenter
 	pipeline              PipelineHandler
 	bot                   TelegramWebhookHandler
-	httpClient            *http.Client
-	proxyURL              string
 	pool                  *bg.Pool
 	dedup                 *bg.Deduper
 }
 
 // New constructs an HTTP Server.
 func New(opts Options) *Server {
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	pinger := opts.Pinger
-	if pinger == nil && opts.KV != nil {
-		if p, ok := opts.KV.(HealthPinger); ok {
-			pinger = p
-		}
-	}
 	return &Server{
 		botToken:              opts.BotToken,
-		openRouterAPIKey:      opts.OpenRouterAPIKey,
 		apiToken:              opts.APIToken,
 		telegramWebhookSecret: opts.TelegramWebhookSecret,
 		memosWebhookSecret:    opts.MemosWebhookSecret,
-		kv:                    opts.KV,
-		pinger:                pinger,
+		pinger:                opts.Pinger,
 		memos:                 opts.Memos,
 		pipeline:              opts.Pipeline,
 		bot:                   opts.Bot,
-		httpClient:            httpClient,
-		proxyURL:              "https://openrouter.ai/api/v1/chat/completions",
 		pool:                  bg.New(opts.BaseContext, maxServerBGJobs, 10*time.Minute),
 		dedup:                 bg.NewDeduper(webhookDedupTTL, webhookDedupMaxKeys),
 	}
@@ -149,7 +113,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("POST /{$}", s.handleCommand)
-	mux.HandleFunc("POST /api/v1/chat/completions", s.handleOpenRouterProxy)
 	mux.HandleFunc("POST /memos", s.handleMemosWebhook)
 	if s.botToken != "" && s.bot != nil {
 		mux.HandleFunc("POST /"+s.botToken, s.handleTelegramWebhook)
@@ -259,86 +222,13 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleOpenRouterProxy(w http.ResponseWriter, r *http.Request) {
-	if !authorizeBearer(r, s.apiToken) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	enabled, ok, err := s.kv.Get(r.Context(), store.Key("$/api/v1/chat/completions"))
-	if err != nil {
-		slog.ErrorContext(r.Context(), "openrouter proxy kv check failed", "err", err)
-		http.Error(w, model.UserErrorMessage(err), http.StatusInternalServerError)
-		return
-	}
-	if ok && enabled == "false" {
-		http.Error(w, "endpoint disabled", http.StatusForbidden)
-		return
-	}
-	if s.openRouterAPIKey == "" {
-		http.Error(w, "openrouter is not configured", http.StatusServiceUnavailable)
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.proxyURL, r.Body)
-	if err != nil {
-		slog.ErrorContext(r.Context(), "openrouter proxy build request failed", "err", err)
-		http.Error(w, model.UserErrorMessage(err), http.StatusInternalServerError)
-		return
-	}
-	upReq.Header.Set("Authorization", "Bearer "+s.openRouterAPIKey)
-	upReq.Header.Set("Content-Type", "application/json")
-
-	upResp, err := s.httpClient.Do(upReq)
-	if err != nil {
-		if isMaxBytesError(err) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		slog.ErrorContext(r.Context(), "openrouter proxy upstream request failed", "err", err)
-		http.Error(w, model.UserErrorMessage(err), http.StatusBadGateway)
-		return
-	}
-	defer func() { _ = upResp.Body.Close() }()
-
-	if ct := upResp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	span := trace.SpanFromContext(r.Context())
-	span.SetAttributes(attribute.Int("rachibot.proxy_status", upResp.StatusCode))
-	w.WriteHeader(upResp.StatusCode)
-
-	rc := http.NewResponseController(w)
-	bufPtr := proxyBufPool.Get().(*[]byte)
-	defer proxyBufPool.Put(bufPtr)
-	buf := *bufPtr
-	var totalBytes int64
-	defer func() {
-		span.SetAttributes(attribute.Int64("rachibot.proxy_bytes", totalBytes))
-	}()
-	for {
-		n, readErr := upResp.Body.Read(buf)
-		if n > 0 {
-			totalBytes += int64(n)
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return
-			}
-			_ = rc.Flush()
-		}
-		if readErr != nil {
-			return
-		}
-	}
-}
-
 func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.telegramWebhookSecret != "" && !secretEquals(r.Header.Get("X-Telegram-Bot-Api-Secret-Token"), s.telegramWebhookSecret) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
-	ctx, span := serverTracer.Start(r.Context(), "telegram.webhook")
+	ctx, span := serverTracer.Start(r.Context(), "telegram.webhook", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
 	var upd telegram.Update

@@ -100,7 +100,8 @@ func (p *Provider) Generate(ctx context.Context, req provider.OpenCodeRequest) (
 	ctx, span := opencodeTracer.Start(ctx, "gen_ai.session opencode",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("gen_ai.system", "opencode"),
+			attribute.String("gen_ai.provider.name", "opencode"),
+			attribute.String("gen_ai.operation.name", "session"),
 			attribute.String("gen_ai.request.model", req.Target.Provider+"/"+req.Target.Model),
 			attribute.String("rachibot.variant", req.Target.Variant),
 		),

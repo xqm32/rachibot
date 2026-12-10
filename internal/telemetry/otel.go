@@ -9,8 +9,10 @@ import (
 	"os"
 	"strings"
 
+	"github.com/xqm32/rachibot/internal/model"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
@@ -20,19 +22,32 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// SetupOTel configures W3C trace context propagation and, when OTLP endpoints are
-// configured and OTEL_SDK_DISABLED is not true, initializes OTLP/HTTP trace and metric exporters.
+func tracesEnabled() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_TRACES_EXPORTER")), "none") {
+		return false
+	}
+	return os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != ""
+}
+
+// SetupOTel configures W3C trace context propagation, structured OTel SDK error logging,
+// and, when OTLP endpoints are configured and OTEL_SDK_DISABLED is not true, initializes
+// bounded OTLP/HTTP trace and metric exporters.
 func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) error, error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		if err != nil {
+			slog.Warn("otel sdk error", "err", err)
+		}
+	}))
 
-	if strings.EqualFold(os.Getenv("OTEL_SDK_DISABLED"), "true") {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_SDK_DISABLED")), "true") {
 		return func(context.Context) error { return nil }, nil
 	}
 
-	traceEnabled := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != ""
+	traceEnabled := tracesEnabled()
 	metEnabled := metricsEnabled()
 	if !traceEnabled && !metEnabled {
 		return func(context.Context) error { return nil }, nil
@@ -63,6 +78,12 @@ func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) e
 				sdktrace.WithMaxQueueSize(512),
 				sdktrace.WithMaxExportBatchSize(128),
 			),
+			sdktrace.WithRawSpanLimits(sdktrace.SpanLimits{
+				AttributeValueLengthLimit: 512,
+				AttributeCountLimit:       32,
+				EventCountLimit:           32,
+				LinkCountLimit:            16,
+			}),
 			sdktrace.WithResource(res),
 		)
 		otel.SetTracerProvider(tp)
@@ -93,6 +114,33 @@ func SetupOTel(ctx context.Context, serviceName string) (func(context.Context) e
 	}, nil
 }
 
+// ErrorType returns the canonical low-cardinality OTel `error.type` string for err.
+func ErrorType(err error) string {
+	if err == nil {
+		return ""
+	}
+	return errorTypeName(model.ClassifyError(err).Kind)
+}
+
+func errorTypeName(kind model.ErrorKind) string {
+	switch kind {
+	case model.ErrorKindInvalidInput:
+		return "invalid_input"
+	case model.ErrorKindNotFound:
+		return "not_found"
+	case model.ErrorKindForbidden:
+		return "forbidden"
+	case model.ErrorKindUnprocessable:
+		return "unprocessable"
+	case model.ErrorKindRateLimited:
+		return "rate_limited"
+	case model.ErrorKindUnavailable:
+		return "unavailable"
+	default:
+		return "internal"
+	}
+}
+
 // RecordSpanError records err on span if non-nil and marks the span status as Error without ending it.
 func RecordSpanError(span trace.Span, err error) {
 	if span == nil || err == nil {
@@ -111,13 +159,44 @@ func EndSpan(span trace.Span, err error) {
 	span.End()
 }
 
-// WrapTransport wraps base with OpenTelemetry HTTP client instrumentation while
-// skipping Telegram Bot API requests whose URLs carry the bot token.
+// EndServerSpan records `error.type` on err per OTel server span semantic conventions,
+// marking the span status as Error only for server-side (!IsClient) failures before ending it.
+func EndServerSpan(span trace.Span, err error) {
+	if span == nil {
+		return
+	}
+	if err != nil {
+		spec := model.ClassifyError(err)
+		span.SetAttributes(attribute.String("error.type", errorTypeName(spec.Kind)))
+		if !spec.IsClient {
+			RecordSpanError(span, err)
+		}
+	}
+	span.End()
+}
+
+// WrapTransport wraps base with OpenTelemetry HTTP client instrumentation using low-cardinality
+// `HTTP <METHOD> <HOST>` span names while skipping Telegram Bot API requests whose URLs carry tokens.
 func WrapTransport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return otelhttp.NewTransport(base, otelhttp.WithFilter(func(r *http.Request) bool {
-		return r != nil && r.URL != nil && r.URL.Host != "api.telegram.org"
-	}))
+	return otelhttp.NewTransport(
+		base,
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			return r != nil && r.URL != nil && r.URL.Host != "api.telegram.org"
+		}),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			if r == nil {
+				return "HTTP"
+			}
+			if r.URL == nil || r.URL.Host == "" {
+				if r.Method != "" {
+					return "HTTP " + r.Method
+				}
+				return "HTTP"
+			}
+			return "HTTP " + r.Method + " " + r.URL.Host
+		}),
+	)
 }

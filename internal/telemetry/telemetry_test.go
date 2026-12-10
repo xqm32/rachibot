@@ -122,6 +122,8 @@ func TestSetupOTelNoOpWhenUnconfigured(t *testing.T) {
 	t.Setenv("OTEL_SDK_DISABLED", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_TRACES_EXPORTER", "")
+	t.Setenv("OTEL_METRICS_EXPORTER", "")
 
 	shutdown, err := SetupOTel(t.Context(), "rachibot-test")
 	if err != nil {
@@ -129,6 +131,18 @@ func TestSetupOTelNoOpWhenUnconfigured(t *testing.T) {
 	}
 	if err := shutdown(t.Context()); err != nil {
 		t.Fatalf("shutdown error: %v", err)
+	}
+
+	// Explicit exporter kill switches override configured OTLP endpoints cleanly.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	t.Setenv("OTEL_METRICS_EXPORTER", "none")
+	shutdownDisabled, err := SetupOTel(t.Context(), "rachibot-test")
+	if err != nil {
+		t.Fatalf("SetupOTel none override error: %v", err)
+	}
+	if err := shutdownDisabled(t.Context()); err != nil {
+		t.Fatalf("shutdownDisabled error: %v", err)
 	}
 }
 
@@ -153,7 +167,7 @@ func TestWrapTransportSkipsTelegramHost(t *testing.T) {
 	}
 }
 
-func TestEndSpanRecordsError(t *testing.T) {
+func TestEndSpanAndServerSpanErrors(t *testing.T) {
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 	defer func() { _ = tp.Shutdown(context.Background()) }()
@@ -165,9 +179,15 @@ func TestEndSpanRecordsError(t *testing.T) {
 	_, errSpan := tracer.Start(t.Context(), "err-op")
 	EndSpan(errSpan, http.ErrServerClosed)
 
+	_, clientErrSpan := tracer.Start(t.Context(), "srv-4xx")
+	EndServerSpan(clientErrSpan, model.ErrBadInput("bad syntax"))
+
+	_, serverErrSpan := tracer.Start(t.Context(), "srv-5xx")
+	EndServerSpan(serverErrSpan, model.ErrServiceUnavailable("down"))
+
 	spans := exp.GetSpans()
-	if len(spans) != 2 {
-		t.Fatalf("len(spans) = %d, want 2", len(spans))
+	if len(spans) != 4 {
+		t.Fatalf("len(spans) = %d, want 4", len(spans))
 	}
 	if spans[0].Status.Code == codes.Error {
 		t.Fatalf("expected ok-op status not error, got %+v", spans[0].Status)
@@ -175,9 +195,18 @@ func TestEndSpanRecordsError(t *testing.T) {
 	if spans[1].Status.Code != codes.Error || len(spans[1].Events) == 0 {
 		t.Fatalf("expected err-op error status + exception event, got status=%+v events=%d", spans[1].Status, len(spans[1].Events))
 	}
+	if spans[2].Status.Code == codes.Error {
+		t.Fatalf("4xx client error must not mark server span as Error, got %+v", spans[2].Status)
+	}
+	if spans[3].Status.Code != codes.Error {
+		t.Fatalf("5xx server error must mark server span as Error, got %+v", spans[3].Status)
+	}
 }
 
 func TestRuntimeAndPipelineMetrics(t *testing.T) {
+	// Calling RecordPipelineRequest before MeterProvider setup must not permanently pin a noop meter.
+	RecordPipelineRequest(t.Context(), "warmup", "", time.Millisecond)
+
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	prevMP := otel.GetMeterProvider()
@@ -191,6 +220,8 @@ func TestRuntimeAndPipelineMetrics(t *testing.T) {
 		t.Fatalf("registerRuntimeMetrics error: %v", err)
 	}
 	RecordPipelineRequest(t.Context(), "ai", "gemini", 25*time.Millisecond)
+	RecordGenAICall(t.Context(), "gcp.gemini", "gemini-2.5-flash", "", 150*time.Millisecond, 120, 45, 30)
+	RecordAdaptiveShed(t.Context(), "gemini")
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(t.Context(), &rm); err != nil {
@@ -204,9 +235,13 @@ func TestRuntimeAndPipelineMetrics(t *testing.T) {
 	}
 	for _, want := range []string{
 		"process.runtime.go.mem.heap_alloc",
+		"process.runtime.go.mem.gomemlimit",
 		"process.runtime.go.goroutines",
 		"rachibot.requests",
 		"rachibot.request.duration",
+		"gen_ai.client.operation.duration",
+		"gen_ai.client.token.usage",
+		"rachibot.adaptive.sheds",
 	} {
 		if !names[want] {
 			t.Fatalf("missing metric %q; got %v", want, names)
