@@ -209,8 +209,17 @@ func renderInlineMarkdownHTML(s string, allowLinks bool) string {
 			i++
 
 		case '*':
+			if i+2 < len(s) && s[i+1] == '*' && s[i+2] == '*' {
+				if inner, next, ok := findDelimitedSpan(s, i, "***", allowLinks); ok {
+					b.WriteString("<b><i>")
+					b.WriteString(renderInlineMarkdownHTML(inner, allowLinks))
+					b.WriteString("</i></b>")
+					i = next
+					continue
+				}
+			}
 			if i+1 < len(s) && s[i+1] == '*' {
-				if inner, next, ok := findDelimitedSpan(s, i, "**"); ok {
+				if inner, next, ok := findDelimitedSpan(s, i, "**", allowLinks); ok {
 					b.WriteString("<b>")
 					b.WriteString(renderInlineMarkdownHTML(inner, allowLinks))
 					b.WriteString("</b>")
@@ -221,7 +230,7 @@ func renderInlineMarkdownHTML(s string, allowLinks bool) string {
 				i += 2
 				continue
 			}
-			if inner, next, ok := findSingleStarSpan(s, i); ok {
+			if inner, next, ok := findSingleStarSpan(s, i, allowLinks); ok {
 				b.WriteString("<i>")
 				b.WriteString(renderInlineMarkdownHTML(inner, allowLinks))
 				b.WriteString("</i>")
@@ -233,7 +242,7 @@ func renderInlineMarkdownHTML(s string, allowLinks bool) string {
 
 		case '~':
 			if i+1 < len(s) && s[i+1] == '~' {
-				if inner, next, ok := findDelimitedSpan(s, i, "~~"); ok {
+				if inner, next, ok := findDelimitedSpan(s, i, "~~", allowLinks); ok {
 					b.WriteString("<s>")
 					b.WriteString(renderInlineMarkdownHTML(inner, allowLinks))
 					b.WriteString("</s>")
@@ -312,39 +321,100 @@ func parseInlineLink(s string, start int) (label, href string, next int, ok bool
 	return label, href, closeParen + 1, true
 }
 
-func findDelimitedSpan(s string, start int, delim string) (inner string, next int, ok bool) {
+func skipInlineProtectedSpan(s string, i int, allowLinks bool) (int, bool) {
+	switch s[i] {
+	case '`':
+		if closeIdx := strings.IndexByte(s[i+1:], '`'); closeIdx >= 0 {
+			return i + 1 + closeIdx + 1, true
+		}
+	case '[':
+		if allowLinks {
+			if _, _, next, ok := parseInlineLink(s, i); ok {
+				return next, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func findDelimitedSpan(s string, start int, delim string, allowLinks bool) (inner string, next int, ok bool) {
 	contentStart := start + len(delim)
 	if contentStart >= len(s) {
 		return "", 0, false
 	}
-	rel := strings.Index(s[contentStart:], delim)
-	if rel <= 0 {
-		return "", 0, false
+	for i := contentStart; i < len(s); {
+		if nextIdx, skipped := skipInlineProtectedSpan(s, i, allowLinks); skipped {
+			i = nextIdx
+			continue
+		}
+		if strings.HasPrefix(s[i:], delim) {
+			if i > contentStart {
+				inner = s[contentStart:i]
+				if strings.TrimSpace(inner) != "" {
+					return inner, i + len(delim), true
+				}
+			}
+			return "", 0, false
+		}
+		i++
 	}
-	inner = s[contentStart : contentStart+rel]
-	if strings.TrimSpace(inner) == "" {
-		return "", 0, false
-	}
-	return inner, contentStart + rel + len(delim), true
+	return "", 0, false
 }
 
-func findSingleStarSpan(s string, start int) (inner string, next int, ok bool) {
+func findSingleStarSpan(s string, start int, allowLinks bool) (inner string, next int, ok bool) {
 	contentStart := start + 1
 	if contentStart >= len(s) || s[contentStart] == ' ' || s[contentStart] == '\t' {
 		return "", 0, false
 	}
-	for i := contentStart; i < len(s); i++ {
-		if s[i] != '*' {
+	for i := contentStart; i < len(s); {
+		if nextIdx, skipped := skipInlineProtectedSpan(s, i, allowLinks); skipped {
+			i = nextIdx
 			continue
 		}
-		if i+1 < len(s) && s[i+1] == '*' {
+		if s[i] != '*' {
 			i++
 			continue
 		}
+		if i+1 < len(s) && s[i+1] == '*' {
+			i += 2
+			continue
+		}
 		if i == contentStart || s[i-1] == ' ' || s[i-1] == '\t' {
+			i++
 			continue
 		}
 		return s[contentStart:i], i + 1, true
 	}
 	return "", 0, false
+}
+
+func visibleHTMLRuneCount(s string) int {
+	count := 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			if end := strings.IndexByte(s[i+1:], '>'); end >= 0 {
+				i += end + 2
+				continue
+			}
+			i++
+			count++
+		case '&':
+			if semi := strings.IndexByte(s[i+1:], ';'); semi > 0 && semi <= 8 {
+				entity := s[i+1 : i+1+semi]
+				if entity == "amp" || entity == "lt" || entity == "gt" || entity == "quot" {
+					i += semi + 2
+					count++
+					continue
+				}
+			}
+			i++
+			count++
+		default:
+			_, size := utf8.DecodeRuneInString(s[i:])
+			i += size
+			count++
+		}
+	}
+	return count
 }

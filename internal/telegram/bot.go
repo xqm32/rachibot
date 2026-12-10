@@ -48,6 +48,46 @@ type replyTarget struct {
 	MessageID int64
 }
 
+func (t replyTarget) payloadMap(includeReply bool) map[string]any {
+	payload := map[string]any{
+		"chat_id": t.ChatID,
+	}
+	if t.ThreadID != 0 {
+		payload["message_thread_id"] = t.ThreadID
+	}
+	if includeReply && t.MessageID != 0 {
+		payload["reply_parameters"] = map[string]any{
+			"message_id":                  t.MessageID,
+			"allow_sending_without_reply": true,
+		}
+	}
+	return payload
+}
+
+func (t replyTarget) writeMultipart(w *multipart.Writer, includeReply bool) error {
+	if err := w.WriteField("chat_id", strconv.FormatInt(t.ChatID, 10)); err != nil {
+		return err
+	}
+	if t.ThreadID != 0 {
+		if err := w.WriteField("message_thread_id", strconv.FormatInt(t.ThreadID, 10)); err != nil {
+			return err
+		}
+	}
+	if includeReply && t.MessageID != 0 {
+		rp, err := json.Marshal(map[string]any{
+			"message_id":                  t.MessageID,
+			"allow_sending_without_reply": true,
+		})
+		if err != nil {
+			return err
+		}
+		if err := w.WriteField("reply_parameters", string(rp)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type botCommand interface {
 	isBotCommand()
 }
@@ -227,11 +267,44 @@ func buildXCommand(msg *Message, target replyTarget, forwarded string) xCommand 
 	}
 }
 
+func isGroupChat(chat Chat) bool {
+	return chat.Type == "group" || chat.Type == "supergroup"
+}
+
+func isCompactDSLPrefix(rawCmd string) bool {
+	if len(rawCmd) < 2 || (rawCmd[0] != 'x' && rawCmd[0] != 'X') {
+		return false
+	}
+	switch rawCmd[1] {
+	case '/', '#', '>', '<', '$', '\\':
+		return true
+	default:
+		return false
+	}
+}
+
+func isTelegramBotUsername(s string) bool {
+	if len(s) <= 3 || !strings.EqualFold(s[len(s)-3:], "bot") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseBotCommand(upd Update) (botCommand, bool) {
 	return parseBotCommandWithBot(upd, "")
 }
 
 func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
+	return parseBotCommandForBot(upd, botUsername, false)
+}
+
+func parseBotCommandForBot(upd Update, botUsername string, strictGroupMention bool) (botCommand, bool) {
 	if cq := upd.CallbackQuery; cq != nil && cq.Message != nil && strings.TrimSpace(cq.Data) != "" {
 		var fromID int64
 		if cq.From != nil {
@@ -270,14 +343,20 @@ func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
 			rawCmd = rest
 		}
 
-		// Compact DSL invocation directly after /x, e.g. /x/g hi, /x#all hoyo, /x<10> hi, /x> hi, /x$NVDA, /x\clear.
-		if strings.HasPrefix(rawCmd, "x/") || strings.HasPrefix(rawCmd, "x#") ||
-			strings.HasPrefix(rawCmd, "x>") || strings.HasPrefix(rawCmd, "x<") ||
-			strings.HasPrefix(rawCmd, "x$") || strings.HasPrefix(rawCmd, "x\\") {
-			if botUsername != "" {
-				suffix := "@" + botUsername
-				if len(rawCmd) > len(suffix) && strings.EqualFold(rawCmd[len(rawCmd)-len(suffix):], suffix) {
-					rawCmd = rawCmd[:len(rawCmd)-len(suffix)]
+		// Compact DSL invocation directly after /x or /X, e.g. /x/g hi, /x#all hoyo, /x<10> hi, /x> hi, /x$NVDA, /x\clear.
+		if isCompactDSLPrefix(rawCmd) {
+			if lastAt := strings.LastIndexByte(rawCmd, '@'); lastAt >= 0 {
+				mention := rawCmd[lastAt+1:]
+				if mention == "" {
+					return nil, false
+				}
+				switch {
+				case botUsername != "" && strings.EqualFold(mention, botUsername):
+					rawCmd = rawCmd[:lastAt]
+				case botUsername != "" && (rawCmd[1] != '/' || isTelegramBotUsername(mention)):
+					return nil, false
+				case botUsername == "" && strictGroupMention && isGroupChat(msg.Chat) && (rawCmd[1] != '/' || isTelegramBotUsername(mention)):
+					return nil, false
 				}
 			}
 			forwarded := rawCmd[1:]
@@ -292,7 +371,11 @@ func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
 			if botMention == "" {
 				return nil, false
 			}
-			if botUsername != "" && !strings.EqualFold(botMention, botUsername) {
+			if botUsername != "" {
+				if !strings.EqualFold(botMention, botUsername) {
+					return nil, false
+				}
+			} else if strictGroupMention && isGroupChat(msg.Chat) {
 				return nil, false
 			}
 		}
@@ -312,12 +395,12 @@ func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
 				forwarded += " " + tail
 			}
 			return buildXCommand(msg, target, forwarded), true
-		case cmd == "x":
+		case strings.EqualFold(cmd, "x"):
 			return buildXCommand(msg, target, tail), true
 		case len(cmd) > 1 && (cmd[0] == 'x' || cmd[0] == 'X'):
 			sub := strings.ToLower(cmd[1:])
 			if _, ok := compactXCommands[sub]; ok {
-				forwarded := cmd[1:]
+				forwarded := sub
 				if tail != "" {
 					forwarded += " " + tail
 				}
@@ -499,7 +582,7 @@ func (b *Bot) TryHandleUpdate(ctx context.Context, upd Update) bool {
 
 func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) bool {
 	botUsername := b.cachedBotUsername(ctx, upd)
-	parsed, ok := parseBotCommandWithBot(upd, botUsername)
+	parsed, ok := parseBotCommandForBot(upd, botUsername, b.token != "" && botUsername == "")
 	if !ok {
 		return true
 	}
@@ -571,6 +654,10 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 				req.ImageMIME = imgMIME
 			}
 
+			if b.handler == nil {
+				slog.ErrorContext(bgCtx, "telegram handler is not configured", "chat_id", cmd.Target.ChatID)
+				return
+			}
 			resp, err := b.handler.Handle(bgCtx, req)
 			if err != nil {
 				if sendErr := b.sendMessage(bgCtx, cmd.Target, model.UserErrorMessage(err)); sendErr != nil {
@@ -616,6 +703,7 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 				if sendErr := b.sendMessage(bgCtx, cmd.Target, model.ResponseText(r)); sendErr != nil {
 					slog.ErrorContext(bgCtx, "telegram sendMessage failed", "chat_id", cmd.Target.ChatID, "err", sendErr)
 				}
+			case nil:
 			}
 		}) {
 			lease.Release()
@@ -745,42 +833,21 @@ func (b *Bot) downloadFile(ctx context.Context, fileID, mimeHint string) (data [
 	)
 	defer func() { telemetry.EndSpan(span, err) }()
 
-	getFileURL := b.apiBase + "/getFile?file_id=" + url.QueryEscape(fileID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, getFileURL, nil)
-	if err != nil {
-		return nil, "", b.redactError(err)
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil, "", b.redactError(err)
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("telegram getFile status %d", resp.StatusCode)
-	}
-
 	var meta struct {
-		OK          bool   `json:"ok"`
-		Description string `json:"description"`
-		Result      struct {
-			FilePath string `json:"file_path"`
-			FileSize int64  `json:"file_size"`
-		} `json:"result"`
+		FilePath string `json:"file_path"`
+		FileSize int64  `json:"file_size"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramRespBytes)).Decode(&meta); err != nil {
+	if err := b.getTelegramJSON(ctx, "getFile", "getFile?file_id="+url.QueryEscape(fileID), &meta); err != nil {
 		return nil, "", err
 	}
-	if !meta.OK || meta.Result.FilePath == "" {
-		return nil, "", fmt.Errorf("telegram getFile failed: %s", meta.Description)
+	if meta.FilePath == "" {
+		return nil, "", fmt.Errorf("telegram getFile failed: missing file_path")
 	}
-	if meta.Result.FileSize > maxTelegramFileBytes {
+	if meta.FileSize > maxTelegramFileBytes {
 		return nil, "", model.ErrBadInput(i18n.Tf(ctx, i18n.KeyTelegramFileTooBig, maxTelegramFileBytes/(1<<20)))
 	}
 
-	dlURL := b.fileBase + "/" + strings.TrimLeft(meta.Result.FilePath, "/")
+	dlURL := b.fileBase + "/" + strings.TrimLeft(meta.FilePath, "/")
 	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return nil, "", b.redactError(err)
@@ -813,34 +880,12 @@ func (b *Bot) downloadFile(ctx context.Context, fileID, mimeHint string) (data [
 }
 
 func (b *Bot) getUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
-	u := fmt.Sprintf("%s/getUpdates?offset=%d&timeout=%d", b.apiBase, offset, timeoutSec)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, b.redactError(err)
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil, b.redactError(err)
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("telegram getUpdates status %d", resp.StatusCode)
-	}
-	var out struct {
-		OK          bool     `json:"ok"`
-		Description string   `json:"description"`
-		Result      []Update `json:"result"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramRespBytes)).Decode(&out); err != nil {
+	var updates []Update
+	path := fmt.Sprintf("getUpdates?offset=%d&timeout=%d", offset, timeoutSec)
+	if err := b.getTelegramJSON(ctx, "getUpdates", path, &updates); err != nil {
 		return nil, err
 	}
-	if !out.OK {
-		return nil, fmt.Errorf("telegram getUpdates failed: %s", out.Description)
-	}
-	return out.Result, nil
+	return updates, nil
 }
 
 func (b *Bot) startTypingLoop(ctx context.Context, target replyTarget) func() {
@@ -880,14 +925,44 @@ func (b *Bot) startTypingLoop(ctx context.Context, target replyTarget) func() {
 }
 
 func (b *Bot) sendChatAction(ctx context.Context, target replyTarget, action string) error {
-	payload := map[string]any{
-		"chat_id": target.ChatID,
-		"action":  action,
-	}
-	if target.ThreadID != 0 {
-		payload["message_thread_id"] = target.ThreadID
-	}
+	payload := target.payloadMap(false)
+	payload["action"] = action
 	return b.postJSON(ctx, "sendChatAction", payload)
+}
+
+func splitChunkBounds(rem string, budget int) (splitAt int, chunk string) {
+	byteCut := runeByteOffset(rem, budget)
+	splitAt = byteCut
+	halfCut := runeByteOffset(rem, max(budget/2, 1))
+	if idx := strings.LastIndex(rem[:byteCut], "\n\n"); idx >= halfCut {
+		splitAt = idx + 2
+	} else if idx := strings.LastIndexByte(rem[:byteCut], '\n'); idx >= halfCut {
+		splitAt = idx + 1
+	} else if idx := strings.LastIndexFunc(rem[:byteCut], unicode.IsSpace); idx >= halfCut {
+		_, w := utf8.DecodeRuneInString(rem[idx:])
+		splitAt = idx + w
+	}
+	chunk = strings.TrimRightFunc(rem[:splitAt], unicode.IsSpace)
+	return splitAt, chunk
+}
+
+func fenceStateAtEnd(s string) (inFence bool, lang string) {
+	normalized := strings.ReplaceAll(s, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	for line := range strings.SplitSeq(normalized, "\n") {
+		if !inFence {
+			if l, ok := parseFenceOpen(line); ok {
+				inFence = true
+				lang = l
+			}
+			continue
+		}
+		if isFenceClose(line) {
+			inFence = false
+			lang = ""
+		}
+	}
+	return inFence, lang
 }
 
 func splitTelegramMessage(text string, limit int) []string {
@@ -904,18 +979,38 @@ func splitTelegramMessage(text string, limit int) []string {
 	var chunks []string
 	rem := text
 	for utf8.RuneCountInString(rem) > limit {
-		byteCut := runeByteOffset(rem, limit)
-		splitAt := byteCut
-		halfCut := runeByteOffset(rem, max(limit/2, 1))
-		if idx := strings.LastIndex(rem[:byteCut], "\n\n"); idx >= halfCut {
-			splitAt = idx + 2
-		} else if idx := strings.LastIndexByte(rem[:byteCut], '\n'); idx >= halfCut {
-			splitAt = idx + 1
-		} else if idx := strings.LastIndexFunc(rem[:byteCut], unicode.IsSpace); idx >= halfCut {
-			_, w := utf8.DecodeRuneInString(rem[idx:])
-			splitAt = idx + w
+		splitAt, chunk := splitChunkBounds(rem, limit)
+		inFence, fenceLang := fenceStateAtEnd(chunk)
+		const closeMarker = "\n```"
+		openMarker := "```" + fenceLang + "\n"
+		canWrapFence := inFence && limit > utf8.RuneCountInString(openMarker)+4
+		if canWrapFence && utf8.RuneCountInString(chunk)+4 > limit {
+			splitAt, chunk = splitChunkBounds(rem, limit-4)
+			inFence, fenceLang = fenceStateAtEnd(chunk)
+			openMarker = "```" + fenceLang + "\n"
+			canWrapFence = inFence && limit > utf8.RuneCountInString(openMarker)+4
 		}
-		chunk := strings.TrimRightFunc(rem[:splitAt], unicode.IsSpace)
+		if canWrapFence {
+			if chunk != "" {
+				chunks = append(chunks, chunk+closeMarker)
+			}
+			after := strings.TrimLeft(rem[splitAt:], "\r\n")
+			if firstNL := strings.IndexByte(after, '\n'); firstNL >= 0 {
+				if isFenceClose(after[:firstNL]) {
+					after = strings.TrimLeftFunc(after[firstNL+1:], unicode.IsSpace)
+					inFence = false
+				}
+			} else if isFenceClose(after) {
+				after = ""
+				inFence = false
+			}
+			if inFence && strings.TrimSpace(after) != "" {
+				rem = openMarker + after
+			} else {
+				rem = after
+			}
+			continue
+		}
 		if chunk != "" {
 			chunks = append(chunks, chunk)
 		}
@@ -975,19 +1070,12 @@ func isTelegramBadRequest(err error) bool {
 
 func (b *Bot) sendMessageWithButtons(ctx context.Context, target replyTarget, text string, buttons [][]model.ActionButton) error {
 	chunks := splitTelegramMessage(text, maxMessageRunes)
+	return b.sendMessageChunks(ctx, target, chunks, buttons, true)
+}
+
+func (b *Bot) sendMessageChunks(ctx context.Context, target replyTarget, chunks []string, buttons [][]model.ActionButton, replyOnFirst bool) error {
 	for i, chunk := range chunks {
-		basePayload := map[string]any{
-			"chat_id": target.ChatID,
-		}
-		if target.ThreadID != 0 {
-			basePayload["message_thread_id"] = target.ThreadID
-		}
-		if i == 0 && target.MessageID != 0 {
-			basePayload["reply_parameters"] = map[string]any{
-				"message_id":                  target.MessageID,
-				"allow_sending_without_reply": true,
-			}
-		}
+		basePayload := target.payloadMap(replyOnFirst && i == 0)
 		if i == len(chunks)-1 && len(buttons) > 0 {
 			if kb := serializeInlineKeyboard(buttons); len(kb) > 0 {
 				basePayload["reply_markup"] = map[string]any{"inline_keyboard": kb}
@@ -1005,17 +1093,28 @@ func (b *Bot) editMessageText(ctx context.Context, target replyTarget, text stri
 	if len(chunks) == 0 {
 		return nil
 	}
+	editButtons := buttons
+	if len(chunks) > 1 {
+		editButtons = nil
+	}
 	basePayload := map[string]any{
 		"chat_id":      target.ChatID,
 		"message_id":   target.MessageID,
-		"reply_markup": map[string]any{"inline_keyboard": serializeInlineKeyboard(buttons)},
+		"reply_markup": map[string]any{"inline_keyboard": serializeInlineKeyboard(editButtons)},
 	}
-	return b.postFormattedText(ctx, "editMessageText", basePayload, chunks[0])
+	if err := b.postFormattedText(ctx, "editMessageText", basePayload, chunks[0]); err != nil {
+		return err
+	}
+	if len(chunks) == 1 {
+		return nil
+	}
+	followTarget := replyTarget{ChatID: target.ChatID, ThreadID: target.ThreadID}
+	return b.sendMessageChunks(ctx, followTarget, chunks[1:], buttons, false)
 }
 
 func (b *Bot) postFormattedText(ctx context.Context, method string, basePayload map[string]any, plainChunk string) error {
 	htmlChunk := markdownToTelegramHTML(plainChunk)
-	if utf8.RuneCountInString(htmlChunk) <= maxMessageRunes {
+	if visibleHTMLRuneCount(htmlChunk) <= maxMessageRunes {
 		htmlPayload := make(map[string]any, len(basePayload)+2)
 		maps.Copy(htmlPayload, basePayload)
 		htmlPayload["text"] = htmlChunk
@@ -1045,6 +1144,7 @@ func (b *Bot) answerCallbackQuery(ctx context.Context, queryID, text string) err
 
 func (b *Bot) handleCallbackQuery(ctx context.Context, cmd callbackCommand) {
 	if b.handler == nil && !strings.HasPrefix(cmd.Data, "c:") {
+		_ = b.answerCallbackQuery(ctx, cmd.QueryID, "")
 		return
 	}
 	qq := strconv.FormatInt(cmd.FromUserID, 10)
@@ -1192,50 +1292,18 @@ func messageHasAtMention(m *Message) bool {
 }
 
 func (b *Bot) fetchBotUsername(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.apiBase+"/getMe", nil)
-	if err != nil {
-		return "", b.redactError(err)
+	var me struct {
+		Username string `json:"username"`
 	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return "", b.redactError(err)
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("telegram getMe status %d", resp.StatusCode)
-	}
-	var out struct {
-		OK     bool `json:"ok"`
-		Result struct {
-			Username string `json:"username"`
-		} `json:"result"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTelegramRespBytes)).Decode(&out); err != nil {
+	if err := b.getTelegramJSON(ctx, "getMe", "getMe", &me); err != nil {
 		return "", err
 	}
-	if !out.OK {
-		return "", fmt.Errorf("telegram getMe returned ok=false")
-	}
-	return strings.TrimSpace(out.Result.Username), nil
+	return strings.TrimSpace(me.Username), nil
 }
 
 func (b *Bot) sendPhotoURL(ctx context.Context, target replyTarget, photoURL string) error {
-	payload := map[string]any{
-		"chat_id": target.ChatID,
-		"photo":   photoURL,
-	}
-	if target.ThreadID != 0 {
-		payload["message_thread_id"] = target.ThreadID
-	}
-	if target.MessageID != 0 {
-		payload["reply_parameters"] = map[string]any{
-			"message_id":                  target.MessageID,
-			"allow_sending_without_reply": true,
-		}
-	}
+	payload := target.payloadMap(true)
+	payload["photo"] = photoURL
 	return b.postJSON(ctx, "sendPhoto", payload)
 }
 
@@ -1243,33 +1311,10 @@ func (b *Bot) sendPhotoBytes(ctx context.Context, target replyTarget, filename s
 	if b.token == "" {
 		return nil
 	}
-	ctx, span := telegramTracer.Start(ctx, "telegram.api.sendPhoto",
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.Int64("telegram.chat_id", target.ChatID)),
-	)
-	defer func() { telemetry.EndSpan(span, err) }()
-
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
-	if err := w.WriteField("chat_id", strconv.FormatInt(target.ChatID, 10)); err != nil {
+	if err := target.writeMultipart(w, true); err != nil {
 		return err
-	}
-	if target.ThreadID != 0 {
-		if err := w.WriteField("message_thread_id", strconv.FormatInt(target.ThreadID, 10)); err != nil {
-			return err
-		}
-	}
-	if target.MessageID != 0 {
-		rp, err := json.Marshal(map[string]any{
-			"message_id":                  target.MessageID,
-			"allow_sending_without_reply": true,
-		})
-		if err != nil {
-			return err
-		}
-		if err := w.WriteField("reply_parameters", string(rp)); err != nil {
-			return err
-		}
 	}
 	fw, err := w.CreateFormFile("photo", filename)
 	if err != nil {
@@ -1281,40 +1326,25 @@ func (b *Bot) sendPhotoBytes(ctx context.Context, target replyTarget, filename s
 	if err := w.Close(); err != nil {
 		return err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiBase+"/sendPhoto", &body)
-	if err != nil {
-		return b.redactError(err)
-	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return b.redactError(err)
-	}
-	defer func() {
-		model.DrainBody(resp.Body)
-		_ = resp.Body.Close()
-	}()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return checkTelegramAPIResponse("sendPhoto", resp.StatusCode, respBytes)
+	return b.postTelegram(ctx, "sendPhoto", w.FormDataContentType(), &body, attribute.Int64("telegram.chat_id", target.ChatID))
 }
 
-func (b *Bot) postJSON(ctx context.Context, method string, payload any) (err error) {
+func (b *Bot) postJSON(ctx context.Context, method string, payload any) error {
 	if b.token == "" {
 		return nil
 	}
-	ctx, span := telegramTracer.Start(ctx, "telegram.api."+method, trace.WithSpanKind(trace.SpanKindClient))
-	defer func() { telemetry.EndSpan(span, err) }()
-
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiBase+"/"+method, bytes.NewReader(raw))
+	return b.postTelegram(ctx, method, "application/json", bytes.NewReader(raw))
+}
+
+func (b *Bot) getTelegramJSON(ctx context.Context, method, pathAndQuery string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.apiBase+"/"+pathAndQuery, nil)
 	if err != nil {
 		return b.redactError(err)
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return b.redactError(err)
@@ -1323,7 +1353,51 @@ func (b *Bot) postJSON(ctx context.Context, method string, payload any) (err err
 		model.DrainBody(resp.Body)
 		_ = resp.Body.Close()
 	}()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxTelegramRespBytes))
+	if err != nil {
+		return b.redactError(err)
+	}
+	if err := checkTelegramAPIResponse(method, resp.StatusCode, respBytes); err != nil {
+		return err
+	}
+	if dst != nil {
+		envelope := struct {
+			Result any `json:"result"`
+		}{Result: dst}
+		if err := json.Unmarshal(respBytes, &envelope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Bot) postTelegram(ctx context.Context, method, contentType string, body io.Reader, attrs ...attribute.KeyValue) (err error) {
+	if b.token == "" {
+		return nil
+	}
+	ctx, span := telegramTracer.Start(ctx, "telegram.api."+method,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attrs...),
+	)
+	defer func() { telemetry.EndSpan(span, err) }()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.apiBase+"/"+method, body)
+	if err != nil {
+		return b.redactError(err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return b.redactError(err)
+	}
+	defer func() {
+		model.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxTelegramRespBytes))
+	if err != nil {
+		return b.redactError(err)
+	}
 	return checkTelegramAPIResponse(method, resp.StatusCode, respBytes)
 }
 

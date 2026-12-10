@@ -954,3 +954,240 @@ type errStubCards struct{}
 func (errStubCards) RenderCard(context.Context, string, bool) ([]byte, []string, error) {
 	return nil, nil, model.ErrMissing("card lookup failed")
 }
+
+func TestWave2TelegramEdgeFixes(t *testing.T) {
+	t.Run("normalizes /X uniformly and rejects trailing @otherbot on compact headers", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{"/X hi", "hi"},
+			{"/X/g hi", "/g hi"},
+			{"/X#all hoyo", "#all hoyo"},
+			{"/XTodo list", "todo list"},
+			{"/x/agent/openai/gpt-5@openai@MyBot query", "/agent/openai/gpt-5@openai query"},
+		} {
+			cmd, ok := parseBotCommandWithBot(Update{
+				Message: &Message{Chat: Chat{ID: -10, Type: "group"}, Text: tc.raw},
+			}, "mybot")
+			if !ok || cmd.(xCommand).Req.Msg != tc.want {
+				t.Fatalf("parseBotCommandWithBot(%q) = (%v, %#v), want %q", tc.raw, ok, cmd, tc.want)
+			}
+		}
+
+		for _, rejected := range []string{
+			"/x/g@otherbot hi",
+			"/X/g@otherbot hi",
+			"/x#all@other hi",
+			"/x$NVDA@otherbot",
+			"/x/g@ hi",
+			"/x/openai/gpt-5@openai@otherbot hi",
+		} {
+			if cmd, ok := parseBotCommandWithBot(Update{
+				Message: &Message{Chat: Chat{ID: -10, Type: "group"}, Text: rejected},
+			}, "mybot"); ok {
+				t.Fatalf("expected %q to be rejected, got %#v", rejected, cmd)
+			}
+		}
+	})
+
+	t.Run("group @mention ignored when getMe fails with non-empty token", func(t *testing.T) {
+		var handled atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/getMe" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"upstream error"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		h := stubHandler{
+			fn: func(context.Context, model.Request) (model.Response, error) {
+				handled.Add(1)
+				return model.TextResponse{Text: "ok"}, nil
+			},
+		}
+		bot := NewBot(Config{BotToken: "tok"}, h, srv.Client())
+		bot.apiBase = srv.URL
+
+		for i, raw := range []string{"/x@otherbot ping", "/7s@otherbot ke", "/x/g@otherbot hi"} {
+			bot.HandleUpdate(t.Context(), Update{
+				UpdateID: int64(1000 + i),
+				Message:  &Message{Chat: Chat{ID: -20, Type: "group"}, Text: raw},
+			})
+		}
+		// OpenRouter @openai provider still works even when getMe fails.
+		bot.HandleUpdate(t.Context(), Update{
+			UpdateID: 1010,
+			Message:  &Message{Chat: Chat{ID: -20, Type: "group"}, Text: "/x/agent/openai/gpt-5@openai hi"},
+		})
+		bot.Wait()
+
+		if got := handled.Load(); got != 1 {
+			t.Fatalf("handled = %d, want 1 (only non-bot @openai provider command)", got)
+		}
+	})
+
+	t.Run("splitTelegramMessage preserves code fences and postFormattedText uses visible rune budget", func(t *testing.T) {
+		code := "```go\n    line1()\n    line2()\n    line3()\n    line4()\n```"
+		chunks := splitTelegramMessage(code, 28)
+		if len(chunks) < 2 {
+			t.Fatalf("expected multi-chunk split, got %#v", chunks)
+		}
+		for i, ch := range chunks {
+			html := markdownToTelegramHTML(ch)
+			if !strings.Contains(html, `<pre><code class="language-go">`) || !strings.Contains(html, `</code></pre>`) {
+				t.Fatalf("chunk %d lost go fence formatting:\nchunk=%q\nhtml=%q", i, ch, html)
+			}
+		}
+		if !strings.Contains(chunks[1], "    line") {
+			t.Fatalf("chunk 1 lost code indentation: %q", chunks[1])
+		}
+
+		// Raw HTML > 4096 runes due to <b> tags, while raw markdown & visible text <= 4096 runes.
+		msg := strings.Repeat("**a** ", 650)
+		if len([]rune(msg)) > maxMessageRunes {
+			t.Fatalf("test setup error: raw markdown len=%d > %d", len([]rune(msg)), maxMessageRunes)
+		}
+		if len([]rune(markdownToTelegramHTML(msg))) <= maxMessageRunes {
+			t.Fatalf("test setup error: expected raw HTML > %d runes", maxMessageRunes)
+		}
+
+		var sentParseModes []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/sendMessage" {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				pm, _ := body["parse_mode"].(string)
+				sentParseModes = append(sentParseModes, pm)
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		bot := NewBot(Config{BotToken: "tok"}, stubHandler{}, srv.Client())
+		bot.apiBase = srv.URL
+		if err := bot.sendMessage(t.Context(), replyTarget{ChatID: 1}, msg); err != nil {
+			t.Fatalf("sendMessage failed: %v", err)
+		}
+		if len(sentParseModes) != 1 || sentParseModes[0] != "HTML" {
+			t.Fatalf("sentParseModes = %v, want [HTML]", sentParseModes)
+		}
+	})
+
+	t.Run("editMessageText sends overflow chunks with buttons on final chunk", func(t *testing.T) {
+		var mu sync.Mutex
+		var edits []map[string]any
+		var sends []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			switch r.URL.Path {
+			case "/editMessageText":
+				edits = append(edits, body)
+			case "/sendMessage":
+				sends = append(sends, body)
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		bot := NewBot(Config{BotToken: "tok"}, stubHandler{}, srv.Client())
+		bot.apiBase = srv.URL
+
+		longText := strings.Repeat("a", maxMessageRunes-10) + "\n\n" + strings.Repeat("b", 100)
+		buttons := [][]model.ActionButton{{{Label: "Next", Data: "t:ls"}}}
+		if err := bot.editMessageText(t.Context(), replyTarget{ChatID: 9, ThreadID: 3, MessageID: 44}, longText, buttons); err != nil {
+			t.Fatalf("editMessageText failed: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(edits) != 1 || len(sends) != 1 {
+			t.Fatalf("expected 1 edit + 1 send, got edits=%d sends=%d", len(edits), len(sends))
+		}
+		editKB := edits[0]["reply_markup"].(map[string]any)["inline_keyboard"].([]any)
+		if len(editKB) != 0 {
+			t.Fatalf("expected first edited chunk to clear buttons, got %#v", editKB)
+		}
+		if sends[0]["reply_markup"] == nil || sends[0]["message_thread_id"].(float64) != 3 {
+			t.Fatalf("expected overflow chunk with buttons & thread_id=3, got %#v", sends[0])
+		}
+	})
+
+	t.Run("nil handler still answers callbackQuery and nil Response is safe", func(t *testing.T) {
+		var answered []string
+		var sends int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/answerCallbackQuery":
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				answered = append(answered, body["callback_query_id"])
+			case "/sendMessage":
+				sends++
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		botNil := NewBot(Config{BotToken: "tok"}, nil, srv.Client())
+		botNil.apiBase = srv.URL
+		botNil.handleCallbackQuery(t.Context(), callbackCommand{
+			QueryID: "cq-nil",
+			Target:  replyTarget{ChatID: 1, MessageID: 2},
+			Data:    "v:1",
+		})
+		if len(answered) != 1 || answered[0] != "cq-nil" {
+			t.Fatalf("answered = %v, want [cq-nil]", answered)
+		}
+
+		botRespNil := NewBot(Config{BotToken: "tok"}, stubHandler{
+			fn: func(context.Context, model.Request) (model.Response, error) {
+				return nil, nil
+			},
+		}, srv.Client())
+		botRespNil.apiBase = srv.URL
+		botRespNil.HandleUpdate(t.Context(), Update{
+			UpdateID: 2001,
+			Message:  &Message{Chat: Chat{ID: 1, Type: "private"}, Text: "hi"},
+		})
+		botRespNil.Wait()
+		if sends != 0 {
+			t.Fatalf("expected 0 sends for nil Response, got %d", sends)
+		}
+	})
+
+	t.Run("getUpdates preserves 409 Conflict JSON description", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":409,"description":"Conflict: terminated by other getUpdates request"}`))
+		}))
+		defer srv.Close()
+
+		bot := NewBot(Config{BotToken: "tok"}, stubHandler{}, srv.Client())
+		bot.apiBase = srv.URL
+		_, err := bot.getUpdates(t.Context(), 0, 1)
+		if err == nil || !strings.Contains(err.Error(), "terminated by other getUpdates request") {
+			t.Fatalf("getUpdates err = %v, expected preserved 409 description", err)
+		}
+	})
+
+	t.Run("markdown inline scanner skips code spans, links, and handles ***", func(t *testing.T) {
+		got := markdownToTelegramHTML("***bold italic*** **`**` bold** *`a*b` italic* **see [doc](https://example.com/a**b) here** *see [doc](https://example.com/a*b) here*")
+		for _, want := range []string{
+			"<b><i>bold italic</i></b>",
+			"<b><code>**</code> bold</b>",
+			"<i><code>a*b</code> italic</i>",
+			`<b>see <a href="https://example.com/a**b">doc</a> here</b>`,
+			`<i>see <a href="https://example.com/a*b">doc</a> here</i>`,
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing %q in %q", want, got)
+			}
+		}
+	})
+}

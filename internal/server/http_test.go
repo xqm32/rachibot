@@ -504,3 +504,76 @@ func TestServerFormRefAuthorAndImagesProtocol(t *testing.T) {
 		t.Fatalf("unexpected captured RefAuthors: %+v", captured)
 	}
 }
+
+func TestWave2ServerEdgeFixes(t *testing.T) {
+	t.Run("nil pipeline and nil Response are guarded", func(t *testing.T) {
+		srvNilPipe := New(Options{})
+		hNilPipe := srvNilPipe.Handler()
+
+		rec := httptest.NewRecorder()
+		hNilPipe.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"hi"}`)))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil pipeline POST / = %d, want 503", rec.Code)
+		}
+
+		rec = httptest.NewRecorder()
+		hNilPipe.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(`{"activityType":"memos.memo.created","memo":{"name":"memos/1","content":"/ping"}}`)))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil pipeline dispatched POST /memos = %d, want 503", rec.Code)
+		}
+
+		rec = httptest.NewRecorder()
+		hNilPipe.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(`{"activityType":"noop"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("nil pipeline noop POST /memos = %d, want 200", rec.Code)
+		}
+
+		srvNilResp := New(Options{
+			Pipeline: &stubPipeline{
+				fn: func(context.Context, model.Request) (model.Response, error) {
+					return nil, nil
+				},
+			},
+		})
+		rec = httptest.NewRecorder()
+		srvNilResp.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"msg":"hi"}`)))
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+			t.Fatalf("nil Response POST / = (%d, ct=%q, body=%q)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+		}
+	})
+
+	t.Run("invalid bot tokens do not panic Handler and preserve /memos route", func(t *testing.T) {
+		bot := telegram.NewBot(telegram.Config{}, &stubPipeline{}, http.DefaultClient)
+		for _, tok := range []string{"memos", "has space", "has\ttab", "has/slash", "has{brace", "has}brace"} {
+			srv := New(Options{BotToken: tok, Bot: bot, Pipeline: &stubPipeline{}})
+			h := srv.Handler()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(`{"activityType":"noop"}`)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("token %q broke /memos route: status=%d", tok, rec.Code)
+			}
+		}
+	})
+
+	t.Run("dispatched memos webhook requires non-empty memo name", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := New(Options{
+			Pipeline: &stubPipeline{
+				fn: func(context.Context, model.Request) (model.Response, error) {
+					calls.Add(1)
+					return model.TextResponse{Text: "ok"}, nil
+				},
+			},
+		})
+		h := srv.Handler()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/memos", strings.NewReader(`{"activityType":"memos.memo.created","memo":{"name":"","content":"/ping"}}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("empty memo.name status = %d, want 400", rec.Code)
+		}
+		srv.Wait()
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 pipeline calls for empty memo.name, got %d", calls.Load())
+		}
+	})
+}

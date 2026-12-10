@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -49,9 +50,13 @@ func run() error {
 		})
 	}
 
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
 	httpServer := &http.Server{
 		Addr:              ":" + application.Cfg.Port,
 		Handler:           application.Server.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -82,6 +87,12 @@ func run() error {
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		slog.Error("http shutdown failed", "err", err)
+		cancelReqs()
+		if closeErr := httpServer.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+			slog.Error("http close failed", "err", closeErr)
+		}
+	} else {
+		cancelReqs()
 	}
 	application.Drain(15 * time.Second)
 	slog.Info("shutdown complete")

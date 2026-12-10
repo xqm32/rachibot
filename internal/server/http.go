@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/xqm32/rachibot/internal/bg"
 	"github.com/xqm32/rachibot/internal/model"
@@ -115,7 +116,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /{$}", s.handleCommand)
 	mux.HandleFunc("POST /memos", s.handleMemosWebhook)
 	if s.botToken != "" && s.bot != nil {
-		mux.HandleFunc("POST /"+s.botToken, s.handleTelegramWebhook)
+		if isValidBotWebhookToken(s.botToken) {
+			mux.HandleFunc("POST /"+s.botToken, s.handleTelegramWebhook)
+		} else {
+			slog.Warn("skipping invalid telegram webhook bot token route")
+		}
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -185,6 +190,10 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 	}
 
 	span := trace.SpanFromContext(r.Context())
+	if s.pipeline == nil {
+		http.Error(w, "pipeline unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	resp, err := s.pipeline.Handle(r.Context(), req)
 	if err != nil {
 		code := httpStatusForError(err)
@@ -193,9 +202,8 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			attribute.String("rachibot.response.type", "error"),
 		)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte(model.UserErrorMessage(err))) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
+		_, _ = w.Write([]byte(model.UserErrorMessage(err))) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff set by middleware
 		return
 	}
 
@@ -216,13 +224,14 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Images", strconv.Itoa(len(res.URLs)))
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write([]byte(strings.Join(res.URLs, "\n")))
 	case model.TextResponse:
 		span.SetAttributes(attribute.String("rachibot.response.type", "text"))
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		_, _ = w.Write([]byte(res.Text)) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff
+		_, _ = w.Write([]byte(res.Text)) //nolint:gosec // G705: text/plain response with X-Content-Type-Options: nosniff set by middleware
+	case nil:
+		span.SetAttributes(attribute.String("rachibot.response.type", "empty"))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
 }
 
@@ -235,9 +244,8 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	ctx, span := serverTracer.Start(r.Context(), "telegram.webhook", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	var upd telegram.Update
-	if err := json.NewDecoder(r.Body).Decode(&upd); err != nil {
+	upd, err := decodeJSONBody[telegram.Update](w, r, maxRequestBodyBytes)
+	if err != nil {
 		slog.WarnContext(ctx, "invalid telegram webhook update", "err", err)
 		if isMaxBytesError(err) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
@@ -253,6 +261,15 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+type memosWebhookPayload struct {
+	Creator string `json:"creator"`
+	Memo    struct {
+		Name    string `json:"name"`
+		Content string `json:"content"`
+	} `json:"memo"`
+	ActivityType string `json:"activityType"`
+}
+
 func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.memosWebhookSecret != "" &&
 		!authorizeBearer(r, s.memosWebhookSecret) &&
@@ -261,16 +278,8 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	var payload struct {
-		Creator string `json:"creator"`
-		Memo    struct {
-			Name    string `json:"name"`
-			Content string `json:"content"`
-		} `json:"memo"`
-		ActivityType string `json:"activityType"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+	payload, err := decodeJSONBody[memosWebhookPayload](w, r, maxRequestBodyBytes)
+	if err != nil {
 		slog.WarnContext(r.Context(), "invalid memos webhook payload", "err", err)
 		if isMaxBytesError(err) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
@@ -287,17 +296,22 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 		attribute.Bool("rachibot.memo.dispatched", dispatched),
 	)
 	if dispatched {
-		var lease bg.ClaimLease
-		if payload.Memo.Name != "" {
-			dedupKey := payload.ActivityType + ":" + payload.Memo.Name
-			var claimed bool
-			lease, claimed = s.dedup.Claim(dedupKey)
-			if !claimed {
-				trace.SpanFromContext(r.Context()).SetAttributes(attribute.Bool("rachibot.memo.duplicate", true))
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				_, _ = w.Write([]byte(`{"code":0}`))
-				return
-			}
+		if strings.TrimSpace(payload.Memo.Name) == "" {
+			http.Error(w, "missing memo name", http.StatusBadRequest)
+			return
+		}
+		dedupKey := payload.ActivityType + ":" + payload.Memo.Name
+		lease, claimed := s.dedup.Claim(dedupKey)
+		if !claimed {
+			trace.SpanFromContext(r.Context()).SetAttributes(attribute.Bool("rachibot.memo.duplicate", true))
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		}
+		if s.pipeline == nil {
+			lease.Release()
+			http.Error(w, "pipeline unavailable", http.StatusServiceUnavailable)
+			return
 		}
 		started := s.pool.TrySpawn(
 			r.Context(),
@@ -329,6 +343,25 @@ func (s *Server) handleMemosWebhook(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte(`{"code":0}`))
+}
+
+func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request, maxBytes int64) (T, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	var v T
+	if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
+		return v, err
+	}
+	return v, nil
+}
+
+func isValidBotWebhookToken(token string) bool {
+	if token == "" || token == "memos" {
+		return false
+	}
+	if strings.ContainsAny(token, "/{}") {
+		return false
+	}
+	return !strings.ContainsFunc(token, unicode.IsSpace)
 }
 
 func authorizeBearer(r *http.Request, want string) bool {

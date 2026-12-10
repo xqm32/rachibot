@@ -3,6 +3,7 @@ package rachibot_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/importer"
@@ -61,16 +62,22 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			forbidden: []string{"net/http", "regexp"},
 		},
 		"internal/cards": {
-			name: "cards adapter must not depend on config, store, memos, command, pipeline, server, telegram, or provider",
+			name: "cards adapter must only depend on model, netguard, and telemetry within internal/",
 			forbidden: []string{
-				moduleInternalPrefix + "config",
-				moduleInternalPrefix + "store",
-				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "bg",
 				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "config",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "i18n",
+				moduleInternalPrefix + "memos",
 				moduleInternalPrefix + "pipeline",
-				moduleInternalPrefix + "server",
-				moduleInternalPrefix + "telegram",
 				moduleInternalPrefix + "provider",
+				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "store",
+				moduleInternalPrefix + "telegram",
+				moduleInternalPrefix + "ui",
+				"regexp",
 			},
 		},
 		"internal/provider": {
@@ -181,46 +188,78 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			forbidden: []string{moduleInternalPrefix},
 		},
 		"internal/command": {
-			name: "command layer must not depend on config, memos, pipeline, transport, or provider",
+			name: "command layer must not depend on app, cards, config, memos, pipeline, transport, or provider",
 			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "cards",
 				moduleInternalPrefix + "config",
 				moduleInternalPrefix + "memos",
 				moduleInternalPrefix + "pipeline",
 				moduleInternalPrefix + "server",
 				moduleInternalPrefix + "telegram",
 				moduleInternalPrefix + "provider",
+				"regexp",
 			},
 		},
 		"internal/pipeline": {
-			name: "pipeline must not depend on concrete provider adapters, config, memos, or transport",
+			name: "pipeline must not depend on concrete provider adapters, app, cards, config, memos, netguard, or transport",
 			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "cards",
 				moduleInternalPrefix + "config",
 				moduleInternalPrefix + "memos",
+				moduleInternalPrefix + "netguard",
 				moduleInternalPrefix + "server",
 				moduleInternalPrefix + "telegram",
 				moduleInternalPrefix + "provider/",
+				"regexp",
 			},
 		},
 		"internal/telegram": {
-			name: "telegram adapter must not depend on config, store, memos, command, pipeline, or server",
+			name: "telegram adapter must not depend on app, cards, config, store, memos, command, dsl, netguard, pipeline, provider, server, or ui",
 			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "cards",
 				moduleInternalPrefix + "config",
 				moduleInternalPrefix + "store",
 				moduleInternalPrefix + "memos",
 				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "netguard",
 				moduleInternalPrefix + "pipeline",
+				moduleInternalPrefix + "provider",
 				moduleInternalPrefix + "server",
+				moduleInternalPrefix + "ui",
+				"regexp",
 			},
 		},
 		"internal/server": {
-			name: "http server must not depend on config, store, memos, command, pipeline, or provider",
+			name: "http server must not depend on app, cards, config, store, memos, command, dsl, i18n, netguard, pipeline, provider, or ui",
 			forbidden: []string{
+				moduleInternalPrefix + "app",
+				moduleInternalPrefix + "cards",
 				moduleInternalPrefix + "config",
 				moduleInternalPrefix + "store",
 				moduleInternalPrefix + "memos",
 				moduleInternalPrefix + "command",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "i18n",
+				moduleInternalPrefix + "netguard",
 				moduleInternalPrefix + "pipeline",
 				moduleInternalPrefix + "provider",
+				moduleInternalPrefix + "ui",
+				"regexp",
+			},
+		},
+		"internal/app": {
+			name: "composition root must not bypass domain/parser/ui/netguard cores or use regex",
+			forbidden: []string{
+				moduleInternalPrefix + "bg",
+				moduleInternalPrefix + "dsl",
+				moduleInternalPrefix + "i18n",
+				moduleInternalPrefix + "netguard",
+				moduleInternalPrefix + "ui",
+				"regexp",
 			},
 		},
 	}
@@ -270,7 +309,14 @@ func TestArchitecturalBoundaries(t *testing.T) {
 
 		// Verify documented pure-core files remain free of net/http and regexp.
 		switch filepath.ToSlash(p) {
-		case "internal/command/calc.go", "internal/command/lol.go", "internal/command/todo.go", "internal/pipeline/plan.go":
+		case "internal/command/calc.go",
+			"internal/command/dev.go",
+			"internal/command/lol.go",
+			"internal/command/market.go",
+			"internal/command/todo.go",
+			"internal/command/util.go",
+			"internal/pipeline/plan.go",
+			"internal/telegram/html.go":
 			for _, imp := range f.Imports {
 				impPath := strings.Trim(imp.Path.Value, `"`)
 				if impPath == "net/http" || impPath == "regexp" {
@@ -491,65 +537,10 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 				if !ok || tsw.Body == nil {
 					return true
 				}
-				switched := extractTypeSwitchExpr(tsw)
-				if switched == nil {
-					return true
-				}
-				tv, ok := cp.info.Types[switched]
-				if !ok || tv.Type == nil {
-					return true
-				}
-				swKey, ok := canonicalNamedKey(tv.Type)
-				if !ok {
-					return true
-				}
-				st, isSealed := sealedByKey[swKey]
-				if !isSealed {
-					return true
-				}
-
-				checkedSwitches++
-				covered := make(map[typeKey]struct{}, len(st.variants))
-				hasDefault := false
-				for _, stmt := range tsw.Body.List {
-					cc, ok := stmt.(*ast.CaseClause)
-					if !ok {
-						continue
-					}
-					if len(cc.List) == 0 {
-						hasDefault = true
-						pos := fset.Position(cc.Pos())
-						t.Errorf("%s:%d forbidden default branch in exhaustive type switch on %s.%s (handle all variants explicitly; use `case nil:` if nil is expected)",
-							pos.Filename, pos.Line, path.Base(st.key.pkg), st.key.name)
-						continue
-					}
-					for _, caseExpr := range cc.List {
-						if id, ok := caseExpr.(*ast.Ident); ok && id.Name == "nil" {
-							continue
-						}
-						ctv, ok := cp.info.Types[caseExpr]
-						if !ok || ctv.Type == nil {
-							continue
-						}
-						if vk, ok := canonicalNamedKey(ctv.Type); ok {
-							covered[vk] = struct{}{}
-						}
-					}
-				}
-
-				if !hasDefault || len(covered) > 0 {
-					var missing []string
-					for variantKey := range st.variants {
-						if _, ok := covered[variantKey]; !ok {
-							missing = append(missing, variantKey.name)
-						}
-					}
-					if len(missing) > 0 {
-						slices.Sort(missing)
-						pos := fset.Position(tsw.Pos())
-						t.Errorf("%s:%d non-exhaustive type switch on %s.%s: missing %v",
-							pos.Filename, pos.Line, path.Base(st.key.pkg), st.key.name, missing)
-					}
+				if checkSealedTypeSwitch(fset, cp.info, tsw, sealedByKey, func(msg string) {
+					t.Error(msg)
+				}) {
+					checkedSwitches++
 				}
 				return true
 			})
@@ -559,6 +550,85 @@ func TestSealedSumTypeExhaustiveness(t *testing.T) {
 	if checkedSwitches == 0 {
 		t.Fatal("expected TestSealedSumTypeExhaustiveness to verify at least one sealed type switch")
 	}
+}
+
+func checkSealedTypeSwitch(
+	fset *token.FileSet,
+	info *types.Info,
+	tsw *ast.TypeSwitchStmt,
+	sealedByKey map[typeKey]*sealedSumType,
+	reportErr func(string),
+) bool {
+	switched := extractTypeSwitchExpr(tsw)
+	if switched == nil {
+		return false
+	}
+	tv, ok := info.Types[switched]
+	if !ok || tv.Type == nil {
+		return false
+	}
+	swKey, ok := canonicalNamedKey(tv.Type)
+	if !ok {
+		return false
+	}
+	st, isSealed := sealedByKey[swKey]
+	if !isSealed {
+		return false
+	}
+
+	covered := make(map[typeKey]struct{}, len(st.variants))
+	hasDefault := false
+	for _, stmt := range tsw.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if len(cc.List) == 0 {
+			hasDefault = true
+			pos := fset.Position(cc.Pos())
+			reportErr(fmt.Sprintf("%s:%d forbidden default branch in exhaustive type switch on %s.%s (handle all variants explicitly; use `case nil:` if nil is expected)",
+				pos.Filename, pos.Line, path.Base(st.key.pkg), st.key.name))
+			continue
+		}
+		for _, caseExpr := range cc.List {
+			if id, ok := caseExpr.(*ast.Ident); ok && id.Name == "nil" {
+				continue
+			}
+			ctv, ok := info.Types[caseExpr]
+			if !ok || ctv.Type == nil {
+				continue
+			}
+			if ptr, isPtr := types.Unalias(ctv.Type).(*types.Pointer); isPtr {
+				if elemKey, ok := canonicalNamedKey(ptr.Elem()); ok {
+					if _, isVariant := st.variants[elemKey]; isVariant {
+						pos := fset.Position(caseExpr.Pos())
+						reportErr(fmt.Sprintf("%s:%d forbidden pointer case *%s.%s in type switch on value-receiver sealed sum type %s.%s",
+							pos.Filename, pos.Line, path.Base(elemKey.pkg), elemKey.name, path.Base(st.key.pkg), st.key.name))
+					}
+				}
+				continue
+			}
+			if vk, ok := canonicalNamedKey(ctv.Type); ok {
+				covered[vk] = struct{}{}
+			}
+		}
+	}
+
+	if !hasDefault || len(covered) > 0 {
+		var missing []string
+		for variantKey := range st.variants {
+			if _, ok := covered[variantKey]; !ok {
+				missing = append(missing, variantKey.name)
+			}
+		}
+		if len(missing) > 0 {
+			slices.Sort(missing)
+			pos := fset.Position(tsw.Pos())
+			reportErr(fmt.Sprintf("%s:%d non-exhaustive type switch on %s.%s: missing %v",
+				pos.Filename, pos.Line, path.Base(st.key.pkg), st.key.name, missing))
+		}
+	}
+	return true
 }
 
 func extractTypeSwitchExpr(tsw *ast.TypeSwitchStmt) ast.Expr {
@@ -582,9 +652,6 @@ func canonicalNamedKey(t types.Type) (typeKey, bool) {
 		return typeKey{}, false
 	}
 	t = types.Unalias(t)
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = types.Unalias(ptr.Elem())
-	}
 	named, ok := t.(*types.Named)
 	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
 		return typeKey{}, false
@@ -593,6 +660,58 @@ func canonicalNamedKey(t types.Type) (typeKey, bool) {
 		pkg:  named.Obj().Pkg().Path(),
 		name: named.Obj().Name(),
 	}, true
+}
+
+func TestSealedSumTypeRejectsPointerCase(t *testing.T) {
+	const src = `package p
+type sum interface{ isSum() }
+type a struct{}
+func (a) isSum() {}
+type b struct{}
+func (b) isSum() {}
+func f(s sum) {
+	switch s.(type) {
+	case *a:
+	case b:
+	}
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}
+	conf := types.Config{}
+	tPkg, err := conf.Check("example.com/p", fset, []*ast.File{f}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &sealedSumType{
+		key:    typeKey{pkg: tPkg.Path(), name: "sum"},
+		marker: "isSum",
+		variants: map[typeKey]struct{}{
+			{pkg: tPkg.Path(), name: "a"}: {},
+			{pkg: tPkg.Path(), name: "b"}: {},
+		},
+	}
+	sealedByKey := map[typeKey]*sealedSumType{st.key: st}
+	var errs []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		if tsw, ok := n.(*ast.TypeSwitchStmt); ok {
+			checkSealedTypeSwitch(fset, info, tsw, sealedByKey, func(msg string) {
+				errs = append(errs, msg)
+			})
+		}
+		return true
+	})
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "forbidden pointer case *p.a") || !strings.Contains(joined, "missing [a]") {
+		t.Fatalf("expected pointer-case and missing-variant errors, got:\n%s", joined)
+	}
 }
 
 func TestI18nInvariants(t *testing.T) {
