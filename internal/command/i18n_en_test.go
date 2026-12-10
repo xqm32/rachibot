@@ -49,6 +49,10 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 			_, _ = w.Write([]byte(`[1]`))
 		case "/hn/item/1.json":
 			_, _ = w.Write([]byte(`{"id":1,"title":"Go 1.27 Released","url":"https://go.dev","score":420,"descendants":99}`))
+		case "/ipapi/1.1.1.1":
+			_, _ = w.Write([]byte(`{"status":"success","query":"1.1.1.1","country":"Australia","countryCode":"AU","regionName":"Queensland","region":"QLD","city":"South Brisbane","zip":"4101","timezone":"Australia/Brisbane","isp":"Cloudflare","org":"APNIC","as":"AS13335 Cloudflare, Inc.","lat":-27.47,"lon":153.02}`))
+		case "/dns/resolve":
+			_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"data":"93.184.216.34"}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -58,6 +62,7 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 	origSteamSearch, origSteamDet, origSteamRev, origSteamPly := steamStoreSearchURL, steamAppDetailsURL, steamAppReviewsURL, steamPlayerCountURL
 	origEpic, origBGM := epicFreeGamesURL, bangumiSearchURL
 	origGH, origYahoo, origHNTop, origHNItem := githubAPIBaseURL, yahooChartBaseURL, hnTopStoriesURL, hnItemURLFmt
+	origIPAPI, origDNS := ipAPIBaseURL, dnsGoogleResolveURL
 	steamStoreSearchURL = srv.URL + "/steam/search"
 	steamAppDetailsURL = srv.URL + "/steam/details"
 	steamAppReviewsURL = srv.URL + "/steam/reviews"
@@ -68,10 +73,13 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 	yahooChartBaseURL = srv.URL + "/yahoo"
 	hnTopStoriesURL = srv.URL + "/hn/top"
 	hnItemURLFmt = srv.URL + "/hn/item/%d.json"
+	ipAPIBaseURL = srv.URL + "/ipapi"
+	dnsGoogleResolveURL = srv.URL + "/dns/resolve"
 	defer func() {
 		steamStoreSearchURL, steamAppDetailsURL, steamAppReviewsURL, steamPlayerCountURL = origSteamSearch, origSteamDet, origSteamRev, origSteamPly
 		epicFreeGamesURL, bangumiSearchURL = origEpic, origBGM
 		githubAPIBaseURL, yahooChartBaseURL, hnTopStoriesURL, hnItemURLFmt = origGH, origYahoo, origHNTop, origHNItem
+		ipAPIBaseURL, dnsGoogleResolveURL = origIPAPI, origDNS
 	}()
 
 	d := &Deps{
@@ -127,6 +135,8 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 		{"kv_migrate_dry", "migrate dry", "Scanned legacy keys: 0"},
 		{"dev_gh", "gh golang/go", "golang/go"},
 		{"dev_news_hn", "news hn", "Go 1.27 Released"},
+		{"net_ip", "ip 1.1.1.1", "Cloudflare"},
+		{"net_resolve", "resolve example.com", "93.184.216.34"},
 		{"help_text", "help text", "rachibot Quick Guide"},
 	}
 	for _, tc := range okCases {
@@ -165,6 +175,8 @@ func TestEnglishI18nEndToEndCoverage(t *testing.T) {
 		{"hoyo_bad_arg", "hoyo unknown", "Usage"},
 		{"quote_empty", "quote", "No quotes saved yet"},
 		{"todo_ai_nomodel", "todo ai plan tomorrow", "set /todo"},
+		{"ip_usage", "ip", "Usage"},
+		{"resolve_usage", "resolve", "Usage"},
 		{"logs_no_s3", "logs prod", "not configured"},
 		{"lang_invalid", "lang fr", "Usage"},
 	}
@@ -194,6 +206,9 @@ func TestHelpDocsPlainTextAndCleanEn(t *testing.T) {
 			if strings.Contains(tc.doc, bad) {
 				t.Fatalf("%s contains raw Markdown token %q", tc.name, bad)
 			}
+		}
+		if strings.Contains(strings.ToLower(tc.doc), "telegram") {
+			t.Fatalf("%s must not mention telegram", tc.name)
 		}
 	}
 	assertNoHan(t, "help_en.md", helpMarkdownEn)

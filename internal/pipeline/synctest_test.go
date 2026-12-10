@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/xqm32/rachibot/internal/command"
-	"github.com/xqm32/rachibot/internal/i18n"
 	"github.com/xqm32/rachibot/internal/model"
 	"github.com/xqm32/rachibot/internal/provider"
 	"github.com/xqm32/rachibot/internal/store"
@@ -269,91 +268,6 @@ func TestEvalAIPlanPoolSaturationBudgetSynctest(t *testing.T) {
 		<-firstErr
 		p.Close()
 		p.Wait()
-	})
-}
-
-func TestEvalWithImageCacheSingleflightLocaleAndCancelSynctest(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		kv := newFakeKV()
-		s3 := &fakeS3{}
-		gem := &fakeGemini{
-			delay: 100 * time.Millisecond,
-			images: []model.ImageFile{{
-				MediaType: "image/png",
-				Data:      []byte("png-bytes"),
-			}},
-		}
-		p := New(Options{
-			BaseContext: t.Context(),
-			Deps:        &command.Deps{KV: kv},
-			KV:          kv,
-			MainS3:      s3,
-			Gemini:      gem,
-			RaceTimeout: 10 * time.Second,
-		})
-
-		plan := ResolvedAIPlan{
-			QQ:    "u1",
-			Group: "g1",
-			Call: GeminiCall{
-				TargetVal: provider.GeminiTarget{Raw: "gemini/gemini-nano-banana", Model: "gemini-nano-banana"},
-				Messages:  []model.Message{{Role: model.RoleUser, Parts: []model.Part{model.TextPart{Text: "draw"}}}},
-			},
-			Mode:          singleMode{},
-			ImageCacheKey: "cache/help/synctest-key",
-		}
-
-		ctx1, cancel1 := context.WithCancel(i18n.WithLocale(t.Context(), i18n.En))
-		ctx2 := i18n.WithLocale(t.Context(), i18n.En)
-
-		type resMsg struct {
-			resp    model.Response
-			outcome string
-			err     error
-		}
-		ch1 := make(chan resMsg, 1)
-		ch2 := make(chan resMsg, 1)
-
-		go func() {
-			r, o, e := p.evalWithImageCache(ctx1, plan)
-			ch1 <- resMsg{r, o, e}
-		}()
-		go func() {
-			r, o, e := p.evalWithImageCache(ctx2, plan)
-			ch2 <- resMsg{r, o, e}
-		}()
-		synctest.Wait()
-
-		// Canceling caller 1 must not abort the shared singleflight for caller 2.
-		cancel1()
-		r1 := <-ch1
-		if !errors.Is(r1.err, context.Canceled) {
-			t.Fatalf("caller 1 err = %v, want context.Canceled", r1.err)
-		}
-
-		r2 := <-ch2
-		if r2.err != nil {
-			t.Fatalf("caller 2 failed after caller 1 cancel: %v", r2.err)
-		}
-		if gem.calls.Load() != 1 {
-			t.Fatalf("singleflight Gemini calls = %d, want 1", gem.calls.Load())
-		}
-
-		// Missing provider inside singleflight preserves caller En locale.
-		pNoGem := New(Options{
-			BaseContext: t.Context(),
-			KV:          kv,
-			MainS3:      &fakeS3{},
-			RaceTimeout: 10 * time.Second,
-		})
-		_, _, locErr := pNoGem.evalWithImageCache(i18n.WithLocale(t.Context(), i18n.En), plan)
-		if locErr == nil || !strings.Contains(locErr.Error(), "not configured") {
-			t.Fatalf("expected English locale error from singleflight, got %v", locErr)
-		}
-		p.Close()
-		p.Wait()
-		pNoGem.Close()
-		pNoGem.Wait()
 	})
 }
 

@@ -249,6 +249,8 @@ var (
 		wordsCommand("hoyo_calendar", handleHoyoCalendar, "hoyo", "mhy", "米哈游日历", "米游日历"),
 		wordsCommand("bangumi", handleBangumi, "bgm"),
 		wordsCommand("calc", handleCalc, "calc"),
+		{Name: "ip", PrefixWords: []string{"ip"}, Bind: bindParsed(parseIPCmd, handleIP)},
+		{Name: "resolve", PrefixWords: []string{"resolve"}, Bind: bindParsed(parseResolveCmd, handleResolve)},
 	}
 
 	defaultCommandIndex = compileCommandIndex(defaultShortCommands)

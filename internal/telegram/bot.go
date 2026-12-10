@@ -135,6 +135,8 @@ var compactXCommands = map[string]struct{}{
 	"米游日历":     {},
 	"bgm":      {},
 	"calc":     {},
+	"ip":       {},
+	"resolve":  {},
 	"tags":     {},
 	"labels":   {},
 	"news":     {},
@@ -267,9 +269,10 @@ func parseBotCommandWithBot(upd Update, botUsername string) (botCommand, bool) {
 			rawCmd = rest
 		}
 
-		// Compact DSL invocation directly after /x, e.g. /x/g hi, /x#all hoyo, /x<10> hi, /x> hi.
+		// Compact DSL invocation directly after /x, e.g. /x/g hi, /x#all hoyo, /x<10> hi, /x> hi, /x$NVDA, /x\clear.
 		if strings.HasPrefix(rawCmd, "x/") || strings.HasPrefix(rawCmd, "x#") ||
-			strings.HasPrefix(rawCmd, "x>") || strings.HasPrefix(rawCmd, "x<") {
+			strings.HasPrefix(rawCmd, "x>") || strings.HasPrefix(rawCmd, "x<") ||
+			strings.HasPrefix(rawCmd, "x$") || strings.HasPrefix(rawCmd, "x\\") {
 			forwarded := rawCmd[1:]
 			if tail != "" {
 				forwarded += " " + tail
@@ -468,7 +471,7 @@ func (b *Bot) SetMyCommands(ctx context.Context) error {
 		{"command": "xlang", "description": "切换输出语言（zh / en）"},
 		{"command": "7s", "description": "七圣召唤卡牌查询（中文）"},
 		{"command": "card", "description": "Genius Invokation TCG card lookup (EN)"},
-		{"command": "help", "description": "生成命令速查图（/help text 查看文本指南）"},
+		{"command": "help", "description": "查看命令使用指南（/help <问题> 可问 AI）"},
 	}
 	return b.postJSON(ctx, "setMyCommands", map[string]any{
 		"commands": commands,
@@ -520,7 +523,7 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 				"• 资讯与工具：/xnews（科技热点）· /xmatch（电竞赛程）· /x$<代码>（行情）· /x天气 <城市>",
 				"• 游戏与卡牌：/xhoyo（米哈游日历）· /7s <卡牌> · /card <card>",
 				"• 语言 / English：/xlang en | /xlang zh（单次英文可用 /x#en）",
-				"• 完整帮助：发送 /help 生成视觉速查图（/help text 看完整文档）",
+				"• 完整帮助：发送 /help 查看使用指南（/help <问题> 可直接问 AI）",
 			}, "\n")
 			if sendErr := b.sendMessage(bgCtx, cmd.Target, welcome); sendErr != nil {
 				slog.ErrorContext(bgCtx, "telegram send start reply failed", "chat_id", cmd.Target.ChatID, "err", sendErr)

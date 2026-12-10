@@ -87,9 +87,13 @@ func TestParseBotCommand(t *testing.T) {
 	}{
 		{"/xhoyo ys", "hoyo ys"},
 		{"/xtodo@mybot list", "todo list"},
+		{"/xip 1.1.1.1", "ip 1.1.1.1"},
+		{"/xresolve example.com", "resolve example.com"},
 		{"/x/g 你好", "/g 你好"},
 		{"/x#all hoyo", "#all hoyo"},
 		{"/x<10> hi", "<10> hi"},
+		{"/x$NVDA", "$NVDA"},
+		{`/x\clear`, `\clear`},
 		{"/x/agent/openai/gpt-5@openai query", "/agent/openai/gpt-5@openai query"},
 	} {
 		cmd, ok := parseBotCommand(Update{Message: &Message{Chat: Chat{ID: 55}, Text: tc.raw}})

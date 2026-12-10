@@ -1454,94 +1454,19 @@ func TestEvalAIPlanFastErrorCancelsHungMemo(t *testing.T) {
 	}
 }
 
-func TestPipelineHelpImageAndFallbacks(t *testing.T) {
-	t.Run("bare help generates 2K 3:4 infographic without reading or polluting context", func(t *testing.T) {
+func TestPipelineHelpModes(t *testing.T) {
+	t.Run("bare help, help text, and #en help short-circuit without calling AI providers", func(t *testing.T) {
 		kv := newFakeKV()
 		_, _ = kv.HSet(t.Context(), store.PrefKey("u1", "g1"), "context", "true")
 		_ = kv.AppendCappedList(t.Context(), store.ContextKey("u1", "g1"), 42, time.Hour, `[{"role":"user","parts":[{"type":"text","text":"prior"}]}]`)
-		s3 := &fakeS3{}
-		gem := &fakeGemini{
-			reply:  "infographic ready",
-			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png-help")}},
-		}
-		p := New(Options{
-			Deps:   &command.Deps{KV: kv},
-			KV:     kv,
-			MainS3: s3,
-			Gemini: gem,
-		})
-
-		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
-		if err != nil {
-			t.Fatalf("Handle(help) error: %v", err)
-		}
-		if gem.lastReq.Target.Model != "gemini-nano-banana-3" {
-			t.Fatalf("Gemini model = %q, want gemini-nano-banana-3", gem.lastReq.Target.Model)
-		}
-		if gem.lastReq.Image == nil || gem.lastReq.Image.AspectRatio != "3:4" || gem.lastReq.Image.ImageSize != "2K" {
-			t.Fatalf("unexpected default ImageOptions: %+v", gem.lastReq.Image)
-		}
-		if len(gem.lastReq.Messages) != 1 {
-			t.Fatalf("expected SkipContext to keep len(Messages)==1, got %d", len(gem.lastReq.Messages))
-		}
-		imgResp, ok := resp.(model.ImagesResponse)
-		if !ok || len(imgResp.URLs) != 1 || !strings.Contains(imgResp.URLs[0], "/cache/help/") {
-			t.Fatalf("unexpected response: %#v", resp)
-		}
-		// Prior context must remain unchanged (no help image bloat saved to Redis context).
-		items, _ := kv.LRange(t.Context(), store.ContextKey("u1", "g1"), 0, -1)
-		if len(items) != 1 {
-			t.Fatalf("expected context list untouched (len 1), got %d", len(items))
-		}
-	})
-
-	t.Run("user ratio and size tags override help defaults", func(t *testing.T) {
-		kv := newFakeKV()
-		s3 := &fakeS3{}
-		gem := &fakeGemini{
-			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png-wide")}},
-		}
-		p := New(Options{
-			Deps:   &command.Deps{KV: kv},
-			KV:     kv,
-			MainS3: s3,
-			Gemini: gem,
-		})
-		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "#ratio:16:9#size:4K help"})
-		if err != nil {
-			t.Fatalf("Handle error: %v", err)
-		}
-		if _, ok := resp.(model.ImagesResponse); !ok {
-			t.Fatalf("expected ImagesResponse, got %#v", resp)
-		}
-		if gem.lastReq.Image == nil || gem.lastReq.Image.AspectRatio != "16:9" || gem.lastReq.Image.ImageSize != "4K" {
-			t.Fatalf("expected user override 16:9/4K, got %+v", gem.lastReq.Image)
-		}
-	})
-
-	t.Run("gemini error propagates honestly without silent swallowing", func(t *testing.T) {
-		kv := newFakeKV()
-		p := New(Options{
-			Deps:   &command.Deps{KV: kv},
-			KV:     kv,
-			MainS3: &fakeS3{},
-			Gemini: &fakeGemini{err: errors.New("quota exceeded")},
-		})
-		_, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
-		if err == nil || !strings.Contains(err.Error(), "quota exceeded") {
-			t.Fatalf("expected honest quota exceeded error, got %v", err)
-		}
-	})
-
-	t.Run("help text and #text help bypass Gemini", func(t *testing.T) {
-		kv := newFakeKV()
 		gem := &fakeGemini{err: errors.New("must not be called")}
 		p := New(Options{
 			Deps:   &command.Deps{KV: kv},
 			KV:     kv,
 			Gemini: gem,
 		})
-		for _, msg := range []string{"help text", "#text help", "help raw"} {
+
+		for _, msg := range []string{"help", "help text", "#text help", "help raw"} {
 			resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: msg})
 			if err != nil {
 				t.Fatalf("Handle(%q) error: %v", msg, err)
@@ -1550,126 +1475,42 @@ func TestPipelineHelpImageAndFallbacks(t *testing.T) {
 				t.Fatalf("Handle(%q) missing reference markdown: %q", msg, txt)
 			}
 		}
-	})
-}
 
-func TestPipelineHelpImageCacheLifecycle(t *testing.T) {
-	t.Run("hit, variant hash isolation, refresh overwrite, and uncached custom focus", func(t *testing.T) {
-		kv := newFakeKV()
-		s3 := &fakeS3{}
-		gem := &fakeGemini{
-			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png-v1")}},
-		}
-		p := New(Options{
-			Deps:   &command.Deps{KV: kv},
-			KV:     kv,
-			MainS3: s3,
-			Gemini: gem,
-		})
-
-		// 1. Cold miss -> calls Gemini and caches under cache/help/<32-hex>.
-		r1, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help"})
+		respEn, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "#en help"})
 		if err != nil {
-			t.Fatalf("1st help error: %v", err)
+			t.Fatalf("Handle(#en help) error: %v", err)
 		}
-		url1 := r1.(model.ImagesResponse).URLs[0]
-		if gem.calls.Load() != 1 || !strings.Contains(url1, "/cache/help/") {
-			t.Fatalf("1st help calls=%d url=%q", gem.calls.Load(), url1)
+		if txt := model.ResponseText(respEn); !strings.Contains(txt, "rachibot Quick Guide") {
+			t.Fatalf("Handle(#en help) missing English guide: %q", txt)
 		}
-
-		// 2. Warm hit -> zero Gemini call, same cache key.
-		r2, err := p.Handle(t.Context(), model.Request{QQ: "u2", Group: "g2", Msg: "help"})
-		if err != nil {
-			t.Fatalf("2nd help error: %v", err)
-		}
-		url2 := r2.(model.ImagesResponse).URLs[0]
-		if gem.calls.Load() != 1 || url2 != url1 {
-			t.Fatalf("expected cache hit with same URL: calls=%d url1=%q url2=%q", gem.calls.Load(), url1, url2)
-		}
-
-		// 3. Variant #ratio:16:9 -> distinct hash key, generates once then hits.
-		r3, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "#ratio:16:9 help"})
-		if err != nil {
-			t.Fatalf("#ratio:16:9 help error: %v", err)
-		}
-		url3 := r3.(model.ImagesResponse).URLs[0]
-		if gem.calls.Load() != 2 || !strings.Contains(url3, "/cache/help/") || url3 == url1 {
-			t.Fatalf("expected distinct cache key for 16:9: calls=%d url1=%q url3=%q", gem.calls.Load(), url1, url3)
-		}
-
-		// 4. help fresh / #fresh help -> bypass read cache and overwrite the exact same default cache key.
-		for i, freshCmd := range []string{"help fresh", "#fresh help"} {
-			rFresh, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: freshCmd})
-			if err != nil {
-				t.Fatalf("%q error: %v", freshCmd, err)
-			}
-			urlFresh := rFresh.(model.ImagesResponse).URLs[0]
-			wantCalls := int32(3 + i)
-			if gem.calls.Load() != wantCalls || urlFresh != url1 {
-				t.Fatalf("%q calls=%d (want %d) url=%q (want %q)", freshCmd, gem.calls.Load(), wantCalls, urlFresh, url1)
-			}
-		}
-
-		// 5. Custom focus -> bypasses S3 cache completely (uses UUIDv7 .png and never hits).
-		rCustom, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help 极简暗色"})
-		if err != nil {
-			t.Fatalf("custom focus help error: %v", err)
-		}
-		urlCustom := rCustom.(model.ImagesResponse).URLs[0]
-		if gem.calls.Load() != 5 || strings.Contains(urlCustom, "/cache/help/") || !strings.HasSuffix(urlCustom, ".png") {
-			t.Fatalf("expected uncached UUIDv7 .png URL: calls=%d url=%q", gem.calls.Load(), urlCustom)
+		// Prior context must remain unchanged.
+		items, _ := kv.LRange(t.Context(), store.ContextKey("u1", "g1"), 0, -1)
+		if len(items) != 1 {
+			t.Fatalf("expected context list untouched (len 1), got %d", len(items))
 		}
 	})
 
-	t.Run("concurrent cold help requests coalesce via singleflight", func(t *testing.T) {
+	t.Run("help with question routes to AI text Q&A without mutating context", func(t *testing.T) {
 		kv := newFakeKV()
-		s3 := &fakeS3{}
-		gem := &fakeGemini{
-			delay:  40 * time.Millisecond,
-			images: []model.ImageFile{{MediaType: "image/png", Data: []byte("png-sf")}},
-		}
+		_ = kv.Set(t.Context(), store.AliasKey("help"), "openai/gpt-5")
+		_ = kv.AppendCappedList(t.Context(), store.ContextKey("u1", "g1"), 42, time.Hour, `[{"role":"user","parts":[{"type":"text","text":"prior"}]}]`)
+		orMock := &fakeOpenRouter{reply: "openrouter help answer"}
 		p := New(Options{
-			Deps:   &command.Deps{KV: kv},
-			KV:     kv,
-			MainS3: s3,
-			Gemini: gem,
+			Deps:       &command.Deps{KV: kv},
+			KV:         kv,
+			OpenRouter: orMock,
 		})
 
-		const workers = 3
-		urls := make([]string, workers)
-		errs := make([]error, workers)
-		var wg sync.WaitGroup
-		for i := range workers {
-			wg.Go(func() {
-				resp, err := p.Handle(t.Context(), model.Request{
-					QQ:    fmt.Sprintf("user-%d", i),
-					Group: "g1",
-					Msg:   "help",
-				})
-				errs[i] = err
-				if err == nil {
-					if ir, ok := resp.(model.ImagesResponse); ok && len(ir.URLs) == 1 {
-						urls[i] = ir.URLs[0]
-					}
-				}
-			})
+		resp, err := p.Handle(t.Context(), model.Request{QQ: "u1", Group: "g1", Msg: "help todo怎么用"})
+		if err != nil {
+			t.Fatalf("Handle(help question) error: %v", err)
 		}
-		wg.Wait()
-
-		if gem.calls.Load() != 1 {
-			t.Fatalf("singleflight expected 1 Gemini call, got %d", gem.calls.Load())
+		if model.ResponseText(resp) != "openrouter help answer" {
+			t.Fatalf("unexpected response: %#v", resp)
 		}
-		var usageCallers int
-		for i := range workers {
-			if errs[i] != nil || !strings.Contains(urls[i], "/cache/help/") || urls[i] != urls[0] {
-				t.Fatalf("worker %d got (%q, %v), want %q", i, urls[i], errs[i], urls[0])
-			}
-			if _, found, _ := kv.HGet(t.Context(), store.UsageKey(fmt.Sprintf("user-%d", i), "g1"), "total_calls"); found {
-				usageCallers++
-			}
-		}
-		if usageCallers != 1 {
-			t.Fatalf("expected usage recorded for exactly 1 singleflight leader, got %d", usageCallers)
+		items, _ := kv.LRange(t.Context(), store.ContextKey("u1", "g1"), 0, -1)
+		if len(items) != 1 {
+			t.Fatalf("expected context list untouched (len 1), got %d", len(items))
 		}
 	})
 }
