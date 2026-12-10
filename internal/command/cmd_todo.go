@@ -242,8 +242,8 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		title := firstNonEmptyArg(tail, inv.Ref)
 		if title == "" {
 			return nil, usageErrorCtx(ctx,
-				"todo add <待办内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）", "todo add 交水电费 · #p1#due:2026-12-20 todo add 交房租",
-				"todo add <title> (supports #p1/#p2/#p3 #due:YYYY-MM-DD)", "todo add buy milk · #p1#due:2026-12-20 todo add pay rent",
+				"/x todo add <待办内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）", "/x todo add 交水电费 · /x#p1#due:2026-12-20 todo add 交房租",
+				"/x todo add <title> (supports #p1/#p2/#p3 #due:YYYY-MM-DD)", "/x todo add buy milk · /x#p1#due:2026-12-20 todo add pay rent",
 			)
 		}
 		prio, _, due, _ := extractTodoTagMeta(inv.Tags)
@@ -277,8 +277,8 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		ids, err := parseTodoIDsLocale(loc, tail)
 		if err != nil {
 			return nil, usageErrorCtx(ctx,
-				"todo rm <编号...>", "todo rm 1 · todo rm 1 2",
-				"todo rm <id...>", "todo rm 1 · todo rm 1 2",
+				"/x todo rm <编号...>", "/x todo rm 1 · /x todo rm 1 2",
+				"/x todo rm <id...>", "/x todo rm 1 · /x todo rm 1 2",
 			)
 		}
 		var removedLines, missing []string
@@ -310,15 +310,15 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		id, err := parseSingleTodoID(loc, idStr)
 		if err != nil {
 			return nil, usageErrorCtx(ctx,
-				"todo edit <编号> <新内容>", "todo edit 1 买两盒牛奶",
-				"todo edit <id> <new title>", "todo edit 1 Buy 2 cartons of milk",
+				"/x todo edit <编号> <新内容>", "/x todo edit 1 买两盒牛奶",
+				"/x todo edit <id> <new title>", "/x todo edit 1 Buy 2 cartons of milk",
 			)
 		}
 		prio, hasPrio, due, hasDue := extractTodoTagMeta(inv.Tags)
 		if newTitle == "" && !hasPrio && !hasDue {
 			return nil, usageErrorCtx(ctx,
-				"todo edit <编号> <新内容>", "todo edit 1 买两盒牛奶",
-				"todo edit <id> <new title>", "todo edit 1 Buy 2 cartons of milk",
+				"/x todo edit <编号> <新内容>", "/x todo edit 1 买两盒牛奶",
+				"/x todo edit <id> <new title>", "/x todo edit 1 Buy 2 cartons of milk",
 			)
 		}
 		var titleOpt Optional[string]
@@ -351,8 +351,8 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		id, err := parseSingleTodoID(loc, idStr)
 		if err != nil || rawPrio == "" {
 			return nil, usageErrorCtx(ctx,
-				"todo prio <编号> <high|med|low|none>", "todo prio 1 high · todo prio 1 p1",
-				"todo prio <id> <high|med|low|none>", "todo prio 1 high · todo prio 1 p1",
+				"/x todo prio <编号> <high|med|low|none>", "/x todo prio 1 high · /x todo prio 1 p1",
+				"/x todo prio <id> <high|med|low|none>", "/x todo prio 1 high · /x todo prio 1 p1",
 			)
 		}
 		prio, ok := parseTodoPriority(rawPrio)
@@ -380,8 +380,8 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		id, err := parseSingleTodoID(loc, idStr)
 		if err != nil || rawDue == "" {
 			return nil, usageErrorCtx(ctx,
-				"todo due <编号> <日期|clear>", "todo due 1 2026-12-20 · todo due 1 clear",
-				"todo due <id> <date|clear>", "todo due 1 2026-12-20 · todo due 1 clear",
+				"/x todo due <编号> <日期|clear>", "/x todo due 1 2026-12-20 · /x todo due 1 clear",
+				"/x todo due <id> <date|clear>", "/x todo due 1 2026-12-20 · /x todo due 1 clear",
 			)
 		}
 		dueVal := strings.TrimSpace(rawDue)
@@ -421,18 +421,18 @@ func handleTodoShort(ctx context.Context, d *Deps, inv dsl.Invocation, rest stri
 		}
 		if removed == 0 {
 			return textResp(i18n.ByLocale(loc,
-				"当前没有已完成的待办需要清理（如需清空全部请发 todo clear all）",
-				"No completed todos to clear (send todo clear all to clear everything)",
+				"当前没有已完成的待办需要清理（如需清空全部请发 /x todo clear all）",
+				"No completed todos to clear (send /x todo clear all to clear everything)",
 			)), nil
 		}
 		return textResp(fmt.Sprintf(i18n.ByLocale(loc, "🧹 已清理 %d 条已完成待办", "🧹 Cleared %d completed todos"), removed)), nil
 
 	default:
 		return nil, usageErrorCtx(ctx,
-			"todo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask]",
-			"todo add 买牛奶 · todo group add 聚餐 · todo ai 整理本周待办",
-			"todo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask]",
-			"todo add buy milk · todo group add team lunch · todo ai plan this week",
+			"/x todo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask]",
+			"/x todo add 买牛奶 · /x todo group add 聚餐 · /x todo ai 整理本周待办",
+			"/x todo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask]",
+			"/x todo add buy milk · /x todo group add team lunch · /x todo ai plan this week",
 		)
 	}
 }
@@ -459,13 +459,13 @@ func handleTodoDoneToggle(
 	if err != nil {
 		if done {
 			return nil, usageErrorCtx(ctx,
-				"todo done <编号...>", "todo done 1 · todo done 1 2",
-				"todo done <id...>", "todo done 1 · todo done 1 2",
+				"/x todo done <编号...>", "/x todo done 1 · /x todo done 1 2",
+				"/x todo done <id...>", "/x todo done 1 · /x todo done 1 2",
 			)
 		}
 		return nil, usageErrorCtx(ctx,
-			"todo undone <编号...>", "todo undone 1",
-			"todo undone <id...>", "todo undone 1",
+			"/x todo undone <编号...>", "/x todo undone 1",
+			"/x todo undone <id...>", "/x todo undone 1",
 		)
 	}
 	icon := "✅"
@@ -500,19 +500,19 @@ func handleTodoDoneToggle(
 func todoHelpText(loc i18n.Locale) string {
 	if loc == i18n.En {
 		return strings.Join([]string{
-			"📋 Todo List (triggers: todo · td; add group or #group for shared group board)",
-			"• Basics: todo (pending), todo done (completed), todo all, todo add <title> (#p1/#p2/#p3 #due:YYYY-MM-DD)",
-			"• Manage: todo done/undone/rm <id...>, todo edit <id> <title>, todo prio <id> <high|med|low|none>, todo due <id> <date|clear>, todo clear [all]",
-			"• AI Assistant: todo ai <prompt>, todo extract <text/reply>, todo split <id>, todo plan, todo review, todo ask <question>",
-			"• Model Config: set /todo <alias/model> (falls back to default / when unset)",
+			"📋 Todo List (triggers: /x todo · /x td; add group or #group for shared group board)",
+			"• Basics: /x todo (pending), /x todo done (completed), /x todo all, /x todo add <title> (#p1/#p2/#p3 #due:YYYY-MM-DD)",
+			"• Manage: /x todo done/undone/rm <id...>, /x todo edit <id> <title>, /x todo prio <id> <high|med|low|none>, /x todo due <id> <date|clear>, /x todo clear [all]",
+			"• AI Assistant: /x todo ai <prompt>, /x todo extract <text/reply>, /x todo split <id>, /x todo plan, /x todo review, /x todo ask <question>",
+			"• Model Config: /x set /todo <alias/model> (falls back to default / when unset; or target directly via /x/g todo ...)",
 		}, "\n")
 	}
 	return strings.Join([]string{
-		"📋 待办清单（触发词：todo · td · 待办，群待办可加 group 或 #group）",
-		"• 基础操作：todo（看未完成）、todo done（看已完成）、todo all（看全部）、todo add <内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）",
-		"• 状态管理：todo done/undone/rm <编号...>、todo edit <编号> <新内容>、todo prio <编号> <high|med|low|none>、todo due <编号> <日期|clear>、todo clear [all]",
-		"• AI 助手：todo ai <自然语言指令>、todo extract <文本或回复消息>、todo split <编号>、todo plan、todo review、todo ask <问题>",
-		"• 模型设置：set /todo <别名或模型>（未设置时回退到默认 /，也可用 /g todo ... 临时指定）",
+		"📋 待办清单（触发词：/x todo · /x td · /x 待办，群待办可加 group 或 #group）",
+		"• 基础操作：/x todo（看未完成）、/x todo done（看已完成）、/x todo all（看全部）、/x todo add <内容>（支持 #p1/#p2/#p3 #due:YYYY-MM-DD）",
+		"• 状态管理：/x todo done/undone/rm <编号...>、/x todo edit <编号> <新内容>、/x todo prio <编号> <high|med|low|none>、/x todo due <编号> <日期|clear>、/x todo clear [all]",
+		"• AI 助手：/x todo ai <自然语言指令>、/x todo extract <文本或回复消息>、/x todo split <编号>、/x todo plan、/x todo review、/x todo ask <问题>",
+		"• 模型设置：/x set /todo <别名或模型>（未设置时回退到默认 /，也可用 /x/g todo ... 临时指定）",
 	}, "\n")
 }
 
@@ -553,8 +553,8 @@ func parseTodoIntent(loc i18n.Locale, inv dsl.Invocation, rest string) (todoInte
 		userPrompt := combineTodoUserInput(tail, inv.Ref)
 		if userPrompt == "" && inv.Attachment == nil {
 			return nil, usageErrorLocale(loc,
-				i18n.ByLocale(loc, "todo ai <自然语言指令>（或回复一条消息）", "todo ai <instruction> (or reply to a message)"),
-				i18n.ByLocale(loc, "todo ai 帮我加个明天下午3点开会的高优待办，顺便把1号标完成", "todo ai add high-prio meeting tomorrow 3pm and mark #1 done"),
+				i18n.ByLocale(loc, "/x todo ai <自然语言指令>（或回复一条消息）", "/x todo ai <instruction> (or reply to a message)"),
+				i18n.ByLocale(loc, "/x todo ai 帮我加个明天下午3点开会的高优待办，顺便把1号标完成", "/x todo ai add high-prio meeting tomorrow 3pm and mark #1 done"),
 			)
 		}
 		return todoMutateIntent{subCmd: "ai", userPrompt: userPrompt, mode: mode}, nil
@@ -562,8 +562,8 @@ func parseTodoIntent(loc i18n.Locale, inv dsl.Invocation, rest string) (todoInte
 		userPrompt := combineTodoUserInput(tail, inv.Ref)
 		if userPrompt == "" && inv.Attachment == nil {
 			return nil, usageErrorLocale(loc,
-				i18n.ByLocale(loc, "todo extract <文本内容>（或回复消息/带图）", "todo extract <text> (or reply / image)"),
-				i18n.ByLocale(loc, "todo extract 今晚记得交报告，周末去买菜", "todo extract submit report tonight and buy groceries"),
+				i18n.ByLocale(loc, "/x todo extract <文本内容>（或回复消息/带图）", "/x todo extract <text> (or reply / image)"),
+				i18n.ByLocale(loc, "/x todo extract 今晚记得交报告，周末去买菜", "/x todo extract submit report tonight and buy groceries"),
 			)
 		}
 		return todoMutateIntent{subCmd: "extract", userPrompt: userPrompt, mode: mode, extractMode: true}, nil
@@ -572,8 +572,8 @@ func parseTodoIntent(loc i18n.Locale, inv dsl.Invocation, rest string) (todoInte
 		id, err := parseSingleTodoID(loc, idStr)
 		if err != nil {
 			return nil, usageErrorLocale(loc,
-				i18n.ByLocale(loc, "todo split <待办编号> [补充说明]", "todo split <id> [extra notes]"),
-				"todo split 1",
+				i18n.ByLocale(loc, "/x todo split <待办编号> [补充说明]", "/x todo split <id> [extra notes]"),
+				"/x todo split 1",
 			)
 		}
 		userPrompt := fmt.Sprintf(i18n.ByLocale(loc,
@@ -606,8 +606,8 @@ func parseTodoIntent(loc i18n.Locale, inv dsl.Invocation, rest string) (todoInte
 		userPrompt := combineTodoUserInput(tail, inv.Ref)
 		if userPrompt == "" {
 			return nil, usageErrorLocale(loc,
-				i18n.ByLocale(loc, "todo ask <问题>", "todo ask <question>"),
-				i18n.ByLocale(loc, "todo ask 我这周最紧急的任务是什么？", "todo ask What is most urgent this week?"),
+				i18n.ByLocale(loc, "/x todo ask <问题>", "/x todo ask <question>"),
+				i18n.ByLocale(loc, "/x todo ask 我这周最紧急的任务是什么？", "/x todo ask What is most urgent this week?"),
 			)
 		}
 		return todoAdviseIntent{subCmd: "ask", userPrompt: userPrompt}, nil
@@ -685,8 +685,8 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			if pending == 0 {
 				return ShortCircuitOutcome{
 					Response: textResp(i18n.ByLocale(loc,
-						"当前没有未完成的待办，无需规划。\n💡 可用 todo add <内容> 或 todo ai <描述> 添加",
-						"No pending todos to plan.\n💡 Add one with todo add <title> or todo ai <prompt>",
+						"当前没有未完成的待办，无需规划。\n💡 可用 /x todo add <内容> 或 /x todo ai <描述> 添加",
+						"No pending todos to plan.\n💡 Add one with /x todo add <title> or /x todo ai <prompt>",
 					)),
 				}, nil
 			}
@@ -694,8 +694,8 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if it.subCmd == "review" && board.Len() == 0 {
 			return ShortCircuitOutcome{
 				Response: textResp(i18n.ByLocale(loc,
-					"待办清单为空，暂时没有可复盘的内容。\n💡 可用 todo add <内容> 或 todo ai <描述> 添加",
-					"Your todo list is empty; nothing to review yet.\n💡 Add one with todo add <title> or todo ai <prompt>",
+					"待办清单为空，暂时没有可复盘的内容。\n💡 可用 /x todo add <内容> 或 /x todo ai <描述> 添加",
+					"Your todo list is empty; nothing to review yet.\n💡 Add one with /x todo add <title> or /x todo ai <prompt>",
 				)),
 			}, nil
 		}
@@ -706,8 +706,8 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 		if it.splitMode {
 			if _, found := board.Find(it.splitID); !found {
 				return nil, model.ErrMissing(fmt.Sprintf(i18n.ByLocale(loc,
-					"未找到待办 #%d，请先发 todo 查看编号",
-					"Todo #%d not found; check IDs with todo",
+					"未找到待办 #%d，请先发 /x todo 查看编号",
+					"Todo #%d not found; check IDs with /x todo",
 				), it.splitID))
 			}
 		}
@@ -721,13 +721,13 @@ func enrichTodo(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 			return nil, err
 		}
 		if !ok {
-			exampleCmd := "/g todo"
+			exampleCmd := "/x/g todo"
 			if trimmed := strings.TrimSpace(rest); trimmed != "" {
 				exampleCmd += " " + trimmed
 			}
 			return nil, model.ErrBadInput(i18n.ByLocale(loc,
-				"尚未配置待办 AI 默认模型，请先用 set /todo <别名或模型> 设置（或直接指定模型，如 "+exampleCmd+"）",
-				"No default todo AI model configured; set one with set /todo <alias/model> or target directly (e.g. "+exampleCmd+")",
+				"尚未配置待办 AI 默认模型，请先用 /x set /todo <别名或模型> 设置（或直接指定模型，如 "+exampleCmd+"）",
+				"No default todo AI model configured; set one with /x set /todo <alias/model> or target directly (e.g. "+exampleCmd+")",
 			))
 		}
 		routeOverride = route

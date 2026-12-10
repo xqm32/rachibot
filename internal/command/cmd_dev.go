@@ -59,8 +59,8 @@ func handleGitHubRepo(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 	owner, repo, ok := parseGitHubRepo(arg)
 	if !ok {
 		return nil, usageErrorCtx(ctx,
-			"gh <owner/repo>（或仓库 URL）", "gh golang/go",
-			"gh <owner/repo> (or repo URL)", "gh golang/go",
+			"/x gh <owner/repo>（或仓库 URL）", "/x gh golang/go",
+			"/x gh <owner/repo> (or repo URL)", "/x gh golang/go",
 		)
 	}
 

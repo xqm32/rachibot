@@ -29,8 +29,8 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 	for !strings.Contains(name, "/") {
 		if len(chain) > maxHops {
 			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
-				"模型别名跳转层级过深（最多 %d 层），请检查 set 配置",
-				"Model alias chain exceeded max depth (%d hops); check your set aliases",
+				"模型别名跳转层级过深（最多 %d 层），请检查 /x set 配置",
+				"Model alias chain exceeded max depth (%d hops); check your /x set aliases",
 				maxHops,
 			))
 		}
@@ -41,24 +41,24 @@ func ResolveAliasChain(ctx context.Context, kv KVReader, start []string, maxHops
 		if !ok {
 			last := chain[len(chain)-1]
 			return "", nil, model.ErrMissing(i18n.PickF(ctx,
-				"未找到模型别名 %s（调用链：%s），可用 set /%s <provider/model> 设置，或发 list models 查看可用模型",
-				"Model alias %s not found (chain: %s); set it with set /%s <provider/model> or run list models",
+				"未找到模型别名 %s（调用链：%s），可用 /x set /%s <provider/model> 设置，或发 /x list models 查看可用模型",
+				"Model alias %s not found (chain: %s); set it with /x set /%s <provider/model> or run /x list models",
 				last, FormatAliasChain(chain), last,
 			))
 		}
 		next := strings.TrimPrefix(strings.TrimSpace(val), "/")
 		if next == "" {
 			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
-				"模型别名 /%s 的配置为空，请用 set 重新设置",
-				"Model alias /%s is empty; reconfigure it with set",
+				"模型别名 /%s 的配置为空，请用 /x set 重新设置",
+				"Model alias /%s is empty; reconfigure it with /x set",
 				name,
 			))
 		}
 		chain = append(chain, next)
 		if _, dup := seen[next]; dup {
 			return "", nil, model.ErrBadInput(i18n.PickF(ctx,
-				"检测到模型别名循环引用：%s，请用 set 修改",
-				"Cycle detected in model aliases: %s; fix with set",
+				"检测到模型别名循环引用：%s，请用 /x set 修改",
+				"Cycle detected in model aliases: %s; fix with /x set",
 				FormatAliasChain(chain),
 			))
 		}

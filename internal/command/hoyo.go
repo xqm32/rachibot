@@ -179,15 +179,15 @@ var hoyoNoiseKeywords = []string{
 
 func hoyoUsageError(loc i18n.Locale) error {
 	return usageErrorLocale(loc,
-		i18n.ByLocale(loc, "hoyo [游戏] [分类] [天数]", "hoyo [game] [category] [days]"),
-		i18n.ByLocale(loc, "hoyo bp · hoyo 原神 卡池 · hoyo sr zzz 7d", "hoyo bp · hoyo ys banner · hoyo sr zzz 7d"),
+		i18n.ByLocale(loc, "/x hoyo [游戏] [分类] [天数]", "/x hoyo [game] [category] [days]"),
+		i18n.ByLocale(loc, "/x hoyo bp · /x hoyo 原神 卡池 · /x hoyo sr zzz 7d", "/x hoyo bp · /x hoyo ys banner · /x hoyo sr zzz 7d"),
 		i18n.ByLocale(loc,
 			"游戏：ys/原神、sr/星铁、zzz/绝区零、hyg/星布谷地、bh3/崩坏3（默认全选）",
 			"Games: ys (Genshin), sr (Star Rail), zzz, hyg (Petit Planet), bh3 (default all)",
 		),
 		i18n.ByLocale(loc,
-			"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（加 #all 可看常驻公告）",
-			"Category: bp, banner, ver, event (add #all for permanent notices)",
+			"分类：bp/大月卡、banner/卡池、ver/版本、event/活动（加 /x#all 可看常驻公告）",
+			"Category: bp, banner, ver, event (add /x#all for permanent notices)",
 		),
 	)
 }
@@ -570,8 +570,8 @@ func formatHoyoCalendarLocale(loc i18n.Locale, byGame map[hoyoGameID][]hoyoEvent
 		}
 		if len(events) > len(shown) {
 			fmt.Fprintf(&b, i18n.ByLocale(loc,
-				"\n   ... 另有 %d 项（可发 #all hoyo 或 hoyo <游戏> 查看）",
-				"\n   ... and %d more (use #all hoyo or hoyo <game>)",
+				"\n   ... 另有 %d 项（可发 /x#all hoyo 或 /x hoyo <游戏> 查看）",
+				"\n   ... and %d more (use /x#all hoyo or /x hoyo <game>)",
 			), len(events)-len(shown))
 		}
 	}

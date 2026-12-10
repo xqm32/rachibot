@@ -35,8 +35,8 @@ func handleSteam(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) 
 	appID, term, ok := parseSteamQuery(rest)
 	if !ok {
 		return nil, usageErrorCtx(ctx,
-			"steam <游戏名|AppID|商店链接>", "steam 艾尔登法环",
-			"steam <game|AppID|store URL>", "steam Elden Ring",
+			"/x steam <游戏名|AppID|商店链接>", "/x steam 艾尔登法环",
+			"/x steam <game|AppID|store URL>", "/x steam Elden Ring",
 		)
 	}
 

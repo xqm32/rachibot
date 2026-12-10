@@ -195,8 +195,8 @@ func handleWeather(ctx context.Context, d *Deps, inv dsl.Invocation, city string
 	}
 	if city == "" {
 		return nil, usageErrorCtx(ctx,
-			"weather <城市名> 或 天气 <城市名>", "天气 上海",
-			"weather <city>", "weather Tokyo",
+			"/x weather <城市名> 或 /x 天气 <城市名>", "/x 天气 上海",
+			"/x weather <city>", "/x weather Tokyo",
 		)
 	}
 

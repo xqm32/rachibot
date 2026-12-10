@@ -33,8 +33,8 @@ func handleMemo(ctx context.Context, d *Deps, inv dsl.Invocation, content string
 	}
 	if content == "" {
 		return nil, usageErrorCtx(ctx,
-			"memo <内容>（或回复消息/Memos 链接发 memo）", "memo 明天记得更新依赖",
-			"memo <text> (or reply to a message / Memos link)", "memo Upgrade Go dependencies",
+			"/x memo <内容>（或回复消息/Memos 链接发 /x memo）", "/x memo 明天记得更新依赖",
+			"/x memo <text> (or reply to a message / Memos link)", "/x memo Upgrade Go dependencies",
 		)
 	}
 	name, err := d.Memos.Create(ctx, content)

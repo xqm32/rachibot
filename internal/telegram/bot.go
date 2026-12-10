@@ -519,11 +519,11 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd Update, nonBlocking bool) 
 			welcome := strings.Join([]string{
 				"👋 欢迎使用 rachibot！",
 				"• 对话 / 模型：/x/g 你好 或 /x/<provider/model> 提问（私聊可直接发消息，支持图片、PDF 与回复上下文）",
-				"• 待办与投票：/xtodo · /xtodo add <内容> · /xtodo ai <指令> · /xvote <主题> | <选项1> | <选项2>",
-				"• 资讯与工具：/xnews（科技热点）· /xmatch（电竞赛程）· /x$<代码>（行情）· /x天气 <城市>",
-				"• 游戏与卡牌：/xhoyo（米哈游日历）· /7s <卡牌> · /card <card>",
-				"• 语言 / English：/xlang en | /xlang zh（单次英文可用 /x#en）",
-				"• 完整帮助：发送 /help 查看使用指南（/help <问题> 可直接问 AI）",
+				"• 待办与投票：/x todo · /x todo add <内容> · /x todo ai <指令> · /x vote <主题> | <选项1> | <选项2>",
+				"• 资讯与工具：/x news（科技热点）· /x match（电竞赛程）· /x$<代码>（行情）· /x 天气 <城市>",
+				"• 游戏与卡牌：/x hoyo（米哈游日历）· /7s <卡牌> · /card <card>",
+				"• 语言 / English：/x lang en | /x lang zh（单次英文可用 /x#en）",
+				"• 完整帮助：发送 /x help 查看使用指南（/x help <问题> 可直接问 AI）",
 			}, "\n")
 			if sendErr := b.sendMessage(bgCtx, cmd.Target, welcome); sendErr != nil {
 				slog.ErrorContext(bgCtx, "telegram send start reply failed", "chat_id", cmd.Target.ChatID, "err", sendErr)

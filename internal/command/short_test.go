@@ -551,16 +551,16 @@ func TestFetchLinksParameterizedPDFContentType(t *testing.T) {
 }
 
 func TestUsageErrorFormat(t *testing.T) {
-	errZh := usageErrorLocale(i18n.Zh, "set <键名> <内容>", "set /g gemini/gemini-2.5-pro", "支持回复消息")
-	if !strings.Contains(errZh.Error(), "💡 用法：set <键名> <内容>") ||
+	errZh := usageErrorLocale(i18n.Zh, "/x set <键名> <内容>", "/x set /g gemini/gemini-2.5-pro", "支持回复消息")
+	if !strings.Contains(errZh.Error(), "💡 用法：/x set <键名> <内容>") ||
 		!strings.Contains(errZh.Error(), "支持回复消息") ||
-		!strings.Contains(errZh.Error(), "示例：set /g gemini/gemini-2.5-pro") {
+		!strings.Contains(errZh.Error(), "示例：/x set /g gemini/gemini-2.5-pro") {
 		t.Fatalf("unexpected usageErrorLocale(zh) output:\n%s", errZh.Error())
 	}
-	errEn := usageErrorLocale(i18n.En, "set <key> <value>", "set /g gemini/gemini-2.5-pro", "Reply is supported")
-	if !strings.Contains(errEn.Error(), "💡 Usage: set <key> <value>") ||
+	errEn := usageErrorLocale(i18n.En, "/x set <key> <value>", "/x set /g gemini/gemini-2.5-pro", "Reply is supported")
+	if !strings.Contains(errEn.Error(), "💡 Usage: /x set <key> <value>") ||
 		!strings.Contains(errEn.Error(), "Reply is supported") ||
-		!strings.Contains(errEn.Error(), "Example: set /g gemini/gemini-2.5-pro") {
+		!strings.Contains(errEn.Error(), "Example: /x set /g gemini/gemini-2.5-pro") {
 		t.Fatalf("unexpected usageErrorLocale(en) output:\n%s", errEn.Error())
 	}
 }

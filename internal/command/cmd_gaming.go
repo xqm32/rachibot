@@ -31,7 +31,7 @@ func handleRooms(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Respon
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing(i18n.Pick(ctx, "未配置房间数据源（请先设置 $urls）", "Rooms data source is not configured (set $urls first)"))
+		return nil, model.ErrMissing(i18n.Pick(ctx, "未配置房间数据源（请先用 /x set $urls 设置）", "Rooms data source is not configured (run /x set $urls first)"))
 	}
 
 	var root yaml.Node

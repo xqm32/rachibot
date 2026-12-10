@@ -42,8 +42,8 @@ func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	if arg == "" {
 		cur := i18n.FromContext(ctx)
 		return textResp(i18n.ByLocaleF(cur,
-			"🌐 当前语言：%s（默认 zh）\n切换：lang zh | lang en | lang reset\n单次覆盖：#en / #zh",
-			"🌐 Current language: %s (default zh)\nSwitch: lang zh | lang en | lang reset\nOne-off override: #en / #zh",
+			"🌐 当前语言：%s（默认 zh）\n切换：/x lang zh | /x lang en | /x lang reset\n单次覆盖：/x#en / /x#zh",
+			"🌐 Current language: %s (default zh)\nSwitch: /x lang zh | /x lang en | /x lang reset\nOne-off override: /x#en / /x#zh",
 			cur.String(),
 		)), nil
 	}
@@ -60,8 +60,8 @@ func handleLang(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	loc, ok := i18n.ParseLocale(arg)
 	if !ok {
 		return nil, usageErrorCtx(ctx,
-			"lang [zh|en|reset]", "lang en",
-			"lang [zh|en|reset]", "lang en",
+			"/x lang [zh|en|reset]", "/x lang en",
+			"/x lang [zh|en|reset]", "/x lang en",
 		)
 	}
 	if _, err := d.KV.HSet(ctx, prefKey, "lang", loc.String()); err != nil {
@@ -91,8 +91,8 @@ func handleSet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	}
 	if key == "" || value == "" {
 		return nil, usageErrorCtx(ctx,
-			"set <键名> <内容>（或回复消息发 set <键名>）", "set /g gemini/gemini-2.5-pro",
-			"set <key> <value> (or reply to a message with set <key>)", "set /g gemini/gemini-2.5-pro",
+			"/x set <键名> <内容>（或回复消息发 /x set <键名>）", "/x set /g gemini/gemini-2.5-pro",
+			"/x set <key> <value> (or reply to a message with /x set <key>)", "/x set /g gemini/gemini-2.5-pro",
 		)
 	}
 
@@ -120,8 +120,8 @@ func handleGetHistory(ctx context.Context, d *Deps, inv dsl.Invocation, rest str
 	}
 	if key == "" {
 		return nil, usageErrorCtx(ctx,
-			"get history <键名>（或回复键名）", "get history /g",
-			"get history <key> (or reply to a key)", "get history /g",
+			"/x get history <键名>（或回复键名）", "/x get history /g",
+			"/x get history <key> (or reply to a key)", "/x get history /g",
 		)
 	}
 	histories, err := d.KV.LRange(ctx, store.KeyHistory(key), 0, -1)
@@ -156,8 +156,8 @@ func handleGet(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	}
 	if key == "" {
 		return nil, usageErrorCtx(ctx,
-			"get <键名>（或回复键名）", "get /g",
-			"get <key> (or reply to a key)", "get /g",
+			"/x get <键名>（或回复键名）", "/x get /g",
+			"/x get <key> (or reply to a key)", "/x get /g",
 		)
 	}
 	val, ok, err := d.KV.Get(ctx, store.Key(key))
@@ -179,8 +179,8 @@ func handleEcho(ctx context.Context, _ *Deps, inv dsl.Invocation, rest string) (
 	}
 	if rest == "" {
 		return nil, usageErrorCtx(ctx,
-			"echo <内容>（支持 #ref / #image）", "echo hello",
-			"echo <text> (supports #ref / #image)", "echo hello",
+			"/x echo <内容>（支持 #ref / #image）", "/x echo hello",
+			"/x echo <text> (supports #ref / #image)", "/x echo hello",
 		)
 	}
 	return textResp(rest), nil
@@ -197,16 +197,16 @@ func handleToggleFeature(ctx context.Context, d *Deps, inv dsl.Invocation, rest 
 	featureLower := strings.ToLower(strings.TrimSpace(feature))
 	if featureLower == "" {
 		if enable {
-			return nil, usageErrorCtx(ctx, "enable <功能名>", "enable context", "enable <feature>", "enable context")
+			return nil, usageErrorCtx(ctx, "/x enable <功能名>", "/x enable context", "/x enable <feature>", "/x enable context")
 		}
-		return nil, usageErrorCtx(ctx, "disable <功能名>", "disable context", "disable <feature>", "disable context")
+		return nil, usageErrorCtx(ctx, "/x disable <功能名>", "/x disable context", "/x disable <feature>", "/x disable context")
 	}
 	switch featureLower {
 	case "context", "cheerio":
 	default:
 		return nil, model.ErrBadInput(i18n.Pick(ctx,
-			"支持的功能开关：context（自动上下文）、cheerio（链接正文抓取）\n示例：enable context",
-			"Supported toggles: context (auto context), cheerio (link fetching)\nExample: enable context",
+			"支持的功能开关：context（自动上下文）、cheerio（链接正文抓取）\n示例：/x enable context",
+			"Supported toggles: context (auto context), cheerio (link fetching)\nExample: /x enable context",
 		))
 	}
 	if _, err := d.KV.HSet(ctx, store.PrefKey(inv.QQ, inv.Group), featureLower, val); err != nil {
@@ -240,7 +240,7 @@ func handleFeatures(ctx context.Context, d *Deps, inv dsl.Invocation) (model.Res
 		return jsonResp(features), nil
 	}
 	if len(features) == 0 {
-		return textResp(i18n.Pick(ctx, "📭 当前暂无自定义功能开关（可用 enable context 开启）", "📭 No custom toggles set (use enable context)")), nil
+		return textResp(i18n.Pick(ctx, "📭 当前暂无自定义功能开关（可用 /x enable context 开启）", "📭 No custom toggles set (use /x enable context)")), nil
 	}
 	keys := slices.Sorted(maps.Keys(features))
 	lines := make([]string, len(keys))
@@ -264,7 +264,7 @@ func handleMigrate(ctx context.Context, d *Deps, inv dsl.Invocation, rest string
 	case "cleanup":
 		cleanup = true
 	default:
-		return nil, usageErrorCtx(ctx, "migrate [dry|cleanup]", "migrate dry", "migrate [dry|cleanup]", "migrate dry")
+		return nil, usageErrorCtx(ctx, "/x migrate [dry|cleanup]", "/x migrate dry", "/x migrate [dry|cleanup]", "/x migrate dry")
 	}
 	report, err := store.MigrateV1ToV2(ctx, d.KV, store.MigrateOptions{
 		DryRun:  dryRun,

@@ -66,8 +66,8 @@ func handleEpicFree(ctx context.Context, d *Deps, _ dsl.Invocation) (model.Respo
 
 func handleBangumi(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	keyword, err := mustNonEmptyArgCtx(ctx, rest, inv.Ref,
-		"bgm <作品关键词>", "bgm 葬送的芙莉莲",
-		"bgm <title keyword>", "bgm Frieren",
+		"/x bgm <作品关键词>", "/x bgm 葬送的芙莉莲",
+		"/x bgm <title keyword>", "/x bgm Frieren",
 	)
 	if err != nil {
 		return nil, err

@@ -16,8 +16,8 @@ import (
 
 func handleCalc(ctx context.Context, _ *Deps, inv dsl.Invocation, rest string) (model.Response, error) {
 	expr, err := mustNonEmptyArgCtx(ctx, rest, inv.Ref,
-		"calc <数学表达式>", "calc (2^10 + 15) * 3",
-		"calc <math expression>", "calc (2^10 + 15) * 3",
+		"/x calc <数学表达式>", "/x calc (2^10 + 15) * 3",
+		"/x calc <math expression>", "/x calc (2^10 + 15) * 3",
 	)
 	if err != nil {
 		return nil, err
@@ -677,8 +677,8 @@ func evalCalcExprLocale(loc i18n.Locale, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", usageErrorLocale(loc,
-			i18n.ByLocale(loc, "calc <数学表达式>", "calc <math expression>"),
-			"calc (2^10 + 15) * 3",
+			i18n.ByLocale(loc, "/x calc <数学表达式>", "/x calc <math expression>"),
+			"/x calc (2^10 + 15) * 3",
 		)
 	}
 	tokens, err := tokenizeCalc(loc, trimmed)

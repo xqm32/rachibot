@@ -708,7 +708,7 @@ func (p *Pipeline) loadInstructions(
 	instructions = make([]string, 0, len(keys))
 	for i, tag := range activeTags {
 		if !found[i] {
-			return nil, model.ErrMissing(i18n.PickF(ctx, "未找到提示词标签 #%s，可用 set #%s <提示词内容> 设置", "Prompt tag #%s not found; set it with set #%s <prompt>", tag, tag))
+			return nil, model.ErrMissing(i18n.PickF(ctx, "未找到提示词标签 #%s，可用 /x set #%s <提示词内容> 设置", "Prompt tag #%s not found; set it with /x set #%s <prompt>", tag, tag))
 		}
 		instructions = append(instructions, vals[i])
 	}

@@ -122,8 +122,8 @@ func formatTimestampQueryLocale(loc i18n.Locale, arg string, now time.Time) (str
 	}
 
 	return "", usageErrorLocale(loc,
-		i18n.ByLocale(loc, "time [城市|时区|时间戳|日期时间|now]", "time [city|zone|epoch|datetime|now]"),
-		"time tokyo · time 1700000000",
+		i18n.ByLocale(loc, "/x time [城市|时区|时间戳|日期时间|now]", "/x time [city|zone|epoch|datetime|now]"),
+		"/x time tokyo · /x time 1700000000",
 	)
 }
 
@@ -310,8 +310,8 @@ func splitPickCandidates(raw string) []string {
 func pickItemsLocale(loc i18n.Locale, items []string, randIntn func(int) int) (string, error) {
 	if len(items) == 0 {
 		return "", usageErrorLocale(loc,
-			i18n.ByLocale(loc, "pick <选项1> <选项2>...（或 pick <键名>）", "pick <option1> <option2>... (or pick <key>)"),
-			i18n.ByLocale(loc, "pick 火锅 烧烤 寿司", "pick ramen sushi tacos"),
+			i18n.ByLocale(loc, "/x pick <选项1> <选项2>...（或 /x pick <键名>）", "/x pick <option1> <option2>... (or /x pick <key>)"),
+			i18n.ByLocale(loc, "/x pick 火锅 烧烤 寿司", "/x pick ramen sushi tacos"),
 		)
 	}
 	if randIntn == nil {

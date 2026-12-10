@@ -23,8 +23,8 @@ func handleLogs(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (
 	env, _ := splitArg(rest)
 	if env == "" {
 		return nil, usageErrorCtx(ctx,
-			"logs <环境名>（可选 #all / #when:<日期>）", "logs prod",
-			"logs <env> (optional #all / #when:<date>)", "logs prod",
+			"/x logs <环境名>（可选 #all / #when:<日期>）", "/x logs prod",
+			"/x logs <env> (optional #all / #when:<date>)", "/x logs prod",
 		)
 	}
 
@@ -128,8 +128,8 @@ func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 	idx, err := strconv.Atoi(rawIdx)
 	if err != nil {
 		return nil, usageErrorCtx(ctx,
-			"log <序号>（需先用 logs <环境名> 获取列表）", "log 1",
-			"log <index> (run logs <env> first)", "log 1",
+			"/x log <序号>（需先用 /x logs <环境名> 获取列表）", "/x log 1",
+			"/x log <index> (run /x logs <env> first)", "/x log 1",
 		)
 	}
 	raw, ok, err := d.KV.Get(ctx, store.LogsKey(inv.Group))
@@ -137,7 +137,7 @@ func handleLog(ctx context.Context, d *Deps, inv dsl.Invocation, rest string) (m
 		return nil, err
 	}
 	if !ok {
-		return nil, model.ErrMissing(i18n.Pick(ctx, "当前没有缓存的日志列表，请先发 logs <环境名>", "No cached log list; run logs <env> first"))
+		return nil, model.ErrMissing(i18n.Pick(ctx, "当前没有缓存的日志列表，请先发 /x logs <环境名>", "No cached log list; run /x logs <env> first"))
 	}
 	var keys []string
 	if err := json.Unmarshal([]byte(raw), &keys); err != nil {

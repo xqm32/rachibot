@@ -574,8 +574,8 @@ func formatTodoBoardLocale(loc i18n.Locale, board TodoBoard, filter string, grou
 	}
 	if len(board.items) == 0 {
 		return title + i18n.ByLocale(loc,
-			"（空）\n💡 添加示例：todo add 买牛奶 · todo ai 帮我加周报和交水电费",
-			" (empty)\n💡 Example: todo add buy milk · todo ai plan this week",
+			"（空）\n💡 添加示例：/x todo add 买牛奶 · /x todo ai 帮我加周报和交水电费",
+			" (empty)\n💡 Example: /x todo add buy milk · /x todo ai plan this week",
 		)
 	}
 
@@ -601,13 +601,13 @@ func formatTodoBoardLocale(loc i18n.Locale, board TodoBoard, filter string, grou
 		switch filter {
 		case "done":
 			return fmt.Sprintf(i18n.ByLocale(loc,
-				"%s（暂无已完成条目，当前 %d 条未完成）\n💡 查看未完成：todo",
-				"%s (no completed items; %d pending)\n💡 View pending: todo",
+				"%s（暂无已完成条目，当前 %d 条未完成）\n💡 查看未完成：/x todo",
+				"%s (no completed items; %d pending)\n💡 View pending: /x todo",
 			), title, pendingCount)
 		default:
 			return fmt.Sprintf(i18n.ByLocale(loc,
-				"%s（全部 %d 条已完成 🎉）\n💡 查看全部：todo all · 清理已完成：todo clear",
-				"%s (all %d completed 🎉)\n💡 View all: todo all · Clear done: todo clear",
+				"%s（全部 %d 条已完成 🎉）\n💡 查看全部：/x todo all · 清理已完成：/x todo clear",
+				"%s (all %d completed 🎉)\n💡 View all: /x todo all · Clear done: /x todo clear",
 			), title, doneCount)
 		}
 	}
@@ -620,8 +620,8 @@ func formatTodoBoardLocale(loc i18n.Locale, board TodoBoard, filter string, grou
 		lines = append(lines, formatTodoItemLineLocale(loc, it, now))
 	}
 	lines = append(lines, i18n.ByLocale(loc,
-		"\n💡 常用：todo done <编号> · todo ai <指令> · todo plan",
-		"\n💡 Quick: todo done <id> · todo ai <prompt> · todo plan",
+		"\n💡 常用：/x todo done <编号> · /x todo ai <指令> · /x todo plan",
+		"\n💡 Quick: /x todo done <id> · /x todo ai <prompt> · /x todo plan",
 	))
 	return strings.Join(lines, "\n")
 }
