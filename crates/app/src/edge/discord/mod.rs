@@ -15,6 +15,7 @@ use rb_core::time::now_unix_secs;
 use rb_core::{ActionButton, DomainError, Request, Result, SessionKey, Surface};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::edge::discord::api::DiscordApi;
 use crate::edge::discord::parse::{
@@ -127,22 +128,38 @@ impl DiscordBot {
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return;
         };
+        let span = tracing::info_span!(
+            "discord.message",
+            otel.kind = "consumer",
+            channel_id = %msg.channel_id
+        );
         let bot = Arc::clone(self);
-        self.engine.tasks().spawn(async move {
-            let _permit = permit;
-            bot.process_message(msg).await;
-        });
+        self.engine.tasks().spawn(
+            async move {
+                let _permit = permit;
+                bot.process_message(msg).await;
+            }
+            .instrument(span),
+        );
     }
 
     pub(crate) fn spawn_interaction(self: &Arc<Self>, inter: DcInteraction) {
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return;
         };
+        let span = tracing::info_span!(
+            "discord.interaction",
+            otel.kind = "consumer",
+            kind = inter.kind
+        );
         let bot = Arc::clone(self);
-        self.engine.tasks().spawn(async move {
-            let _permit = permit;
-            bot.process_interaction(inter).await;
-        });
+        self.engine.tasks().spawn(
+            async move {
+                let _permit = permit;
+                bot.process_interaction(inter).await;
+            }
+            .instrument(span),
+        );
     }
 
     fn effective_locale(&self, qq: &str, group: &str, msg: &str) -> Locale {

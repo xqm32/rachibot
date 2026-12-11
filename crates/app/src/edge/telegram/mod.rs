@@ -13,6 +13,7 @@ use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
 use rb_core::time::now_unix_secs;
 use rb_core::{ActionButton, Request, Result, SessionKey, Surface};
+use tracing::Instrument as _;
 
 struct TelegramText {
     welcome: &'static str,
@@ -74,11 +75,19 @@ impl TelegramBot {
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return false;
         };
+        let span = tracing::info_span!(
+            "telegram.update",
+            otel.kind = "consumer",
+            update_id = upd.update_id
+        );
         let bot = Arc::clone(self);
-        self.engine.tasks().spawn(async move {
-            let _permit = permit;
-            bot.process_update(upd).await;
-        });
+        self.engine.tasks().spawn(
+            async move {
+                let _permit = permit;
+                bot.process_update(upd).await;
+            }
+            .instrument(span),
+        );
         true
     }
 
@@ -87,11 +96,19 @@ impl TelegramBot {
         let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
             return;
         };
+        let span = tracing::info_span!(
+            "telegram.update",
+            otel.kind = "consumer",
+            update_id = upd.update_id
+        );
         let bot = Arc::clone(self);
-        self.engine.tasks().spawn(async move {
-            let _permit = permit;
-            bot.process_update(upd).await;
-        });
+        self.engine.tasks().spawn(
+            async move {
+                let _permit = permit;
+                bot.process_update(upd).await;
+            }
+            .instrument(span),
+        );
     }
 
     /// Registers the slash command menu in Telegram (best-effort, non-fatal).

@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use rb_core::Request;
 use serde::Deserialize;
+use tracing::Instrument as _;
 
 use crate::edge::http::AppState;
 use crate::edge::http::command::{authorize_bearer, secret_equals};
@@ -83,32 +84,35 @@ pub async fn handle_memos_webhook(
             let creator = payload.creator;
             let memo_name = payload.memo.name;
 
-            state.engine.tasks().spawn(async move {
-                let _permit = permit;
-                let res = engine
-                    .execute(Request {
-                        qq: creator,
-                        msg,
-                        ..Default::default()
-                    })
-                    .await;
-                let comment_text = match res {
-                    Ok(reply) => reply.plain_text().into_owned(),
-                    Err(err) => err.user_message().into_owned(),
-                };
-                if engine.runtime().memos.configured()
-                    && !memo_name.is_empty()
-                    && !comment_text.trim().is_empty()
-                    && let Err(err) = engine
-                        .runtime()
-                        .memos
-                        .create_comment(&memo_name, &comment_text)
-                        .await
-                {
-                    tracing::error!(memo = memo_name, %err, "memos webhook comment failed");
+            state.engine.tasks().spawn(
+                async move {
+                    let _permit = permit;
+                    let res = engine
+                        .execute(Request {
+                            qq: creator,
+                            msg,
+                            ..Default::default()
+                        })
+                        .await;
+                    let comment_text = match res {
+                        Ok(reply) => reply.plain_text().into_owned(),
+                        Err(err) => err.user_message().into_owned(),
+                    };
+                    if engine.runtime().memos.configured()
+                        && !memo_name.is_empty()
+                        && !comment_text.trim().is_empty()
+                        && let Err(err) = engine
+                            .runtime()
+                            .memos
+                            .create_comment(&memo_name, &comment_text)
+                            .await
+                    {
+                        tracing::error!(memo = memo_name, %err, "memos webhook comment failed");
+                    }
+                    lease.commit();
                 }
-                lease.commit();
-            });
+                .in_current_span(),
+            );
         } else {
             state.engine.record_dedup_hit();
         }

@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
-use opentelemetry::propagation::Extractor;
+use opentelemetry::propagation::{Extractor, TextMapPropagator as _};
 use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _};
@@ -65,7 +65,7 @@ where
     if use_json {
         tracing_subscriber::fmt::layer()
             .json()
-            .with_current_span(false)
+            .with_current_span(true)
             .with_writer(std::io::stderr)
             .boxed()
     } else {
@@ -184,57 +184,63 @@ where
     }
 }
 
-/// Extracts an incoming W3C `traceparent` / `tracestate` context and attaches it as the parent
-/// of `span` when valid.
-pub fn set_parent_from_headers<'a, F>(span: &tracing::Span, get_header: F)
+/// Extracts an incoming W3C `traceparent` / `tracestate` context, attaches it as the parent
+/// of `span` when valid, and returns the extracted 32-hex `trace_id`.
+pub fn set_parent_from_headers<'a, F>(span: &tracing::Span, get_header: F) -> Option<String>
 where
     F: Fn(&str) -> Option<&'a str>,
 {
     let extractor = HeaderFnExtractor(get_header, PhantomData);
-    let parent_cx = opentelemetry::global::get_text_map_propagator(|prop| prop.extract(&extractor));
-    if parent_cx.span().span_context().is_valid() {
+    let parent_cx = TraceContextPropagator::new().extract(&extractor);
+    let sc = parent_cx.span().span_context().clone();
+    if sc.is_valid() {
+        let trace_id = sc.trace_id().to_string();
         let _ = span.set_parent(parent_cx);
+        Some(trace_id)
+    } else {
+        None
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use opentelemetry::propagation::TextMapPropagator as _;
-
     use super::*;
 
     #[test]
     fn header_extractor_parses_valid_traceparent_and_ignores_invalid() {
-        let prop = TraceContextPropagator::new();
+        let valid_span = tracing::info_span!("test_valid");
+        let tid = set_parent_from_headers(&valid_span, |k: &str| match k {
+            "traceparent" => Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            "tracestate" => Some("congo=t61rcWkgMzE"),
+            _ => None,
+        });
+        assert_eq!(tid.as_deref(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
 
+        let missing_span = tracing::info_span!("test_missing");
+        assert_eq!(set_parent_from_headers(&missing_span, |_: &str| None), None);
+
+        let invalid_span = tracing::info_span!("test_invalid");
+        assert_eq!(
+            set_parent_from_headers(&invalid_span, |k: &str| match k {
+                "traceparent" => Some("not-a-valid-traceparent"),
+                _ => None,
+            }),
+            None
+        );
+
+        let prop = TraceContextPropagator::new();
         let valid = HeaderFnExtractor(
             |k: &str| match k {
                 "traceparent" => Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
-                "tracestate" => Some("congo=t61rcWkgMzE"),
                 _ => None,
             },
             PhantomData,
         );
         let cx = prop.extract(&valid);
-        let sc = cx.span().span_context().clone();
-        assert!(sc.is_valid());
         assert_eq!(
-            sc.trace_id().to_string(),
-            "4bf92f3577b34da6a3ce929d0e0e4736"
+            cx.span().span_context().span_id().to_string(),
+            "00f067aa0ba902b7"
         );
-        assert_eq!(sc.span_id().to_string(), "00f067aa0ba902b7");
-
-        let missing = HeaderFnExtractor(|_: &str| None, PhantomData);
-        assert!(!prop.extract(&missing).span().span_context().is_valid());
-
-        let invalid = HeaderFnExtractor(
-            |k: &str| match k {
-                "traceparent" => Some("not-a-valid-traceparent"),
-                _ => None,
-            },
-            PhantomData,
-        );
-        assert!(!prop.extract(&invalid).span().span_context().is_valid());
     }
 }

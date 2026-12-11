@@ -8,6 +8,7 @@ use futures_util::Stream;
 use rb_core::Result;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+use tracing::Instrument as _;
 
 /// Default channel buffer capacity for streaming provider/turn events.
 pub const STREAM_CHANNEL_CAPACITY: usize = 32;
@@ -30,7 +31,7 @@ impl<T: Send + 'static> ChannelStream<T> {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let handle = tokio::spawn(producer(tx));
+        let handle = tokio::spawn(producer(tx).in_current_span());
         Self {
             rx,
             abort: Some(handle.abort_handle()),

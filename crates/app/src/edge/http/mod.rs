@@ -105,22 +105,37 @@ pub fn build_router(state: AppState) -> Router {
         .make_span_with(move |req: &HttpRequest<axum::body::Body>| {
             let safe_path = redacted_http_uri(req.uri(), &trace_token);
             let span_name = format!("{} {safe_path}", req.method());
+            let request_id = req
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
             let span = tracing::info_span!(
                 "http_request",
                 otel.name = %span_name,
+                otel.kind = "server",
+                otel.status_code = tracing::field::Empty,
+                trace_id = tracing::field::Empty,
+                request_id = %request_id,
                 http.request.method = %req.method(),
                 url.path = %safe_path,
                 version = ?req.version(),
                 http.response.status_code = tracing::field::Empty,
             );
-            crate::infra::otel::set_parent_from_headers(&span, |k| {
+            if let Some(tid) = crate::infra::otel::set_parent_from_headers(&span, |k| {
                 req.headers().get(k).and_then(|v| v.to_str().ok())
-            });
+            }) {
+                span.record("trace_id", tid.as_str());
+            }
             span
         })
         .on_response(
             |res: &Response, _latency: std::time::Duration, span: &tracing::Span| {
-                span.record("http.response.status_code", res.status().as_u16());
+                let status = res.status().as_u16();
+                span.record("http.response.status_code", status);
+                if status >= 500 {
+                    span.record("otel.status_code", "ERROR");
+                }
             },
         );
 

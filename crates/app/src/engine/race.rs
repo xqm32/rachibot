@@ -14,6 +14,7 @@ static TIMEOUT_UNAVAILABLE: LocaleTable<&'static str> = LocaleTable {
 };
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument as _;
 
 use crate::engine::evaluate_ai_plan;
 use crate::engine::plan::ResolvedAIPlan;
@@ -40,30 +41,33 @@ pub(crate) async fn execute_ai_with_race(
 
     let rt_bg = Arc::clone(&rt);
     let aborted_bg = Arc::clone(&aborted);
-    let handle = tasks.spawn(async move {
-        let res = evaluate_ai_plan(&rt_bg, *plan).await;
-        if aborted_bg.load(Ordering::Acquire) {
-            return;
-        }
-        match res {
-            Ok((reply, memo_body)) => {
-                if done_tx.send(Ok((reply, memo_body.clone()))).is_err()
-                    && let Ok(Some(memo_name)) = memo_rx.await
-                    && !memo_body.is_empty()
-                {
-                    let _ = patch_memo_with_retry(&rt_bg.memos, &memo_name, &memo_body).await;
+    let handle = tasks.spawn(
+        async move {
+            let res = evaluate_ai_plan(&rt_bg, *plan).await;
+            if aborted_bg.load(Ordering::Acquire) {
+                return;
+            }
+            match res {
+                Ok((reply, memo_body)) => {
+                    if done_tx.send(Ok((reply, memo_body.clone()))).is_err()
+                        && let Ok(Some(memo_name)) = memo_rx.await
+                        && !memo_body.is_empty()
+                    {
+                        let _ = patch_memo_with_retry(&rt_bg.memos, &memo_name, &memo_body).await;
+                    }
+                }
+                Err(err) => {
+                    let err_msg = format!("❌ {}", err.render(loc));
+                    if done_tx.send(Err(err)).is_err()
+                        && let Ok(Some(memo_name)) = memo_rx.await
+                    {
+                        let _ = patch_memo_with_retry(&rt_bg.memos, &memo_name, &err_msg).await;
+                    }
                 }
             }
-            Err(err) => {
-                let err_msg = format!("❌ {}", err.render(loc));
-                if done_tx.send(Err(err)).is_err()
-                    && let Ok(Some(memo_name)) = memo_rx.await
-                {
-                    let _ = patch_memo_with_retry(&rt_bg.memos, &memo_name, &err_msg).await;
-                }
-            }
         }
-    });
+        .in_current_span(),
+    );
 
     tokio::select! {
         recv = &mut done_rx => {
@@ -119,9 +123,12 @@ async fn finalize_in_time(
             reply = prepend_memo_prefix(reply, &prefix);
         }
     } else {
-        tasks.spawn(async move {
-            let _ = create_memo_with_retry(&rt.memos, &memo_body).await;
-        });
+        tasks.spawn(
+            async move {
+                let _ = create_memo_with_retry(&rt.memos, &memo_body).await;
+            }
+            .in_current_span(),
+        );
     }
     Ok(reply)
 }
