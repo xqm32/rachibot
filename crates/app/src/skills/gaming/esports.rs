@@ -121,52 +121,90 @@ pub(crate) async fn run_lol(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     run_lol_inner(ctx, ctx.arg()).await
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliEsportsResp {
+    #[serde(default, deserialize_with = "null_as_default")]
     code: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
     message: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     data: BiliEsportsData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliEsportsData {
+    #[serde(default, deserialize_with = "null_as_default")]
     list: Vec<BiliMatch>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliMatch {
+    #[serde(default, deserialize_with = "null_as_default")]
     game_stage: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     stime: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
     etime: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
     home_score: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
     away_score: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
     season: BiliSeason,
+    #[serde(default, deserialize_with = "null_as_default")]
     home: BiliSide,
+    #[serde(default, deserialize_with = "null_as_default")]
     away: BiliSide,
+    #[serde(default, deserialize_with = "null_as_default")]
+    home_team: BiliTeam,
+    #[serde(default, deserialize_with = "null_as_default")]
+    away_team: BiliTeam,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliSeason {
+    #[serde(default, deserialize_with = "null_as_default")]
+    title: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliTeam {
+    #[serde(default, deserialize_with = "null_as_default")]
     title: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliSide {
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     player_grade_detail: Vec<BiliGrade>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliGrade {
+    #[serde(default, deserialize_with = "null_as_default")]
     nickname: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     grade_users: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
     avg_grade: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     position: String,
 }
 
@@ -220,25 +258,35 @@ async fn run_bili_esports(ctx: SkillContext<'_>, game: &str, rest: &str) -> Resu
         .map(|m| {
             let st = format_shanghai_datetime(m.stime);
             let et = format_shanghai_datetime(m.etime);
+            let home_name = if m.home.name.trim().is_empty() {
+                m.home_team.title.as_str()
+            } else {
+                m.home.name.as_str()
+            };
+            let away_name = if m.away.name.trim().is_empty() {
+                m.away_team.title.as_str()
+            } else {
+                m.away.name.as_str()
+            };
             let mut lines = vec![
                 format!("{} {}", m.season.title, m.game_stage),
                 format!("{st} ~ {et}"),
                 format!(
-                    "{} {} - {} {}",
-                    m.home.name, m.home_score, m.away_score, m.away.name
+                    "{home_name} {} - {} {away_name}",
+                    m.home_score, m.away_score
                 ),
             ];
             if with_grade {
                 for g in m.home.player_grade_detail {
                     lines.push(format!(
-                        "{} {} {} {} ({})",
-                        m.home.name, g.nickname, g.position, g.avg_grade, g.grade_users
+                        "{home_name} {} {} {} ({})",
+                        g.nickname, g.position, g.avg_grade, g.grade_users
                     ));
                 }
                 for g in m.away.player_grade_detail {
                     lines.push(format!(
-                        "{} {} {} {} ({})",
-                        m.away.name, g.nickname, g.position, g.avg_grade, g.grade_users
+                        "{away_name} {} {} {} ({})",
+                        g.nickname, g.position, g.avg_grade, g.grade_users
                     ));
                 }
             }
@@ -253,12 +301,14 @@ async fn run_bili_esports(ctx: SkillContext<'_>, game: &str, rest: &str) -> Resu
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct LolBriefResp {
+    #[serde(default, deserialize_with = "null_as_default")]
     msg: LolBriefMsg,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct LolBriefMsg {
+    #[serde(default, deserialize_with = "null_as_default")]
     s_game_list: HashMap<String, Vec<LolGame>>,
 }
 
@@ -278,6 +328,7 @@ pub(crate) struct LolGame {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct LolMatchListResp {
+    #[serde(default, deserialize_with = "null_as_default")]
     msg: Vec<LolMatch>,
 }
 
@@ -565,5 +616,57 @@ mod tests {
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].game_id, "210");
         assert_eq!(games[0].game_name, "LPL");
+    }
+
+    #[test]
+    fn decode_bili_esports_handles_null_fields_for_cs_and_val() {
+        let cs_json = r#"{
+            "code": 0,
+            "message": null,
+            "data": {
+                "list": [
+                    {
+                        "game_stage": "淘汰赛",
+                        "stime": 1797066000,
+                        "etime": 1797109200,
+                        "home_score": 2,
+                        "away_score": 1,
+                        "season": {"title": "PGL新加坡Major"},
+                        "home": {"name": "G2", "player_grade_detail": null},
+                        "away": {"name": "NAVI", "player_grade_detail": null},
+                        "home_team": {"title": "G2"},
+                        "away_team": {"title": "NAVI"}
+                    },
+                    {
+                        "game_stage": "小组赛",
+                        "stime": 1797076800,
+                        "etime": 1797120000,
+                        "home_score": 0,
+                        "away_score": 0,
+                        "season": {"title": "BLAST"},
+                        "home": null,
+                        "away": null,
+                        "home_team": {"title": "FaZe"},
+                        "away_team": {"title": "Vitality"}
+                    }
+                ]
+            }
+        }"#;
+        let resp: BiliEsportsResp = serde_json::from_str(cs_json).unwrap();
+        assert_eq!(resp.code, 0);
+        assert_eq!(resp.data.list.len(), 2);
+        assert!(resp.data.list[0].home.player_grade_detail.is_empty());
+        assert_eq!(resp.data.list[0].home.name, "G2");
+        assert_eq!(resp.data.list[1].home.name, "");
+        assert_eq!(resp.data.list[1].home_team.title, "FaZe");
+
+        let null_data: BiliEsportsResp =
+            serde_json::from_str(r#"{"code": -400, "message": "err", "data": null}"#).unwrap();
+        assert_eq!(null_data.code, -400);
+        assert!(null_data.data.list.is_empty());
+
+        let null_list: BiliEsportsResp =
+            serde_json::from_str(r#"{"code": 0, "message": "0", "data": {"list": null}}"#).unwrap();
+        assert!(null_list.data.list.is_empty());
     }
 }
