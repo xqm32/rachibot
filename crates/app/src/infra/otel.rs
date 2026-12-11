@@ -1,0 +1,240 @@
+//! Lightweight OpenTelemetry traces (`OTLP/HTTP` protobuf) and tracing subscriber setup.
+//!
+//! Automatically activates only when `OTEL_EXPORTER_OTLP_ENDPOINT` or
+//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is configured (unless disabled by
+//! `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none`). When inactive, no SDK provider,
+//! queues, or background tasks are allocated.
+
+use std::env;
+use std::io::IsTerminal;
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use opentelemetry::KeyValue;
+use opentelemetry::propagation::Extractor;
+use opentelemetry::trace::TraceContextExt as _;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use opentelemetry_sdk::trace::{BatchConfigBuilder, SdkTracerProvider};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::{Layer, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const BATCH_QUEUE_SIZE: usize = 512;
+const BATCH_EXPORT_SIZE: usize = 128;
+
+/// Guard holding the optional [`SdkTracerProvider`] for graceful span flushing on exit.
+#[derive(Debug, Default)]
+pub struct TelemetryGuard {
+    provider: Option<SdkTracerProvider>,
+}
+
+impl TelemetryGuard {
+    /// Returns `true` when OpenTelemetry trace export is active.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    /// Flushes pending spans with a bounded timeout on a blocking worker so single-threaded
+    /// runtimes (`TOKIO_WORKER_THREADS=0`) cannot deadlock during shutdown.
+    pub async fn shutdown(mut self) {
+        let Some(provider) = self.provider.take() else {
+            return;
+        };
+        let _ = tokio::time::timeout(
+            OTEL_SHUTDOWN_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let _ = provider.shutdown();
+            }),
+        )
+        .await;
+    }
+}
+
+fn fmt_layer<S>(use_json: bool) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    if use_json {
+        tracing_subscriber::fmt::layer()
+            .json()
+            .with_current_span(false)
+            .with_writer(std::io::stderr)
+            .boxed()
+    } else {
+        tracing_subscriber::fmt::layer()
+            .compact()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .boxed()
+    }
+}
+
+fn build_resource() -> Resource {
+    let mut builder = Resource::builder();
+    let has_service_name = env::var("OTEL_SERVICE_NAME").is_ok_and(|v| !v.trim().is_empty());
+    if !has_service_name {
+        builder = builder.with_service_name("rachibot");
+    }
+    let version = env::var("OTEL_SERVICE_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    builder
+        .with_attribute(KeyValue::new("service.version", version))
+        .build()
+}
+
+fn build_tracer_provider() -> Result<SdkTracerProvider, String> {
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
+    let exporter = SpanExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .build()
+        .map_err(|e| format!("build otlp span exporter: {e}"))?;
+
+    let batch_cfg = BatchConfigBuilder::default()
+        .with_max_queue_size(BATCH_QUEUE_SIZE)
+        .with_max_export_batch_size(BATCH_EXPORT_SIZE)
+        .build();
+    let processor = BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio)
+        .with_batch_config(batch_cfg)
+        .build();
+
+    let provider = SdkTracerProvider::builder()
+        .with_span_processor(processor)
+        .with_resource(build_resource())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    Ok(provider)
+}
+
+/// Initializes process-wide tracing (`tracing_subscriber`) and optional OpenTelemetry OTLP
+/// trace export. Must be called inside a Tokio runtime context when `enable_otel` is `true`.
+pub fn init_tracing(log_level: &str, enable_otel: bool) -> TelemetryGuard {
+    let targets = log_level
+        .trim()
+        .parse::<Targets>()
+        .unwrap_or_else(|_| Targets::new().with_default(tracing::Level::INFO));
+    let mode = env::var("LOG_FORMAT").unwrap_or_default();
+    let use_json = if mode.trim().eq_ignore_ascii_case("json") {
+        true
+    } else if mode.trim().eq_ignore_ascii_case("pretty") {
+        false
+    } else {
+        !std::io::stderr().is_terminal()
+    };
+
+    if !enable_otel {
+        tracing_subscriber::registry()
+            .with(fmt_layer(use_json))
+            .with(targets)
+            .init();
+        return TelemetryGuard::default();
+    }
+
+    match build_tracer_provider() {
+        Ok(provider) => {
+            let otel_layer =
+                tracing_opentelemetry::layer().with_tracer(provider.tracer("rachibot"));
+            tracing_subscriber::registry()
+                .with(fmt_layer(use_json))
+                .with(otel_layer)
+                .with(targets)
+                .init();
+            TelemetryGuard {
+                provider: Some(provider),
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "WARN: OpenTelemetry traces init failed; falling back to fmt-only logs: {err}"
+            );
+            tracing_subscriber::registry()
+                .with(fmt_layer(use_json))
+                .with(targets)
+                .init();
+            TelemetryGuard::default()
+        }
+    }
+}
+
+struct HeaderFnExtractor<'a, F>(F, PhantomData<&'a ()>);
+
+impl<'a, F> Extractor for HeaderFnExtractor<'a, F>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    fn get(&self, key: &str) -> Option<&str> {
+        (self.0)(key)
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        vec!["traceparent", "tracestate"]
+    }
+}
+
+/// Extracts an incoming W3C `traceparent` / `tracestate` context and attaches it as the parent
+/// of `span` when valid.
+pub fn set_parent_from_headers<'a, F>(span: &tracing::Span, get_header: F)
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let extractor = HeaderFnExtractor(get_header, PhantomData);
+    let parent_cx = opentelemetry::global::get_text_map_propagator(|prop| prop.extract(&extractor));
+    if parent_cx.span().span_context().is_valid() {
+        let _ = span.set_parent(parent_cx);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use opentelemetry::propagation::TextMapPropagator as _;
+
+    use super::*;
+
+    #[test]
+    fn header_extractor_parses_valid_traceparent_and_ignores_invalid() {
+        let prop = TraceContextPropagator::new();
+
+        let valid = HeaderFnExtractor(
+            |k: &str| match k {
+                "traceparent" => Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+                "tracestate" => Some("congo=t61rcWkgMzE"),
+                _ => None,
+            },
+            PhantomData,
+        );
+        let cx = prop.extract(&valid);
+        let sc = cx.span().span_context().clone();
+        assert!(sc.is_valid());
+        assert_eq!(
+            sc.trace_id().to_string(),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(sc.span_id().to_string(), "00f067aa0ba902b7");
+
+        let missing = HeaderFnExtractor(|_: &str| None, PhantomData);
+        assert!(!prop.extract(&missing).span().span_context().is_valid());
+
+        let invalid = HeaderFnExtractor(
+            |k: &str| match k {
+                "traceparent" => Some("not-a-valid-traceparent"),
+                _ => None,
+            },
+            PhantomData,
+        );
+        assert!(!prop.extract(&invalid).span().span_context().is_valid());
+    }
+}

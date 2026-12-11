@@ -44,6 +44,9 @@ hmac = "0.13"
 html5gum = "0.9"
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
 parking_lot = "0.12"
 proptest = "1"
 quick-xml = { version = "0.42", features = ["serialize"] }
@@ -62,6 +65,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "smallvec"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }

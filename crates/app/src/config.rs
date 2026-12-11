@@ -61,6 +61,7 @@ pub struct ServerConfig {
     pub tokio_worker_threads: usize,
     pub rate_limit_per_min: u32,
     pub api_token: Secret,
+    pub otel_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -71,6 +72,7 @@ impl Default for ServerConfig {
             tokio_worker_threads: 0,
             rate_limit_per_min: 0,
             api_token: Secret::default(),
+            otel_enabled: false,
         }
     }
 }
@@ -184,6 +186,7 @@ pub struct CapabilitySummary {
     pub cer: bool,
     pub aliyun: bool,
     pub api_auth: bool,
+    pub otel: bool,
 }
 
 /// Parsed application configuration grouped by subsystem.
@@ -236,6 +239,7 @@ impl Config {
             cer: !self.integrations.cer.is_empty(),
             aliyun: self.integrations.aliyun_configured(),
             api_auth: !self.server.api_token.is_empty(),
+            otel: self.server.otel_enabled,
         }
     }
 
@@ -294,6 +298,19 @@ impl Config {
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(0);
 
+        let otel_enabled = {
+            let disabled = get("OTEL_SDK_DISABLED").trim().eq_ignore_ascii_case("true");
+            let traces_none = get("OTEL_TRACES_EXPORTER")
+                .trim()
+                .eq_ignore_ascii_case("none");
+            let has_endpoint = !first_non_empty(&[
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+            ])
+            .is_empty();
+            !disabled && !traces_none && has_endpoint
+        };
+
         Self {
             server: ServerConfig {
                 port,
@@ -301,6 +318,7 @@ impl Config {
                 tokio_worker_threads,
                 rate_limit_per_min,
                 api_token: Secret::new(first_non_empty(&["API_TOKEN", "RACHIBOT_API_TOKEN"])),
+                otel_enabled,
             },
             db_path,
             s3: S3Config {
@@ -396,6 +414,20 @@ mod tests {
         assert!(caps.gemini);
         assert!(!caps.openrouter);
         assert!(caps.api_auth);
+        assert!(!caps.otel);
+
+        env_map.insert("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318");
+        let otel_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(otel_cfg.capabilities().otel);
+
+        env_map.insert("OTEL_SDK_DISABLED", "TRUE");
+        let otel_disabled = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(!otel_disabled.capabilities().otel);
+
+        env_map.remove("OTEL_SDK_DISABLED");
+        env_map.insert("OTEL_TRACES_EXPORTER", "none");
+        let otel_none = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(!otel_none.capabilities().otel);
     }
 
     #[test]

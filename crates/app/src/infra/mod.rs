@@ -3,6 +3,7 @@
 
 pub mod clients;
 pub mod http;
+pub mod otel;
 pub mod providers;
 pub mod stream;
 

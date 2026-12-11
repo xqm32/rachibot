@@ -101,16 +101,28 @@ pub fn build_router(state: AppState) -> Router {
         router = router.route(&path, post(handle_telegram_webhook));
     }
 
-    let trace =
-        TraceLayer::new_for_http().make_span_with(move |req: &HttpRequest<axum::body::Body>| {
+    let trace = TraceLayer::new_for_http()
+        .make_span_with(move |req: &HttpRequest<axum::body::Body>| {
             let safe_path = redacted_http_uri(req.uri(), &trace_token);
-            tracing::info_span!(
+            let span_name = format!("{} {safe_path}", req.method());
+            let span = tracing::info_span!(
                 "http_request",
-                method = %req.method(),
-                uri = %safe_path,
+                otel.name = %span_name,
+                http.request.method = %req.method(),
+                url.path = %safe_path,
                 version = ?req.version(),
-            )
-        });
+                http.response.status_code = tracing::field::Empty,
+            );
+            crate::infra::otel::set_parent_from_headers(&span, |k| {
+                req.headers().get(k).and_then(|v| v.to_str().ok())
+            });
+            span
+        })
+        .on_response(
+            |res: &Response, _latency: std::time::Duration, span: &tracing::Span| {
+                span.record("http.response.status_code", res.status().as_u16());
+            },
+        );
 
     router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))

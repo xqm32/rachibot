@@ -4,6 +4,7 @@ use rb_core::Result;
 use rb_core::dsl::Invocation;
 use rb_core::i18n::Locale;
 use rb_core::media::split_first_word;
+use tracing::Instrument as _;
 
 use crate::infra::Runtime;
 use crate::skills::context::{SkillContext, SkillOutcome, TriggerKind};
@@ -82,6 +83,7 @@ pub async fn dispatch_resolved(
     locale: Locale,
     now_unix: i64,
 ) -> Result<SkillOutcome> {
+    let span = tracing::info_span!("skill.run", skill = skill.name());
     skill
         .run(SkillContext {
             rt,
@@ -90,6 +92,7 @@ pub async fn dispatch_resolved(
             locale,
             now_unix,
         })
+        .instrument(span)
         .await
 }
 

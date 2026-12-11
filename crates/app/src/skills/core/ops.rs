@@ -125,6 +125,7 @@ pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         (caps.fuzzy_match, "cards"),
         (caps.aliyun, "aliyun"),
         (caps.api_auth, "api_auth"),
+        (caps.otel, "otel"),
     ];
     let enabled: Vec<&str> = cap_flags
         .into_iter()

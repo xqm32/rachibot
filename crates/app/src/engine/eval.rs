@@ -11,6 +11,7 @@ use rb_core::{
     SessionKey, TurnEvent, Usage,
 };
 use smallvec::smallvec;
+use tracing::Instrument as _;
 
 use crate::engine::plan::{
     ContenderOutput, ResolvedAIPlan, aggregate_versus_usage, build_judge_prompt,
@@ -23,6 +24,19 @@ const CONTEXT_TTL_SECS: i64 = 2 * 3600;
 const USAGE_TTL_SECS: i64 = 30 * 86400;
 
 pub(crate) async fn stream_ai_plan(
+    rt: Arc<Runtime>,
+    plan: ResolvedAIPlan,
+    tx: tokio::sync::mpsc::Sender<Result<TurnEvent>>,
+) -> bool {
+    let span = tracing::info_span!(
+        "ai.generate",
+        target = %plan.target.raw_spec(),
+        versus = !plan.versus.is_empty(),
+    );
+    stream_ai_plan_inner(rt, plan, tx).instrument(span).await
+}
+
+async fn stream_ai_plan_inner(
     rt: Arc<Runtime>,
     plan: ResolvedAIPlan,
     tx: tokio::sync::mpsc::Sender<Result<TurnEvent>>,
@@ -139,6 +153,15 @@ pub(crate) async fn evaluate_ai_plan(
     rt: &Runtime,
     plan: ResolvedAIPlan,
 ) -> Result<(Reply, String)> {
+    let span = tracing::info_span!(
+        "ai.generate",
+        target = %plan.target.raw_spec(),
+        versus = !plan.versus.is_empty(),
+    );
+    evaluate_ai_plan_inner(rt, plan).instrument(span).await
+}
+
+async fn evaluate_ai_plan_inner(rt: &Runtime, plan: ResolvedAIPlan) -> Result<(Reply, String)> {
     let loc = plan.locale;
     if !plan.versus.is_empty() {
         return evaluate_versus_and_persist(rt, plan)

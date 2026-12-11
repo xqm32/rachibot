@@ -1,7 +1,5 @@
 //! Main production binary (`rachibot`) with zero Redis dependencies.
 
-use std::env;
-use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,9 +11,6 @@ use rb_core::{DomainError, ErrorKind, Reply, Request, Result};
 use rb_store::Db;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::filter::Targets;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -67,7 +62,6 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cfg = Config::from_env();
-    init_tracing(&cfg.server.log_level);
 
     if let Err(err) = run(cli.command, cfg) {
         eprintln!("{}", err.user_message());
@@ -75,44 +69,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-fn init_tracing(log_level: &str) {
-    let targets = log_level
-        .trim()
-        .parse::<Targets>()
-        .unwrap_or_else(|_| Targets::new().with_default(tracing::Level::INFO));
-    let mode = env::var("LOG_FORMAT").unwrap_or_default();
-    let use_json = if mode.trim().eq_ignore_ascii_case("json") {
-        true
-    } else if mode.trim().eq_ignore_ascii_case("pretty") {
-        false
-    } else {
-        !std::io::stderr().is_terminal()
-    };
-
-    if use_json {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_current_span(false)
-                    .with_writer(std::io::stderr),
-            )
-            .with(targets)
-            .init();
-    } else {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .compact()
-                    .with_ansi(false)
-                    .with_target(false)
-                    .with_writer(std::io::stderr),
-            )
-            .with(targets)
-            .init();
-    }
 }
 
 fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime> {
@@ -134,6 +90,7 @@ fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime>
 fn run(command: Command, mut cfg: Config) -> Result<()> {
     match command {
         Command::Migrate { db_path } => {
+            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false);
             let path = db_path.unwrap_or(cfg.db_path);
             let (_db, report) = Db::open_and_migrate(&path)?;
             tracing::info!(
@@ -153,6 +110,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             return Ok(());
         }
         Command::Doctor { db_path, json } => {
+            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false);
             let path = db_path.unwrap_or_else(|| cfg.db_path.clone());
             let (db, report) = Db::open_and_migrate(&path)?;
             db.ping()?;
@@ -186,7 +144,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                 println!("{out}");
             } else {
                 println!(
-                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} s3={} logs_s3={} telegram={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={}",
+                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} s3={} logs_s3={} telegram={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
                     path.display(),
                     report.from_version,
                     report.to_version,
@@ -210,6 +168,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                     caps.cer,
                     caps.aliyun,
                     caps.api_auth,
+                    caps.otel,
                 );
             }
             return Ok(());
@@ -220,6 +179,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             group,
             msg,
         } => {
+            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false);
             if let Some(p) = db_path {
                 cfg.db_path = p;
             }
@@ -256,32 +216,35 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
         Command::Serve | Command::Bot => {}
     }
 
-    let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
-    db.ping()?;
-    let caps = cfg.capabilities();
-    tracing::info!(
-        db_path = %cfg.db_path.display(),
-        schema_from = schema.from_version,
-        schema_to = schema.to_version,
-        schema_applied = schema.applied,
-        tokio_worker_threads = cfg.server.tokio_worker_threads,
-        gemini = caps.gemini,
-        openrouter = caps.openrouter,
-        opencode = caps.opencode,
-        s3 = caps.s3,
-        logs_s3 = caps.logs_s3,
-        telegram = caps.telegram,
-        memos = caps.memos,
-        fuzzy_match = caps.fuzzy_match,
-        aliyun = caps.aliyun,
-        api_auth = caps.api_auth,
-        "runtime ready"
-    );
-
     let worker_threads = cfg.server.tokio_worker_threads;
     let rt = build_tokio_runtime(worker_threads)?;
-    let engine = Arc::new(Engine::from_config(cfg, db)?);
     rt.block_on(async move {
+        let otel =
+            rachibot::infra::otel::init_tracing(&cfg.server.log_level, cfg.server.otel_enabled);
+        let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
+        db.ping()?;
+        let caps = cfg.capabilities();
+        tracing::info!(
+            db_path = %cfg.db_path.display(),
+            schema_from = schema.from_version,
+            schema_to = schema.to_version,
+            schema_applied = schema.applied,
+            tokio_worker_threads = cfg.server.tokio_worker_threads,
+            gemini = caps.gemini,
+            openrouter = caps.openrouter,
+            opencode = caps.opencode,
+            s3 = caps.s3,
+            logs_s3 = caps.logs_s3,
+            telegram = caps.telegram,
+            memos = caps.memos,
+            fuzzy_match = caps.fuzzy_match,
+            aliyun = caps.aliyun,
+            api_auth = caps.api_auth,
+            otel = otel.is_enabled(),
+            "runtime ready"
+        );
+
+        let engine = Arc::new(Engine::from_config(cfg, db)?);
         let cancel = CancellationToken::new();
         edge::spawn_shutdown_listener(cancel.clone());
         engine.start_janitor(cancel.clone());
@@ -293,6 +256,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
         };
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(10), engine.shutdown()).await;
+        otel.shutdown().await;
         res
     })
 }
