@@ -85,11 +85,12 @@ pub fn build_router(state: AppState) -> Router {
         .as_str()
         .to_string();
     let has_bot_route = state.bot.is_some() && is_valid_bot_webhook_token(&bot_token);
-    let trace_token = if has_bot_route {
-        bot_token.clone()
+    let trace_token_mw: Arc<str> = Arc::from(if has_bot_route {
+        bot_token.as_str()
     } else {
-        String::new()
-    };
+        ""
+    });
+    let trace_token = Arc::clone(&trace_token_mw);
 
     let mut router = Router::new()
         .route("/", get(handle_health).post(handle_command))
@@ -124,7 +125,9 @@ pub fn build_router(state: AppState) -> Router {
             );
             if let Some(tid) = crate::infra::otel::set_parent_from_headers(&span, |k| {
                 req.headers().get(k).and_then(|v| v.to_str().ok())
-            }) {
+            })
+            .or_else(|| crate::infra::otel::span_trace_id(&span))
+            {
                 span.record("trace_id", tid.as_str());
             }
             span
@@ -137,21 +140,85 @@ pub fn build_router(state: AppState) -> Router {
                     span.record("otel.status_code", "ERROR");
                 }
             },
+        )
+        .on_failure(
+            |_: tower_http::classify::ServerErrorsFailureClass,
+             _: std::time::Duration,
+             _: &tracing::Span| {},
         );
 
     router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .layer(middleware::from_fn(nosniff_middleware))
+        .layer(middleware::from_fn_with_state(
+            trace_token_mw,
+            access_log_and_nosniff_middleware,
+        ))
         .layer(trace)
         .with_state(state)
 }
 
-async fn nosniff_middleware(req: HttpRequest<axum::body::Body>, next: Next) -> Response {
+async fn access_log_and_nosniff_middleware(
+    State(trace_token): State<Arc<str>>,
+    req: HttpRequest<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let safe_path = redacted_http_uri(req.uri(), &trace_token);
+    let is_health =
+        method == axum::http::Method::GET && matches!(safe_path.as_str(), "/" | "/readyz");
+    let incoming_tid = crate::infra::otel::extract_trace_id_from_headers(|k| {
+        req.headers().get(k).and_then(|v| v.to_str().ok())
+    });
+    let start = std::time::Instant::now();
+
     let mut resp = next.run(req).await;
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+
+    let status = resp.status().as_u16();
+    let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let trace_id = crate::infra::otel::current_trace_id().or(incoming_tid);
+    let tid = trace_id.as_deref().unwrap_or("");
+
+    if status >= 500 {
+        tracing::error!(
+            method = %method,
+            path = %safe_path,
+            status,
+            latency_ms,
+            trace_id = tid,
+            "http request failed"
+        );
+    } else if status >= 400 {
+        tracing::warn!(
+            method = %method,
+            path = %safe_path,
+            status,
+            latency_ms,
+            trace_id = tid,
+            "http request rejected"
+        );
+    } else if is_health {
+        tracing::debug!(
+            method = %method,
+            path = %safe_path,
+            status,
+            latency_ms,
+            trace_id = tid,
+            "http health check"
+        );
+    } else {
+        tracing::info!(
+            method = %method,
+            path = %safe_path,
+            status,
+            latency_ms,
+            trace_id = tid,
+            "http request"
+        );
+    }
     resp
 }
 

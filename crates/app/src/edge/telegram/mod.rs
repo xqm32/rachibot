@@ -78,8 +78,10 @@ impl TelegramBot {
         let span = tracing::info_span!(
             "telegram.update",
             otel.kind = "consumer",
+            trace_id = tracing::field::Empty,
             update_id = upd.update_id
         );
+        crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
         self.engine.tasks().spawn(
             async move {
@@ -99,8 +101,10 @@ impl TelegramBot {
         let span = tracing::info_span!(
             "telegram.update",
             otel.kind = "consumer",
+            trace_id = tracing::field::Empty,
             update_id = upd.update_id
         );
+        crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
         self.engine.tasks().spawn(
             async move {

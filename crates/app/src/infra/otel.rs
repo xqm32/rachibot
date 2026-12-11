@@ -184,6 +184,35 @@ where
     }
 }
 
+/// Extracts the 32-hex `trace_id` from incoming W3C `traceparent` headers without mutating a span.
+pub fn extract_trace_id_from_headers<'a, F>(get_header: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let extractor = HeaderFnExtractor(get_header, PhantomData);
+    let parent_cx = TraceContextPropagator::new().extract(&extractor);
+    let sc = parent_cx.span().span_context().clone();
+    sc.is_valid().then(|| sc.trace_id().to_string())
+}
+
+/// Returns the active 32-hex `trace_id` attached to `span` when an OpenTelemetry context exists.
+pub fn span_trace_id(span: &tracing::Span) -> Option<String> {
+    let sc = span.context().span().span_context().clone();
+    sc.is_valid().then(|| sc.trace_id().to_string())
+}
+
+/// Returns the active 32-hex `trace_id` of the current `tracing` span, if any.
+pub fn current_trace_id() -> Option<String> {
+    span_trace_id(&tracing::Span::current())
+}
+
+/// Records the active OpenTelemetry `trace_id` onto `span`'s `trace_id` field when available.
+pub fn record_span_trace_id(span: &tracing::Span) {
+    if let Some(tid) = span_trace_id(span) {
+        span.record("trace_id", tid.as_str());
+    }
+}
+
 /// Extracts an incoming W3C `traceparent` / `tracestate` context, attaches it as the parent
 /// of `span` when valid, and returns the extracted 32-hex `trace_id`.
 pub fn set_parent_from_headers<'a, F>(span: &tracing::Span, get_header: F) -> Option<String>
@@ -209,12 +238,26 @@ mod tests {
 
     #[test]
     fn header_extractor_parses_valid_traceparent_and_ignores_invalid() {
-        let valid_span = tracing::info_span!("test_valid");
-        let tid = set_parent_from_headers(&valid_span, |k: &str| match k {
+        let valid_headers = |k: &str| match k {
             "traceparent" => Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
             "tracestate" => Some("congo=t61rcWkgMzE"),
             _ => None,
-        });
+        };
+        assert_eq!(
+            extract_trace_id_from_headers(valid_headers).as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        assert_eq!(extract_trace_id_from_headers(|_: &str| None), None);
+        assert_eq!(
+            extract_trace_id_from_headers(|k: &str| match k {
+                "traceparent" => Some("not-a-valid-traceparent"),
+                _ => None,
+            }),
+            None
+        );
+
+        let valid_span = tracing::info_span!("test_valid");
+        let tid = set_parent_from_headers(&valid_span, valid_headers);
         assert_eq!(tid.as_deref(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
 
         let missing_span = tracing::info_span!("test_missing");

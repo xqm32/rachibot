@@ -131,8 +131,10 @@ impl DiscordBot {
         let span = tracing::info_span!(
             "discord.message",
             otel.kind = "consumer",
+            trace_id = tracing::field::Empty,
             channel_id = %msg.channel_id
         );
+        crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
         self.engine.tasks().spawn(
             async move {
@@ -150,8 +152,10 @@ impl DiscordBot {
         let span = tracing::info_span!(
             "discord.interaction",
             otel.kind = "consumer",
+            trace_id = tracing::field::Empty,
             kind = inter.kind
         );
+        crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
         self.engine.tasks().spawn(
             async move {
