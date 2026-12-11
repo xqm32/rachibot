@@ -134,6 +134,20 @@ impl TelegramConfig {
     }
 }
 
+/// Discord bot token for Gateway WebSocket and REST delivery.
+#[derive(Debug, Clone, Default)]
+pub struct DiscordConfig {
+    pub bot_token: Secret,
+}
+
+impl DiscordConfig {
+    /// Returns `true` when a Discord bot token is configured.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        !self.bot_token.is_empty()
+    }
+}
+
 /// Memos note-taking service integration.
 #[derive(Debug, Clone, Default)]
 pub struct MemosConfig {
@@ -181,6 +195,7 @@ pub struct CapabilitySummary {
     pub s3: bool,
     pub logs_s3: bool,
     pub telegram: bool,
+    pub discord: bool,
     pub memos: bool,
     pub fuzzy_match: bool,
     pub cer: bool,
@@ -198,6 +213,7 @@ pub struct Config {
     pub logs_s3: S3Config,
     pub providers: ProvidersConfig,
     pub telegram: TelegramConfig,
+    pub discord: DiscordConfig,
     pub memos: MemosConfig,
     pub integrations: IntegrationsConfig,
 }
@@ -211,6 +227,7 @@ impl Default for Config {
             logs_s3: S3Config::default(),
             providers: ProvidersConfig::default(),
             telegram: TelegramConfig::default(),
+            discord: DiscordConfig::default(),
             memos: MemosConfig::default(),
             integrations: IntegrationsConfig::default(),
         }
@@ -234,6 +251,7 @@ impl Config {
             s3: self.s3.configured(),
             logs_s3: self.logs_s3.configured(),
             telegram: self.telegram.configured(),
+            discord: self.discord.configured(),
             memos: self.memos.configured(),
             fuzzy_match: !self.integrations.fuzzy_match_url.is_empty(),
             cer: !self.integrations.cer.is_empty(),
@@ -358,6 +376,9 @@ impl Config {
                 bot_token: Secret::new(get("BOT_TOKEN").trim()),
                 webhook_secret: Secret::new(get("TELEGRAM_WEBHOOK_SECRET")),
             },
+            discord: DiscordConfig {
+                bot_token: Secret::new(get("DISCORD_BOT_TOKEN").trim()),
+            },
             memos: MemosConfig {
                 url: get("MEMOS_URL").trim_end_matches('/').to_string(),
                 token: Secret::new(get("MEMOS_TOKEN")),
@@ -428,6 +449,11 @@ mod tests {
         env_map.insert("OTEL_TRACES_EXPORTER", "none");
         let otel_none = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
         assert!(!otel_none.capabilities().otel);
+
+        env_map.insert("DISCORD_BOT_TOKEN", " discord-secret-tok ");
+        let dc_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(dc_cfg.capabilities().discord);
+        assert_eq!(dc_cfg.discord.bot_token.as_str(), "discord-secret-tok");
     }
 
     #[test]
@@ -437,6 +463,7 @@ mod tests {
         cfg.providers.google_api_key = Secret::from("super-secret-gem");
         cfg.s3.secret_access_key = Secret::from("super-secret-s3");
         cfg.telegram.bot_token = Secret::from("123:super-secret-bot");
+        cfg.discord.bot_token = Secret::from("dc.super-secret-bot");
 
         let rendered = format!("{cfg:?}");
         assert!(rendered.contains("[REDACTED]"));

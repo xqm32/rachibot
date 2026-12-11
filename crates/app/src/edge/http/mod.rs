@@ -167,10 +167,19 @@ async fn handle_ready(
 /// Starts the Axum HTTP server on `0.0.0.0:<PORT>` with graceful shutdown controlled by `cancel`.
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
     let port = engine.config().server.port;
-    let state = AppState::new(engine);
+    let state = AppState::new(Arc::clone(&engine));
     if let Some(bot) = state.bot.clone() {
         tokio::spawn(async move {
             bot.register_commands().await;
+        });
+    }
+    if engine.config().discord.configured() {
+        let dc_bot = Arc::new(crate::edge::discord::DiscordBot::new(Arc::clone(&engine)));
+        let dc_cancel = cancel.clone();
+        engine.tasks().spawn(async move {
+            if let Err(err) = dc_bot.run_gateway(dc_cancel).await {
+                tracing::error!(%err, "discord gateway exited");
+            }
         });
     }
     let app = build_router(state);

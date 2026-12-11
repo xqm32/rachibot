@@ -101,6 +101,7 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | `MEMOS_WEBHOOK_SECRET` | Optional Bearer / `X-Memos-Secret` check for `POST /memos` | — |
 | `RATE_LIMIT_PER_MIN` | Per-user GCRA requests/min (`0` = disabled) | `0` |
 | `BOT_TOKEN` | Telegram Bot token | — |
+| `DISCORD_BOT_TOKEN` | Discord Bot token (Gateway + REST) | — |
 | `FUZZY_MATCH_URL` / `CER` | Card fuzzy-match API & beta version switch | — |
 | `MEMOS_URL` / `MEMOS_TOKEN` | Memos instance URL & Bearer token | — |
 | `GITHUB_TOKEN` | GitHub PAT token | — |

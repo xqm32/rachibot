@@ -144,7 +144,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                 println!("{out}");
             } else {
                 println!(
-                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} s3={} logs_s3={} telegram={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
+                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
                     path.display(),
                     report.from_version,
                     report.to_version,
@@ -163,6 +163,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                     caps.s3,
                     caps.logs_s3,
                     caps.telegram,
+                    caps.discord,
                     caps.memos,
                     caps.fuzzy_match,
                     caps.cer,
@@ -236,6 +237,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             s3 = caps.s3,
             logs_s3 = caps.logs_s3,
             telegram = caps.telegram,
+            discord = caps.discord,
             memos = caps.memos,
             fuzzy_match = caps.fuzzy_match,
             aliyun = caps.aliyun,

@@ -127,6 +127,7 @@ pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         (caps.s3, "s3"),
         (caps.logs_s3, "logs_s3"),
         (caps.telegram, "telegram"),
+        (caps.discord, "discord"),
         (caps.memos, "memos"),
         (caps.fuzzy_match, "cards"),
         (caps.aliyun, "aliyun"),
