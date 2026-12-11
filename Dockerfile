@@ -1,20 +1,21 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.100-bookworm AS chef
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-trixie AS chef
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates musl-tools pkg-config cmake \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-musl
-RUN cargo install --locked cargo-chef
 WORKDIR /app
 
 FROM chef AS planner
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --target x86_64-unknown-linux-musl --recipe-path recipe.json
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 RUN cargo build --release --locked --target x86_64-unknown-linux-musl -p rachibot \
     && cp target/x86_64-unknown-linux-musl/release/rachibot /out-rachibot
 
