@@ -119,7 +119,7 @@ fn ip_with_code(name: &str, code: &str) -> String {
 
 pub(crate) async fn run_ip(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&NET_TEXT);
-    let raw = ctx.arg().trim();
+    let raw = ctx.arg_or_ref();
     let Ok(addr) = raw.parse::<IpAddr>() else {
         return Err(ctx.usage(txt.ip_syntax, "/x ip 1.1.1.1"));
     };
@@ -214,6 +214,9 @@ struct DnsAnswer {
 }
 
 pub(crate) async fn run_resolve(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if ctx.arg().split_whitespace().count() > 1 {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&NET_TEXT);
     let raw = ctx.arg_or_ref();
     let Some(host) = extract_resolve_host(raw) else {

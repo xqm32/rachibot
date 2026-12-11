@@ -101,6 +101,21 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_poll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let arg = ctx.arg().trim();
+    if !arg.is_empty() {
+        if !ctx.rt.memos.configured() {
+            if parse_memo_ref_path(arg, "https://invalid.local").is_none() {
+                return Ok(SkillOutcome::Pass);
+            }
+            return Err(service_not_configured("Memos"));
+        }
+        let Some(memo_name) = parse_memo_ref_path(arg, ctx.rt.memos.base_url()) else {
+            return Ok(SkillOutcome::Pass);
+        };
+        let txt = ctx.text(&TEXT);
+        return check_memo_status(ctx, txt, &memo_name).await;
+    }
+
     if !ctx.rt.memos.configured() {
         return Err(service_not_configured("Memos"));
     }

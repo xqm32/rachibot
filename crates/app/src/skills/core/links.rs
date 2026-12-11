@@ -61,6 +61,9 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 ..Default::default()
             });
         }
+        if !arg.trim().is_empty() {
+            return Ok(SkillOutcome::Pass);
+        }
         return ctx.reply(txt.none_found);
     }
 

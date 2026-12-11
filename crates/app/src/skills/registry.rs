@@ -361,6 +361,8 @@ define_skills! {
         "预览 5 段式 Cron 未来触发时间（北京时间）", "Preview next 5-field Cron runs (Shanghai time)";
     Jwt     => "jwt",     Dev, sync,  dev::codec::run_jwt,        ["jwt"],
         "解码 JWT Header 与 Payload（不校验签名）", "Decode JWT header & payload offline";
+    B64     => "b64",     Dev, sync,  dev::codec::run_b64,        ["b64"],
+        "Base64 统一编解码（/x b64 e|d <文本>）", "Base64 encode/decode (/x b64 e|d <text>)";
     B64e    => "b64e",    Dev, sync,  dev::codec::run_b64e,       ["b64e"],
         "Base64 编码文本", "Base64 encode text";
     B64d    => "b64d",    Dev, sync,  dev::codec::run_b64d,       ["b64d"],

@@ -59,7 +59,7 @@
 
 【五、开发者工具】
 • /x calc <数学表达式> · /x cidr <IP/前缀> · /x cron <5段式> — 安全表达式计算（支持 0x/0b/GiB）、子网划分与 Cron 触发预览
-• /x jwt <Token> · /x b64e / /x b64d · /x hash [sha256|sha384|sha512|crc32] · /x uuid [v4|v7] [数量] — 编解码与摘要工具
+• /x jwt <Token> · /x b64 <e|d> <内容>（或 b64e / b64d）· /x hash [sha256|sha384|sha512|crc32] · /x uuid [v4|v7] [数量] — 编解码与摘要工具
 • /x time [城市|时区|时间戳|now] · /x ip <IP>（#z）· /x resolve <域名> · /x tls <域名[:端口]> — 全球时钟、IP 归属、DNS 与 TLS 证书检测
 • /x gh <owner/repo> · /x pkg <npm|pypi|crate|go> <包名> · /x tldr [平台] <命令> · /x pick / /x roll [XdY+Z] / /x jrrp · HTTP 状态码 3 位数字看 http.cat
 

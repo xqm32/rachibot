@@ -240,6 +240,9 @@ fn format_card(p: &ArxivPaper) -> String {
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&ARXIV_TEXT);
     let Some((id, tail)) = resolve_arxiv_from_args(ctx.arg(), &ctx.inv.ref_text) else {
+        if ctx.trigger.token().eq_ignore_ascii_case("paper") {
+            return Ok(SkillOutcome::Pass);
+        }
         return Err(ctx.usage(txt.syntax, "/x arxiv 2401.00001"));
     };
     let url = format!("{ARXIV_API_BASE}?id_list={}", percent_encode_component(&id));

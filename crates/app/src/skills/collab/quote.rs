@@ -170,7 +170,20 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let quotes = load_group_quotes(ctx, &scope)?;
     if quotes.is_empty() {
+        if !matches!(
+            sub_lower.as_str(),
+            "" | "list" | "ls" | "random" | "rand" | "随机"
+        ) && ctx.arg().split_whitespace().count() > 2
+        {
+            return Ok(SkillOutcome::Pass);
+        }
         return Err(DomainError::not_found(txt.empty));
+    }
+
+    if ctx.has_tag("raw") && (matches!(sub_lower.as_str(), "" | "list" | "ls")) {
+        let raw_json = serde_json::to_value(&quotes)
+            .map_err(|e| DomainError::internal(format!("encode quotes json: {e}")))?;
+        return ctx.reply_json(raw_json);
     }
 
     if matches!(sub_lower.as_str(), "list" | "ls") {
@@ -187,6 +200,10 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if matches!(sub_lower.as_str(), "random" | "rand" | "随机") || ctx.arg().trim().is_empty() {
         let idx = random_usize(quotes.len());
         return ctx.reply(format_single_quote(&quotes[idx]));
+    }
+
+    if ctx.arg().split_whitespace().count() > 2 {
+        return Ok(SkillOutcome::Pass);
     }
 
     let kw = ctx.arg().trim();

@@ -115,6 +115,28 @@ pub(crate) async fn run_weather(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         place.latitude, place.longitude
     );
     let fc: ForecastResp = ctx.get_json(&url).await?;
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "place": place.place,
+            "timezone": place.timezone,
+            "latitude": place.latitude,
+            "longitude": place.longitude,
+            "current": {
+                "temperatureC": fc.current.temperature_2m,
+                "apparentTemperatureC": fc.current.apparent_temperature,
+                "humidityPct": fc.current.relative_humidity_2m,
+                "weatherCode": fc.current.weather_code,
+                "windSpeedKmh": fc.current.wind_speed_10m,
+            },
+            "daily": {
+                "dates": fc.daily.time,
+                "weatherCodes": fc.daily.weather_code,
+                "tempMaxC": fc.daily.temperature_2m_max,
+                "tempMinC": fc.daily.temperature_2m_min,
+                "precipProbPct": fc.daily.precipitation_probability_max,
+            },
+        }));
+    }
 
     let (emoji, desc) = wmo_desc(ctx.locale, fc.current.weather_code);
     let temp_s = format!("{:.1}", fc.current.temperature_2m);

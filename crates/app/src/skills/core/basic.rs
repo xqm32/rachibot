@@ -55,6 +55,9 @@ pub(crate) fn run_echo(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn run_tags(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let mut out = String::new();
     for k in ctx.inv.tags.keys() {
         if !out.is_empty() {
@@ -70,6 +73,9 @@ pub(crate) fn run_tags(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn run_labels(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let entries = ctx.inv.tags.entries();
     if entries.is_empty() {
         return ctx.reply(ctx.text(&TEXT).tags_empty);
@@ -89,6 +95,9 @@ pub(crate) fn run_labels(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn run_snapshot(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let payload = serde_json::json!({
         "qq": ctx.inv.qq,
         "group": ctx.inv.group,
@@ -101,6 +110,9 @@ pub(crate) fn run_snapshot(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 pub(crate) fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
+    if ctx.arg().split_whitespace().count() > 1 {
+        return Ok(SkillOutcome::Pass);
+    }
     let arg = ctx.arg().trim().to_ascii_lowercase();
     if arg.is_empty() {
         return ctx.reply(ctx.render(txt.lang_status, &[("code", ctx.locale.as_str())]));

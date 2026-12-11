@@ -147,6 +147,16 @@ pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOu
         return Err(ctx.not_found(txt.rate_not_found, &[("to", &q.to)]));
     };
     let converted = q.amount * rate;
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "amount": q.amount,
+            "from": q.from,
+            "to": q.to,
+            "rate": rate,
+            "converted": converted,
+            "updatedAt": payload.time_last_update_utc,
+        }));
+    }
     let prec = price_precision(converted);
     let line1 = format!("💱 {} {} = {converted:.prec$} {}", q.amount, q.from, q.to);
     let fields: Vec<&str> = payload.time_last_update_utc.split_whitespace().collect();

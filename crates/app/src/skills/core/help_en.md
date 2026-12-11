@@ -59,7 +59,7 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 
 [ 5. Developer Utilities ]
 • /x calc <expr> · /x cidr <ip/prefix> · /x cron <5-field> — Safe math evaluator (0x/0b/GiB), IPv4/IPv6 CIDR subnetting, and Cron next runs
-• /x jwt <token> · /x b64e / /x b64d · /x hash [sha256|sha384|sha512|crc32] · /x uuid [v4|v7] [n] — Encoders & digests
+• /x jwt <token> · /x b64 <e|d> <text> (or b64e / b64d) · /x hash [sha256|sha384|sha512|crc32] · /x uuid [v4|v7] [n] — Encoders & digests
 • /x time [city|tz|epoch|now] · /x ip <ip> (#z) · /x resolve <domain> · /x tls <host[:port]> — World clock, IP geo, DNS, and TLS cert checks
 • /x gh <owner/repo> · /x pkg <npm|pypi|crate|go> <name> · /x tldr [platform] <cmd> · /x pick / /x roll [XdY+Z] / /x jrrp · 3-digit HTTP codes for http.cat
 

@@ -14,6 +14,10 @@ use crate::skills::{SkillContext, SkillOutcome};
 
 struct OpsText {
     usage_empty: &'static str,
+    usage_model: &'static str,
+    usage_last: &'static str,
+    usage_last_cost: &'static str,
+    usage_total_cost: &'static str,
     usage_summary: &'static str,
     models_empty: &'static str,
     logs_not_configured: &'static str,
@@ -32,7 +36,11 @@ struct OpsText {
 static TEXT: LocaleTable<OpsText> = LocaleTable {
     zh: &OpsText {
         usage_empty: "当前会话还没有用量记录（请先发起一次模型对话）",
-        usage_summary: "累计: {calls} 次调用 · 输入 {in_tok} / 输出 {out_tok} tokens",
+        usage_model: "🤖 最近模型：{model}",
+        usage_last: "📊 最近用量：{total}（输入 {in_tok} / 输出 {out_tok} / 推理 {reason_tok}）",
+        usage_last_cost: "💵 本次费用：${cost}",
+        usage_total_cost: "💳 累计费用：${cost}",
+        usage_summary: "📈 累计：{calls} 次调用 · 输入 {in_tok} / 输出 {out_tok} tokens",
         models_empty: "📭 未找到匹配的模型",
         logs_not_configured: "未配置日志对象存储（Logs S3）",
         logs_syntax: "/x logs <环境名>（可选 #all / #when:<日期>）",
@@ -48,7 +56,11 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
     },
     en: &OpsText {
         usage_empty: "No usage recorded in this session yet (send a model prompt first)",
-        usage_summary: "Total: {calls} calls · {in_tok} in / {out_tok} out tokens",
+        usage_model: "🤖 Last model: {model}",
+        usage_last: "📊 Last tokens: {total} (in {in_tok} / out {out_tok} / reasoning {reason_tok})",
+        usage_last_cost: "💵 Last cost: ${cost}",
+        usage_total_cost: "💳 Total cost: ${cost}",
+        usage_summary: "📈 Total: {calls} calls · {in_tok} in / {out_tok} out tokens",
         models_empty: "📭 No matching models found",
         logs_not_configured: "Logs S3 storage is not configured",
         logs_syntax: "/x logs <env> (optional #all / #when:<date>)",
@@ -151,6 +163,9 @@ pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&TEXT);
     let Some(stats) = ctx.db().sessions().get_usage(ctx.scope(), ctx.now_unix)? else {
         return Err(ctx.not_found(txt.usage_empty, &[]));
@@ -164,17 +179,30 @@ pub(crate) fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let mut lines = Vec::with_capacity(6);
     if !stats.last_model.is_empty() {
-        lines.push(format!("modelId: {}", stats.last_model));
+        lines.push(ctx.render(txt.usage_model, &[("model", &stats.last_model)]));
     }
-    lines.push(format!(
-        "lastTokens: {} (in {} / out {} / reasoning {})",
-        stats.last_total, stats.last_in, stats.last_out, stats.last_reasoning
+    let (lt, li, lo, lr) = (
+        stats.last_total.to_string(),
+        stats.last_in.to_string(),
+        stats.last_out.to_string(),
+        stats.last_reasoning.to_string(),
+    );
+    lines.push(ctx.render(
+        txt.usage_last,
+        &[
+            ("total", &lt),
+            ("in_tok", &li),
+            ("out_tok", &lo),
+            ("reason_tok", &lr),
+        ],
     ));
     if let Some(c) = stats.last_cost {
-        lines.push(format!("lastCost: ${c:.6}"));
+        let c_s = format!("{c:.6}");
+        lines.push(ctx.render(txt.usage_last_cost, &[("cost", &c_s)]));
     }
     if stats.total_cost > 0.0 {
-        lines.push(format!("totalCost: ${:.6}", stats.total_cost));
+        let tc_s = format!("{:.6}", stats.total_cost);
+        lines.push(ctx.render(txt.usage_total_cost, &[("cost", &tc_s)]));
     }
     let calls_str = stats.total_calls.to_string();
     let in_str = stats.total_in.to_string();
@@ -191,6 +219,11 @@ pub(crate) fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if ctx.trigger.token().eq_ignore_ascii_case("models")
+        && ctx.arg().split_whitespace().count() > 2
+    {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&TEXT);
     let filter_lower = ctx.arg().trim().to_ascii_lowercase();
 
@@ -255,6 +288,9 @@ fn format_per_million(raw: &str) -> String {
 }
 
 pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let (total_credits, total_usage) = ctx.rt.providers.openrouter.get_credits().await?;
     let remaining = total_credits - total_usage;
     ctx.reply(format!(
@@ -263,6 +299,9 @@ pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_balance(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let bal =
         aliyun::query_account_balance(&ctx.rt.http.trusted, &ctx.rt.aliyun_credentials()).await?;
     ctx.reply(bal)
@@ -298,6 +337,13 @@ struct MatchLogPlayer {
 }
 
 pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let trimmed_arg = ctx.arg().trim();
+    if trimmed_arg.parse::<usize>().is_ok() {
+        return run_log_item(ctx).await;
+    }
+    if trimmed_arg.split_whitespace().count() > 1 {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&TEXT);
     if !ctx.rt.logs_s3.configured() {
         return Err(DomainError::unavailable(txt.logs_not_configured));
@@ -384,11 +430,14 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_log_item(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let (raw_idx, _) = ctx.split_arg();
+    if !raw_idx.is_empty() && raw_idx.parse::<usize>().is_err() {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&TEXT);
     if !ctx.rt.logs_s3.configured() {
         return Err(DomainError::unavailable(txt.logs_not_configured));
     }
-    let (raw_idx, _) = ctx.split_arg();
     let Ok(idx) = raw_idx.parse::<usize>() else {
         return Err(ctx.usage(txt.log_syntax, "/x log 1"));
     };

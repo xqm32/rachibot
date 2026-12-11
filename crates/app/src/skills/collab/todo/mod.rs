@@ -107,6 +107,11 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     match sub_lower.as_str() {
         "" | "list" | "ls" | "all" => {
             let board = load_board(ctx.db(), &scope, ctx.now_unix)?;
+            if ctx.has_tag("raw") {
+                let raw_json = serde_json::to_value(&board)
+                    .map_err(|e| DomainError::internal(format!("encode todo json: {e}")))?;
+                return ctx.reply_json(raw_json);
+            }
             let filter = if sub_lower == "all" || ctx.has_tag("all") {
                 "all"
             } else if ctx.has_tag("done") {

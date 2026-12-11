@@ -253,6 +253,36 @@ pub(crate) async fn run_steam(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         .filter(|e| e.success && !e.data.name.is_empty())
         .ok_or_else(|| ctx.not_found(txt.steam_appid_not_found, &[("id", &id_str)]))?;
 
+    if ctx.has_tag("raw") {
+        let mut obj = serde_json::json!({
+            "appId": app_id,
+            "name": entry.data.name,
+            "isFree": entry.data.is_free,
+        });
+        if let Some(p) = &entry.data.price_overview {
+            obj["price"] = serde_json::json!({
+                "initial": p.initial_formatted,
+                "final": p.final_formatted,
+                "discountPercent": p.discount_percent,
+            });
+        }
+        if let Ok(rev) = &rev_res
+            && rev.success == 1
+        {
+            obj["reviews"] = serde_json::json!({
+                "summary": rev.query_summary.review_score_desc,
+                "positive": rev.query_summary.total_positive,
+                "total": rev.query_summary.total_reviews,
+            });
+        }
+        if let Ok(pl) = &pl_res
+            && pl.response.result == 1
+        {
+            obj["players"] = serde_json::json!(pl.response.player_count);
+        }
+        return ctx.reply_json(obj);
+    }
+
     let mut lines = vec![format!("🎮 {} (AppID: {app_id})", entry.data.name)];
     if entry.data.is_free {
         lines.push(txt.steam_free.to_string());
@@ -554,6 +584,24 @@ pub(crate) async fn run_bgm(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some(top) = items.next() else {
         return Err(ctx.not_found(txt.bgm_not_found, &[("kw", kw)]));
     };
+
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "id": top.id,
+            "kind": top.kind,
+            "name": top.name,
+            "nameCn": top.name_cn,
+            "date": top.date,
+            "episodes": top.eps,
+            "rating": {
+                "rank": top.rating.rank,
+                "total": top.rating.total,
+                "score": top.rating.score,
+            },
+            "summary": top.summary,
+            "url": format!("https://bgm.tv/subject/{}", top.id),
+        }));
+    }
 
     let title = if (txt.bgm_prefer_original && !top.name.is_empty()) || top.name_cn.is_empty() {
         top.name.clone()

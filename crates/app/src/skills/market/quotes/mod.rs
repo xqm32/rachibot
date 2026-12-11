@@ -31,7 +31,6 @@ struct MarketText {
     watch_updated: &'static str,
     watch_rm_syntax: &'static str,
     watch_current: &'static str,
-    watch_syntax: &'static str,
 }
 
 static MARKET_TEXT: LocaleTable<MarketText> = LocaleTable {
@@ -51,7 +50,6 @@ static MARKET_TEXT: LocaleTable<MarketText> = LocaleTable {
         watch_updated: "✅ 已更新自选：{list}",
         watch_rm_syntax: "/x watch rm <标的代码...>",
         watch_current: "✅ 当前自选：{list}",
-        watch_syntax: "/x watch [add|rm|list|clear] [代码...]",
     },
     en: &MarketText {
         ticker_not_found: "Ticker not found: {sym}",
@@ -69,7 +67,6 @@ static MARKET_TEXT: LocaleTable<MarketText> = LocaleTable {
         watch_updated: "✅ Watchlist updated: {list}",
         watch_rm_syntax: "/x watch rm <tickers...>",
         watch_current: "✅ Watchlist: {list}",
-        watch_syntax: "/x watch [add|rm|list|clear] [tickers...]",
     },
 };
 
@@ -134,6 +131,11 @@ pub(crate) async fn run_quotes(
     queries: &[QuoteQuery],
 ) -> Result<SkillOutcome> {
     let quotes = fetch_quotes(&ctx.rt.http.trusted, ctx.locale, queries).await?;
+    if ctx.has_tag("raw") {
+        let raw_json = serde_json::to_value(&quotes)
+            .map_err(|e| DomainError::internal(format!("encode quotes json: {e}")))?;
+        return ctx.reply_json(raw_json);
+    }
     let formatted: Vec<String> = quotes.iter().map(|q| format_quote(ctx.locale, q)).collect();
     ctx.reply(formatted.join("\n\n"))
 }
@@ -194,6 +196,9 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
         "list" | "ls" => {
             let list = ns.get(owner, "symbols", ctx.now_unix)?.unwrap_or_default();
+            if ctx.has_tag("raw") {
+                return ctx.reply_json(serde_json::json!(list));
+            }
             if list.is_empty() {
                 return ctx.reply(txt.watch_empty);
             }
@@ -251,7 +256,7 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             }
             ctx.reply(ctx.render(txt.watch_current, &[("list", &kept.join(" "))]))
         }
-        _ => Err(ctx.usage(txt.watch_syntax, "/x watch add NVDA · /x watch list")),
+        _ => Ok(SkillOutcome::Pass),
     }
 }
 

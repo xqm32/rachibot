@@ -167,7 +167,20 @@ fn format_zone_clock(unix_secs: i64, offset_secs: i64, abbr: &str) -> String {
 
 pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TIME_TEXT);
-    let trimmed = ctx.arg().trim();
+    let arg_trimmed = ctx.arg().trim();
+    if arg_trimmed.split_whitespace().count() > 3 {
+        return Ok(SkillOutcome::Pass);
+    }
+    let ref_trimmed = ctx.inv.ref_text.trim();
+    let trimmed = if arg_trimmed.is_empty()
+        && !ref_trimmed.is_empty()
+        && !ref_trimmed.contains('\n')
+        && ref_trimmed.len() <= 64
+    {
+        ref_trimmed
+    } else {
+        arg_trimmed
+    };
     if trimmed.is_empty() {
         const ZONES: [&str; 5] = [
             "Asia/Shanghai",

@@ -4,7 +4,7 @@ use futures_util::future::join_all;
 use rb_core::i18n::{self, Locale};
 use rb_core::{DomainError, Result};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::MARKET_TEXT;
 use super::parse::QuoteQuery;
@@ -13,7 +13,8 @@ use crate::skills::net::{BROWSER_UA, fetch_json, percent_encode_component};
 const YAHOO_CHART_BASE: &str = "https://query1.finance.yahoo.com/v8/finance/chart";
 const EASTMONEY_QUOTE_URL: &str = "https://push2.eastmoney.com/api/qt/stock/get";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct MarketQuote {
     pub symbol: String,
     pub name: String,

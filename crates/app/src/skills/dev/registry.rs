@@ -131,6 +131,21 @@ pub(crate) async fn run_gh(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
     });
 
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "fullName": info.full_name,
+            "description": info.description,
+            "language": info.language,
+            "stars": info.stargazers_count,
+            "forks": info.forks_count,
+            "openIssues": info.open_issues_count,
+            "license": license,
+            "latestRelease": latest_tag,
+            "pushedAt": info.pushed_at,
+            "url": info.html_url,
+        }));
+    }
+
     let mut lines = vec![format!("🐙 {}", info.full_name)];
     if let Some(desc) = info.description.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(truncate_chars(desc.trim(), 180).to_string());
@@ -306,7 +321,7 @@ fn go_module_escape(m: &str) -> String {
 
 pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&REGISTRY_TEXT);
-    let Some((eco, name)) = parse_pkg_query(ctx.arg()) else {
+    let Some((eco, name)) = parse_pkg_query(ctx.arg_or_ref()) else {
         return Err(ctx.usage(txt.pkg_syntax, "/x pkg npm react"));
     };
     let hdrs = [("User-Agent", "rachibot"), ("Accept", "application/json")];
@@ -396,6 +411,18 @@ pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
     };
 
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "ecosystem": card.ecosystem,
+            "name": card.name,
+            "version": card.version,
+            "license": card.license,
+            "publishedAt": card.published_at,
+            "description": card.description,
+            "homepage": card.homepage,
+        }));
+    }
+
     let ver = if card.version.is_empty() {
         "—"
     } else {
@@ -450,7 +477,7 @@ fn parse_tldr_cmd(raw: &str) -> Option<(Option<&'static str>, String)> {
 
 pub(crate) async fn run_tldr(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&REGISTRY_TEXT);
-    let Some((plat, cmd)) = parse_tldr_cmd(ctx.arg()) else {
+    let Some((plat, cmd)) = parse_tldr_cmd(ctx.arg_or_ref()) else {
         return Err(ctx.usage(txt.tldr_syntax, "/x tldr tar"));
     };
     let single_plat;

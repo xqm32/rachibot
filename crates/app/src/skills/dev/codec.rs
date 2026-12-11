@@ -19,6 +19,7 @@ struct CodecText {
     jwt_bad_pay: &'static str,
     jwt_valid: &'static str,
     jwt_expired: &'static str,
+    b64_syntax: &'static str,
     b64e_syntax: &'static str,
     b64d_syntax: &'static str,
     b64_invalid: &'static str,
@@ -39,6 +40,7 @@ static CODEC_TEXT: LocaleTable<CodecText> = LocaleTable {
         jwt_bad_pay: "JWT Payload 解码失败",
         jwt_valid: "✅ 有效 ({rel})",
         jwt_expired: "⚠️ 已过期 ({rel})",
+        b64_syntax: "/x b64 <e|d> <内容>（支持回复消息，等价于 b64e / b64d）",
         b64e_syntax: "/x b64e <文本>（或回复消息）",
         b64d_syntax: "/x b64d <Base64字符串>（或回复消息）",
         b64_invalid: "无效的 Base64 编码内容",
@@ -57,6 +59,7 @@ static CODEC_TEXT: LocaleTable<CodecText> = LocaleTable {
         jwt_bad_pay: "Failed to decode JWT payload",
         jwt_valid: "✅ Valid ({rel})",
         jwt_expired: "⚠️ Expired ({rel})",
+        b64_syntax: "/x b64 <e|d> <text> (supports reply; shorthand for b64e / b64d)",
         b64e_syntax: "/x b64e <text> (or reply to a message)",
         b64d_syntax: "/x b64d <Base64 string> (or reply to a message)",
         b64_invalid: "Invalid Base64 input",
@@ -145,6 +148,41 @@ pub(crate) fn run_jwt(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(lines.join("\n"))
 }
 
+fn decode_base64_any(raw: &str, txt: &CodecText) -> Result<Vec<u8>> {
+    STANDARD
+        .decode(raw)
+        .or_else(|_| STANDARD_NO_PAD.decode(raw))
+        .or_else(|_| URL_SAFE.decode(raw))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
+        .map_err(|_| DomainError::bad_input(txt.b64_invalid))
+}
+
+pub(crate) fn run_b64(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let txt = ctx.text(&CODEC_TEXT);
+    let (sub, tail) = ctx.split_arg();
+    let payload = if tail.trim().is_empty() {
+        ctx.inv.ref_text.trim()
+    } else {
+        tail.trim()
+    };
+    match sub.to_ascii_lowercase().as_str() {
+        "e" | "enc" | "encode" => {
+            if payload.is_empty() {
+                return Err(ctx.usage(txt.b64_syntax, "/x b64 e hello rachibot"));
+            }
+            ctx.reply(STANDARD.encode(payload.as_bytes()))
+        }
+        "d" | "dec" | "decode" => {
+            if payload.is_empty() {
+                return Err(ctx.usage(txt.b64_syntax, "/x b64 d aGVsbG8="));
+            }
+            let decoded = decode_base64_any(payload, txt)?;
+            ctx.reply(String::from_utf8_lossy(&decoded).into_owned())
+        }
+        _ => Err(ctx.usage(txt.b64_syntax, "/x b64 e hello · /x b64 d aGVsbG8=")),
+    }
+}
+
 pub(crate) fn run_b64e(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&CODEC_TEXT);
     let raw = if ctx.arg().is_empty() {
@@ -164,12 +202,7 @@ pub(crate) fn run_b64d(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if raw.is_empty() {
         return Err(ctx.usage(txt.b64d_syntax, "/x b64d aGVsbG8="));
     }
-    let decoded = STANDARD
-        .decode(raw)
-        .or_else(|_| STANDARD_NO_PAD.decode(raw))
-        .or_else(|_| URL_SAFE.decode(raw))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
-        .map_err(|_| DomainError::bad_input(txt.b64_invalid))?;
+    let decoded = decode_base64_any(raw, txt)?;
     ctx.reply(String::from_utf8_lossy(&decoded).into_owned())
 }
 
@@ -297,6 +330,28 @@ mod tests {
         assert_eq!(
             run_b64e(ctx).unwrap(),
             SkillOutcome::Reply(rb_core::Reply::text("aGVsbG8="))
+        );
+        let b64_enc_ctx = SkillContext {
+            trigger: TriggerKind::Command {
+                word: "b64",
+                arg: "e hello",
+            },
+            ..ctx
+        };
+        assert_eq!(
+            run_b64(b64_enc_ctx).unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("aGVsbG8="))
+        );
+        let b64_dec_ctx = SkillContext {
+            trigger: TriggerKind::Command {
+                word: "b64",
+                arg: "d aGVsbG8=",
+            },
+            ..ctx
+        };
+        assert_eq!(
+            run_b64(b64_dec_ctx).unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("hello"))
         );
 
         let jwt_tok = format!(

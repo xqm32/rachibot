@@ -8,11 +8,9 @@ use rb_store::{Db, UserPref};
 use crate::skills::{SkillContext, SkillOutcome};
 
 struct PrefText {
-    supported_toggles: &'static str,
     enabled: &'static str,
     disabled: &'static str,
     reset: &'static str,
-    empty: &'static str,
     len_range: &'static str,
     updated: &'static str,
     clear_empty: &'static str,
@@ -22,11 +20,9 @@ struct PrefText {
 
 static TEXT: LocaleTable<PrefText> = LocaleTable {
     zh: &PrefText {
-        supported_toggles: "支持的功能开关：context（自动上下文）、cheerio（链接正文抓取）\n示例：/x enable context",
         enabled: "✅ 已开启 {feat}",
         disabled: "✅ 已关闭 {feat}",
         reset: "🧹 已重置当前会话偏好",
-        empty: "📭 当前暂无自定义功能开关（可用 /x enable context 开启）",
         len_range: "上下文长度需在 0~{max} 之间",
         updated: "已更新",
         clear_empty: "📭 当前没有需要清空的会话记忆",
@@ -34,11 +30,9 @@ static TEXT: LocaleTable<PrefText> = LocaleTable {
         context_empty: "📭 当前暂无对话记忆",
     },
     en: &PrefText {
-        supported_toggles: "Supported toggles: context (auto context), cheerio (link fetching)\nExample: /x enable context",
         enabled: "✅ Enabled {feat}",
         disabled: "✅ Disabled {feat}",
         reset: "🧹 Session preferences reset",
-        empty: "📭 No custom toggles set (use /x enable context)",
         len_range: "Context length must be between 0 and {max}",
         updated: "Updated",
         clear_empty: "📭 No conversation memory to clear",
@@ -134,11 +128,19 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 })?;
             }
             _ => {
-                return Err(ctx.bad_input(txt.supported_toggles, &[]));
+                return Ok(SkillOutcome::Pass);
             }
         }
         let tpl = if enable { txt.enabled } else { txt.disabled };
         return ctx.reply(ctx.render(tpl, &[("feat", &feat)]));
+    }
+
+    if tok.eq_ignore_ascii_case("features")
+        && !arg.trim().is_empty()
+        && !arg.trim().eq_ignore_ascii_case("reset")
+        && !arg.trim().eq_ignore_ascii_case("clear")
+    {
+        return Ok(SkillOutcome::Pass);
     }
 
     if ctx.has_tag("reset")
@@ -158,11 +160,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if ctx.has_tag("raw") {
         return ctx.reply_json(pref_to_json(&pref));
     }
-    let lines = format_pref_lines(&pref);
-    if lines.is_empty() {
-        return ctx.reply(txt.empty);
-    }
-    ctx.reply(lines.join("\n"))
+    ctx.reply(format_effective_pref_lines(&pref).join("\n"))
 }
 
 fn handle_pref_update(
@@ -284,6 +282,37 @@ fn pref_to_json(pref: &UserPref) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(map)
+}
+
+fn format_effective_pref_lines(pref: &UserPref) -> Vec<String> {
+    let mut out = vec![
+        format!(
+            "lang: {}{}",
+            pref.lang.unwrap_or_default().as_str(),
+            if pref.lang.is_none() {
+                " (default)"
+            } else {
+                ""
+            }
+        ),
+        format!("context: {}", pref.context_enabled.unwrap_or(false)),
+        format!("cheerio: {}", pref.cheerio_enabled.unwrap_or(false)),
+        format!(
+            "length: {}{}",
+            pref.context_len.unwrap_or(7),
+            if pref.context_len.is_none() {
+                " (default)"
+            } else {
+                ""
+            }
+        ),
+    ];
+    if let Some(extra) = &pref.extra {
+        for (k, v) in extra.iter() {
+            out.push(format!("{k}: {v}"));
+        }
+    }
+    out
 }
 
 fn format_pref_lines(pref: &UserPref) -> Vec<String> {
