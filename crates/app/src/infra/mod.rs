@@ -36,6 +36,7 @@ pub struct Runtime {
     pub memos: MemosClient,
     pub cards: CardRenderer,
     pub providers: Providers,
+    pub started_at: i64,
 }
 
 impl Runtime {
@@ -71,6 +72,7 @@ impl Runtime {
             memos,
             cards,
             providers,
+            started_at: rb_core::time::now_unix_secs(),
         })
     }
 

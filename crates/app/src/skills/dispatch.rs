@@ -200,10 +200,19 @@ mod tests {
         }
         assert_eq!(SkillId::from_trigger("HELP"), Some(SkillId::Help));
         assert_eq!(SkillId::Help.category(), SkillCategory::Basic);
+        for &skill in SkillId::ALL {
+            for &loc in rb_core::i18n::Locale::ALL {
+                assert_ne!(skill.summary(loc).trim(), "");
+            }
+        }
         assert!(is_known_command("m"));
         assert!(is_known_command("fx"));
         assert!(is_known_command("hoyo"));
         assert!(is_known_command("todo"));
+        assert!(is_known_command("clear"));
+        assert!(is_known_command("context"));
+        assert!(is_known_command("ls"));
+        assert!(is_known_command("status"));
         assert!(!is_known_command("list"));
         assert!(!is_known_command("nonexistent"));
         assert_eq!(SkillId::from_trigger("?"), Some(SkillId::Help));

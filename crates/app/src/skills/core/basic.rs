@@ -33,6 +33,9 @@ static TEXT: LocaleTable<BasicText> = LocaleTable {
 
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn run_ping(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     ctx.reply("pong")
 }
 

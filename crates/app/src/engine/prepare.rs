@@ -30,9 +30,6 @@ const MAX_ENRICH_TICKERS: usize = 5;
 
 pub(crate) struct PrepareText {
     pub rate_limited: &'static str,
-    pub clear_empty: &'static str,
-    pub clear_done: &'static str,
-    pub context_empty: &'static str,
     pub versus_no_postprocess: &'static str,
     pub versus_max_contenders: &'static str,
 }
@@ -40,17 +37,11 @@ pub(crate) struct PrepareText {
 pub(crate) static PREPARE_TEXT: LocaleTable<PrepareText> = LocaleTable {
     zh: &PrepareText {
         rate_limited: "请求过于频繁，请稍后再试",
-        clear_empty: "📭 当前没有需要清空的会话记忆",
-        clear_done: "🧹 已清空当前会话记忆",
-        context_empty: "📭 当前暂无对话记忆",
         versus_no_postprocess: "该命令不支持与 #vs 多模型对比模式同时使用",
         versus_max_contenders: "#vs 最多同时对比 {max} 个额外模型",
     },
     en: &PrepareText {
         rate_limited: "Too many requests; please try again shortly",
-        clear_empty: "📭 No conversation memory to clear",
-        clear_done: "🧹 Conversation memory cleared",
-        context_empty: "📭 No conversation memory yet",
         versus_no_postprocess: "This command cannot be combined with #vs versus comparison mode",
         versus_max_contenders: "#vs supports at most {max} extra models",
     },
@@ -110,27 +101,6 @@ async fn prepare_turn_localized(
     };
     if let Some(route) = &tag_route {
         chain_start = smallvec![route.clone()];
-    }
-
-    // Builtins `clear` and `context` only fire when no explicit model/tag route was given.
-    if !inv.escaped && inv.name.is_empty() && tag_route.is_none() {
-        match inv.msg.trim() {
-            "clear" => {
-                let text = if rt.db.sessions().clear_context(inv.session())? {
-                    PREPARE_TEXT.get(loc).clear_done
-                } else {
-                    PREPARE_TEXT.get(loc).clear_empty
-                };
-                metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-                return Ok(TurnPreparation::Immediate(Reply::text(text)));
-            }
-            "context" => {
-                let reply = inspect_context(rt, &inv, loc, now)?;
-                metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-                return Ok(TurnPreparation::Immediate(reply));
-            }
-            _ => {}
-        }
     }
 
     let mut patch = PromptPatch::default();
@@ -198,9 +168,9 @@ async fn prepare_turn_localized(
         && patch.route_override.is_none()
     {
         metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-        return Ok(TurnPreparation::Immediate(inspect_context(
-            rt, &inv, loc, now,
-        )?));
+        return Ok(TurnPreparation::Immediate(
+            crate::skills::core::pref::inspect_context(&rt.db, &inv, loc, now)?,
+        ));
     }
 
     let resolved = rt
@@ -384,45 +354,6 @@ fn load_context_for_plan(
         .sessions()
         .load_context(inv.session(), usize::from(len), now)?;
     Ok((msgs, explicit_len))
-}
-
-fn inspect_context(rt: &Runtime, inv: &Invocation, loc: Locale, now: i64) -> Result<Reply> {
-    let pref = rt.db.prefs().effective(inv.session())?;
-    let limit = usize::from(
-        inv.context
-            .length()
-            .or(pref.context_len)
-            .unwrap_or(DEFAULT_CONTEXT_LEN),
-    );
-    let msgs = rt.db.sessions().load_context(inv.session(), limit, now)?;
-    if inv.tags.has("raw") {
-        let json_val = serde_json::to_value(&msgs)
-            .map_err(|e| DomainError::internal(format!("encode context json: {e}")))?;
-        return Ok(Reply::Json(json_val));
-    }
-    if msgs.is_empty() {
-        return Ok(Reply::text(PREPARE_TEXT.get(loc).context_empty));
-    }
-    let mut lines = Vec::with_capacity(msgs.len());
-    for msg in msgs {
-        let emoji = match msg.role {
-            Role::System => "⚙️",
-            Role::User => "🤔",
-            Role::Assistant => "🤖",
-            Role::Tool => "🔧",
-        };
-        let snippet: String = msg
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text(t) => Some(t.as_ref()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        lines.push(format!("{emoji} {}", snippet.trim()));
-    }
-    Ok(Reply::text(lines.join("\n")))
 }
 
 fn load_tag_instructions(rt: &Runtime, tags: &TagSet, consumed: &[String]) -> Result<Vec<String>> {

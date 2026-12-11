@@ -8,7 +8,7 @@
 • /x/g#vs:c 对比这两种架构 — #vs:模型 同题 PK（可加 #judge:模型 评审）
 • /x#links https://example.com 总结正文 — 抓取链接正文再交由 AI 总结
 
-💡 发 /x help 查看本指南 · 发 /x help <问题> 或 /x/g help <问题> 直接让 AI 解答用法
+💡 发 /x help 查看分类速览 · /x help <分类|命令> 查明细 · /x help full 看完整手册 · /x help <问题> 问 AI
 
 【一、AI 对话与消息语法】
 消息结构：/x[/模型名][#标签][<N>|>] 正文（Header 内不能有空格，第一个空白字符后全是正文）
@@ -36,11 +36,11 @@
 
 【二、配置、运维与 Memos】
 • /x set <键名> <内容> — 设置别名（/g）、预设标签（#tag）或配置（$cfg），支持回复消息写入
-• /x get <键名> / /x get history <键名> — 查看配置值或最多 42 条审计历史（#raw 看 JSON）
+• /x get <键名> / /x get history <键名> / /x ls [/|#|$|kv] — 读取配置、审计历史（最多 42 条）或按类别浏览已存条目（$ 值自动脱敏）
 • /x del <键名> — 删除指定键值配置
 • /x memo <内容> · /xm — 创建 Memos 笔记；回复 Memos 链接发 /x memo 或 /xm 查询内容与后台状态
 • /x links [链接] — 查看提取到的链接或抓取预览（支持 #raw / #cheerio）
-• /x list models / /x usage / /x credits / /x ly — 列出可用模型（#gemini / #price / #raw）、用量统计与账户余额
+• /x status / /x list models / /x usage / /x credits / /x ly — 运行时长与 SQLite 状态、可用模型（#gemini / #price / #raw）、用量与账户余额
 • /x logs <环境>（#all / #when:<日期>）· /x log <序号> — 检索 S3 对局日志并生成预签名下载链接
 • /x ping / /x echo <文本> / /x labels / /x tags / /x snapshot — 连通性、回显与请求调试
 

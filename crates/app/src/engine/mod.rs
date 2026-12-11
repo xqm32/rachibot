@@ -289,10 +289,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            clr_empty,
-            Reply::text(prepare::PREPARE_TEXT.get(Locale::Zh).clear_empty)
-        );
+        assert_eq!(clr_empty, Reply::text("📭 当前没有需要清空的会话记忆"));
 
         let ctx_empty_en = engine
             .execute(Request {
@@ -302,10 +299,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            ctx_empty_en,
-            Reply::text(prepare::PREPARE_TEXT.get(Locale::En).context_empty)
-        );
+        assert_eq!(ctx_empty_en, Reply::text("📭 No conversation memory yet"));
 
         // Chain & name builtins via alias resolution
         engine

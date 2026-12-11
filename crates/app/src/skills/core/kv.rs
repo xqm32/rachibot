@@ -1,18 +1,26 @@
 //! Persistent alias/prompt/config KV skills (`set`, `get`, `history`, `del`).
 
 use rb_core::i18n::LocaleTable;
-use rb_core::media::split_first_word;
+use rb_core::media::{collapse_whitespace, split_first_word, truncate_chars};
 use rb_core::time::format_shanghai_datetime;
 use rb_core::ui::DIVIDER;
 use rb_core::{DomainError, Result};
-use rb_store::parse_logical_key;
+use rb_store::{EntryKind, parse_logical_key};
 
 use crate::skills::{SkillContext, SkillOutcome};
 
-const SET_ENGLISH_STOPWORDS: &[&str] = &[
-    "a", "an", "the", "up", "it", "my", "me", "to", "on", "in", "off", "out", "this", "that",
-    "for", "your", "our", "down", "back", "aside",
+const ENGLISH_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "me", "my", "you", "your", "our", "it", "this", "that", "these", "those",
+    "is", "are", "was", "were", "be", "to", "of", "for", "in", "on", "at", "up", "out", "off",
+    "back", "down", "into", "from", "with", "about", "aside", "some", "more", "all", "rid",
+    "ready", "started",
 ];
+
+fn is_english_stopword(word: &str) -> bool {
+    ENGLISH_STOPWORDS
+        .iter()
+        .any(|sw| word.eq_ignore_ascii_case(sw))
+}
 
 struct KvText {
     set_usage: &'static str,
@@ -22,6 +30,8 @@ struct KvText {
     history_not_found: &'static str,
     del_usage: &'static str,
     del_done: &'static str,
+    ls_overview: &'static str,
+    ls_empty: &'static str,
 }
 
 static TEXT: LocaleTable<KvText> = LocaleTable {
@@ -33,6 +43,8 @@ static TEXT: LocaleTable<KvText> = LocaleTable {
         history_not_found: "未找到 {key} 的修改历史",
         del_usage: "/x del <键名>（或回复键名）",
         del_done: "🗑️ 已删除 {key}",
+        ls_overview: "📦 已保存配置概览\n• /别名：{aliases} 条\n• #预设标签：{prompts} 条\n• $配置项：{cfgs} 条（值已脱敏）\n• 普通键值：{kvs} 条\n\n查看明细：/x ls / · /x ls # · /x ls $ · /x ls kv · 支持前缀 /x ls /g",
+        ls_empty: "📭 未找到匹配的配置项",
     },
     en: &KvText {
         set_usage: "/x set <key> <value> (or reply to a message with /x set <key>)",
@@ -42,16 +54,14 @@ static TEXT: LocaleTable<KvText> = LocaleTable {
         history_not_found: "No history found for {key}",
         del_usage: "/x del <key> (or reply to a key)",
         del_done: "🗑️ Deleted {key}",
+        ls_overview: "📦 Stored entries overview\n• /aliases: {aliases}\n• #prompts: {prompts}\n• $configs: {cfgs} (values redacted)\n• kv items: {kvs}\n\nInspect: /x ls / · /x ls # · /x ls $ · /x ls kv · prefix /x ls /g",
+        ls_empty: "📭 No matching entries found",
     },
 };
 
 pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let (key, val_rest) = ctx.split_arg();
-    if !key.is_empty()
-        && SET_ENGLISH_STOPWORDS
-            .iter()
-            .any(|sw| key.eq_ignore_ascii_case(sw))
-    {
+    if !key.is_empty() && !key.starts_with(['/', '#', '$']) && is_english_stopword(key) {
         return Ok(SkillOutcome::Pass);
     }
 
@@ -77,6 +87,9 @@ pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if first.eq_ignore_ascii_case("history") {
         return exec_history(ctx, txt, tail);
     }
+    if !first.is_empty() && !first.starts_with(['/', '#', '$']) && is_english_stopword(first) {
+        return Ok(SkillOutcome::Pass);
+    }
     let key = if first.is_empty() {
         ctx.inv.ref_text.trim()
     } else {
@@ -97,7 +110,14 @@ pub(crate) fn run_history(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillOutcome> {
-    let (first, _) = split_first_word(raw);
+    let (first, tail) = split_first_word(raw);
+    if !first.is_empty()
+        && !first.starts_with(['/', '#', '$'])
+        && !tail.trim().is_empty()
+        && is_english_stopword(first)
+    {
+        return Ok(SkillOutcome::Pass);
+    }
     let key = if first.is_empty() {
         ctx.inv.ref_text.trim()
     } else {
@@ -128,6 +148,9 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
 pub(crate) fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let (first, _) = ctx.split_arg();
+    if !first.is_empty() && !first.starts_with(['/', '#', '$']) && is_english_stopword(first) {
+        return Ok(SkillOutcome::Pass);
+    }
     let key = if first.is_empty() {
         ctx.inv.ref_text.trim()
     } else {
@@ -142,6 +165,98 @@ pub(crate) fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     } else {
         Err(ctx.not_found(txt.key_not_found, &[("key", key)]))
     }
+}
+
+pub(crate) fn run_ls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    const LIST_LIMIT: usize = 50;
+    let txt = ctx.text(&TEXT);
+    let trimmed = ctx.arg().trim();
+    let entries = ctx.db().entries();
+
+    if trimmed.is_empty() {
+        let aliases = entries.list(EntryKind::Alias, "", 200)?.len();
+        let prompts = entries.list(EntryKind::Prompt, "", 200)?.len();
+        let cfgs = entries.list(EntryKind::Cfg, "", 200)?.len();
+        let kvs = entries.list(EntryKind::Kv, "", 200)?.len();
+        if ctx.has_tag("raw") {
+            return ctx.reply_json(serde_json::json!({
+                "alias": aliases,
+                "prompt": prompts,
+                "cfg": cfgs,
+                "kv": kvs,
+            }));
+        }
+        let (a_s, p_s, c_s, k_s) = (
+            aliases.to_string(),
+            prompts.to_string(),
+            cfgs.to_string(),
+            kvs.to_string(),
+        );
+        return ctx.reply(ctx.render(
+            txt.ls_overview,
+            &[
+                ("aliases", &a_s),
+                ("prompts", &p_s),
+                ("cfgs", &c_s),
+                ("kvs", &k_s),
+            ],
+        ));
+    }
+
+    let (kind, prefix) = if let Some(rest) = trimmed.strip_prefix('/') {
+        (EntryKind::Alias, rest.trim_start_matches('/'))
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        (EntryKind::Prompt, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('$') {
+        (EntryKind::Cfg, rest.trim_start_matches('$'))
+    } else if trimmed.eq_ignore_ascii_case("kv") {
+        (EntryKind::Kv, "")
+    } else {
+        let (head, tail) = split_first_word(trimmed);
+        if head.eq_ignore_ascii_case("kv") {
+            (EntryKind::Kv, tail.trim())
+        } else {
+            (EntryKind::Kv, trimmed)
+        }
+    };
+
+    let rows = entries.list(kind, prefix, LIST_LIMIT)?;
+    if ctx.has_tag("raw") {
+        let payload = if kind == EntryKind::Cfg {
+            let names: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+            serde_json::json!({ "kind": "cfg", "redacted": true, "keys": names })
+        } else {
+            serde_json::json!(
+                rows.into_iter()
+                    .map(|r| serde_json::json!({ "name": r.name, "value": r.value }))
+                    .collect::<Vec<_>>()
+            )
+        };
+        return ctx.reply_json(payload);
+    }
+
+    if rows.is_empty() {
+        return ctx.reply(txt.ls_empty);
+    }
+
+    let lines: Vec<String> = rows
+        .into_iter()
+        .map(|row| match kind {
+            EntryKind::Alias => format!("/{} → {}", row.name, row.value),
+            EntryKind::Prompt => {
+                let collapsed = collapse_whitespace(&row.value);
+                let preview = truncate_chars(&collapsed, 60);
+                format!("#{} — {preview}", row.name)
+            }
+            EntryKind::Cfg => format!("${} = [REDACTED]", row.name),
+            EntryKind::Kv => {
+                let collapsed = collapse_whitespace(&row.value);
+                let preview = truncate_chars(&collapsed, 80);
+                format!("{}: {preview}", row.name)
+            }
+        })
+        .collect();
+    ctx.reply(lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -205,5 +320,60 @@ mod tests {
                 .unwrap(),
             SkillOutcome::Pass
         );
+        assert_eq!(
+            run_cmd(&rt, "get me a quick summary", Locale::En)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+        assert_eq!(
+            run_cmd(&rt, "del that old draft", Locale::En)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+        assert_eq!(
+            run_cmd(&rt, "history of ancient Rome", Locale::En)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+
+        run_cmd(&rt, "set /g gemini/gemini-2.5-flash", Locale::En)
+            .await
+            .unwrap();
+        run_cmd(&rt, "set #concise Answer in 3 bullets", Locale::En)
+            .await
+            .unwrap();
+        run_cmd(&rt, "set $api_secret super-secret-value", Locale::En)
+            .await
+            .unwrap();
+
+        let ls_all = run_cmd(&rt, "ls", Locale::Zh).await.unwrap();
+        assert!(matches!(
+            ls_all,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text.contains("/别名：1") && text.contains("#预设标签：1") && text.contains("$配置项：1")
+        ));
+
+        let ls_alias = run_cmd(&rt, "ls /", Locale::En).await.unwrap();
+        assert!(matches!(
+            ls_alias,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("/g → gemini/gemini-2.5-flash")
+        ));
+
+        let ls_cfg = run_cmd(&rt, "ls $", Locale::En).await.unwrap();
+        assert!(matches!(
+            ls_cfg,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text.contains("$api_secret = [REDACTED]") && !text.contains("super-secret-value")
+        ));
+
+        let ls_cfg_raw = run_cmd(&rt, "#raw ls $", Locale::En).await.unwrap();
+        assert!(matches!(
+            ls_cfg_raw,
+            SkillOutcome::Reply(Reply::Json(val))
+                if val["redacted"] == true && val["keys"][0] == "api_secret"
+        ));
     }
 }

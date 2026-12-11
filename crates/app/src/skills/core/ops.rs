@@ -25,6 +25,8 @@ struct OpsText {
     logs_not_found: &'static str,
     logs_no_cache: &'static str,
     logs_index_out_of_range: &'static str,
+    status_body: &'static str,
+    status_no_caps: &'static str,
 }
 
 static TEXT: LocaleTable<OpsText> = LocaleTable {
@@ -41,6 +43,8 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
         logs_not_found: "未找到环境 {env} 近两日的对局日志",
         logs_no_cache: "当前没有缓存的日志列表，请先发 /x logs <环境名>",
         logs_index_out_of_range: "日志序号 {idx} 超出范围（可选 1~{max}）",
+        status_body: "🩺 rachibot 运行状态\n• 运行时长：{uptime}\n• 数据库：SQLite schema v{ver}（{kib} KiB）\n• 存储计数：entries {entries} / revisions {revs} / prefs {prefs} / sessions {sessions} / usage {usage} / plugin_kv {pkv}\n• 已启用能力：{caps}",
+        status_no_caps: "无外部集成",
     },
     en: &OpsText {
         usage_empty: "No usage recorded in this session yet (send a model prompt first)",
@@ -55,8 +59,96 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
         logs_not_found: "No logs found for environment {env} in the past 2 days",
         logs_no_cache: "No cached log list; run /x logs <env> first",
         logs_index_out_of_range: "Log index {idx} out of range (1-{max})",
+        status_body: "🩺 rachibot Runtime Status\n• Uptime: {uptime}\n• SQLite: schema v{ver} ({kib} KiB)\n• Rows: entries {entries} / revisions {revs} / prefs {prefs} / sessions {sessions} / usage {usage} / plugin_kv {pkv}\n• Active capabilities: {caps}",
+        status_no_caps: "none",
     },
 };
+
+fn format_uptime(secs: i64) -> String {
+    let s = secs.max(0);
+    let d = s / 86_400;
+    let h = (s % 86_400) / 3_600;
+    let m = (s % 3_600) / 60;
+    let rem = s % 60;
+    if d > 0 {
+        format!("{d}d{h}h{m}m")
+    } else if h > 0 {
+        format!("{h}h{m}m")
+    } else if m > 0 {
+        format!("{m}m{rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
+    let txt = ctx.text(&TEXT);
+    let schema_ver = ctx.db().schema_version()?;
+    let st = ctx.db().stats()?;
+    let size_kib = st.page_size.saturating_mul(st.page_count) / 1024;
+    let uptime_secs = ctx.now_unix.saturating_sub(ctx.rt.started_at).max(0);
+    let caps = ctx.rt.cfg.capabilities();
+
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "schemaVersion": schema_ver,
+            "sizeKib": size_kib,
+            "uptimeSecs": uptime_secs,
+            "storage": st,
+            "capabilities": caps,
+        }));
+    }
+
+    let cap_flags = [
+        (caps.gemini, "gemini"),
+        (caps.openrouter, "openrouter"),
+        (caps.opencode, "opencode"),
+        (caps.s3, "s3"),
+        (caps.logs_s3, "logs_s3"),
+        (caps.telegram, "telegram"),
+        (caps.memos, "memos"),
+        (caps.fuzzy_match, "cards"),
+        (caps.aliyun, "aliyun"),
+        (caps.api_auth, "api_auth"),
+    ];
+    let enabled: Vec<&str> = cap_flags
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+    let caps_s = if enabled.is_empty() {
+        txt.status_no_caps.to_string()
+    } else {
+        enabled.join(", ")
+    };
+
+    let uptime_s = format_uptime(uptime_secs);
+    let ver_s = schema_ver.to_string();
+    let kib_s = size_kib.to_string();
+    let e_s = st.entries.to_string();
+    let r_s = st.revisions.to_string();
+    let p_s = st.user_prefs.to_string();
+    let s_s = st.sessions.to_string();
+    let u_s = st.session_usage.to_string();
+    let pkv_s = st.plugin_kv.to_string();
+    ctx.reply(ctx.render(
+        txt.status_body,
+        &[
+            ("uptime", &uptime_s),
+            ("ver", &ver_s),
+            ("kib", &kib_s),
+            ("entries", &e_s),
+            ("revs", &r_s),
+            ("prefs", &p_s),
+            ("sessions", &s_s),
+            ("usage", &u_s),
+            ("pkv", &pkv_s),
+            ("caps", &caps_s),
+        ],
+    ))
+}
 
 pub(crate) fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
@@ -383,5 +475,43 @@ mod tests {
             usage_en,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("Total: 1 calls")
         ));
+
+        let status_req = parse(Request {
+            msg: "status".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let status_out = dispatch_message(
+            &rt,
+            &status_req,
+            &status_req.msg,
+            Locale::Zh,
+            rt.started_at + 65,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            status_out,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text.contains("1m5s") && text.contains("SQLite schema v")
+        ));
+
+        let status_pass = parse(Request {
+            msg: "status check for my server".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            dispatch_message(
+                &rt,
+                &status_pass,
+                &status_pass.msg,
+                Locale::En,
+                rt.started_at
+            )
+            .await
+            .unwrap(),
+            SkillOutcome::Pass
+        );
     }
 }

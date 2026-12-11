@@ -8,7 +8,7 @@ Prefix every command with /x; every example below is copy-paste ready.
 • /x/g#vs:c compare these designs — Side-by-side #vs:model PK (add #judge:model to score)
 • /x#links https://example.com summarize — Fetch web page / PDF content before AI reply
 
-💡 Send /x help for this manual · /x help <question> or /x/g help <question> to ask AI about usage
+💡 Send /x help for categories · /x help <category|cmd> for details · /x help full for the full manual · /x help <question> to ask AI
 
 [ 1. AI Chat & DSL Header ]
 Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts after first whitespace)
@@ -36,11 +36,11 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 
 [ 2. Config, Ops & Memos ]
 • /x set <key> <val> — Set aliases (/g), preset prompts (#tag), or config ($cfg); supports reply-to-message
-• /x get <key> / /x get history <key> — Read a value or up to 42 audit history entries (#raw for JSON)
+• /x get <key> / /x get history <key> / /x ls [/|#|$|kv] — Read values, up to 42 audit revisions, or browse stored entries ($ values redacted)
 • /x del <key> — Delete a stored entry
 • /x memo <text> · /xm — Create a Memos note; reply to a Memos link with /x memo or /xm to inspect status/content
 • /x links [url] — Extract or preview fetched web links (#raw / #cheerio)
-• /x list models / /x usage / /x credits / /x ly — List models (#gemini / #price / #raw), token stats, and balances
+• /x status / /x list models / /x usage / /x credits / /x ly — Runtime & SQLite status, models (#gemini / #price / #raw), token stats, and balances
 • /x logs <env> (#all / #when:<date>) · /x log <index> — Browse S3 match logs and generate presigned download links
 • /x ping / /x echo <text> / /x labels / /x tags / /x snapshot — Health check, echo, and request debug JSON
 

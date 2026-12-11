@@ -1,9 +1,9 @@
 //! Per-session user preference toggles (`pref`, `features`, `enable`, `disable`).
 
-use rb_core::Result;
-use rb_core::dsl::MAX_CONTEXT_LENGTH;
+use rb_core::dsl::{Invocation, MAX_CONTEXT_LENGTH};
 use rb_core::i18n::{Locale, LocaleTable};
-use rb_store::UserPref;
+use rb_core::{DomainError, Part, Reply, Result, Role};
+use rb_store::{Db, UserPref};
 
 use crate::skills::{SkillContext, SkillOutcome};
 
@@ -15,6 +15,9 @@ struct PrefText {
     empty: &'static str,
     len_range: &'static str,
     updated: &'static str,
+    clear_empty: &'static str,
+    clear_done: &'static str,
+    context_empty: &'static str,
 }
 
 static TEXT: LocaleTable<PrefText> = LocaleTable {
@@ -26,6 +29,9 @@ static TEXT: LocaleTable<PrefText> = LocaleTable {
         empty: "📭 当前暂无自定义功能开关（可用 /x enable context 开启）",
         len_range: "上下文长度需在 0~{max} 之间",
         updated: "已更新",
+        clear_empty: "📭 当前没有需要清空的会话记忆",
+        clear_done: "🧹 已清空当前会话记忆",
+        context_empty: "📭 当前暂无对话记忆",
     },
     en: &PrefText {
         supported_toggles: "Supported toggles: context (auto context), cheerio (link fetching)\nExample: /x enable context",
@@ -35,8 +41,70 @@ static TEXT: LocaleTable<PrefText> = LocaleTable {
         empty: "📭 No custom toggles set (use /x enable context)",
         len_range: "Context length must be between 0 and {max}",
         updated: "Updated",
+        clear_empty: "📭 No conversation memory to clear",
+        clear_done: "🧹 Conversation memory cleared",
+        context_empty: "📭 No conversation memory yet",
     },
 };
+
+pub(crate) fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
+    let txt = ctx.text(&TEXT);
+    let cleared = ctx.db().sessions().clear_context(ctx.scope())?;
+    ctx.reply(if cleared {
+        txt.clear_done
+    } else {
+        txt.clear_empty
+    })
+}
+
+pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
+    Ok(SkillOutcome::Reply(inspect_context(
+        ctx.db(),
+        ctx.inv,
+        ctx.locale,
+        ctx.now_unix,
+    )?))
+}
+
+pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) -> Result<Reply> {
+    let pref = db.prefs().effective(inv.session())?;
+    let limit = usize::from(inv.context.length().or(pref.context_len).unwrap_or(7));
+    let msgs = db.sessions().load_context(inv.session(), limit, now)?;
+    if inv.tags.has("raw") {
+        let json_val = serde_json::to_value(&msgs)
+            .map_err(|e| DomainError::internal(format!("encode context json: {e}")))?;
+        return Ok(Reply::Json(json_val));
+    }
+    if msgs.is_empty() {
+        return Ok(Reply::text(TEXT.get(loc).context_empty));
+    }
+    let mut lines = Vec::with_capacity(msgs.len());
+    for msg in msgs {
+        let emoji = match msg.role {
+            Role::System => "⚙️",
+            Role::User => "🤔",
+            Role::Assistant => "🤖",
+            Role::Tool => "🔧",
+        };
+        let snippet: String = msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!("{emoji} {}", snippet.trim()));
+    }
+    Ok(Reply::text(lines.join("\n")))
+}
 
 pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);

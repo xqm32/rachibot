@@ -476,6 +476,9 @@ pub(crate) fn format_epic_free_games(loc: Locale, payload: EpicPayload, now_unix
 }
 
 pub(crate) async fn run_free(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if !ctx.arg().trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&STORE_TEXT);
     let url = format!("{EPIC_FREE_URL}&locale={}", txt.epic_locale);
     let payload: EpicPayload = ctx
