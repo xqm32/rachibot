@@ -95,6 +95,7 @@ pub struct S3Config {
     pub bucket: String,
     pub endpoint: String,
     pub region: String,
+    pub force_path_style: Option<bool>,
 }
 
 impl Default for S3Config {
@@ -105,7 +106,16 @@ impl Default for S3Config {
             bucket: String::new(),
             endpoint: String::new(),
             region: "auto".to_string(),
+            force_path_style: None,
         }
+    }
+}
+
+fn parse_opt_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -340,26 +350,28 @@ impl Config {
             },
             db_path,
             s3: S3Config {
-                access_key_id: get("S3_ACCESS_KEY_ID"),
-                secret_access_key: Secret::new(get("S3_SECRET_ACCESS_KEY")),
-                bucket: get("S3_BUCKET"),
-                endpoint: get("S3_ENDPOINT"),
+                access_key_id: get("S3_ACCESS_KEY_ID").trim().to_string(),
+                secret_access_key: Secret::new(get("S3_SECRET_ACCESS_KEY").trim()),
+                bucket: get("S3_BUCKET").trim().to_string(),
+                endpoint: get("S3_ENDPOINT").trim().to_string(),
                 region: if s3_region.is_empty() {
                     "auto".to_string()
                 } else {
                     s3_region
                 },
+                force_path_style: parse_opt_bool(&get("S3_FORCE_PATH_STYLE")),
             },
             logs_s3: S3Config {
-                access_key_id: get("LOGS_S3_ACCESS_KEY_ID"),
-                secret_access_key: Secret::new(get("LOGS_S3_SECRET_ACCESS_KEY")),
-                bucket: get("LOGS_S3_BUCKET"),
-                endpoint: get("LOGS_S3_ENDPOINT"),
+                access_key_id: get("LOGS_S3_ACCESS_KEY_ID").trim().to_string(),
+                secret_access_key: Secret::new(get("LOGS_S3_SECRET_ACCESS_KEY").trim()),
+                bucket: get("LOGS_S3_BUCKET").trim().to_string(),
+                endpoint: get("LOGS_S3_ENDPOINT").trim().to_string(),
                 region: if logs_s3_region.is_empty() {
                     "auto".to_string()
                 } else {
                     logs_s3_region
                 },
+                force_path_style: parse_opt_bool(&get("LOGS_S3_FORCE_PATH_STYLE")),
             },
             providers: ProvidersConfig {
                 google_api_key: Secret::new(first_non_empty(&[
@@ -454,6 +466,18 @@ mod tests {
         let dc_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
         assert!(dc_cfg.capabilities().discord);
         assert_eq!(dc_cfg.discord.bot_token.as_str(), "discord-secret-tok");
+
+        env_map.insert("S3_ACCESS_KEY_ID", " ak ");
+        env_map.insert("S3_SECRET_ACCESS_KEY", " sk\n");
+        env_map.insert("S3_BUCKET", " my-bkt ");
+        env_map.insert("S3_ENDPOINT", " https://t3.storageapi.dev ");
+        env_map.insert("S3_FORCE_PATH_STYLE", "false");
+        let s3_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(s3_cfg.s3.access_key_id, "ak");
+        assert_eq!(s3_cfg.s3.secret_access_key.as_str(), "sk");
+        assert_eq!(s3_cfg.s3.bucket, "my-bkt");
+        assert_eq!(s3_cfg.s3.endpoint, "https://t3.storageapi.dev");
+        assert_eq!(s3_cfg.s3.force_path_style, Some(false));
     }
 
     #[test]
