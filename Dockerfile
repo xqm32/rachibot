@@ -31,7 +31,6 @@ COPY --from=builder /out-rachibot-migrate /rachibot-migrate
 ENV DB_PATH=/data/rachibot.db \
     PORT=3000 \
     TOKIO_WORKER_THREADS=0
-VOLUME ["/data"]
 EXPOSE 3000
 ENTRYPOINT ["/rachibot"]
 CMD ["serve"]
