@@ -1,4 +1,4 @@
-//! Stage-1 command/phrase/pattern and Stage-2 tag dispatch for compiled [`SkillId`]s.
+//! Stage-1 command/pattern and Stage-2 tag dispatch for compiled [`SkillId`]s.
 
 use rb_core::Result;
 use rb_core::dsl::Invocation;
@@ -12,23 +12,11 @@ use crate::skills::{dev, market};
 
 const PATTERN_COMMAND_PREFIXES: &[&str] = &["fx"];
 
-fn match_word_ci<'a>(msg: &'a str, prefix: &str) -> Option<&'a str> {
-    let trimmed = msg.trim_start();
-    if trimmed.len() < prefix.len() || !trimmed.is_char_boundary(prefix.len()) {
-        return None;
-    }
-    let (head, rest) = trimmed.split_at(prefix.len());
-    if !head.eq_ignore_ascii_case(prefix) {
-        return None;
-    }
-    if rest.is_empty() {
-        return Some("");
-    }
-    let first = rest.chars().next()?;
-    if !first.is_whitespace() {
-        return None;
-    }
-    Some(rest.trim_start())
+/// Decoded action from an interactive button callback payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackAction {
+    Command(String),
+    TodoComplete { group_mode: bool, id: i64 },
 }
 
 /// Returns `true` when `word` matches a registered Stage-1 command, Stage-2 tag, or pattern command.
@@ -40,34 +28,43 @@ pub fn is_known_command(word: &str) -> bool {
             .any(|p| p.eq_ignore_ascii_case(word))
 }
 
-/// Decodes interactive button callback payloads into synthetic command strings.
-pub fn decode_callback_command(data: &str) -> Option<String> {
+/// Decodes interactive button callback payloads into a typed [`CallbackAction`].
+pub fn decode_callback_action(data: &str) -> Option<CallbackAction> {
     if let Some(arg) = data.strip_prefix("v:") {
-        return Some(format!("vote {arg}"));
+        return Some(CallbackAction::Command(format!("vote {arg}")));
     }
     if let Some(rest) = data.strip_prefix("t:") {
-        if let Some(id) = rest.strip_prefix("d:") {
-            return Some(format!("todo done {id}"));
+        if let Some(id) = rest
+            .strip_prefix("d:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+        {
+            return Some(CallbackAction::TodoComplete {
+                group_mode: false,
+                id,
+            });
         }
-        return (rest == "ls").then(|| "todo".to_string());
+        return (rest == "ls").then(|| CallbackAction::Command("todo".to_string()));
     }
     if let Some(rest) = data.strip_prefix("tg:") {
-        if let Some(id) = rest.strip_prefix("d:") {
-            return Some(format!("todo group done {id}"));
+        if let Some(id) = rest
+            .strip_prefix("d:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+        {
+            return Some(CallbackAction::TodoComplete {
+                group_mode: true,
+                id,
+            });
         }
-        return (rest == "ls").then(|| "todo group".to_string());
+        return (rest == "ls").then(|| CallbackAction::Command("todo group".to_string()));
     }
-    data.strip_prefix("cmd:").map(str::to_string)
+    data.strip_prefix("cmd:")
+        .map(|s| CallbackAction::Command(s.to_string()))
 }
 
-/// Resolves a Stage-1 command trigger (longest multi-word phrase first, then first-word lookup)
-/// without allocating or touching I/O.
+/// Resolves a Stage-1 command trigger by first word without allocating or touching I/O.
 pub fn lookup_trigger_for_message(msg: &str) -> Option<(SkillId, &str, &str)> {
-    for &(phrase, skill) in SkillId::PHRASES {
-        if let Some(arg) = match_word_ci(msg, phrase) {
-            return Some((skill, phrase, arg));
-        }
-    }
     let (first, arg) = split_first_word(msg);
     if first.is_empty() {
         return None;
@@ -170,9 +167,8 @@ mod tests {
     use crate::skills::registry::SkillCategory;
 
     #[test]
-    fn static_dispatch_table_has_unique_triggers_phrases_and_tags() {
+    fn static_dispatch_table_has_unique_triggers_and_tags() {
         let mut seen_triggers = HashSet::new();
-        let mut seen_phrases = HashSet::new();
         let mut seen_tags = HashSet::new();
         for &skill in SkillId::ALL {
             assert_ne!(skill.name(), "");
@@ -182,16 +178,6 @@ mod tests {
                     "duplicate skill trigger {trig:?}"
                 );
                 assert_eq!(SkillId::from_trigger(trig), Some(skill));
-            }
-            for &phrase in skill.phrases() {
-                assert!(
-                    seen_phrases.insert(phrase),
-                    "duplicate skill phrase {phrase:?}"
-                );
-                assert!(
-                    !seen_triggers.contains(phrase),
-                    "phrase overlaps trigger: {phrase:?}"
-                );
             }
             for &tag in skill.tags() {
                 assert!(seen_tags.insert(tag), "duplicate skill tag {tag:?}");
@@ -214,24 +200,34 @@ mod tests {
         assert!(is_known_command("ls"));
         assert!(is_known_command("status"));
         assert!(!is_known_command("list"));
+        assert!(!is_known_command("features"));
+        assert!(!is_known_command("enable"));
+        assert!(!is_known_command("disable"));
         assert!(!is_known_command("nonexistent"));
         assert_eq!(SkillId::from_trigger("?"), Some(SkillId::Help));
         assert_eq!(SkillId::from_trigger("💰💰"), Some(SkillId::Balance));
         assert_eq!(SkillId::from_tag("LINKS"), Some(SkillId::Links));
         assert_eq!(
-            lookup_trigger_for_message("list models llama").map(|x| x.0),
+            lookup_trigger_for_message("models llama").map(|x| x.0),
             Some(SkillId::Models)
         );
+        assert_eq!(lookup_trigger_for_message("list models llama"), None);
         assert_eq!(lookup_trigger_for_message("你好"), None);
         assert_eq!(SkillId::from_trigger("nonexistent"), None);
         assert_eq!(
-            decode_callback_command("t:d:3"),
-            Some("todo done 3".to_string())
+            decode_callback_action("t:d:3"),
+            Some(CallbackAction::TodoComplete {
+                group_mode: false,
+                id: 3,
+            })
         );
         assert_eq!(
-            decode_callback_command("tg:ls"),
-            Some("todo group".to_string())
+            decode_callback_action("tg:ls"),
+            Some(CallbackAction::Command("todo group".to_string()))
         );
-        assert_eq!(decode_callback_command("v:2"), Some("vote 2".to_string()));
+        assert_eq!(
+            decode_callback_action("v:2"),
+            Some(CallbackAction::Command("vote 2".to_string()))
+        );
     }
 }

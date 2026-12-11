@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
-use rb_core::{ActionButton, Request, Result};
+use rb_core::time::now_unix_secs;
+use rb_core::{ActionButton, Request, Result, SessionKey};
 
 struct TelegramText {
     welcome: &'static str,
@@ -36,7 +37,7 @@ use crate::edge::telegram::parse::{BotCommand, chat_group, message_has_at_mentio
 use crate::edge::telegram::types::{ReplyTarget, TgChat, Update};
 use crate::engine::Engine;
 use crate::infra::CardRenderOutput;
-use crate::skills::decode_callback_command;
+use crate::skills::{CallbackAction, decode_callback_action};
 
 const MAX_TELEGRAM_FILE_BYTES: usize = 12 << 20;
 const MAX_BOT_CONCURRENT_JOBS: usize = 64;
@@ -365,20 +366,45 @@ impl TelegramBot {
             ..Default::default()
         });
 
-        let Some(cmd_text) = decode_callback_command(&data) else {
+        let Some(action) = decode_callback_action(&data) else {
             let _ = self.api.answer_callback_query(&query_id, "").await;
             return;
         };
 
-        let res = self
-            .engine
-            .execute(Request {
-                qq,
-                group,
-                msg: cmd_text,
-                ..Default::default()
-            })
-            .await;
+        let res = match action {
+            CallbackAction::TodoComplete { group_mode, id } => {
+                let loc = self
+                    .engine
+                    .db()
+                    .prefs()
+                    .effective(SessionKey {
+                        qq: &qq,
+                        group: &group,
+                    })
+                    .ok()
+                    .and_then(|p| p.lang)
+                    .unwrap_or_default();
+                crate::skills::collab::todo::complete_from_button(
+                    self.engine.db(),
+                    &qq,
+                    &group,
+                    group_mode,
+                    id,
+                    loc,
+                    now_unix_secs(),
+                )
+            }
+            CallbackAction::Command(cmd_text) => {
+                self.engine
+                    .execute(Request {
+                        qq,
+                        group,
+                        msg: cmd_text,
+                        ..Default::default()
+                    })
+                    .await
+            }
+        };
 
         match res {
             Ok(reply) => {

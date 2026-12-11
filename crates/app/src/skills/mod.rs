@@ -8,7 +8,7 @@
 //!    using `ctx.text(&TEXT)`, `ctx.render(...)`, `ctx.ns::<T>(...)`, `ctx.get_json*`, and
 //!    `ctx.reply(...)` / `ctx.prompt(...)` / `ctx.usage(...)`.
 //! 3. Add one declarative entry to `define_skills!` in [registry](registry) specifying variant,
-//!    triggers, optional multi-word phrases, tags, and handler.
+//!    triggers, optional tags, and handler.
 
 pub mod collab;
 pub mod context;
@@ -24,7 +24,7 @@ pub mod registry;
 
 pub use context::{PostProcessor, PromptPatch, SkillContext, SkillOutcome, TriggerKind};
 pub use dispatch::{
-    decode_callback_command, dispatch_message, dispatch_resolved, dispatch_tag, is_known_command,
-    lookup_trigger_for_message,
+    CallbackAction, decode_callback_action, dispatch_message, dispatch_resolved, dispatch_tag,
+    is_known_command, lookup_trigger_for_message,
 };
 pub use registry::{SkillCategory, SkillId};

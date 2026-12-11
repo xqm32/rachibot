@@ -299,9 +299,14 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(ctx_empty_en, Reply::text("📭 No conversation memory yet"));
+        assert!(matches!(
+            ctx_empty_en,
+            Reply::Text { ref text, .. }
+                if text.contains("Context memory: off (limit 7 turns)")
+                    && text.contains("No conversation memory yet")
+        ));
 
-        // Chain & name builtins via alias resolution
+        // Empty prefixed route shows alias chain; regular words like `name`/`chain` proceed to AI.
         engine
             .db()
             .entries()
@@ -316,7 +321,7 @@ mod tests {
         let chain = engine
             .execute(Request {
                 qq: "u1".to_string(),
-                msg: "/fast chain".to_string(),
+                msg: "/fast".to_string(),
                 ..Default::default()
             })
             .await
@@ -326,19 +331,38 @@ mod tests {
             Reply::text("/fast -> /g -> /gemini/gemini-2.5-flash")
         );
 
-        let name = engine
+        let name_err = engine
             .execute(Request {
                 qq: "u1".to_string(),
                 msg: "/fast name".to_string(),
                 ..Default::default()
             })
             .await
-            .unwrap();
-        assert_eq!(name, Reply::text("gemini/gemini-2.5-flash"));
+            .unwrap_err();
+        assert!(
+            name_err
+                .user_message()
+                .contains("GOOGLE_GENERATIVE_AI_API_KEY")
+        );
+
+        let chain_err = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "/fast chain".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            chain_err
+                .user_message()
+                .contains("GOOGLE_GENERATIVE_AI_API_KEY")
+        );
 
         let snap = engine.metrics();
         assert!(snap.requests_total >= 6);
-        assert!(snap.skill_turns >= 4);
+        assert!(snap.skill_turns >= 3);
+        assert!(snap.ai_turns >= 2);
     }
 
     #[tokio::test]

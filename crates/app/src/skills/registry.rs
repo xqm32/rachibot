@@ -155,7 +155,6 @@ macro_rules! define_skills {
     ($(
         $variant:ident => $name:literal, $cat:ident, $mode:ident, $handler:path,
         [$($trig:literal),* $(,)?]
-        $(phrases [$($phrase:literal),* $(,)?])?
         $(tags [$($tag:literal),* $(,)?])?
         $(prefixed: $prefixed:expr)?
         , $zh:literal, $en:literal
@@ -170,11 +169,6 @@ macro_rules! define_skills {
         impl SkillId {
             /// Exhaustive list of every registered skill variant.
             pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
-
-            /// Auto-generated multi-word command phrase table checked before single-word triggers.
-            pub const PHRASES: &'static [(&'static str, Self)] = &[
-                $($($(($phrase, Self::$variant),)*)?)*
-            ];
 
             /// Canonical identifier for diagnostics and testing.
             pub const fn name(self) -> &'static str {
@@ -201,13 +195,6 @@ macro_rules! define_skills {
             pub const fn triggers(self) -> &'static [&'static str] {
                 match self {
                     $(Self::$variant => &[$($trig,)*],)*
-                }
-            }
-
-            /// Stage-1 multi-word lowercase phrase triggers routed to this skill.
-            pub const fn phrases(self) -> &'static [&'static str] {
-                match self {
-                    $(Self::$variant => &[$($($phrase,)*)?],)*
                 }
             }
 
@@ -292,7 +279,7 @@ define_skills! {
         "读取已保存的别名、标签或键值", "Read a saved alias, preset, or KV entry";
     Ls       => "ls",       Storage, sync,  core::kv::run_ls,        ["ls"],
         "浏览配置条目（/ 别名、# 标签、$ 脱敏配置、kv）", "Browse stored entries (/, #, $, kv)";
-    History  => "history",  Storage, sync,  core::kv::run_history,   ["history"] phrases ["get history"],
+    History  => "history",  Storage, sync,  core::kv::run_history,   ["history"],
         "查看指定配置项的历史修改记录（最多 42 条）", "View up to 42 revision records for an entry";
     Del      => "del",      Storage, sync,  core::kv::run_del,       ["del"],
         "删除指定的配置条目", "Delete a stored entry";
@@ -300,15 +287,15 @@ define_skills! {
     Clear    => "clear",    Session, sync,  core::pref::run_clear,   ["clear"],
         "清空当前会话的多轮对话记忆", "Clear multi-turn conversation memory";
     Context  => "context",  Session, sync,  core::pref::run_context, ["context"],
-        "查看当前会话保留的对话上下文", "Inspect active conversation memory";
-    Pref     => "pref",     Session, sync,  core::pref::run,         ["pref", "features", "enable", "disable"],
+        "查看、开关或设置会话对话上下文", "Inspect, toggle, or size session memory";
+    Pref     => "pref",     Session, sync,  core::pref::run,         ["pref"],
         "查看或切换个人偏好（context / cheerio / length / lang）", "View or toggle session prefs (context, cheerio, length, lang)";
     Usage    => "usage",    Session, sync,  core::ops::run_usage,    ["usage"],
         "查看当前会话 Token 与费用累计统计", "Show cumulative session token & cost stats";
 
     Status   => "status",   Ops,     sync,  core::ops::run_status,   ["status"],
         "查看运行时长、SQLite 状态与已启用能力", "Show runtime uptime, SQLite stats, and capabilities";
-    Models   => "models",   Ops,     async, core::ops::run_models,   ["models"] phrases ["list models"],
+    Models   => "models",   Ops,     async, core::ops::run_models,   ["models"],
         "列出可用上游模型列表（支持 #gemini / #price / #raw）", "List available models (#gemini / #price / #raw)";
     Credits  => "credits",  Ops,     async, core::ops::run_credits,  ["credits"],
         "查看 OpenRouter 账户额度与消耗", "Check OpenRouter credit balance and usage";
@@ -328,7 +315,7 @@ define_skills! {
 
     // --- Collaboration ---
     Todo  => "todo",  Collab, sync, collab::todo::run,  ["todo", "td", "待办"] prefixed: true,
-        "个人/群待办清单与 AI 规划拆分", "Personal/group Todo board & AI planner";
+        "个人/群待办清单与 LLM 原生智能助手", "Personal/group Todo board & LLM-first assistant";
     Vote  => "vote",  Collab, sync, collab::vote::run,  ["vote"],
         "发起、参与或结束群投票（#anon / #multi）", "Create, cast, or close group polls (#anon / #multi)";
     Quote => "quote", Collab, sync, collab::quote::run, ["quote"],

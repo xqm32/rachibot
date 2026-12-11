@@ -24,28 +24,27 @@
 • /x# 内容 — 井号加空格转义，跳过内置命令直接发给 AI（例：/x# clear、/x/g# clear）
 
 2. 链接抓取与流式输出
-• 网页抓正文 — 消息或引用带链接时加 #links 自动抓取网页/PDF（如 /x/g#links），搭配 #cheerio 或 /x enable cheerio 提取纯净正文
+• 网页抓正文 — 消息或引用带链接时加 #links 自动抓取网页/PDF（如 /x/g#links），搭配 #cheerio 或 /x pref cheerio on 提取纯净正文
 • 流式推送 — `curl` 请求携带 Accept: text/event-stream 时实时输出 SSE 事件流；Telegram 会流式渐进编辑消息
 
-3. 上下文与语言切换
+3. 上下文与偏好切换
 • /x clear — 清空当前会话记忆
-• /x context — 查看当前会话记忆摘要（/x#raw context 看 JSON）
+• /x context [on|off|<N>|clear] — 查看当前记忆（#raw 看 JSON），或开启/关闭默认上下文、设置轮数（0~42）、清空记忆
 • /x lang [zh|en|reset] — 切换会话默认语言（默认 zh）；单次消息可用 /x#en / /x#zh 覆盖
-• /x enable / /x disable <context|cheerio> — 开关自动上下文或链接抓取
-• /x features — 查看当前生效偏好（/x#reset features 重置，/x#raw features 看 JSON）
+• /x pref [context|cheerio|length|lang|reset] [值] — 查看或修改当前生效偏好（/x pref reset 重置，/x#raw pref 看 JSON）
 
 【二、配置、运维与 Memos】
 • /x set <键名> <内容> — 设置别名（/g）、预设标签（#tag）或配置（$cfg），支持回复消息写入
-• /x get <键名> / /x get history <键名> / /x ls [/|#|$|kv] — 读取配置、审计历史（最多 42 条）或按类别浏览已存条目（$ 值自动脱敏）
+• /x get <键名> / /x history <键名> / /x ls [/|#|$|kv] — 读取配置、审计历史（最多 42 条）或按类别浏览已存条目（$ 值自动脱敏）
 • /x del <键名> — 删除指定键值配置
 • /x memo <内容> · /xm — 创建 Memos 笔记；回复 Memos 链接发 /x memo 或 /xm 查询内容与后台状态
 • /x links [链接] — 查看提取到的链接或抓取预览（支持 #raw / #cheerio）
-• /x status / /x list models / /x usage / /x credits / /x ly — 运行时长与 SQLite 状态、可用模型（#gemini / #price / #raw）、用量与账户余额
+• /x status / /x models / /x usage / /x credits / /x ly — 运行时长与 SQLite 状态、可用模型（#gemini / #price / #raw）、用量与账户余额
 • /x logs <环境>（#all / #when:<日期>）· /x log <序号> — 检索 S3 对局日志并生成预签名下载链接
 • /x ping / /x echo <文本> / /x labels / /x tags / /x snapshot — 连通性、回显与请求调试
 
 【三、协作效率（待办 · 投票 · 语录）】
-• /x todo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask] — 个人/群待办清单与 AI 待办助手（快捷：/x td、/x 待办）
+• /x todo [群待办加 #group] [自然语言指令] — 不带文字直接查看待办清单（0 延迟，支持 #all / #done / #raw）；附带自然语言、回复消息或图片时直接交给 LLM 智能增删改查/拆解/规划（加 #preview 预览变更，快捷：/x td、/x 待办）
 • /x vote <主题> | <选项1> | <选项2>... · /x vote <序号> · /x vote close — 发起/参与/结束群投票（#anon 匿名，#multi 多选）
 • /x quote [add|rm|list|关键词] — 群语录库随机抽签、收录（支持回复消息）与检索
 

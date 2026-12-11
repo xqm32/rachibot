@@ -185,19 +185,6 @@ async fn prepare_turn_localized(
     };
     let (image_opts, img_consumed) = extract_image_options(&target, &effective_tags);
 
-    if !inv.escaped && (effective_tags.has_bare("name") || eff_msg == "name") {
-        metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-        return Ok(TurnPreparation::Immediate(Reply::text(
-            resolved.target_spec,
-        )));
-    }
-    if !inv.escaped && (effective_tags.has_bare("chain") || eff_msg == "chain") {
-        metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-        return Ok(TurnPreparation::Immediate(Reply::text(format_alias_chain(
-            &resolved.chain,
-        ))));
-    }
-
     let skip_context =
         patch.skip_context && !inv.context.enabled() && !effective_tags.has("context");
     let (history, explicit_len) = if skip_context {

@@ -25,14 +25,14 @@ static TEXT: LocaleTable<EntriesText> = LocaleTable {
     zh: &EntriesText {
         missing_model: "未指定模型，请在消息开头加上 /别名 或 /provider/model\n示例：/x/g 你好",
         max_depth: "模型别名跳转层级过深（最多 {max} 层），请检查 /x set 配置",
-        not_found: "未找到模型别名 {display}（调用链：{chain}），可用 /x set /{suffix} <provider/model> 设置，或发 /x list models 查看可用模型",
+        not_found: "未找到模型别名 {display}（调用链：{chain}），可用 /x set /{suffix} <provider/model> 设置，或发 /x models 查看可用模型",
         empty: "模型别名 /{name} 的配置为空，请用 /x set 重新设置",
         cycle: "检测到模型别名循环引用：{chain}，请用 /x set 修改",
     },
     en: &EntriesText {
         missing_model: "No model specified. Prefix your message with /alias or /provider/model\nExample: /x/g hello",
         max_depth: "Model alias chain exceeded max depth ({max} hops); check your /x set aliases",
-        not_found: "Model alias {display} not found (chain: {chain}); set it with /x set /{suffix} <provider/model> or run /x list models",
+        not_found: "Model alias {display} not found (chain: {chain}); set it with /x set /{suffix} <provider/model> or run /x models",
         empty: "Model alias /{name} is empty; reconfigure it with /x set",
         cycle: "Cycle detected in model aliases: {chain}; fix with /x set",
     },

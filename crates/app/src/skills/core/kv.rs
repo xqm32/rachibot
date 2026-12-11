@@ -39,7 +39,7 @@ static TEXT: LocaleTable<KvText> = LocaleTable {
         set_usage: "/x set <键名> <内容>（或回复消息发 /x set <键名>）",
         get_usage: "/x get <键名>（或回复键名）",
         key_not_found: "未找到键 {key}",
-        history_usage: "/x get history <键名>（或回复键名）",
+        history_usage: "/x history <键名>（或回复键名）",
         history_not_found: "未找到 {key} 的修改历史",
         del_usage: "/x del <键名>（或回复键名）",
         del_done: "🗑️ 已删除 {key}",
@@ -50,7 +50,7 @@ static TEXT: LocaleTable<KvText> = LocaleTable {
         set_usage: "/x set <key> <value> (or reply to a message with /x set <key>)",
         get_usage: "/x get <key> (or reply to a key)",
         key_not_found: "Key {key} not found",
-        history_usage: "/x get history <key> (or reply to a key)",
+        history_usage: "/x history <key> (or reply to a key)",
         history_not_found: "No history found for {key}",
         del_usage: "/x del <key> (or reply to a key)",
         del_done: "🗑️ Deleted {key}",
@@ -83,10 +83,7 @@ pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
-    let (first, tail) = ctx.split_arg();
-    if first.eq_ignore_ascii_case("history") {
-        return exec_history(ctx, txt, tail);
-    }
+    let (first, _) = ctx.split_arg();
     if !first.is_empty() && !first.starts_with(['/', '#', '$']) && is_english_stopword(first) {
         return Ok(SkillOutcome::Pass);
     }
@@ -124,7 +121,7 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
         first
     };
     if key.is_empty() {
-        return Err(ctx.usage(txt.history_usage, "/x get history /g"));
+        return Err(ctx.usage(txt.history_usage, "/x history /g"));
     }
     let (kind, normalized_name) = parse_logical_key(key);
     let revisions = ctx.db().entries().revisions(kind, &normalized_name)?;
@@ -300,7 +297,7 @@ mod tests {
             SkillOutcome::Reply(Reply::text("gemini/gemini-2.5-flash"))
         );
 
-        let hist_out = run_cmd(&rt, "get history /fast", Locale::En).await.unwrap();
+        let hist_out = run_cmd(&rt, "history /fast", Locale::En).await.unwrap();
         assert!(matches!(
             hist_out,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("gemini/gemini-2.5-flash") && text.contains("u1")

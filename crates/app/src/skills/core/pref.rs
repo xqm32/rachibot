@@ -1,7 +1,7 @@
-//! Per-session user preference toggles (`pref`, `features`, `enable`, `disable`).
+//! Per-session memory & preference controls (`clear`, `context`, `pref`).
 
 use rb_core::dsl::{Invocation, MAX_CONTEXT_LENGTH};
-use rb_core::i18n::{Locale, LocaleTable};
+use rb_core::i18n::{self, Locale, LocaleTable};
 use rb_core::{DomainError, Part, Reply, Result, Role};
 use rb_store::{Db, UserPref};
 
@@ -12,9 +12,13 @@ struct PrefText {
     disabled: &'static str,
     reset: &'static str,
     len_range: &'static str,
+    len_updated: &'static str,
     updated: &'static str,
     clear_empty: &'static str,
     clear_done: &'static str,
+    context_header: &'static str,
+    context_on: &'static str,
+    context_off: &'static str,
     context_empty: &'static str,
 }
 
@@ -24,9 +28,13 @@ static TEXT: LocaleTable<PrefText> = LocaleTable {
         disabled: "✅ 已关闭 {feat}",
         reset: "🧹 已重置当前会话偏好",
         len_range: "上下文长度需在 0~{max} 之间",
+        len_updated: "✅ 默认上下文轮数已设为 {len}",
         updated: "已更新",
         clear_empty: "📭 当前没有需要清空的会话记忆",
         clear_done: "🧹 已清空当前会话记忆",
+        context_header: "🧠 上下文记忆：{state}（上限 {len} 轮）",
+        context_on: "已开启",
+        context_off: "未开启",
         context_empty: "📭 当前暂无对话记忆",
     },
     en: &PrefText {
@@ -34,17 +42,18 @@ static TEXT: LocaleTable<PrefText> = LocaleTable {
         disabled: "✅ Disabled {feat}",
         reset: "🧹 Session preferences reset",
         len_range: "Context length must be between 0 and {max}",
+        len_updated: "✅ Default context length set to {len}",
         updated: "Updated",
         clear_empty: "📭 No conversation memory to clear",
         clear_done: "🧹 Conversation memory cleared",
+        context_header: "🧠 Context memory: {state} (limit {len} turns)",
+        context_on: "enabled",
+        context_off: "off",
         context_empty: "📭 No conversation memory yet",
     },
 };
 
-pub(crate) fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
+fn clear_session_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let cleared = ctx.db().sessions().clear_context(ctx.scope())?;
     ctx.reply(if cleared {
@@ -54,19 +63,62 @@ pub(crate) fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     })
 }
 
-pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
     }
-    Ok(SkillOutcome::Reply(inspect_context(
-        ctx.db(),
-        ctx.inv,
-        ctx.locale,
-        ctx.now_unix,
-    )?))
+    clear_session_context(ctx)
+}
+
+pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let trimmed = ctx.arg().trim();
+    if trimmed.is_empty() {
+        return Ok(SkillOutcome::Reply(inspect_context(
+            ctx.db(),
+            ctx.inv,
+            ctx.locale,
+            ctx.now_unix,
+        )?));
+    }
+    if trimmed.split_whitespace().count() > 1 {
+        return Ok(SkillOutcome::Pass);
+    }
+
+    let txt = ctx.text(&TEXT);
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "clear" {
+        return clear_session_context(ctx);
+    }
+    if let Some(enable) = parse_bool_token(&lower) {
+        ctx.db()
+            .prefs()
+            .update(&ctx.inv.qq, ctx.scope().pref_scope(), |p| {
+                p.context_enabled = Some(enable);
+            })?;
+        let tpl = if enable { txt.enabled } else { txt.disabled };
+        return ctx.reply(ctx.render(tpl, &[("feat", "context")]));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let max_str = MAX_CONTEXT_LENGTH.to_string();
+        let range_err = || ctx.bad_input(txt.len_range, &[("max", &max_str)]);
+        let n: u8 = trimmed.parse().map_err(|_| range_err())?;
+        if n > MAX_CONTEXT_LENGTH {
+            return Err(range_err());
+        }
+        ctx.db()
+            .prefs()
+            .update(&ctx.inv.qq, ctx.scope().pref_scope(), |p| {
+                p.context_len = Some(n);
+            })?;
+        let n_str = n.to_string();
+        return ctx.reply(ctx.render(txt.len_updated, &[("len", &n_str)]));
+    }
+
+    Ok(SkillOutcome::Pass)
 }
 
 pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) -> Result<Reply> {
+    let txt = TEXT.get(loc);
     let pref = db.prefs().effective(inv.session())?;
     let limit = usize::from(inv.context.length().or(pref.context_len).unwrap_or(7));
     let msgs = db.sessions().load_context(inv.session(), limit, now)?;
@@ -75,10 +127,18 @@ pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) 
             .map_err(|e| DomainError::internal(format!("encode context json: {e}")))?;
         return Ok(Reply::Json(json_val));
     }
+    let state = if inv.context.enabled() || pref.context_enabled.unwrap_or(false) {
+        txt.context_on
+    } else {
+        txt.context_off
+    };
+    let len_str = limit.to_string();
+    let header = i18n::render(txt.context_header, &[("state", state), ("len", &len_str)]);
     if msgs.is_empty() {
-        return Ok(Reply::text(TEXT.get(loc).context_empty));
+        return Ok(Reply::text(format!("{header}\n{}", txt.context_empty)));
     }
-    let mut lines = Vec::with_capacity(msgs.len());
+    let mut lines = Vec::with_capacity(msgs.len() + 1);
+    lines.push(header);
     for msg in msgs {
         let emoji = match msg.role {
             Role::System => "⚙️",
@@ -103,45 +163,7 @@ pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) 
 pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let scope = ctx.scope().pref_scope();
-    let tok = ctx.trigger.token();
     let arg = ctx.arg();
-    if tok.eq_ignore_ascii_case("enable") || tok.eq_ignore_ascii_case("disable") {
-        let enable = tok.eq_ignore_ascii_case("enable");
-        let (feat_raw, _) = ctx.split_arg();
-        let feat = feat_raw.to_ascii_lowercase();
-        if feat.is_empty() {
-            let cmd = if enable { "enable" } else { "disable" };
-            return Err(ctx.usage(
-                &format!("/x {cmd} <context|cheerio>"),
-                &format!("/x {cmd} context"),
-            ));
-        }
-        match feat.as_str() {
-            "context" => {
-                ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                    p.context_enabled = Some(enable);
-                })?;
-            }
-            "cheerio" => {
-                ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                    p.cheerio_enabled = Some(enable);
-                })?;
-            }
-            _ => {
-                return Ok(SkillOutcome::Pass);
-            }
-        }
-        let tpl = if enable { txt.enabled } else { txt.disabled };
-        return ctx.reply(ctx.render(tpl, &[("feat", &feat)]));
-    }
-
-    if tok.eq_ignore_ascii_case("features")
-        && !arg.trim().is_empty()
-        && !arg.trim().eq_ignore_ascii_case("reset")
-        && !arg.trim().eq_ignore_ascii_case("clear")
-    {
-        return Ok(SkillOutcome::Pass);
-    }
 
     if ctx.has_tag("reset")
         || arg.trim().eq_ignore_ascii_case("reset")
@@ -348,28 +370,62 @@ mod tests {
     use crate::testing::test_runtime;
 
     #[tokio::test]
-    async fn enable_and_pref_length_work() {
+    async fn context_controls_and_pref_length_work() {
         let rt = test_runtime();
 
-        let inv_en = parse(Request {
+        for (msg, expected) in [
+            ("context on", "Enabled context"),
+            ("context 15", "length set to 15"),
+            ("context off", "Disabled context"),
+        ] {
+            let inv = parse(Request {
+                qq: "u1".to_string(),
+                group: "g1".to_string(),
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains(expected)),
+                "unexpected outcome for {msg}"
+            );
+        }
+
+        let nl_inv = parse(Request {
             qq: "u1".to_string(),
             group: "g1".to_string(),
-            msg: "enable context".to_string(),
+            msg: "context of this paper".to_string(),
             ..Default::default()
         })
         .unwrap();
-        let en_on = dispatch_message(&rt, &inv_en, &inv_en.msg, Locale::En, 1000)
-            .await
-            .unwrap();
+        assert_eq!(
+            dispatch_message(&rt, &nl_inv, &nl_inv.msg, Locale::En, 1000)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+
+        let clear_inv = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "context clear".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
         assert!(matches!(
-            en_on,
-            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("Enabled context")
+            dispatch_message(&rt, &clear_inv, &clear_inv.msg, Locale::En, 1000)
+                .await
+                .unwrap(),
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("No conversation memory")
         ));
 
         let len_req = parse(Request {
             qq: "u1".to_string(),
             group: "g1".to_string(),
-            msg: "pref length 15".to_string(),
+            msg: "pref length 12".to_string(),
             ..Default::default()
         })
         .unwrap();
@@ -378,18 +434,17 @@ mod tests {
             .unwrap();
         assert!(matches!(
             pref_len,
-            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("length: 15")
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("length: 12")
         ));
-        assert_eq!(
-            rt.db
-                .prefs()
-                .effective(rb_core::SessionKey {
-                    qq: "u1",
-                    group: "g1"
-                })
-                .unwrap()
-                .context_len,
-            Some(15)
-        );
+        let eff = rt
+            .db
+            .prefs()
+            .effective(rb_core::SessionKey {
+                qq: "u1",
+                group: "g1",
+            })
+            .unwrap();
+        assert_eq!(eff.context_enabled, Some(false));
+        assert_eq!(eff.context_len, Some(12));
     }
 }

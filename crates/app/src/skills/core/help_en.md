@@ -24,28 +24,27 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 • /x# <body> — Bare # + space escape skips built-in commands (e.g. /x# clear)
 
 1.2 Links & Streaming
-• Web link reader — Add #links (e.g. /x/g#links) to fetch URLs/PDFs from the message or reply; pair with #cheerio or /x enable cheerio for clean HTML5 text extraction
+• Web link reader — Add #links (e.g. /x/g#links) to fetch URLs/PDFs from the message or reply; pair with #cheerio or /x pref cheerio on for clean HTML5 text extraction
 • Streaming output — Send Accept: text/event-stream with curl for live SSE events; Telegram edits messages progressively
 
-1.3 Context & Language Preferences
+1.3 Context & Preferences
 • /x clear — Clear conversation memory in this chat
-• /x context — Inspect conversation memory summary (/x#raw context for JSON)
+• /x context [on|off|<N>|clear] — Inspect conversation memory (#raw for JSON), toggle auto-context, set turn limit (0–42), or clear memory
 • /x lang [zh|en|reset] — Show or switch session language (default zh); one-off override via /x#en or /x#zh
-• /x enable / /x disable <context|cheerio> — Toggle auto memory or web link fetching
-• /x features — Inspect active preferences (/x#reset features to clear, /x#raw features for JSON)
+• /x pref [context|cheerio|length|lang|reset] [val] — View or update active preferences (/x pref reset to clear, /x#raw pref for JSON)
 
 [ 2. Config, Ops & Memos ]
 • /x set <key> <val> — Set aliases (/g), preset prompts (#tag), or config ($cfg); supports reply-to-message
-• /x get <key> / /x get history <key> / /x ls [/|#|$|kv] — Read values, up to 42 audit revisions, or browse stored entries ($ values redacted)
+• /x get <key> / /x history <key> / /x ls [/|#|$|kv] — Read values, up to 42 audit revisions, or browse stored entries ($ values redacted)
 • /x del <key> — Delete a stored entry
 • /x memo <text> · /xm — Create a Memos note; reply to a Memos link with /x memo or /xm to inspect status/content
 • /x links [url] — Extract or preview fetched web links (#raw / #cheerio)
-• /x status / /x list models / /x usage / /x credits / /x ly — Runtime & SQLite status, models (#gemini / #price / #raw), token stats, and balances
+• /x status / /x models / /x usage / /x credits / /x ly — Runtime & SQLite status, models (#gemini / #price / #raw), token stats, and balances
 • /x logs <env> (#all / #when:<date>) · /x log <index> — Browse S3 match logs and generate presigned download links
 • /x ping / /x echo <text> / /x labels / /x tags / /x snapshot — Health check, echo, and request debug JSON
 
 [ 3. Collaboration (Todo · Vote · Quote) ]
-• /x todo [group] [add|done|undone|edit|prio|due|rm|clear|all|ai|plan|split|extract|review|ask] — Personal/group Todo board & AI planner (alias: /x td)
+• /x todo [#group] [natural language prompt] — Instant board view when empty (#all / #done / #raw); any text, reply, or image goes straight to the LLM assistant to add/complete/edit/split/plan (#preview for dry run; alias: /x td)
 • /x vote <topic> | <opt1> | <opt2>... · /x vote <idx> · /x vote close — Start, vote on, and close polls (#anon, #multi)
 • /x quote [add|rm|list|keyword] — Group quote bank (random draw, save from reply, keyword search)
 

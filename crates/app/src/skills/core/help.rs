@@ -15,7 +15,6 @@ struct HelpText {
     overview_footer: &'static str,
     cat_header: &'static str,
     triggers_label: &'static str,
-    phrases_label: &'static str,
     tags_label: &'static str,
     prefixed_label: &'static str,
     yes: &'static str,
@@ -31,7 +30,6 @@ static TEXT: LocaleTable<HelpText> = LocaleTable {
         overview_footer: "💡 下一步：\n• /x help <分类> — 查看分类下的全部命令（如 /x help ops）\n• /x help <命令> — 查看单条命令详情（如 /x help todo）\n• /x help full — 查看完整使用手册\n• /x help <问题> — 直接向 AI 询问用法",
         cat_header: "📂 {label}（{slug}）",
         triggers_label: "触发词",
-        phrases_label: "短语",
         tags_label: "标签",
         prefixed_label: "支持带 /模型 前缀 enrich",
         yes: "是",
@@ -45,7 +43,6 @@ static TEXT: LocaleTable<HelpText> = LocaleTable {
         overview_footer: "💡 Next:\n• /x help <category> — List commands in a category (e.g. /x help ops)\n• /x help <command> — Inspect one command (e.g. /x help todo)\n• /x help full — View the full reference manual\n• /x help <question> — Ask AI how to do something",
         cat_header: "📂 {label} ({slug})",
         triggers_label: "Triggers",
-        phrases_label: "Phrases",
         tags_label: "Tags",
         prefixed_label: "Supports /model prefix",
         yes: "yes",
@@ -107,10 +104,6 @@ fn render_skill_detail(skill: SkillId, loc: Locale, txt: &HelpText) -> String {
     let trigs: Vec<String> = skill.triggers().iter().map(|t| format!("/x {t}")).collect();
     if !trigs.is_empty() {
         let _ = write!(out, "\n• {}：{}", txt.triggers_label, trigs.join(" · "));
-    }
-    if !skill.phrases().is_empty() {
-        let ph: Vec<String> = skill.phrases().iter().map(|p| format!("/x {p}")).collect();
-        let _ = write!(out, "\n• {}：{}", txt.phrases_label, ph.join(" · "));
     }
     if !skill.tags().is_empty() {
         let tags: Vec<String> = skill.tags().iter().map(|t| format!("#{t}")).collect();

@@ -158,17 +158,19 @@ pub(crate) fn apply_todo_ai_response(
                 .join("\n"),
         );
     }
-    let (pending, done) = board.counts();
-    let label = if group_mode {
-        txt.group_label
-    } else {
-        txt.personal_label
-    };
-    let (p_s, d_s) = (pending.to_string(), done.to_string());
-    sections.push(i18n::render(
-        txt.counts_footer,
-        &[("label", label), ("pending", &p_s), ("done", &d_s)],
-    ));
+    if !logs.is_empty() {
+        let (pending, done) = board.counts();
+        let label = if group_mode {
+            txt.group_label
+        } else {
+            txt.personal_label
+        };
+        let (p_s, d_s) = (pending.to_string(), done.to_string());
+        sections.push(i18n::render(
+            txt.counts_footer,
+            &[("label", label), ("pending", &p_s), ("done", &d_s)],
+        ));
+    }
     sections.join("\n\n")
 }
 
@@ -266,6 +268,14 @@ fn apply_actions(
                     changed = true;
                     let n_s = n.to_string();
                     logs.push(i18n::render(ai.cleared_done_log, &[("n", &n_s)]));
+                }
+            }
+            "clear_all" => {
+                let n = board.clear_all();
+                if n > 0 {
+                    changed = true;
+                    let n_s = n.to_string();
+                    logs.push(i18n::render(ai.cleared_all_log, &[("n", &n_s)]));
                 }
             }
             "" => {}
