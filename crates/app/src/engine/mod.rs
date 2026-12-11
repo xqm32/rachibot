@@ -403,6 +403,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tag_alias_does_not_hijack_stage1_commands() {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "gemini", "openai/gpt-5", "u1", 1)
+            .unwrap();
+
+        // `#gemini` on Stage-1 `models` must trigger Gemini model listing, not `/gemini` AI alias.
+        let models_err = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "#gemini#en models".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            models_err
+                .user_message()
+                .contains("GOOGLE_GENERATIVE_AI_API_KEY")
+        );
+
+        // `#gemini` on normal AI prompts must still route via `/gemini` (`openai/gpt-5` -> OpenRouter).
+        let chat_err = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "#gemini#en hello world".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(chat_err.user_message().contains("OPENROUTER_API_KEY"));
+
+        // Explicit `/gemini` model prefix must still bypass non-prefixed Stage-1 `models`.
+        let explicit_err = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "/gemini#en models".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(explicit_err.user_message().contains("OPENROUTER_API_KEY"));
+    }
+
+    #[tokio::test]
     async fn race_timeout_without_memos_returns_localized_timeout_unavailable() {
         let mut cfg = Config::default();
         cfg.server.rate_limit_per_min = 60;

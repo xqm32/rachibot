@@ -94,18 +94,9 @@ async fn prepare_turn_localized(
     let now = rb_core::time::now_unix_secs();
 
     let mut chain_start: SmallVec<[String; 2]> = inv.chain.clone();
-    let tag_route = if inv.name.is_empty() {
-        find_tag_route(rt, &inv.tags)?
-    } else {
-        None
-    };
-    if let Some(route) = &tag_route {
-        chain_start = smallvec![route.clone()];
-    }
-
     let mut patch = PromptPatch::default();
     if !inv.escaped {
-        let allow_stage1 = inv.name.is_empty() && tag_route.is_none();
+        let allow_stage1 = inv.name.is_empty();
         let outcome = dispatch_stage1(rt, &inv, loc, now, allow_stage1).await?;
         match outcome {
             SkillOutcome::Reply(reply) => {
@@ -146,6 +137,15 @@ async fn prepare_turn_localized(
         {
             patch.extra_parts.push(Part::text(block));
         }
+    }
+
+    let tag_route = if inv.name.is_empty() {
+        find_tag_route(rt, &inv.tags)?
+    } else {
+        None
+    };
+    if let Some(route) = &tag_route {
+        chain_start = smallvec![route.clone()];
     }
 
     if let Some(override_route) = &patch.route_override {
