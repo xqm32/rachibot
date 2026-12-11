@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::skills::{SkillContext, SkillOutcome};
 
-const MAX_SAVED_QUOTES: usize = 100;
-
 struct QuoteText {
     add_syntax: &'static str,
     add_example: &'static str,
@@ -133,16 +131,6 @@ fn save_quote(
     };
     ns.set(scope, &format!("{seq:06}"), &q, ctx.now_unix)?;
 
-    if let Ok(quotes) = load_group_quotes(ctx, scope)
-        && quotes.len() > MAX_SAVED_QUOTES
-    {
-        let excess = quotes.len() - MAX_SAVED_QUOTES;
-        for old in &quotes[..excess] {
-            let _ = ns.delete(scope, &format!("{:06}", old.id));
-            let _ = ns.delete(scope, &old.id.to_string());
-        }
-    }
-
     let single_line = collapse_whitespace(quote_text);
     let preview = truncate_chars(&single_line, 80);
     let id_s = seq.to_string();
@@ -240,4 +228,52 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
     let sep = format!("\n{DIVIDER}\n");
     ctx.reply(matched.join(&sep))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rb_core::Request;
+    use rb_core::dsl::parse;
+    use rb_core::i18n::Locale;
+
+    use super::*;
+    use crate::skills::dispatch_message;
+    use crate::testing::test_runtime;
+
+    #[tokio::test]
+    async fn saves_more_than_100_quotes_without_pruning() {
+        let rt = test_runtime();
+        for i in 1..=105 {
+            let inv = parse(Request {
+                qq: "u1".to_string(),
+                group: "g_quotes".to_string(),
+                msg: format!("quote add classic #{i}"),
+                ..Default::default()
+            })
+            .unwrap();
+            dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_000 + i)
+                .await
+                .unwrap();
+        }
+        let inv = parse(Request {
+            qq: "u1".to_string(),
+            group: "g_quotes".to_string(),
+            msg: "#raw quote list".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_200)
+            .await
+            .unwrap();
+        match out {
+            SkillOutcome::Reply(rb_core::Reply::Json(val)) => {
+                let arr = val.as_array().unwrap();
+                assert_eq!(arr.len(), 105);
+                assert_eq!(arr[0]["id"], 1);
+                assert_eq!(arr[104]["id"], 105);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
 }

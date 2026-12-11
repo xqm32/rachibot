@@ -35,7 +35,7 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 
 [ 2. Config, Ops & Memos ]
 • /x set <key> <val> — Set aliases (/g), preset prompts (#tag), or config ($cfg); supports reply-to-message
-• /x get <key> / /x history <key> / /x ls [/|#|$|kv] — Read values, up to 42 audit revisions, or browse stored entries ($ values redacted)
+• /x get <key> / /x history [key] [ver|rollback <ver>] / /x ls [/|#|$|kv] (#all) — Read values, inspect audit history or roll back versions, and browse stored entries ($ values redacted)
 • /x del <key> — Delete a stored entry
 • /x memo <text> · /xm — Create a Memos note; reply to a Memos link with /x memo or /xm to inspect status/content
 • /x links [url] — Extract or preview fetched web links (#raw / #cheerio)

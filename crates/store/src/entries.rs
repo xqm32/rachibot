@@ -9,9 +9,7 @@ use rb_core::{DomainError, ErrorKind, Result};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{Db, next_prefix_bound, sqlite_err};
-
-const MAX_REVISIONS_PER_ENTRY: i64 = 42;
+use crate::{Db, next_prefix_bound, sqlite_err, to_u64};
 
 struct EntriesText {
     missing_model: &'static str,
@@ -67,6 +65,16 @@ impl EntryKind {
             _ => None,
         }
     }
+
+    /// Formats a stored `(kind, name)` pair back into its logical key syntax.
+    pub fn format_key(self, name: &str) -> String {
+        match self {
+            Self::Alias => format!("/{name}"),
+            Self::Prompt => format!("#{name}"),
+            Self::Cfg => format!("${name}"),
+            Self::Kv => name.to_string(),
+        }
+    }
 }
 
 /// Normalizes an alias name (`""` or `"/"` -> `"default"`).
@@ -106,6 +114,26 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryRevision {
     pub id: i64,
+    pub value: String,
+    pub updated_by: String,
+    pub updated_at: i64,
+}
+
+/// Entry counts grouped by [`EntryKind`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct EntryCounts {
+    pub alias: usize,
+    pub prompt: usize,
+    pub cfg: usize,
+    pub kv: usize,
+}
+
+/// Cross-key recent revision row returned by [`EntriesRepo::recent_revisions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentRevision {
+    pub id: i64,
+    pub kind: EntryKind,
+    pub name: String,
     pub value: String,
     pub updated_by: String,
     pub updated_at: i64,
@@ -241,7 +269,71 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Atomically upserts an entry and appends a typed revision (capped at 42 revisions per entry).
+    /// Returns entry counts grouped by [`EntryKind`] in a single aggregate scan.
+    pub fn count_by_kind(&self) -> Result<EntryCounts> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT kind, COUNT(*) FROM entries GROUP BY kind")
+                .map_err(sqlite_err("prepare count entries by kind"))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(sqlite_err("query count entries by kind"))?;
+            let mut counts = EntryCounts::default();
+            while let Some(row) = rows
+                .next()
+                .map_err(sqlite_err("read count entries by kind"))?
+            {
+                let kind_raw: String = row.get(0).map_err(sqlite_err("read entry kind"))?;
+                let n = usize::try_from(to_u64(
+                    row.get::<_, i64>(1)
+                        .map_err(sqlite_err("read entry count"))?,
+                ))
+                .unwrap_or(usize::MAX);
+                match EntryKind::parse(&kind_raw) {
+                    Some(EntryKind::Alias) => counts.alias = n,
+                    Some(EntryKind::Prompt) => counts.prompt = n,
+                    Some(EntryKind::Cfg) => counts.cfg = n,
+                    Some(EntryKind::Kv) => counts.kv = n,
+                    None => {}
+                }
+            }
+            Ok(counts)
+        })
+    }
+
+    /// Counts entries under `kind` matching optional name `prefix` using an index-backed range scan.
+    pub fn count_prefix(&self, kind: EntryKind, prefix: &str) -> Result<usize> {
+        self.db.with_conn(|conn| {
+            let cnt: i64 = if prefix.is_empty() {
+                let mut stmt = conn
+                    .prepare_cached("SELECT COUNT(*) FROM entries WHERE kind = ?1")
+                    .map_err(sqlite_err("prepare count entries"))?;
+                stmt.query_row(params![kind.as_str()], |row| row.get(0))
+                    .map_err(sqlite_err("count entries"))?
+            } else if let Some(upper) = next_prefix_bound(prefix) {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM entries
+                         WHERE kind = ?1 AND name >= ?2 AND name < ?3",
+                    )
+                    .map_err(sqlite_err("prepare count prefix entries"))?;
+                stmt.query_row(params![kind.as_str(), prefix, upper], |row| row.get(0))
+                    .map_err(sqlite_err("count prefix entries"))?
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM entries
+                         WHERE kind = ?1 AND name >= ?2",
+                    )
+                    .map_err(sqlite_err("prepare count tail entries"))?;
+                stmt.query_row(params![kind.as_str(), prefix], |row| row.get(0))
+                    .map_err(sqlite_err("count tail entries"))?
+            };
+            Ok(usize::try_from(to_u64(cnt)).unwrap_or(usize::MAX))
+        })
+    }
+
+    /// Atomically upserts an entry and appends an immutable typed revision.
     pub fn set(
         &self,
         kind: EntryKind,
@@ -278,22 +370,6 @@ impl<'a> EntriesRepo<'a> {
                 insert_rev
                     .execute(params![kind.as_str(), name, value, updated_by, now_unix])
                     .map_err(sqlite_err("insert entry_revision"))?;
-
-                let mut trim_rev = tx
-                    .prepare_cached(
-                        "DELETE FROM entry_revisions
-                         WHERE kind = ?1 AND name = ?2
-                           AND id NOT IN (
-                               SELECT id FROM entry_revisions
-                               WHERE kind = ?1 AND name = ?2
-                               ORDER BY id DESC
-                               LIMIT ?3
-                           )",
-                    )
-                    .map_err(sqlite_err("prepare trim entry_revisions"))?;
-                trim_rev
-                    .execute(params![kind.as_str(), name, MAX_REVISIONS_PER_ENTRY])
-                    .map_err(sqlite_err("trim entry_revisions"))?;
             }
             tx.commit().map_err(sqlite_err("commit entries::set"))?;
             Ok(())
@@ -313,7 +389,7 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Returns typed revisions in chronological order (oldest -> newest, up to 42).
+    /// Returns all typed revisions in chronological order (oldest -> newest).
     pub fn revisions(&self, kind: EntryKind, name: &str) -> Result<Vec<EntryRevision>> {
         self.db.with_conn(|conn| {
             let mut stmt = conn
@@ -337,6 +413,142 @@ impl<'a> EntriesRepo<'a> {
             let mut out = Vec::new();
             for item in rows {
                 out.push(item.map_err(sqlite_err("read entry_revision row"))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Counts recorded revisions for `(kind, name)` using `idx_entry_revisions_lookup`.
+    pub fn revision_count(&self, kind: EntryKind, name: &str) -> Result<usize> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM entry_revisions WHERE kind = ?1 AND name = ?2",
+                )
+                .map_err(sqlite_err("prepare revision_count"))?;
+            let cnt: i64 = stmt
+                .query_row(params![kind.as_str(), name], |row| row.get(0))
+                .map_err(sqlite_err("query revision_count"))?;
+            Ok(usize::try_from(to_u64(cnt)).unwrap_or(usize::MAX))
+        })
+    }
+
+    /// Returns up to `limit` newest revisions for `(kind, name)` in reverse chronological order (newest -> oldest).
+    pub fn latest_revisions(
+        &self,
+        kind: EntryKind,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<EntryRevision>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, value, updated_by, updated_at
+                     FROM entry_revisions
+                     WHERE kind = ?1 AND name = ?2
+                     ORDER BY id DESC
+                     LIMIT ?3",
+                )
+                .map_err(sqlite_err("prepare latest_revisions"))?;
+            let rows = stmt
+                .query_map(params![kind.as_str(), name, capped], |row| {
+                    Ok(EntryRevision {
+                        id: row.get(0)?,
+                        value: row.get(1)?,
+                        updated_by: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                })
+                .map_err(sqlite_err("query latest_revisions"))?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(sqlite_err("read latest_revision row"))?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Fetches the 1-based chronological revision (`1` = oldest, `total` = newest).
+    pub fn revision_at(
+        &self,
+        kind: EntryKind,
+        name: &str,
+        version_1based: usize,
+    ) -> Result<Option<EntryRevision>> {
+        if version_1based == 0 {
+            return Ok(None);
+        }
+        let offset = i64::try_from(version_1based - 1).unwrap_or(i64::MAX);
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, value, updated_by, updated_at
+                     FROM entry_revisions
+                     WHERE kind = ?1 AND name = ?2
+                     ORDER BY id ASC
+                     LIMIT 1 OFFSET ?3",
+                )
+                .map_err(sqlite_err("prepare revision_at"))?;
+            stmt.query_row(params![kind.as_str(), name, offset], |row| {
+                Ok(EntryRevision {
+                    id: row.get(0)?,
+                    value: row.get(1)?,
+                    updated_by: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })
+            .optional()
+            .map_err(sqlite_err("query revision_at"))
+        })
+    }
+
+    /// Returns up to `limit` most recent revisions across all keys (newest -> oldest).
+    pub fn recent_revisions(&self, limit: usize) -> Result<Vec<RecentRevision>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, kind, name, value, updated_by, updated_at
+                     FROM entry_revisions
+                     ORDER BY id DESC
+                     LIMIT ?1",
+                )
+                .map_err(sqlite_err("prepare recent_revisions"))?;
+            let rows = stmt
+                .query_map(params![capped], |row| {
+                    let kind_raw: String = row.get(1)?;
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        kind_raw,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(sqlite_err("query recent_revisions"))?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (id, kind_raw, name, value, updated_by, updated_at) =
+                    item.map_err(sqlite_err("read recent_revision row"))?;
+                let Some(kind) = EntryKind::parse(&kind_raw) else {
+                    continue;
+                };
+                out.push(RecentRevision {
+                    id,
+                    kind,
+                    name,
+                    value,
+                    updated_by,
+                    updated_at,
+                });
             }
             Ok(out)
         })

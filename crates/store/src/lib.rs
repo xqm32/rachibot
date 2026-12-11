@@ -21,8 +21,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub use entries::{
-    EntriesRepo, Entry, EntryKind, EntryRevision, ResolvedChain, normalize_alias_name,
-    parse_logical_key,
+    EntriesRepo, Entry, EntryCounts, EntryKind, EntryRevision, RecentRevision, ResolvedChain,
+    normalize_alias_name, parse_logical_key,
 };
 use migrate::run_schema_migrations;
 pub use migrate::{LATEST_SCHEMA_VERSION, SchemaMigrationReport};
@@ -371,10 +371,46 @@ mod tests {
             Some("v49")
         );
         let revs = entries.revisions(EntryKind::Kv, "k").unwrap();
-        assert_eq!(revs.len(), 42);
-        assert_eq!(revs[0].value, "v8");
+        assert_eq!(revs.len(), 50);
+        assert_eq!(revs[0].value, "v0");
         assert_eq!(revs[0].updated_by, "u1");
-        assert_eq!(revs[0].updated_at, 108);
+        assert_eq!(revs[0].updated_at, 100);
+        assert_eq!(revs[49].value, "v49");
+        assert_eq!(entries.revision_count(EntryKind::Kv, "k").unwrap(), 50);
+
+        let latest = entries.latest_revisions(EntryKind::Kv, "k", 5).unwrap();
+        assert_eq!(latest.len(), 5);
+        assert_eq!(latest[0].value, "v49");
+        assert_eq!(latest[4].value, "v45");
+
+        assert!(
+            entries
+                .revision_at(EntryKind::Kv, "k", 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            entries
+                .revision_at(EntryKind::Kv, "k", 1)
+                .unwrap()
+                .unwrap()
+                .value,
+            "v0"
+        );
+        assert_eq!(
+            entries
+                .revision_at(EntryKind::Kv, "k", 50)
+                .unwrap()
+                .unwrap()
+                .value,
+            "v49"
+        );
+        assert!(
+            entries
+                .revision_at(EntryKind::Kv, "k", 51)
+                .unwrap()
+                .is_none()
+        );
 
         entries.set(EntryKind::Alias, "fast", "g", "u1", 1).unwrap();
         entries
@@ -389,6 +425,26 @@ mod tests {
         entries
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 3)
             .unwrap();
+
+        let counts = entries.count_by_kind().unwrap();
+        assert_eq!(
+            counts,
+            EntryCounts {
+                alias: 3,
+                prompt: 0,
+                cfg: 0,
+                kv: 1,
+            }
+        );
+        assert_eq!(entries.count_prefix(EntryKind::Alias, "fast").unwrap(), 2);
+        assert_eq!(entries.count_prefix(EntryKind::Alias, "").unwrap(), 3);
+
+        let recent = entries.recent_revisions(4).unwrap();
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].kind, EntryKind::Alias);
+        assert_eq!(recent[0].name, "g");
+        assert_eq!(recent[3].kind, EntryKind::Kv);
+        assert_eq!(recent[3].value, "v49");
 
         let prefixed = entries.list(EntryKind::Alias, "fast", 10).unwrap();
         assert_eq!(prefixed.len(), 2);

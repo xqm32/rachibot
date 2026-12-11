@@ -280,7 +280,7 @@ define_skills! {
     Ls       => "ls",       Storage, sync,  core::kv::run_ls,        ["ls"],
         "浏览配置条目（/ 别名、# 标签、$ 脱敏配置、kv）", "Browse stored entries (/, #, $, kv)";
     History  => "history",  Storage, sync,  core::kv::run_history,   ["history"],
-        "查看指定配置项的历史修改记录（最多 42 条）", "View up to 42 revision records for an entry";
+        "查看最近变更、配置版本历史、单版全文或一键回滚", "View recent config changes, revision history, full versions, or rollback";
     Del      => "del",      Storage, sync,  core::kv::run_del,       ["del"],
         "删除指定的配置条目", "Delete a stored entry";
 
