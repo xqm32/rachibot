@@ -12,6 +12,7 @@ struct WikiText {
     syntax: &'static str,
     not_found: &'static str,
     default_lang: &'static str,
+    default_question: &'static str,
 }
 
 static WIKI_TEXT: LocaleTable<WikiText> = LocaleTable {
@@ -19,11 +20,13 @@ static WIKI_TEXT: LocaleTable<WikiText> = LocaleTable {
         syntax: "/x wiki <词条> [| 提问]（可选 /x#zh / /x#en）",
         not_found: "未找到维基百科词条：{query}",
         default_lang: "zh",
+        default_question: "请基于以上维基百科词条做简明清晰的要点总结。",
     },
     en: &WikiText {
         syntax: "/x wiki <topic> [| question] (optional /x#zh / /x#en)",
         not_found: "Wikipedia article not found: {query}",
         default_lang: "en",
+        default_question: "Summarize the key points from the Wikipedia article above concisely.",
     },
 };
 
@@ -123,10 +126,15 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         summary.description,
         summary.extract.trim()
     );
+    let question = if raw_question.is_empty() {
+        txt.default_question.to_string()
+    } else {
+        raw_question.to_string()
+    };
     ctx.prompt(PromptPatch {
         extra_parts: vec![Part::text(enrich_text)],
         consumed_tags: vec!["zh".to_string(), "en".to_string(), "card".to_string()],
-        msg_override: Some(raw_question.to_string()),
+        msg_override: Some(question),
         ..Default::default()
     })
 }

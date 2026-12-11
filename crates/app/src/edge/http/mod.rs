@@ -168,6 +168,11 @@ async fn handle_ready(
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
     let port = engine.config().server.port;
     let state = AppState::new(engine);
+    if let Some(bot) = state.bot.clone() {
+        tokio::spawn(async move {
+            bot.register_commands().await;
+        });
+    }
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use rb_core::i18n::LocaleTable;
 use rb_core::time::{format_shanghai_datetime, format_utc_date, parse_flexible_utc_secs};
-use rb_core::{DomainError, Result};
+use rb_core::{ActionButton, DomainError, Result};
 use serde::Deserialize;
 
 use crate::infra::aliyun;
@@ -20,8 +20,10 @@ struct OpsText {
     usage_total_cost: &'static str,
     usage_summary: &'static str,
     models_empty: &'static str,
+    models_truncated: &'static str,
     logs_not_configured: &'static str,
     logs_syntax: &'static str,
+    logs_footer: &'static str,
     log_syntax: &'static str,
     logs_invalid_env: &'static str,
     logs_when_empty: &'static str,
@@ -42,8 +44,10 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
         usage_total_cost: "💳 累计费用：${cost}",
         usage_summary: "📈 累计：{calls} 次调用 · 输入 {in_tok} / 输出 {out_tok} tokens",
         models_empty: "📭 未找到匹配的模型",
+        models_truncated: "… 共 {total} 个模型，可用 /x models <关键词> 筛选或加 #all 查看全部",
         logs_not_configured: "未配置日志对象存储（Logs S3）",
         logs_syntax: "/x logs <环境名>（可选 #all / #when:<日期>）",
+        logs_footer: "\n\n💡 下载链接：/x log <序号>",
         log_syntax: "/x log <序号>（需先用 /x logs <环境名> 获取列表）",
         logs_invalid_env: "环境名仅支持字母、数字、点、横线和下划线（最长 64 字符）",
         logs_when_empty: "#when 日期不能为空（支持 YYYY-MM-DD 或 RFC3339）",
@@ -62,8 +66,10 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
         usage_total_cost: "💳 Total cost: ${cost}",
         usage_summary: "📈 Total: {calls} calls · {in_tok} in / {out_tok} out tokens",
         models_empty: "📭 No matching models found",
+        models_truncated: "… {total} models total; filter with /x models <keyword> or pass #all",
         logs_not_configured: "Logs S3 storage is not configured",
         logs_syntax: "/x logs <env> (optional #all / #when:<date>)",
+        logs_footer: "\n\n💡 Presign URL: /x log <index>",
         log_syntax: "/x log <index> (run /x logs <env> first)",
         logs_invalid_env: "Environment name may only contain letters, digits, '.', '-', and '_' (max 64 chars)",
         logs_when_empty: "#when date cannot be empty (use YYYY-MM-DD or RFC3339)",
@@ -219,6 +225,19 @@ pub(crate) fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(lines.join("\n"))
 }
 
+fn format_model_lines(mut lines: Vec<String>, show_all: bool, txt: &OpsText) -> String {
+    const MODEL_LIST_CAP: usize = 30;
+    if !show_all && lines.len() > MODEL_LIST_CAP {
+        let total = lines.len().to_string();
+        lines.truncate(MODEL_LIST_CAP);
+        lines.push(rb_core::i18n::render(
+            txt.models_truncated,
+            &[("total", &total)],
+        ));
+    }
+    lines.join("\n")
+}
+
 pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if ctx.trigger.token().eq_ignore_ascii_case("models")
         && ctx.arg().split_whitespace().count() > 2
@@ -227,6 +246,7 @@ pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
     let txt = ctx.text(&TEXT);
     let filter_lower = ctx.arg().trim().to_ascii_lowercase();
+    let show_all = ctx.has_tag("all");
 
     if ctx.has_tag("gemini") {
         let models = ctx.rt.providers.gemini.list_models().await?;
@@ -242,7 +262,7 @@ pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         if lines.is_empty() {
             return ctx.reply(txt.models_empty);
         }
-        return ctx.reply(lines.join("\n"));
+        return ctx.reply(format_model_lines(lines, show_all, txt));
     }
 
     let catalog = ctx.rt.providers.openrouter.list_models().await?;
@@ -274,7 +294,7 @@ pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if lines.is_empty() {
         return ctx.reply(txt.models_empty);
     }
-    ctx.reply(lines.join("\n"))
+    ctx.reply(format_model_lines(lines, show_all, txt))
 }
 
 fn format_per_million(raw: &str) -> String {
@@ -426,8 +446,28 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         .try_collect()
         .await?;
     indexed_rows.sort_by_key(|(idx, _)| *idx);
+    let count = indexed_rows.len();
     let rows: Vec<String> = indexed_rows.into_iter().map(|(_, s)| s).collect();
-    ctx.reply(rows.join("\n\n"))
+    let mut body = rows.join("\n\n");
+    if !ctx.surface().supports_buttons() {
+        body.push_str(txt.logs_footer);
+    }
+    let btn_count = count.min(10);
+    let mut buttons = Vec::new();
+    let mut cur = Vec::new();
+    for i in 1..=btn_count {
+        cur.push(ActionButton {
+            label: format!("📥 #{i}"),
+            data: format!("cmd:log {i}"),
+        });
+        if cur.len() == 5 {
+            buttons.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        buttons.push(cur);
+    }
+    ctx.reply_buttons(body, buttons)
 }
 
 pub(crate) async fn run_log_item(ctx: SkillContext<'_>) -> Result<SkillOutcome> {

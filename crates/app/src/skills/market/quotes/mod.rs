@@ -195,6 +195,9 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             run_quotes(ctx, &queries).await
         }
         "list" | "ls" => {
+            if !tail.trim().is_empty() {
+                return Ok(SkillOutcome::Pass);
+            }
             let list = ns.get(owner, "symbols", ctx.now_unix)?.unwrap_or_default();
             if ctx.has_tag("raw") {
                 return ctx.reply_json(serde_json::json!(list));
@@ -206,6 +209,9 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             ctx.reply(ctx.render(txt.watch_list, &[("n", &n_s), ("list", &list.join(" "))]))
         }
         "clear" => {
+            if !tail.trim().is_empty() {
+                return Ok(SkillOutcome::Pass);
+            }
             let _ = ns.delete(owner, "symbols")?;
             ctx.reply(txt.watch_cleared)
         }

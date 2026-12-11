@@ -1,8 +1,8 @@
 //! Pure zero-I/O parser turning Telegram [`Update`]s into [`BotCommand`] ADTs.
 
-use rb_core::Request;
 use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
+use rb_core::{Request, Surface};
 
 use crate::edge::telegram::types::{ReplyTarget, TgChat, TgMessage, Update};
 
@@ -29,6 +29,7 @@ pub enum BotCommand {
         target: ReplyTarget,
         chat_type: String,
         from_user_id: i64,
+        from_user_name: String,
         data: String,
     },
 }
@@ -53,6 +54,7 @@ pub fn parse_update(
             },
             chat_type: msg.chat.kind.clone(),
             from_user_id: cq.from.as_ref().map_or(0, |u| u.id),
+            from_user_name: sender_name(cq.from.as_ref()),
             data: cq.data.clone(),
         });
     }
@@ -290,7 +292,9 @@ fn build_x_command(msg: &TgMessage, target: ReplyTarget, forwarded: String) -> B
         target,
         req: Request {
             qq,
+            user_name: sender_name(msg.from.as_ref()),
             group: chat_group(&msg.chat),
+            surface: Surface::Telegram,
             msg: forwarded,
             ref_text,
             ref_author,

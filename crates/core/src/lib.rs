@@ -14,5 +14,5 @@ pub use error::{DomainError, ErrorKind, ErrorSpec, Result};
 pub use i18n::Locale;
 pub use types::{
     ActionButton, CatalogEntry, ImageFile, ImageOptions, MAX_HISTORY_TEXT_BYTES, Message, Part,
-    Reply, Request, Role, Target, TurnEvent, Usage,
+    Reply, Request, Role, Surface, Target, TurnEvent, Usage,
 };

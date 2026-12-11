@@ -30,7 +30,7 @@ static QUOTE_TEXT: LocaleTable<QuoteText> = LocaleTable {
         rm_syntax: "/x quote rm <语录编号>",
         not_found: "未找到语录 #{id}",
         deleted: "🗑️ 已删除语录 #{id}",
-        empty: "暂无语录，回复消息发送 /x quote add 即可收录",
+        empty: "暂无语录，回复消息发送 /x quote 即可收录",
         no_match: "未找到包含该关键词的语录：{kw}",
     },
     en: &QuoteText {
@@ -40,7 +40,7 @@ static QUOTE_TEXT: LocaleTable<QuoteText> = LocaleTable {
         rm_syntax: "/x quote rm <quote id>",
         not_found: "Quote not found: #{id}",
         deleted: "🗑️ Deleted quote #{id}",
-        empty: "No quotes saved yet; reply to a message with /x quote add to save one",
+        empty: "No quotes saved yet; reply to a message with /x quote to save one",
         no_match: "No quotes matching: {kw}",
     },
 };
@@ -87,19 +87,66 @@ fn load_group_quotes(ctx: SkillContext<'_>, scope: &str) -> Result<Vec<GroupQuot
 
 fn format_single_quote(q: &GroupQuote) -> String {
     let who = if q.author.is_empty() {
-        &q.added_by
+        q.added_by.trim()
     } else {
-        &q.author
+        q.author.trim()
     };
     let date = parse_flexible_utc_secs(&q.added_at).map_or_else(
         || truncate_chars(&q.added_at, 10).to_string(),
         format_shanghai_date,
     );
-    if q.id > 0 {
-        format!("#{} 💬 「{}」\n✍️ {who} · {date}", q.id, q.text)
+    let prefix = if q.id > 0 {
+        format!("#{} 💬 ", q.id)
     } else {
-        format!("💬 「{}」\n✍️ {who} · {date}", q.text)
+        "💬 ".to_string()
+    };
+    let show_who = !who.is_empty() && !who.bytes().all(|b| b.is_ascii_digit());
+    if show_who {
+        format!("{prefix}「{}」\n✍️ {who} · {date}", q.text)
+    } else {
+        format!("{prefix}「{}」\n📅 {date}", q.text)
     }
+}
+
+fn save_quote(
+    ctx: SkillContext<'_>,
+    txt: &QuoteText,
+    scope: &str,
+    quote_text: &str,
+) -> Result<SkillOutcome> {
+    let ns = ctx.ns::<GroupQuote>("quote");
+    let seq = ns
+        .raw()
+        .update_raw(scope, "_seq", ctx.now_unix, None, |cur| {
+            let next = cur
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .saturating_add(1);
+            Ok((Some(Some(next.to_string())), next))
+        })?;
+    let q = GroupQuote {
+        id: seq,
+        text: quote_text.to_string(),
+        author: ctx.inv.ref_author.trim().to_string(),
+        added_by: ctx.sender_label().to_string(),
+        added_at: format_utc_iso8601(ctx.now_unix),
+    };
+    ns.set(scope, &format!("{seq:06}"), &q, ctx.now_unix)?;
+
+    if let Ok(quotes) = load_group_quotes(ctx, scope)
+        && quotes.len() > MAX_SAVED_QUOTES
+    {
+        let excess = quotes.len() - MAX_SAVED_QUOTES;
+        for old in &quotes[..excess] {
+            let _ = ns.delete(scope, &format!("{:06}", old.id));
+            let _ = ns.delete(scope, &old.id.to_string());
+        }
+    }
+
+    let single_line = collapse_whitespace(quote_text);
+    let preview = truncate_chars(&single_line, 80);
+    let id_s = seq.to_string();
+    ctx.reply(ctx.render(txt.saved, &[("id", &id_s), ("preview", preview)]))
 }
 
 pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -108,6 +155,10 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let ns = ctx.ns::<GroupQuote>("quote");
     let (sub, tail) = ctx.split_arg();
     let sub_lower = sub.to_ascii_lowercase();
+
+    if ctx.arg().trim().is_empty() && !ctx.inv.ref_text.trim().is_empty() {
+        return save_quote(ctx, txt, &scope, ctx.inv.ref_text.trim());
+    }
 
     match sub_lower.as_str() {
         "add" => {
@@ -119,38 +170,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             if quote_text.is_empty() {
                 return Err(ctx.usage(txt.add_syntax, txt.add_example));
             }
-            let seq = ns
-                .raw()
-                .update_raw(&scope, "_seq", ctx.now_unix, None, |cur| {
-                    let next = cur
-                        .and_then(|s| s.trim().parse::<i64>().ok())
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    Ok((Some(Some(next.to_string())), next))
-                })?;
-            let q = GroupQuote {
-                id: seq,
-                text: quote_text.to_string(),
-                author: ctx.inv.ref_author.trim().to_string(),
-                added_by: ctx.owner().to_string(),
-                added_at: format_utc_iso8601(ctx.now_unix),
-            };
-            ns.set(&scope, &format!("{seq:06}"), &q, ctx.now_unix)?;
-
-            if let Ok(quotes) = load_group_quotes(ctx, &scope)
-                && quotes.len() > MAX_SAVED_QUOTES
-            {
-                let excess = quotes.len() - MAX_SAVED_QUOTES;
-                for old in &quotes[..excess] {
-                    let _ = ns.delete(&scope, &format!("{:06}", old.id));
-                    let _ = ns.delete(&scope, &old.id.to_string());
-                }
-            }
-
-            let single_line = collapse_whitespace(quote_text);
-            let preview = truncate_chars(&single_line, 80);
-            let id_s = seq.to_string();
-            return ctx.reply(ctx.render(txt.saved, &[("id", &id_s), ("preview", preview)]));
+            return save_quote(ctx, txt, &scope, quote_text);
         }
         "rm" | "del" | "remove" => {
             let id_str = tail.trim().trim_start_matches('#');

@@ -7,7 +7,7 @@ use rb_core::i18n::{self, Locale, LocaleTable};
 use rb_core::media::truncate_chars;
 use rb_core::time::format_utc_iso8601;
 use rb_core::ui::bar;
-use rb_core::{ActionButton, DomainError, Result};
+use rb_core::{ActionButton, DomainError, ErrorKind, Result, Surface};
 use serde::{Deserialize, Serialize};
 
 use crate::skills::{SkillContext, SkillOutcome};
@@ -22,13 +22,19 @@ const fn is_false(b: &bool) -> bool {
 struct VoteText {
     none_active: &'static str,
     none_active_start: &'static str,
-    close_btn: &'static str,
-    poll_header: &'static str,
-    closed_header: &'static str,
+    refresh_btn: &'static str,
+    poll_header_single: &'static str,
+    poll_header_multi: &'static str,
+    closed_header_single: &'static str,
+    closed_header_multi: &'static str,
     option_line: &'static str,
-    footer_hint: &'static str,
+    footer_buttons: &'static str,
+    footer_http_single: &'static str,
+    footer_http_multi: &'static str,
     create_syntax: &'static str,
     create_example: &'static str,
+    already_active: &'static str,
+    close_forbidden: &'static str,
     option_range: &'static str,
     single_choice_only: &'static str,
     anon_badge: &'static str,
@@ -37,30 +43,42 @@ struct VoteText {
 
 static VOTE_TEXT: LocaleTable<VoteText> = LocaleTable {
     zh: &VoteText {
-        none_active: "当前没有进行中的投票\n发起示例: /x vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳",
+        none_active: "当前没有进行中的投票\n发起示例：/x vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳（或换行分条）",
         none_active_start: "当前没有进行中的投票\n发起示例：/x vote 今晚吃啥 | 火锅 | 烧烤",
-        close_btn: "🏁 结束投票",
-        poll_header: "📊 投票: {topic}{badges} (共 {total} 票)",
-        closed_header: "🏁 投票已结束: {topic}{badges} (共 {total} 票)",
-        option_line: "\n{num}. {opt}\n   [{bar}] {count}票 ({pct}%){voters}",
-        footer_hint: "\n\n💡 投票：/x vote <序号> · 结束：/x vote close",
-        create_syntax: "/x vote <主题> | <选项1> | <选项2>（支持 2~8 个选项）",
+        refresh_btn: "🔄 刷新",
+        poll_header_single: "📊 投票: {topic}{badges} ({voters} 人参与)",
+        poll_header_multi: "📊 投票: {topic}{badges} ({voters} 人 / {total} 票)",
+        closed_header_single: "🏁 投票已结束: {topic}{badges} ({voters} 人参与)",
+        closed_header_multi: "🏁 投票已结束: {topic}{badges} ({voters} 人 / {total} 票)",
+        option_line: "\n{trophy}{num}. {opt}\n   [{bar}] {count}票 ({pct}%){voters}",
+        footer_buttons: "\n\n💡 点击按钮投票（再点可撤票）· 撤票：/x vote 0 · 结束：/x vote close",
+        footer_http_single: "\n\n💡 投票：/x vote <序号>（0 撤票）· 结束：/x vote close",
+        footer_http_multi: "\n\n💡 多选投票：/x vote 1 2（0 撤票）· 结束：/x vote close",
+        create_syntax: "/x vote <主题> | <选项1> | <选项2>（或第一行主题、后续每行一个选项，支持 2~8 个选项）",
         create_example: "/x vote 今晚吃啥 | 火锅 | 烧烤 | 麦当劳",
+        already_active: "当前已有进行中的投票「{topic}」\n💡 可先发 /x vote close 结束，或加 #force 强制开启新投票",
+        close_forbidden: "仅投票发起人可结束投票（如需强制结束请用 /x#force vote close）",
         option_range: "选项编号需在 1~{max} 之间",
         single_choice_only: "当前投票为单选模式，只能选择 1 个选项",
         anon_badge: "🔒匿名",
         multi_badge: "☑️多选",
     },
     en: &VoteText {
-        none_active: "No active poll right now\nStart one with: /x vote Dinner | Hotpot | BBQ | Tacos",
+        none_active: "No active poll right now\nStart one with: /x vote Dinner | Hotpot | BBQ | Tacos (or one item per line)",
         none_active_start: "No active poll right now\nStart one with: /x vote Dinner | Hotpot | BBQ",
-        close_btn: "🏁 Close Poll",
-        poll_header: "📊 Poll: {topic}{badges} ({total} votes)",
-        closed_header: "🏁 Poll Closed: {topic}{badges} ({total} votes)",
-        option_line: "\n{num}. {opt}\n   [{bar}] {count} votes ({pct}%){voters}",
-        footer_hint: "\n\n💡 Vote: /x vote <number> · Close: /x vote close",
-        create_syntax: "/x vote <topic> | <option1> | <option2> (2-8 options)",
+        refresh_btn: "🔄 Refresh",
+        poll_header_single: "📊 Poll: {topic}{badges} ({voters} voters)",
+        poll_header_multi: "📊 Poll: {topic}{badges} ({voters} voters / {total} votes)",
+        closed_header_single: "🏁 Poll Closed: {topic}{badges} ({voters} voters)",
+        closed_header_multi: "🏁 Poll Closed: {topic}{badges} ({voters} voters / {total} votes)",
+        option_line: "\n{trophy}{num}. {opt}\n   [{bar}] {count} votes ({pct}%){voters}",
+        footer_buttons: "\n\n💡 Tap a button to vote (tap again to unvote) · Cancel: /x vote 0 · Close: /x vote close",
+        footer_http_single: "\n\n💡 Vote: /x vote <num> (0 to cancel) · Close: /x vote close",
+        footer_http_multi: "\n\n💡 Multi-vote: /x vote 1 2 (0 to cancel) · Close: /x vote close",
+        create_syntax: "/x vote <topic> | <option1> | <option2> (or multiline: topic first, 2-8 options below)",
         create_example: "/x vote Dinner | Ramen | Tacos | Pizza",
+        already_active: "Active poll already running: \"{topic}\"\n💡 Close it first with /x vote close, or pass #force to replace it",
+        close_forbidden: "Only the poll creator can close this poll (use /x#force vote close to override)",
         option_range: "Option number must be between 1 and {max}",
         single_choice_only: "This is a single-choice poll; choose only 1 option",
         anon_badge: "🔒Anon",
@@ -147,6 +165,26 @@ fn load_poll_with_votes(ctx: SkillContext<'_>, scope: &str) -> Result<Option<Gro
     Ok(Some(poll))
 }
 
+fn parse_poll_spec(raw: &str) -> Option<(String, Vec<String>)> {
+    if raw.contains('|') || raw.contains('｜') {
+        let normalized = raw.replace('｜', "|");
+        let mut parts = normalized.split('|');
+        let topic = parts.next().unwrap_or("").trim().to_string();
+        let options: Vec<String> = parts
+            .map(|p| p.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Some((topic, options));
+    }
+    if raw.contains('\n') {
+        let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+        let topic = lines.next().unwrap_or("").to_string();
+        let options: Vec<String> = lines.map(ToString::to_string).collect();
+        return Some((topic, options));
+    }
+    None
+}
+
 fn poll_buttons(txt: &VoteText, poll: &GroupPoll) -> Vec<Vec<ActionButton>> {
     let mut rows = Vec::new();
     let mut cur = Vec::new();
@@ -163,14 +201,20 @@ fn poll_buttons(txt: &VoteText, poll: &GroupPoll) -> Vec<Vec<ActionButton>> {
         rows.push(cur);
     }
     rows.push(vec![ActionButton {
-        label: txt.close_btn.to_string(),
-        data: "v:close".to_string(),
+        label: txt.refresh_btn.to_string(),
+        data: "v:status".to_string(),
     }]);
     rows
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_poll_result(loc: Locale, poll: &GroupPoll, closed: bool) -> String {
+fn format_poll_result(
+    loc: Locale,
+    poll: &GroupPoll,
+    closed: bool,
+    show_detail: bool,
+    surface: Surface,
+) -> String {
     let txt = VOTE_TEXT.get(loc);
     let mut counts = vec![0usize; poll.options.len()];
     let mut voters_per_opt: Vec<Vec<&str>> = vec![Vec::new(); poll.options.len()];
@@ -180,7 +224,7 @@ fn format_poll_result(loc: Locale, poll: &GroupPoll, closed: bool) -> String {
             if let Some(slot) = counts.get_mut(idx) {
                 *slot += 1;
                 total += 1;
-                if !poll.anon {
+                if show_detail && !poll.anon {
                     voters_per_opt[idx].push(voter.as_str());
                 }
             }
@@ -203,21 +247,25 @@ fn format_poll_result(loc: Locale, poll: &GroupPoll, closed: bool) -> String {
         format!(" [{}]", badge_parts.join(" "))
     };
 
+    let voters_s = poll.votes.len().to_string();
     let total_s = total.to_string();
-    let header_tmpl = if closed {
-        txt.closed_header
-    } else {
-        txt.poll_header
+    let header_tmpl = match (closed, poll.multi) {
+        (true, true) => txt.closed_header_multi,
+        (true, false) => txt.closed_header_single,
+        (false, true) => txt.poll_header_multi,
+        (false, false) => txt.poll_header_single,
     };
     let mut out = i18n::render(
         header_tmpl,
         &[
             ("topic", &poll.topic),
             ("badges", &badges),
+            ("voters", &voters_s),
             ("total", &total_s),
         ],
     );
 
+    let max_votes = counts.iter().copied().max().unwrap_or(0);
     for (i, opt) in poll.options.iter().enumerate() {
         let c = counts[i];
         let pct = if total > 0 {
@@ -229,7 +277,12 @@ fn format_poll_result(loc: Locale, poll: &GroupPoll, closed: bool) -> String {
         let num_s = (i + 1).to_string();
         let cnt_s = c.to_string();
         let pct_s = format!("{pct:.0}");
-        let voters_str = if !poll.anon && !voters_per_opt[i].is_empty() {
+        let trophy = if closed && max_votes > 0 && c == max_votes {
+            "🏆 "
+        } else {
+            ""
+        };
+        let voters_str = if show_detail && !poll.anon && !voters_per_opt[i].is_empty() {
             const MAX_SHOWN: usize = 5;
             let list = &voters_per_opt[i];
             if list.len() > MAX_SHOWN {
@@ -247,6 +300,7 @@ fn format_poll_result(loc: Locale, poll: &GroupPoll, closed: bool) -> String {
         let _ = out.write_str(&i18n::render(
             txt.option_line,
             &[
+                ("trophy", trophy),
                 ("num", &num_s),
                 ("opt", opt),
                 ("bar", &b),
@@ -257,7 +311,14 @@ fn format_poll_result(loc: Locale, poll: &GroupPoll, closed: bool) -> String {
         ));
     }
     if !closed {
-        out.push_str(txt.footer_hint);
+        let footer = if surface.supports_buttons() {
+            txt.footer_buttons
+        } else if poll.multi {
+            txt.footer_http_multi
+        } else {
+            txt.footer_http_single
+        };
+        out.push_str(footer);
     }
     out
 }
@@ -293,6 +354,8 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let trimmed = ctx.arg().trim();
     let lower = trimmed.to_ascii_lowercase();
     let ns = ctx.ns::<GroupPoll>("vote");
+    let show_detail = ctx.has_tag("detail");
+    let surface = ctx.surface();
 
     if trimmed.is_empty() || lower == "status" {
         let Some(poll) = load_poll_with_votes(ctx, &scope)? else {
@@ -302,7 +365,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             return ctx.reply_json(poll_raw_json(&poll)?);
         }
         return ctx.reply_buttons(
-            format_poll_result(ctx.locale, &poll, false),
+            format_poll_result(ctx.locale, &poll, false, show_detail, surface),
             poll_buttons(txt, &poll),
         );
     }
@@ -311,20 +374,27 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let Some(poll) = load_poll_with_votes(ctx, &scope)? else {
             return Err(DomainError::not_found(txt.none_active_start));
         };
+        if !poll.created_by.is_empty() && poll.created_by != ctx.owner() && !ctx.has_tag("force") {
+            return Err(DomainError::new(ErrorKind::Forbidden, txt.close_forbidden));
+        }
         ns.delete_scope(&scope)?;
-        return ctx.reply(format_poll_result(ctx.locale, &poll, true));
+        return ctx.reply(format_poll_result(
+            ctx.locale,
+            &poll,
+            true,
+            show_detail,
+            surface,
+        ));
     }
 
-    if trimmed.contains('|') || trimmed.contains('｜') {
-        let normalized = trimmed.replace('｜', "|");
-        let mut parts = normalized.split('|');
-        let topic = parts.next().unwrap_or("").trim().to_string();
-        let options: Vec<String> = parts
-            .map(|p| p.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+    if let Some((topic, options)) = parse_poll_spec(trimmed) {
         if topic.is_empty() || !(2..=8).contains(&options.len()) {
             return Err(ctx.usage(txt.create_syntax, txt.create_example));
+        }
+        if !ctx.has_tag("force")
+            && let Some(existing) = load_poll_with_votes(ctx, &scope)?
+        {
+            return Err(ctx.bad_input(txt.already_active, &[("topic", &existing.topic)]));
         }
 
         let poll = GroupPoll {
@@ -345,8 +415,21 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             Some(ctx.now_unix.saturating_add(VOTE_TTL_SECS)),
         )?;
         return ctx.reply_buttons(
-            format_poll_result(ctx.locale, &poll, false),
+            format_poll_result(ctx.locale, &poll, false, show_detail, surface),
             poll_buttons(txt, &poll),
+        );
+    }
+
+    let ballot_key = format!("ballot:{}", ctx.owner());
+    if matches!(lower.as_str(), "0" | "cancel" | "unvote") {
+        let Some(poll) = load_poll_with_votes(ctx, &scope)? else {
+            return Err(DomainError::not_found(txt.none_active_start));
+        };
+        let _ = ns.raw().delete(&scope, &ballot_key)?;
+        let updated = load_poll_with_votes(ctx, &scope)?.unwrap_or(poll);
+        return ctx.reply_buttons(
+            format_poll_result(ctx.locale, &updated, false, show_detail, surface),
+            poll_buttons(txt, &updated),
         );
     }
 
@@ -372,7 +455,6 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
     }
 
-    let ballot_key = format!("ballot:{}", ctx.owner());
     let next_choices = if poll.multi {
         let mut current = poll.votes.get(ctx.owner()).cloned().unwrap_or_default();
         for &choice in &picks {
@@ -387,7 +469,13 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         current.dedup();
         current
     } else {
-        vec![picks[0] - 1]
+        let zero_idx = picks[0] - 1;
+        let current = poll.votes.get(ctx.owner()).map_or(&[][..], Vec::as_slice);
+        if current == [zero_idx] {
+            Vec::new()
+        } else {
+            vec![zero_idx]
+        }
     };
 
     let exp = Some(ctx.now_unix.saturating_add(VOTE_TTL_SECS));
@@ -404,7 +492,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
     let updated = load_poll_with_votes(ctx, &scope)?.unwrap_or(poll);
     ctx.reply_buttons(
-        format_poll_result(ctx.locale, &updated, false),
+        format_poll_result(ctx.locale, &updated, false, show_detail, surface),
         poll_buttons(txt, &updated),
     )
 }
@@ -445,23 +533,34 @@ mod tests {
         let created = run_vote(&rt, "u1", "#multi#anon vote Stack | Rust | Go | TS")
             .await
             .unwrap();
-        assert!(matches!(
-            created,
-            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("🔒Anon") && text.contains("☑️Multi")
-        ));
+        match &created {
+            SkillOutcome::Reply(Reply::Text { text, buttons }) => {
+                assert!(text.contains("🔒Anon") && text.contains("☑️Multi"));
+                // Public close button must not be exposed on inline keyboard.
+                assert!(!buttons.iter().flatten().any(|b| b.data == "v:close"));
+                assert!(buttons.iter().flatten().any(|b| b.data == "v:status"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Overwriting an active poll without #force is blocked.
+        let overwrite_err = run_vote(&rt, "u2", "vote Another | A | B")
+            .await
+            .unwrap_err();
+        assert!(overwrite_err.user_message().contains("Active poll already"));
 
         let voted = run_vote(&rt, "u2", "vote 1 2").await.unwrap();
         assert!(matches!(
             voted,
             SkillOutcome::Reply(Reply::Text { text, .. })
-                if text.contains("(2 votes)") && !text.contains("u2")
+                if text.contains("(1 voters / 2 votes)") && !text.contains("u2")
         ));
 
         // Multi-choice toggle removes choice 1 when voted again.
         let toggled = run_vote(&rt, "u2", "vote 1").await.unwrap();
         assert!(matches!(
             toggled,
-            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("(1 votes)")
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("(1 voters / 1 votes)")
         ));
 
         let raw = run_vote(&rt, "u1", "#raw vote").await.unwrap();
@@ -469,6 +568,65 @@ mod tests {
             raw,
             SkillOutcome::Reply(Reply::Json(val))
                 if val["anon"] == true && val["voterCount"] == 1 && val.get("votes").is_none()
+        ));
+
+        // Non-creator cannot close without #force.
+        let close_err = run_vote(&rt, "u2", "vote close").await.unwrap_err();
+        assert!(close_err.user_message().contains("creator"));
+
+        // Creator close highlights winning option with 🏆.
+        let closed = run_vote(&rt, "u1", "vote close").await.unwrap();
+        assert!(matches!(
+            closed,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("🏆 2. Go")
+        ));
+    }
+
+    #[tokio::test]
+    async fn vote_multiline_single_toggle_unvote_and_detail_flag_work() {
+        let rt = test_runtime();
+
+        let created = run_vote(&rt, "u1", "vote Lunch?\nRamen\nSushi\nTacos")
+            .await
+            .unwrap();
+        assert!(matches!(
+            created,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("Lunch?") && text.contains("1. Ramen")
+        ));
+
+        let voted = run_vote(&rt, "u2", "vote 2").await.unwrap();
+        assert!(matches!(
+            voted,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text.contains("(1 voters)") && !text.contains("u2")
+        ));
+
+        // `#detail` explicitly shows voter IDs on non-anon poll.
+        let detail = run_vote(&rt, "u1", "#detail vote").await.unwrap();
+        assert!(matches!(
+            detail,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("u2")
+        ));
+
+        // Voting same single-choice option withdraws vote; voting 0 also withdraws.
+        let toggled_off = run_vote(&rt, "u2", "vote 2").await.unwrap();
+        assert!(matches!(
+            toggled_off,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("(0 voters)")
+        ));
+
+        run_vote(&rt, "u2", "vote 1").await.unwrap();
+        let canceled = run_vote(&rt, "u2", "vote 0").await.unwrap();
+        assert!(matches!(
+            canceled,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("(0 voters)")
+        ));
+
+        // `#force` replaces or closes even when called by another user.
+        let forced = run_vote(&rt, "u3", "#force vote New?\nA\nB").await.unwrap();
+        assert!(matches!(
+            forced,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("New?")
         ));
     }
 }

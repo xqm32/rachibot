@@ -207,7 +207,9 @@ impl ContextDirective {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub qq: String,
+    pub user_name: String,
     pub group: String,
+    pub surface: crate::Surface,
     pub raw_msg: String,
     pub msg: String,
     pub ref_text: String,
@@ -318,7 +320,9 @@ pub fn parse(req: Request) -> Result<Invocation> {
     let raw_msg = req.msg;
     let mut inv = Invocation {
         qq: req.qq,
+        user_name: req.user_name,
         group: req.group,
+        surface: req.surface,
         raw_msg: String::new(),
         msg: String::new(),
         ref_text: req.ref_text,

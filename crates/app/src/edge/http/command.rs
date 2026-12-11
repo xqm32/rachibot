@@ -283,6 +283,9 @@ fn decode_urlencoded(bytes: &[u8]) -> Request {
     for (k, v) in url::form_urlencoded::parse(bytes) {
         match k.as_ref() {
             "qq" if req.qq.is_empty() => req.qq = v.into_owned(),
+            "user_name" | "nickname" if req.user_name.is_empty() => {
+                req.user_name = v.into_owned();
+            }
             "group" if req.group.is_empty() => req.group = v.into_owned(),
             "msg" if req.msg.is_empty() => req.msg = v.into_owned(),
             "ref" if req.ref_text.is_empty() => req.ref_text = v.into_owned(),
@@ -321,6 +324,9 @@ async fn decode_multipart(mp: &mut Multipart) -> std::result::Result<Request, Ht
                 }
             }
             "qq" if req.qq.is_empty() => req.qq = String::from_utf8_lossy(&data).into_owned(),
+            "user_name" | "nickname" if req.user_name.is_empty() => {
+                req.user_name = String::from_utf8_lossy(&data).into_owned();
+            }
             "group" if req.group.is_empty() => {
                 req.group = String::from_utf8_lossy(&data).into_owned();
             }

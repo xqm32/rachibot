@@ -12,7 +12,7 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
 use rb_core::time::now_unix_secs;
-use rb_core::{ActionButton, Request, Result, SessionKey};
+use rb_core::{ActionButton, Request, Result, SessionKey, Surface};
 
 struct TelegramText {
     welcome: &'static str,
@@ -33,6 +33,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::edge::telegram::api::TelegramApi;
+use crate::edge::telegram::html::{MAX_TELEGRAM_CHARS, markdown_to_telegram_html};
 use crate::edge::telegram::parse::{BotCommand, chat_group, message_has_at_mention, parse_update};
 use crate::edge::telegram::types::{ReplyTarget, TgChat, Update};
 use crate::engine::Engine;
@@ -93,11 +94,22 @@ impl TelegramBot {
         });
     }
 
+    /// Registers the slash command menu in Telegram (best-effort, non-fatal).
+    pub async fn register_commands(&self) {
+        if !self.configured() {
+            return;
+        }
+        if let Err(err) = self.api.set_my_commands().await {
+            tracing::warn!(%err, "telegram setMyCommands failed");
+        }
+    }
+
     /// Runs `getUpdates` long polling until `cancel` is triggered.
     pub async fn run_polling(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
         if !self.configured() {
             return Err(rb_core::DomainError::unavailable("BOT_TOKEN is not set"));
         }
+        self.register_commands().await;
         let mut offset: i64 = 0;
         let mut retry_delay = Duration::from_secs(1);
 
@@ -253,10 +265,18 @@ impl TelegramBot {
                 target,
                 chat_type,
                 from_user_id,
+                from_user_name,
                 data,
             } => {
-                self.handle_callback(query_id, target, chat_type, from_user_id, data)
-                    .await;
+                self.handle_callback(
+                    query_id,
+                    target,
+                    chat_type,
+                    from_user_id,
+                    from_user_name,
+                    data,
+                )
+                .await;
             }
         }
 
@@ -335,6 +355,7 @@ impl TelegramBot {
         target: ReplyTarget,
         chat_type: String,
         from_user_id: i64,
+        from_user_name: String,
         data: String,
     ) {
         if let Some(card_spec) = data
@@ -398,7 +419,9 @@ impl TelegramBot {
                 self.engine
                     .execute(Request {
                         qq,
+                        user_name: from_user_name,
                         group,
+                        surface: Surface::Telegram,
                         msg: cmd_text,
                         ..Default::default()
                     })
@@ -415,9 +438,15 @@ impl TelegramBot {
                         Vec::new(),
                     ),
                 };
+                let html = markdown_to_telegram_html(&text);
+                let (body, is_html) = if html.chars().count() <= MAX_TELEGRAM_CHARS {
+                    (html.as_str(), true)
+                } else {
+                    (text.as_ref(), false)
+                };
                 let _ = self
                     .api
-                    .edit_message_text(target.chat_id, target.message_id, &text, false, &buttons)
+                    .edit_message_text(target.chat_id, target.message_id, body, is_html, &buttons)
                     .await;
                 let _ = self.api.answer_callback_query(&query_id, "✅").await;
             }

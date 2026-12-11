@@ -45,8 +45,8 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 
 [ 3. Collaboration (Todo · Vote · Quote) ]
 • /x todo [#group] [natural language prompt] — Instant board view when empty (#all / #done / #raw); any text, reply, or image goes straight to the LLM assistant to add/complete/edit/split/plan (#preview for dry run; alias: /x td)
-• /x vote <topic> | <opt1> | <opt2>... · /x vote <idx> · /x vote close — Start, vote on, and close polls (#anon, #multi)
-• /x quote [add|rm|list|keyword] — Group quote bank (random draw, save from reply, keyword search)
+• /x vote <topic> | <opt1> | <opt2>... (or multiline) · /x vote <idx> (0 unvote) · /x vote close — Start, vote on, and close polls (#anon, #multi, #force)
+• /x quote [add|rm|list|keyword] — Group quote bank (reply with /x quote to save, random draw, search)
 
 [ 4. Market, Weather & Geek Feeds ]
 • /x $TICKER / /x watch [add|rm|list|clear] — Live US/CN/HK stocks, indices & crypto ($NVDA, $00700, $600519, $btc) + watchlist (/x w)

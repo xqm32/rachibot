@@ -159,6 +159,8 @@ async fn deliver_final_reply(
                     target.without_reply()
                 };
                 deliver_text_chunks(api, txt_target, sent_msg_id, &text, &[]).await;
+            } else if let Some(msg_id) = sent_msg_id {
+                let _ = api.delete_message(target.chat_id, msg_id).await;
             }
         }
         Reply::Text { text, buttons } => {

@@ -109,7 +109,27 @@ fn split_pick_candidates(raw: &str) -> Vec<String> {
     }
 }
 
+fn is_pick_prose(raw: &str) -> bool {
+    const STOPWORDS: &[&str] = &[
+        "a", "an", "the", "me", "my", "up", "out", "one", "some", "which", "what", "from", "for",
+        "to", "on", "in", "at", "between",
+    ];
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '|', '｜', ',', '，', '、']) {
+        return false;
+    }
+    let mut words = trimmed.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    trimmed.split_whitespace().count() > 2
+        && STOPWORDS.iter().any(|sw| first.eq_ignore_ascii_case(sw))
+}
+
 pub(crate) fn run_pick(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if is_pick_prose(ctx.arg()) {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&RANDOM_TEXT);
     let mut candidates = split_pick_candidates(ctx.arg());
     if candidates.len() == 1
@@ -249,4 +269,45 @@ pub(crate) fn run_jrrp(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             ]
         )
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rb_core::dsl::parse;
+    use rb_core::i18n::Locale;
+    use rb_core::{Reply, Request};
+
+    use super::*;
+    use crate::skills::dispatch_message;
+    use crate::testing::test_runtime;
+
+    #[tokio::test]
+    async fn pick_skips_english_prose_and_selects_candidates() {
+        let rt = test_runtime();
+
+        let prose = parse(Request {
+            msg: "pick a good name for my Rust project".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            dispatch_message(&rt, &prose, &prose.msg, Locale::En, 1000)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+
+        let choice = parse(Request {
+            msg: "pick ramen sushi tacos".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            dispatch_message(&rt, &choice, &choice.msg, Locale::En, 1000)
+                .await
+                .unwrap(),
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.starts_with("🎯 ")
+        ));
+    }
 }

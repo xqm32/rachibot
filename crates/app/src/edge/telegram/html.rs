@@ -45,15 +45,27 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
     let mut in_fence = false;
     let mut fence_lang = String::new();
     let mut code_buf = String::new();
+    let mut in_quote = false;
+    let mut quote_buf = String::new();
 
     for line in normalized.split('\n') {
         if !in_fence {
             if let Some(lang) = parse_fence_open(line) {
+                flush_blockquote(&mut out, &mut in_quote, &mut quote_buf);
                 in_fence = true;
                 fence_lang = lang.to_string();
                 code_buf.clear();
                 continue;
             }
+            if let Some(qline) = parse_blockquote_line(line) {
+                in_quote = true;
+                if !quote_buf.is_empty() {
+                    quote_buf.push('\n');
+                }
+                quote_buf.push_str(&render_inline_markdown(qline, true));
+                continue;
+            }
+            flush_blockquote(&mut out, &mut in_quote, &mut quote_buf);
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -83,6 +95,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
         code_buf.push_str(line);
     }
 
+    flush_blockquote(&mut out, &mut in_quote, &mut quote_buf);
     if in_fence {
         if !out.is_empty() {
             out.push('\n');
@@ -90,6 +103,26 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
         write_code_block(&mut out, &fence_lang, &code_buf);
     }
     out
+}
+
+fn parse_blockquote_line(line: &str) -> Option<&str> {
+    let trimmed = trim_up_to_3_spaces(line);
+    let rest = trimmed.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn flush_blockquote(out: &mut String, in_quote: &mut bool, quote_buf: &mut String) {
+    if !*in_quote {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("<blockquote>");
+    out.push_str(quote_buf);
+    out.push_str("</blockquote>");
+    quote_buf.clear();
+    *in_quote = false;
 }
 
 fn write_code_block(out: &mut String, lang: &str, code: &str) {
@@ -465,9 +498,10 @@ mod tests {
 
     #[test]
     fn markdown_converts_code_links_bold_and_preserves_snake_case() {
-        let md = "## Title\nLook at `foo_bar` and **bold** + *italic* + ~~del~~ + snake_case_var\n[link](https://example.com/a?x=1&y=2)\n```rust\nlet x = a < b;\n```";
+        let md = "## Title\n> Quoted **note**\n> second line\nLook at `foo_bar` and **bold** + *italic* + ~~del~~ + snake_case_var\n[link](https://example.com/a?x=1&y=2)\n```rust\nlet x = a < b;\n```";
         let html = markdown_to_telegram_html(md);
         assert!(html.contains("<b>Title</b>"));
+        assert!(html.contains("<blockquote>Quoted <b>note</b>\nsecond line</blockquote>"));
         assert!(html.contains("<code>foo_bar</code>"));
         assert!(html.contains("<b>bold</b>"));
         assert!(html.contains("<i>italic</i>"));

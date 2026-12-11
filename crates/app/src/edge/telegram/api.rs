@@ -326,6 +326,33 @@ impl TelegramApi {
         Ok(())
     }
 
+    /// Deletes a previously sent message (best-effort cleanup for orphan previews).
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<()> {
+        let payload = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+        });
+        let _: serde_json::Value = self.call_json("deleteMessage", &payload).await?;
+        Ok(())
+    }
+
+    /// Registers the slash command menu shown in Telegram clients via `setMyCommands`.
+    pub async fn set_my_commands(&self) -> Result<()> {
+        let payload = serde_json::json!({
+            "commands": [
+                { "command": "x", "description": "AI chat or built-in skill (/x help)" },
+                { "command": "xm", "description": "Check Memos async task status" },
+                { "command": "xd", "description": "Genius Invokation TCG decks" },
+                { "command": "xr", "description": "Genius Invokation TCG rooms" },
+                { "command": "7s", "description": "Lookup TCG card (ZH)" },
+                { "command": "card", "description": "Lookup TCG card (EN)" },
+                { "command": "start", "description": "Show welcome & quick guide" },
+            ]
+        });
+        let _: serde_json::Value = self.call_json("setMyCommands", &payload).await?;
+        Ok(())
+    }
+
     /// Acknowledges an inline keyboard callback query.
     pub async fn answer_callback_query(&self, query_id: &str, text: &str) -> Result<()> {
         let mut body = serde_json::Map::new();

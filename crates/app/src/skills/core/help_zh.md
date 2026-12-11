@@ -45,8 +45,8 @@
 
 【三、协作效率（待办 · 投票 · 语录）】
 • /x todo [群待办加 #group] [自然语言指令] — 不带文字直接查看待办清单（0 延迟，支持 #all / #done / #raw）；附带自然语言、回复消息或图片时直接交给 LLM 智能增删改查/拆解/规划（加 #preview 预览变更，快捷：/x td、/x 待办）
-• /x vote <主题> | <选项1> | <选项2>... · /x vote <序号> · /x vote close — 发起/参与/结束群投票（#anon 匿名，#multi 多选）
-• /x quote [add|rm|list|关键词] — 群语录库随机抽签、收录（支持回复消息）与检索
+• /x vote <主题> | <选项1> | <选项2>...（或换行分条）· /x vote <序号>（0 撤票）· /x vote close — 发起/参与/结束群投票（#anon 匿名，#multi 多选，#force 强制）
+• /x quote [add|rm|list|关键词] — 群语录库随机抽签、回复发 /x quote 直接收录与检索
 
 【四、行情、天气与极客资讯】
 • /x $代码 / /x watch [add|rm|list|clear] — 实时美/A/港股、指数与加密行情（$NVDA、$00700、$600519、$btc）及自选列表（/x w）

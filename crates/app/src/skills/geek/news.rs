@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use futures_util::stream::{self, StreamExt};
-use rb_core::i18n::LocaleTable;
+use rb_core::i18n::{Locale, LocaleTable};
 use rb_core::media::truncate_chars;
 use rb_core::time::format_shanghai_date;
 use rb_core::ui::compact_metric;
@@ -81,13 +81,50 @@ struct GhRepo {
     html_url: String,
 }
 
+fn is_english_news_prose(raw: &str) -> bool {
+    const PROSE_HEADS: &[&str] = &[
+        "about",
+        "on",
+        "for",
+        "of",
+        "from",
+        "in",
+        "today",
+        "latest",
+        "summary",
+        "digest",
+        "regarding",
+        "around",
+        "updates",
+    ];
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(first) = trimmed.split_whitespace().next() else {
+        return false;
+    };
+    PROSE_HEADS.iter().any(|w| first.eq_ignore_ascii_case(w))
+        || (trimmed.is_ascii() && trimmed.split_whitespace().count() > 2)
+}
+
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&NEWS_TEXT);
     let (first, tail) = ctx.split_arg();
     let lower = first.to_ascii_lowercase();
+    let default_src = if ctx.locale == Locale::En {
+        "hn"
+    } else {
+        "v2ex"
+    };
     let (src, prompt) = match lower.as_str() {
         "v2ex" | "hn" | "gh" => (lower.as_str(), tail),
-        _ => ("v2ex", ctx.arg()),
+        _ => {
+            if ctx.inv.name.is_empty() && is_english_news_prose(ctx.arg()) {
+                return Ok(SkillOutcome::Pass);
+            }
+            (default_src, ctx.arg())
+        }
     };
 
     let wants_ai = !ctx.inv.name.is_empty() || !prompt.trim().is_empty();
@@ -218,4 +255,31 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         ))],
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rb_core::Request;
+    use rb_core::dsl::parse;
+
+    use super::*;
+    use crate::skills::dispatch_message;
+    use crate::testing::test_runtime;
+
+    #[tokio::test]
+    async fn news_passes_english_prose_without_explicit_source() {
+        let rt = test_runtime();
+        let prose = parse(Request {
+            msg: "news about Nvidia today".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            dispatch_message(&rt, &prose, &prose.msg, Locale::En, 1000)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+    }
 }

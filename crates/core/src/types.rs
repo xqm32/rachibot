@@ -46,13 +46,39 @@ static TEXT: LocaleTable<TargetText> = LocaleTable {
 /// Maximum UTF-8 byte length kept for each persisted `Part::Text` in conversation history.
 pub const MAX_HISTORY_TEXT_BYTES: usize = 8192;
 
+/// Originating chat surface for adaptive formatting (buttons, Markdown, length budgets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Surface {
+    #[default]
+    Http,
+    Telegram,
+    Discord,
+}
+
+impl Surface {
+    /// Returns `true` when this surface supports inline interactive buttons.
+    pub const fn supports_buttons(self) -> bool {
+        matches!(self, Self::Telegram | Self::Discord)
+    }
+
+    /// Returns `true` when this surface renders rich Markdown/HTML formatting.
+    pub const fn supports_markdown(self) -> bool {
+        matches!(self, Self::Telegram | Self::Discord)
+    }
+}
+
 /// Incoming bot or HTTP command request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Request {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub qq: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    #[serde(default)]
+    pub surface: Surface,
     #[serde(default)]
     pub msg: String,
     #[serde(rename = "ref", default, skip_serializing_if = "String::is_empty")]

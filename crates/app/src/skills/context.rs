@@ -227,6 +227,17 @@ impl<'a> SkillContext<'a> {
         }
     }
 
+    /// Returns a human-readable sender label (`user_name` when non-empty, else [`Self::owner`]).
+    pub fn sender_label(self) -> &'a str {
+        let name = self.inv.user_name.trim();
+        if name.is_empty() { self.owner() } else { name }
+    }
+
+    /// Returns the originating chat surface (`Http`, `Telegram`, or `Discord`).
+    pub const fn surface(self) -> rb_core::Surface {
+        self.inv.surface
+    }
+
     /// Reports whether tag `name` is present on this invocation.
     pub fn has_tag(self, name: &str) -> bool {
         self.inv.tags.has(name)
