@@ -1,0 +1,416 @@
+//! Application configuration loaded from environment variables.
+//!
+//! Fields are grouped by domain (`server`, `providers`, `s3`, `logs_s3`,
+//! `telegram`, `memos`, `integrations`), and sensitive credentials are wrapped
+//! in [`Secret`] so accidental `{cfg:?}` logging never leaks key material.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+/// Redacted heap string for API keys, bearer tokens, and webhook secrets.
+///
+/// `Debug` always prints `"[REDACTED]"` regardless of contents.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(Box<str>);
+
+impl Secret {
+    /// Creates a [`Secret`] from any string value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into().into_boxed_str())
+    }
+
+    /// Exposes the underlying secret string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` when no secret value is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<String> for Secret {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+/// HTTP server and runtime tuning configuration.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub port: u16,
+    pub log_level: String,
+    pub tokio_worker_threads: usize,
+    pub rate_limit_per_min: u32,
+    pub api_token: Secret,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            log_level: "info".to_string(),
+            tokio_worker_threads: 0,
+            rate_limit_per_min: 0,
+            api_token: Secret::default(),
+        }
+    }
+}
+
+/// AI provider endpoints and credentials.
+#[derive(Debug, Clone, Default)]
+pub struct ProvidersConfig {
+    pub google_api_key: Secret,
+    pub google_genai_api_version: String,
+    pub openrouter_api_key: Secret,
+    pub opencode_url: String,
+    pub opencode_server_password: Secret,
+}
+
+/// S3-compatible object storage configuration.
+#[derive(Debug, Clone)]
+pub struct S3Config {
+    pub access_key_id: String,
+    pub secret_access_key: Secret,
+    pub bucket: String,
+    pub endpoint: String,
+    pub region: String,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            access_key_id: String::new(),
+            secret_access_key: Secret::default(),
+            bucket: String::new(),
+            endpoint: String::new(),
+            region: "auto".to_string(),
+        }
+    }
+}
+
+impl S3Config {
+    /// Returns `true` when access key, secret key, and bucket are all present.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        !self.access_key_id.is_empty()
+            && !self.secret_access_key.is_empty()
+            && !self.bucket.is_empty()
+    }
+}
+
+/// Telegram bot token and webhook verification secret.
+#[derive(Debug, Clone, Default)]
+pub struct TelegramConfig {
+    pub bot_token: Secret,
+    pub webhook_secret: Secret,
+}
+
+impl TelegramConfig {
+    /// Returns `true` when a bot token is configured.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        !self.bot_token.is_empty()
+    }
+}
+
+/// Memos note-taking service integration.
+#[derive(Debug, Clone, Default)]
+pub struct MemosConfig {
+    pub url: String,
+    pub token: Secret,
+    pub webhook_secret: Secret,
+}
+
+impl MemosConfig {
+    /// Returns `true` when both `url` and `token` are configured.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        !self.url.is_empty() && !self.token.is_empty()
+    }
+}
+
+/// External tool and cloud integrations.
+#[derive(Debug, Clone, Default)]
+pub struct IntegrationsConfig {
+    pub fuzzy_match_url: String,
+    pub cer: String,
+    pub github_token: Secret,
+    pub lol_api_token: Secret,
+    pub aliyun_access_key_id: String,
+    pub aliyun_access_key_secret: Secret,
+    pub aliyun_security_token: Secret,
+}
+
+impl IntegrationsConfig {
+    /// Returns `true` when Alibaba Cloud `AccessKey` credentials are present.
+    #[must_use]
+    pub fn aliyun_configured(&self) -> bool {
+        !self.aliyun_access_key_id.is_empty() && !self.aliyun_access_key_secret.is_empty()
+    }
+}
+
+/// Booleans summarizing which optional integrations are active for startup logs
+/// and `rachibot doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CapabilitySummary {
+    pub gemini: bool,
+    pub openrouter: bool,
+    pub opencode: bool,
+    pub s3: bool,
+    pub logs_s3: bool,
+    pub telegram: bool,
+    pub memos: bool,
+    pub fuzzy_match: bool,
+    pub cer: bool,
+    pub aliyun: bool,
+    pub api_auth: bool,
+}
+
+/// Parsed application configuration grouped by subsystem.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub db_path: PathBuf,
+    pub s3: S3Config,
+    pub logs_s3: S3Config,
+    pub providers: ProvidersConfig,
+    pub telegram: TelegramConfig,
+    pub memos: MemosConfig,
+    pub integrations: IntegrationsConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            db_path: PathBuf::from("./data/rachibot.db"),
+            s3: S3Config::default(),
+            logs_s3: S3Config::default(),
+            providers: ProvidersConfig::default(),
+            telegram: TelegramConfig::default(),
+            memos: MemosConfig::default(),
+            integrations: IntegrationsConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Loads configuration from process environment variables.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Computes which optional capabilities are configured without exposing secrets.
+    #[must_use]
+    pub fn capabilities(&self) -> CapabilitySummary {
+        CapabilitySummary {
+            gemini: !self.providers.google_api_key.is_empty(),
+            openrouter: !self.providers.openrouter_api_key.is_empty(),
+            opencode: !self.providers.opencode_url.is_empty(),
+            s3: self.s3.configured(),
+            logs_s3: self.logs_s3.configured(),
+            telegram: self.telegram.configured(),
+            memos: self.memos.configured(),
+            fuzzy_match: !self.integrations.fuzzy_match_url.is_empty(),
+            cer: !self.integrations.cer.is_empty(),
+            aliyun: self.integrations.aliyun_configured(),
+            api_auth: !self.server.api_token.is_empty(),
+        }
+    }
+
+    /// Loads configuration using an arbitrary key lookup closure (useful in tests).
+    #[must_use]
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let get = |k: &str| lookup(k).unwrap_or_default();
+        let first_non_empty = |keys: &[&str]| -> String {
+            for k in keys {
+                let v = get(k);
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            String::new()
+        };
+
+        let port = get("PORT").trim().parse::<u16>().ok().unwrap_or(0);
+
+        let log_level = {
+            let v = get("LOG_LEVEL");
+            if v.trim().is_empty() {
+                "info".to_string()
+            } else {
+                v.trim().to_string()
+            }
+        };
+
+        let db_path = {
+            let v = get("DB_PATH");
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                PathBuf::from("./data/rachibot.db")
+            } else {
+                PathBuf::from(trimmed)
+            }
+        };
+
+        let tokio_worker_threads = get("TOKIO_WORKER_THREADS")
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .unwrap_or(0);
+
+        let s3_region = first_non_empty(&["S3_REGION"]);
+        let logs_s3_region = first_non_empty(&["LOGS_S3_REGION"]);
+
+        let rate_limit_per_min = get("RATE_LIMIT_PER_MIN")
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+
+        Self {
+            server: ServerConfig {
+                port,
+                log_level,
+                tokio_worker_threads,
+                rate_limit_per_min,
+                api_token: Secret::new(first_non_empty(&["API_TOKEN", "RACHIBOT_API_TOKEN"])),
+            },
+            db_path,
+            s3: S3Config {
+                access_key_id: get("S3_ACCESS_KEY_ID"),
+                secret_access_key: Secret::new(get("S3_SECRET_ACCESS_KEY")),
+                bucket: get("S3_BUCKET"),
+                endpoint: get("S3_ENDPOINT"),
+                region: if s3_region.is_empty() {
+                    "auto".to_string()
+                } else {
+                    s3_region
+                },
+            },
+            logs_s3: S3Config {
+                access_key_id: get("LOGS_S3_ACCESS_KEY_ID"),
+                secret_access_key: Secret::new(get("LOGS_S3_SECRET_ACCESS_KEY")),
+                bucket: get("LOGS_S3_BUCKET"),
+                endpoint: get("LOGS_S3_ENDPOINT"),
+                region: if logs_s3_region.is_empty() {
+                    "auto".to_string()
+                } else {
+                    logs_s3_region
+                },
+            },
+            providers: ProvidersConfig {
+                google_api_key: Secret::new(first_non_empty(&[
+                    "GOOGLE_GENERATIVE_AI_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                ])),
+                google_genai_api_version: get("GOOGLE_GENAI_API_VERSION").trim().to_string(),
+                openrouter_api_key: Secret::new(get("OPENROUTER_API_KEY")),
+                opencode_url: get("OPENCODE_URL").trim_end_matches('/').to_string(),
+                opencode_server_password: Secret::new(get("OPENCODE_SERVER_PASSWORD")),
+            },
+            telegram: TelegramConfig {
+                bot_token: Secret::new(get("BOT_TOKEN").trim()),
+                webhook_secret: Secret::new(get("TELEGRAM_WEBHOOK_SECRET")),
+            },
+            memos: MemosConfig {
+                url: get("MEMOS_URL").trim_end_matches('/').to_string(),
+                token: Secret::new(get("MEMOS_TOKEN")),
+                webhook_secret: Secret::new(get("MEMOS_WEBHOOK_SECRET")),
+            },
+            integrations: IntegrationsConfig {
+                fuzzy_match_url: get("FUZZY_MATCH_URL"),
+                cer: get("CER"),
+                github_token: Secret::new(get("GITHUB_TOKEN")),
+                lol_api_token: Secret::new(get("LOL_API_TOKEN")),
+                aliyun_access_key_id: first_non_empty(&[
+                    "ALIBABA_CLOUD_ACCESS_KEY_ID",
+                    "ALIBABA_CLOUD_ACCESS_KEY_Id",
+                ])
+                .trim()
+                .to_string(),
+                aliyun_access_key_secret: Secret::new(
+                    get("ALIBABA_CLOUD_ACCESS_KEY_SECRET").trim(),
+                ),
+                aliyun_security_token: Secret::new(get("ALIBABA_CLOUD_SECURITY_TOKEN").trim()),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_fallbacks() {
+        let mut env_map = HashMap::new();
+        env_map.insert("PORT", "8080");
+        env_map.insert("GEMINI_API_KEY", "gem-key");
+        env_map.insert("RACHIBOT_API_TOKEN", "api-tok");
+        env_map.insert("MEMOS_URL", "https://memos.example.com///");
+        env_map.insert("ALIBABA_CLOUD_ACCESS_KEY_Id", " ak-id ");
+        env_map.insert("RATE_LIMIT_PER_MIN", "-5");
+
+        let cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(cfg.server.port, 8080);
+        assert_eq!(cfg.providers.google_api_key.as_str(), "gem-key");
+        assert_eq!(cfg.server.api_token.as_str(), "api-tok");
+        assert_eq!(cfg.memos.url, "https://memos.example.com");
+        assert_eq!(cfg.integrations.aliyun_access_key_id, "ak-id");
+        assert_eq!(cfg.server.rate_limit_per_min, 0);
+        assert_eq!(cfg.server.tokio_worker_threads, 0);
+        assert_eq!(cfg.db_path, PathBuf::from("./data/rachibot.db"));
+        assert!(!cfg.s3.configured());
+
+        let caps = cfg.capabilities();
+        assert!(caps.gemini);
+        assert!(!caps.openrouter);
+        assert!(caps.api_auth);
+    }
+
+    #[test]
+    fn debug_redacts_all_secrets() {
+        let mut cfg = Config::default();
+        cfg.server.api_token = Secret::from("super-secret-api");
+        cfg.providers.google_api_key = Secret::from("super-secret-gem");
+        cfg.s3.secret_access_key = Secret::from("super-secret-s3");
+        cfg.telegram.bot_token = Secret::from("123:super-secret-bot");
+
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("super-secret-api"));
+        assert!(!rendered.contains("super-secret-gem"));
+        assert!(!rendered.contains("super-secret-s3"));
+        assert!(!rendered.contains("super-secret-bot"));
+    }
+}

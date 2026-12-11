@@ -1,0 +1,276 @@
+//! JSON extraction and transactional board mutation applier for AI Todo responses.
+
+use rb_core::i18n::{self, Locale};
+use rb_core::time::now_unix_secs;
+use rb_store::Db;
+use serde::Deserialize;
+
+use super::super::{TODO_TEXT, TodoBoard, TodoPriority, load_board, update_board};
+use super::{TODO_AI_TEXT, TodoAiText};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WireAction {
+    op: String,
+    id: i64,
+    title: Option<String>,
+    priority: Option<String>,
+    due: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WireResponse {
+    reply: String,
+    actions: Option<Vec<WireAction>>,
+}
+
+pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+    {
+        return Some(trimmed);
+    }
+    let mut search = trimmed;
+    while let Some((_, rest)) = search.split_once("```") {
+        let Some((mut block, after_end)) = rest.split_once("```") else {
+            break;
+        };
+        if let Some(nl) = block.find('\n')
+            && !block[..nl].trim().starts_with('{')
+        {
+            block = &block[nl + 1..];
+        }
+        let cand = block.trim();
+        if cand.starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok() {
+            return Some(cand);
+        }
+        search = after_end;
+    }
+
+    let mut brace_starts = Vec::new();
+    let mut candidates = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, &ch) in trimmed.as_bytes().iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            b'"' if !brace_starts.is_empty() => in_string = true,
+            b'{' => brace_starts.push(i),
+            b'}' => {
+                if let Some(start) = brace_starts.pop() {
+                    let cand = &trimmed[start..=i];
+                    if brace_starts.is_empty()
+                        && serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok()
+                    {
+                        return Some(cand);
+                    }
+                    candidates.push((start, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    candidates
+        .into_iter()
+        .rev()
+        .map(|(s, e)| &trimmed[s..=e])
+        .find(|cand| serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok())
+}
+
+pub(crate) fn apply_todo_ai_response(
+    db: &Db,
+    scope: &str,
+    group_mode: bool,
+    preview: bool,
+    loc: Locale,
+    actor: &str,
+    raw_text: &str,
+) -> String {
+    let ai = TODO_AI_TEXT.get(loc);
+    let txt = TODO_TEXT.get(loc);
+    let Some(obj) = extract_json_object(raw_text) else {
+        return raw_text.trim().to_string();
+    };
+    let Ok(wire) = serde_json::from_str::<WireResponse>(obj) else {
+        return raw_text.trim().to_string();
+    };
+    if wire.reply.trim().is_empty() && wire.actions.is_none() {
+        return raw_text.trim().to_string();
+    }
+
+    let now = now_unix_secs();
+    let actions = wire.actions.unwrap_or_default();
+    let (mut logs, mut warnings) = (Vec::new(), Vec::new());
+
+    let board = if preview {
+        match load_board(db, scope, now) {
+            Ok(mut b) => {
+                (logs, warnings, _) = apply_actions(loc, ai, &mut b, &actions, actor, now);
+                b
+            }
+            Err(e) => return e.render(loc).into_owned(),
+        }
+    } else {
+        match update_board(db, scope, now, |b| {
+            let (l, w, changed) = apply_actions(loc, ai, b, &actions, actor, now);
+            logs = l;
+            warnings = w;
+            Ok((changed, ()))
+        }) {
+            Ok((b, ())) => b,
+            Err(e) => return e.render(loc).into_owned(),
+        }
+    };
+
+    let mut sections = Vec::new();
+    if !wire.reply.trim().is_empty() {
+        sections.push(wire.reply.trim().to_string());
+    }
+    if !logs.is_empty() {
+        let hdr = if preview {
+            ai.preview_header
+        } else {
+            ai.changes_header
+        };
+        sections.push(format!("{hdr}\n{}", logs.join("\n")));
+    }
+    if !warnings.is_empty() {
+        sections.push(
+            warnings
+                .into_iter()
+                .map(|w| format!("⚠️ {w}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    let (pending, done) = board.counts();
+    let label = if group_mode {
+        txt.group_label
+    } else {
+        txt.personal_label
+    };
+    let (p_s, d_s) = (pending.to_string(), done.to_string());
+    sections.push(i18n::render(
+        txt.counts_footer,
+        &[("label", label), ("pending", &p_s), ("done", &d_s)],
+    ));
+    sections.join("\n\n")
+}
+
+fn apply_actions(
+    loc: Locale,
+    ai: &TodoAiText,
+    board: &mut TodoBoard,
+    actions: &[WireAction],
+    actor: &str,
+    now: i64,
+) -> (Vec<String>, Vec<String>, bool) {
+    let (mut logs, mut warnings, mut changed) = (Vec::new(), Vec::new(), false);
+    for act in actions {
+        let id_s = act.id.to_string();
+        match act.op.trim().to_ascii_lowercase().as_str() {
+            "add" => {
+                let prio = act
+                    .priority
+                    .as_deref()
+                    .and_then(TodoPriority::parse)
+                    .unwrap_or_default();
+                match board.add(
+                    loc,
+                    now,
+                    super::super::model::NewTodo {
+                        title: act.title.as_deref().unwrap_or(""),
+                        prio,
+                        due: act.due.as_deref().unwrap_or(""),
+                        tags: act.tags.as_deref().unwrap_or(&[]),
+                        by: actor,
+                    },
+                ) {
+                    Ok(it) => {
+                        changed = true;
+                        logs.push(format!("➕ #{} {}", it.id, it.title));
+                    }
+                    Err(e) => warnings.push(e.user_message().to_string()),
+                }
+            }
+            "done" | "undone" => {
+                let done = act.op.trim().eq_ignore_ascii_case("done");
+                let Some(prev) = board.find(act.id).cloned() else {
+                    warnings.push(i18n::render(
+                        if done {
+                            ai.missing_done
+                        } else {
+                            ai.missing_undone
+                        },
+                        &[("id", &id_s)],
+                    ));
+                    continue;
+                };
+                if let Some(it) = board.set_done(act.id, done, now)
+                    && (prev.done != it.done || prev.done_at.is_some() != it.done_at.is_some())
+                {
+                    changed = true;
+                    logs.push(format!(
+                        "{} #{} {}",
+                        if done { "✅" } else { "↩️" },
+                        it.id,
+                        it.title
+                    ));
+                }
+            }
+            "edit" => {
+                let Some(prev) = board.find(act.id).cloned() else {
+                    warnings.push(i18n::render(ai.missing_edit, &[("id", &id_s)]));
+                    continue;
+                };
+                if let Some(it) = board.edit(
+                    act.id,
+                    act.title.as_deref().filter(|s| !s.trim().is_empty()),
+                    act.priority.as_deref().and_then(TodoPriority::parse),
+                    act.due.as_deref(),
+                    act.tags.as_deref(),
+                ) && (prev.title != it.title
+                    || prev.priority != it.priority
+                    || prev.due != it.due
+                    || prev.tags != it.tags)
+                {
+                    changed = true;
+                    logs.push(format!("✏️ #{} {}", it.id, it.title));
+                }
+            }
+            "remove" | "delete" | "rm" => match board.remove(act.id) {
+                Some(it) => {
+                    changed = true;
+                    logs.push(format!("🗑️ #{} {}", it.id, it.title));
+                }
+                None => warnings.push(i18n::render(ai.missing_remove, &[("id", &id_s)])),
+            },
+            "clear_done" => {
+                let n = board.clear_done();
+                if n > 0 {
+                    changed = true;
+                    let n_s = n.to_string();
+                    logs.push(i18n::render(ai.cleared_done_log, &[("n", &n_s)]));
+                }
+            }
+            "" => {}
+            other => warnings.push(i18n::render(ai.unknown_action, &[("op", other)])),
+        }
+    }
+    (logs, warnings, changed)
+}

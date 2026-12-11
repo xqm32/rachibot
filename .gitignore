@@ -1,18 +1,18 @@
 # Binaries and build outputs
+/target/
 /bin/
 /dist/
 *.exe
-*.exe~
 *.dll
 *.so
 *.dylib
-*.test
 *.out
-coverage.txt
 
-# Go workspace
-go.work
-go.work.sum
+# Local data & SQLite
+/data/
+*.db
+*.db-wal
+*.db-shm
 
 # Local environment files
 .env

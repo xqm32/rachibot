@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/store",
+    "crates/app",
+    "crates/migrate",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+
+[workspace.dependencies]
+rb-core = { path = "crates/core" }
+rb-store = { path = "crates/store" }
+
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "multipart", "tokio"] }
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hmac = "0.13"
+html5gum = "0.9"
+memchr = "2"
+mimalloc = { version = "0.1", default-features = false }
+parking_lot = "0.12"
+proptest = "1"
+quick_cache = { version = "0.8", default-features = false, features = ["custom-hasher", "stats"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
+redis = { version = "1", default-features = false, features = ["tls-rustls", "tls-rustls-webpki-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "gzip", "deflate", "multipart"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }
+sha2 = "0.11"
+smallvec = { version = "1", features = ["serde"] }
+subtle = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "smallvec"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+webpki-roots = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.ci]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

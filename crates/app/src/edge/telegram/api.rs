@@ -1,0 +1,488 @@
+//! Thin `reqwest`-based Telegram Bot HTTP API adapter reusing `Runtime::http::trusted`.
+
+use std::fmt;
+
+use bytes::Bytes;
+use rb_core::i18n::LocaleTable;
+use rb_core::{ActionButton, DomainError, ErrorKind, Result};
+
+struct TelegramApiText {
+    file_too_big: &'static str,
+    empty_file_path: &'static str,
+    download_failed: &'static str,
+    download_status_failed: &'static str,
+}
+
+static TEXT: LocaleTable<TelegramApiText> = LocaleTable {
+    zh: &TelegramApiText {
+        file_too_big: "❌ 文件过大（上限 {mb} MB）",
+        empty_file_path: "Telegram 返回了空文件路径",
+        download_failed: "下载 Telegram 文件失败: {err}",
+        download_status_failed: "下载 Telegram 文件失败（状态码 {status}）",
+    },
+    en: &TelegramApiText {
+        file_too_big: "❌ File too large (max {mb} MB)",
+        empty_file_path: "Telegram returned an empty file path",
+        download_failed: "Failed to download Telegram file: {err}",
+        download_status_failed: "Failed to download Telegram file (status {status})",
+    },
+};
+use reqwest::Client;
+use reqwest::multipart::{Form, Part as MultipartPart};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::edge::telegram::types::{
+    ApiResponse, BotMe, FileInfo, InlineButton, InlineKeyboardMarkup, ReplyTarget, SentMessage,
+    Update,
+};
+use crate::infra::{read_bytes_limited, resolve_mime_type};
+
+const MAX_TG_RESP_BYTES: usize = 12 << 20;
+
+/// Thin async client for `https://api.telegram.org/bot<token>`.
+#[derive(Clone)]
+pub struct TelegramApi {
+    token: String,
+    api_base: String,
+    file_base: String,
+    http: Client,
+}
+
+impl fmt::Debug for TelegramApi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramApi")
+            .field("configured", &self.configured())
+            .finish()
+    }
+}
+
+impl TelegramApi {
+    /// Creates a new Telegram Bot API client reusing an existing pooled [`Client`].
+    pub fn new(token: impl Into<String>, http: Client) -> Self {
+        let token = token.into();
+        let api_base = format!("https://api.telegram.org/bot{token}");
+        let file_base = format!("https://api.telegram.org/file/bot{token}");
+        Self {
+            token,
+            api_base,
+            file_base,
+            http,
+        }
+    }
+
+    pub fn configured(&self) -> bool {
+        !self.token.trim().is_empty()
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Queries the bot's own username via `getMe`.
+    pub async fn get_me(&self) -> Result<String> {
+        let me: BotMe = self.call_json("getMe", &serde_json::json!({})).await?;
+        Ok(me.username)
+    }
+
+    /// Long-polls Telegram `getUpdates`.
+    pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Update>> {
+        self.call_json(
+            "getUpdates",
+            &serde_json::json!({
+                "offset": offset,
+                "timeout": timeout_secs,
+                "allowed_updates": ["message", "callback_query"],
+            }),
+        )
+        .await
+    }
+
+    /// Sends a text message (optionally HTML-formatted with inline buttons), falling back to plain
+    /// text automatically if Telegram rejects malformed HTML markup. Returns the sent `message_id`.
+    pub async fn send_message(
+        &self,
+        target: ReplyTarget,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<i64> {
+        match self
+            .send_message_once(target, text, parse_html, buttons)
+            .await
+        {
+            Ok(id) => Ok(id),
+            Err(err) if parse_html && is_html_parse_error(&err) => {
+                self.send_message_once(target, text, false, buttons).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_message_once(
+        &self,
+        target: ReplyTarget,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<i64> {
+        #[derive(Serialize)]
+        struct SendMessageReq<'a> {
+            chat_id: i64,
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parse_mode: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            message_thread_id: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reply_to_message_id: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            allow_sending_without_reply: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reply_markup: Option<InlineKeyboardMarkup>,
+        }
+
+        let payload = SendMessageReq {
+            chat_id: target.chat_id,
+            text,
+            parse_mode: parse_html.then_some("HTML"),
+            message_thread_id: (target.thread_id > 0).then_some(target.thread_id),
+            reply_to_message_id: (target.message_id > 0).then_some(target.message_id),
+            allow_sending_without_reply: (target.message_id > 0).then_some(true),
+            reply_markup: build_inline_keyboard(buttons),
+        };
+        let sent: SentMessage = self.call_json("sendMessage", &payload).await?;
+        Ok(sent.message_id)
+    }
+
+    /// Edits an existing message in place (ignores `"message is not modified"`).
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        match self
+            .edit_message_once(chat_id, message_id, text, parse_html, buttons)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_modified_error(&err) => Ok(()),
+            Err(err) if parse_html && is_html_parse_error(&err) => {
+                match self
+                    .edit_message_once(chat_id, message_id, text, false, buttons)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(e2) if is_not_modified_error(&e2) => Ok(()),
+                    Err(e2) => Err(e2),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn edit_message_once(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct EditMessageReq<'a> {
+            chat_id: i64,
+            message_id: i64,
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parse_mode: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reply_markup: Option<InlineKeyboardMarkup>,
+        }
+
+        let payload = EditMessageReq {
+            chat_id,
+            message_id,
+            text,
+            parse_mode: parse_html.then_some("HTML"),
+            reply_markup: build_inline_keyboard(buttons),
+        };
+        let _: serde_json::Value = self.call_json("editMessageText", &payload).await?;
+        Ok(())
+    }
+
+    /// Uploads raw photo bytes via `sendPhoto` multipart form.
+    pub async fn send_photo_bytes(
+        &self,
+        target: ReplyTarget,
+        bytes: Bytes,
+        filename: &str,
+        caption: &str,
+    ) -> Result<()> {
+        let mut form = Form::new()
+            .text("chat_id", target.chat_id.to_string())
+            .part(
+                "photo",
+                MultipartPart::bytes(bytes.to_vec()).file_name(filename.to_string()),
+            );
+        if target.thread_id > 0 {
+            form = form.text("message_thread_id", target.thread_id.to_string());
+        }
+        if target.message_id > 0 {
+            form = form
+                .text("reply_to_message_id", target.message_id.to_string())
+                .text("allow_sending_without_reply", "true");
+        }
+        if !caption.trim().is_empty() {
+            form = form.text("caption", caption.to_string());
+        }
+
+        let url = format!("{}/sendPhoto", self.api_base);
+        let resp = self
+            .http
+            .post(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| {
+                DomainError::wrap(
+                    ErrorKind::Unavailable,
+                    format!("telegram sendPhoto: {e}"),
+                    e,
+                )
+            })?;
+        let status = resp.status();
+        let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
+        decode_tg_response::<serde_json::Value>(status.as_u16(), &bytes)?;
+        Ok(())
+    }
+
+    /// Sends an external photo URL via `sendPhoto`.
+    pub async fn send_photo_url(
+        &self,
+        target: ReplyTarget,
+        photo_url: &str,
+        caption: &str,
+    ) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "chat_id".to_string(),
+            serde_json::Value::from(target.chat_id),
+        );
+        body.insert(
+            "photo".to_string(),
+            serde_json::Value::String(photo_url.to_string()),
+        );
+        if target.thread_id > 0 {
+            body.insert(
+                "message_thread_id".to_string(),
+                serde_json::Value::from(target.thread_id),
+            );
+        }
+        if target.message_id > 0 {
+            body.insert(
+                "reply_to_message_id".to_string(),
+                serde_json::Value::from(target.message_id),
+            );
+            body.insert(
+                "allow_sending_without_reply".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        if !caption.trim().is_empty() {
+            body.insert(
+                "caption".to_string(),
+                serde_json::Value::String(caption.to_string()),
+            );
+        }
+        let _: serde_json::Value = self
+            .call_json("sendPhoto", &serde_json::Value::Object(body))
+            .await?;
+        Ok(())
+    }
+
+    /// Sends a `sendChatAction` indicator (best-effort).
+    pub async fn send_chat_action(&self, target: ReplyTarget, action: &str) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "chat_id".to_string(),
+            serde_json::Value::from(target.chat_id),
+        );
+        body.insert(
+            "action".to_string(),
+            serde_json::Value::String(action.to_string()),
+        );
+        if target.thread_id > 0 {
+            body.insert(
+                "message_thread_id".to_string(),
+                serde_json::Value::from(target.thread_id),
+            );
+        }
+        let _: serde_json::Value = self
+            .call_json("sendChatAction", &serde_json::Value::Object(body))
+            .await?;
+        Ok(())
+    }
+
+    /// Acknowledges an inline keyboard callback query.
+    pub async fn answer_callback_query(&self, query_id: &str, text: &str) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "callback_query_id".to_string(),
+            serde_json::Value::String(query_id.to_string()),
+        );
+        if !text.is_empty() {
+            body.insert(
+                "text".to_string(),
+                serde_json::Value::String(text.to_string()),
+            );
+        }
+        let _: serde_json::Value = self
+            .call_json("answerCallbackQuery", &serde_json::Value::Object(body))
+            .await?;
+        Ok(())
+    }
+
+    /// Downloads a Telegram file attachment up to `max_bytes`, returning `(bytes, media_type)`.
+    pub async fn download_file(
+        &self,
+        file_id: &str,
+        hint_mime: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(Bytes, String)> {
+        let info: FileInfo = self
+            .call_json("getFile", &serde_json::json!({ "file_id": file_id }))
+            .await?;
+        let mb = (max_bytes / (1024 * 1024)).max(1).to_string();
+        if info.file_size > 0 && usize::try_from(info.file_size).is_ok_and(|sz| sz > max_bytes) {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::InvalidInput,
+                |loc| TEXT.get(loc).file_too_big,
+                &[("mb", &mb)],
+            ));
+        }
+        if info.file_path.trim().is_empty() {
+            return Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
+                TEXT.get(loc).empty_file_path
+            }));
+        }
+
+        let dl_url = format!(
+            "{}/{}",
+            self.file_base,
+            info.file_path.trim_start_matches('/')
+        );
+        let resp = self.http.get(&dl_url).send().await.map_err(|e| {
+            let err_str = e.to_string();
+            DomainError::i18n_wrap(
+                ErrorKind::Unavailable,
+                |loc| TEXT.get(loc).download_failed,
+                &[("err", &err_str)],
+                e,
+            )
+        })?;
+        let status = resp.status();
+        let data = read_bytes_limited(resp, max_bytes).await.map_err(|_| {
+            DomainError::i18n_tpl(
+                ErrorKind::InvalidInput,
+                |loc| TEXT.get(loc).file_too_big,
+                &[("mb", &mb)],
+            )
+        })?;
+        if !status.is_success() {
+            let code = status.as_u16();
+            let code_str = code.to_string();
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| TEXT.get(loc).download_status_failed,
+                &[("status", &code_str)],
+            )
+            .with_http_status(code));
+        }
+
+        let fallback = hint_mime.unwrap_or("application/octet-stream");
+        let mime = resolve_mime_type("", fallback, &data);
+        Ok((data, mime))
+    }
+
+    async fn call_json<P: serde::Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: &P,
+    ) -> Result<T> {
+        let url = format!("{}/{method}", self.api_base);
+        let resp = self
+            .http
+            .post(&url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| {
+                DomainError::wrap(ErrorKind::Unavailable, format!("telegram {method}: {e}"), e)
+            })?;
+        let status = resp.status();
+        let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
+        decode_tg_response(status.as_u16(), &bytes)
+    }
+}
+
+fn decode_tg_response<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result<T> {
+    let parsed: ApiResponse<T> = serde_json::from_slice(bytes).map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("decode telegram response (status {status}): {e}"),
+            e,
+        )
+    })?;
+    if !parsed.ok || status >= 400 {
+        let code = if parsed.error_code > 0 {
+            u16::try_from(parsed.error_code).unwrap_or(status)
+        } else {
+            status
+        };
+        let msg = if parsed.description.trim().is_empty() {
+            format!("telegram api error ({code})")
+        } else {
+            parsed.description
+        };
+        return Err(
+            DomainError::new(ErrorKind::from_http_status(code).kind, msg).with_http_status(code),
+        );
+    }
+    parsed
+        .result
+        .ok_or_else(|| DomainError::unavailable("telegram response missing result field"))
+}
+
+fn build_inline_keyboard(buttons: &[Vec<ActionButton>]) -> Option<InlineKeyboardMarkup> {
+    let mut rows = Vec::new();
+    for row in buttons {
+        let btns: Vec<InlineButton> = row
+            .iter()
+            .filter(|b| !b.label.is_empty() && !b.data.is_empty())
+            .map(|b| InlineButton {
+                text: b.label.clone(),
+                callback_data: b.data.clone(),
+            })
+            .collect();
+        if !btns.is_empty() {
+            rows.push(btns);
+        }
+    }
+    (!rows.is_empty()).then_some(InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    })
+}
+
+fn is_not_modified_error(err: &DomainError) -> bool {
+    err.user_message()
+        .to_ascii_lowercase()
+        .contains("message is not modified")
+}
+
+fn is_html_parse_error(err: &DomainError) -> bool {
+    let lower = err.user_message().to_ascii_lowercase();
+    lower.contains("can't parse entities") || lower.contains("parse entities")
+}

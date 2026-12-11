@@ -1,0 +1,336 @@
+//! Execution context, trigger descriptors, and unified reply/prompt outcomes for skills.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rb_core::dsl::{Invocation, TagSet};
+use rb_core::i18n::{self, Locale, LocaleTable};
+use rb_core::media::split_first_word;
+use rb_core::{ActionButton, DomainError, Part, Reply, Result, SessionKey};
+use rb_store::{Db, Namespace, RawNamespace};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::infra::Runtime;
+use crate::skills::net::{
+    MAX_SKILL_RESP_BYTES, fetch_bytes, fetch_json, fetch_public_json, fetch_public_json_limited,
+    post_json,
+};
+
+/// Optional response post-processor attached by a skill.
+pub type PostProcessor = Arc<dyn Fn(String) -> String + Send + Sync>;
+
+/// Typed dispatch cause passed into `SkillId::run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerKind<'a> {
+    Command { word: &'a str, arg: &'a str },
+    Tag { name: &'a str, arg: &'a str },
+}
+
+impl<'a> TriggerKind<'a> {
+    /// Returns the argument or message tail associated with this trigger.
+    pub const fn arg(self) -> &'a str {
+        match self {
+            Self::Command { arg, .. } | Self::Tag { arg, .. } => arg,
+        }
+    }
+
+    /// Returns the raw command word or tag name that triggered execution.
+    pub const fn token(self) -> &'a str {
+        match self {
+            Self::Command { word, .. } | Self::Tag { name: word, .. } => word,
+        }
+    }
+}
+
+/// Immutable prompt enrichments emitted by a skill before AI generation.
+#[derive(Clone, Default)]
+pub struct PromptPatch {
+    pub extra_text: String,
+    pub extra_parts: Vec<Part>,
+    pub system_notes: Vec<String>,
+    pub extra_tags: TagSet,
+    pub consumed_tags: Vec<String>,
+    pub route_override: Option<String>,
+    pub msg_override: Option<String>,
+    pub skip_context: bool,
+    pub post_process: Option<PostProcessor>,
+}
+
+impl std::fmt::Debug for PromptPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptPatch")
+            .field("extra_text", &self.extra_text)
+            .field("extra_parts", &self.extra_parts)
+            .field("system_notes", &self.system_notes)
+            .field("extra_tags", &self.extra_tags)
+            .field("consumed_tags", &self.consumed_tags)
+            .field("route_override", &self.route_override)
+            .field("msg_override", &self.msg_override)
+            .field("skip_context", &self.skip_context)
+            .field("has_post_process", &self.post_process.is_some())
+            .finish()
+    }
+}
+
+impl PromptPatch {
+    /// Merges `other` into `self` associatively for composing multi-stage enrichers.
+    pub fn merge(&mut self, other: Self) {
+        if !other.extra_text.is_empty() {
+            if !self.extra_text.is_empty() {
+                self.extra_text.push('\n');
+            }
+            self.extra_text.push_str(&other.extra_text);
+        }
+        self.extra_parts.extend(other.extra_parts);
+        self.system_notes.extend(other.system_notes);
+        if !other.extra_tags.is_empty() {
+            self.extra_tags = self.extra_tags.merge(&other.extra_tags);
+        }
+        self.consumed_tags.extend(other.consumed_tags);
+        if self.route_override.is_none() {
+            self.route_override = other.route_override;
+        }
+        if other.msg_override.is_some() {
+            self.msg_override = other.msg_override;
+        }
+        self.skip_context |= other.skip_context;
+        if let Some(next_pp) = other.post_process {
+            self.post_process = Some(match self.post_process.take() {
+                Some(prev_pp) => Arc::new(move |s| next_pp(prev_pp(s))),
+                None => next_pp,
+            });
+        }
+    }
+}
+
+/// Unified result returned by every skill slice.
+#[derive(Debug, Clone)]
+pub enum SkillOutcome {
+    /// Skill declined to claim this input; orchestration proceeds normally.
+    Pass,
+    /// Short-circuit directly with a user-facing reply.
+    Reply(Reply),
+    /// Enrich the prompt and forward to AI generation.
+    Prompt(Box<PromptPatch>),
+}
+
+impl SkillOutcome {
+    /// Boxes a [`PromptPatch`] cleanly to keep [`SkillOutcome`] small on the stack.
+    pub fn prompt(patch: PromptPatch) -> Self {
+        Self::Prompt(Box::new(patch))
+    }
+}
+
+impl PartialEq for SkillOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pass, Self::Pass) => true,
+            (Self::Reply(a), Self::Reply(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Shared per-invocation context passed into skill handlers with DX helpers.
+#[derive(Debug, Clone, Copy)]
+pub struct SkillContext<'a> {
+    pub rt: &'a Runtime,
+    pub inv: &'a Invocation,
+    pub trigger: TriggerKind<'a>,
+    pub locale: Locale,
+    pub now_unix: i64,
+}
+
+impl<'a> SkillContext<'a> {
+    /// Selects a co-located per-module string bundle for `self.locale`.
+    pub const fn text<T: 'static>(self, table: &'static LocaleTable<T>) -> &'static T {
+        table.get(self.locale)
+    }
+
+    /// Renders a `{key}` localized template string.
+    pub fn render(self, template: &str, vars: &[(&str, &str)]) -> String {
+        i18n::render(template, vars)
+    }
+
+    /// Constructs a standardized localized invalid-input [`DomainError`] from template `vars`.
+    pub fn bad_input(self, template: &str, vars: &[(&str, &str)]) -> DomainError {
+        DomainError::bad_input(i18n::render(template, vars))
+    }
+
+    /// Constructs a standardized localized not-found [`DomainError`] from template `vars`.
+    pub fn not_found(self, template: &str, vars: &[(&str, &str)]) -> DomainError {
+        DomainError::not_found(i18n::render(template, vars))
+    }
+
+    /// Constructs a standardized localized usage error.
+    pub fn usage(self, syntax: &str, example: &str) -> DomainError {
+        DomainError::bad_input(rb_core::ui::usage(self.locale, syntax, example, &[]))
+    }
+
+    /// Returns a direct borrow of the embedded SQLite repository.
+    pub fn db(self) -> &'a Db {
+        &self.rt.db
+    }
+
+    /// Opens a typed JSON repository view inside SQLite `plugin_kv`.
+    pub fn ns<T: Serialize + DeserializeOwned>(self, ns: &'static str) -> Namespace<'a, T> {
+        self.rt.db.namespace(ns)
+    }
+
+    /// Opens a raw string repository view inside SQLite `plugin_kv`.
+    pub fn raw_ns(self, ns: &'static str) -> RawNamespace<'a> {
+        self.rt.db.raw_namespace(ns)
+    }
+
+    /// Returns the trimmed argument or message tail from the triggering command/tag.
+    pub const fn arg(self) -> &'a str {
+        self.trigger.arg()
+    }
+
+    /// Returns trimmed [`Self::arg`], falling back to trimmed `inv.ref_text`.
+    pub fn arg_or_ref(self) -> &'a str {
+        let a = self.arg().trim();
+        if a.is_empty() {
+            self.inv.ref_text.trim()
+        } else {
+            a
+        }
+    }
+
+    /// Splits [`Self::arg`] into `(first_word, rest)`.
+    pub fn split_arg(self) -> (&'a str, &'a str) {
+        split_first_word(self.arg())
+    }
+
+    /// Returns the session scoping key `(qq, group)` for preference and board storage.
+    pub fn scope(self) -> SessionKey<'a> {
+        self.inv.session()
+    }
+
+    /// Returns `"dm:<qq>"` for private chats or `group` for group chats.
+    pub fn group_scope(self) -> String {
+        if self.inv.group.is_empty() {
+            format!("dm:{}", self.inv.qq)
+        } else {
+            self.inv.group.clone()
+        }
+    }
+
+    /// Returns the user identifier (`qq`), falling back to `group`.
+    pub fn owner(self) -> &'a str {
+        if self.inv.qq.is_empty() {
+            &self.inv.group
+        } else {
+            &self.inv.qq
+        }
+    }
+
+    /// Reports whether tag `name` is present on this invocation.
+    pub fn has_tag(self, name: &str) -> bool {
+        self.inv.tags.has(name)
+    }
+
+    /// Returns the latest value for tag `name`, if provided.
+    pub fn tag(self, name: &str) -> Option<&'a str> {
+        self.inv.tags.first(name)
+    }
+
+    /// Short-circuits with a plain text reply.
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn reply(self, text: impl Into<Cow<'static, str>>) -> Result<SkillOutcome> {
+        Ok(SkillOutcome::Reply(Reply::text(text)))
+    }
+
+    /// Short-circuits with a text reply and inline action buttons.
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn reply_buttons(
+        self,
+        text: impl Into<Cow<'static, str>>,
+        buttons: Vec<Vec<ActionButton>>,
+    ) -> Result<SkillOutcome> {
+        Ok(SkillOutcome::Reply(Reply::Text {
+            text: text.into(),
+            buttons,
+        }))
+    }
+
+    /// Short-circuits with a JSON payload reply.
+    #[allow(clippy::unnecessary_wraps)]
+    pub const fn reply_json(self, val: serde_json::Value) -> Result<SkillOutcome> {
+        Ok(SkillOutcome::Reply(Reply::Json(val)))
+    }
+
+    /// Emits a Stage-2 prompt enrichment patch.
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn prompt(self, patch: PromptPatch) -> Result<SkillOutcome> {
+        Ok(SkillOutcome::prompt(patch))
+    }
+
+    /// Bounded GET request using the shared trusted HTTP client (`4 MiB` cap).
+    pub async fn get_bytes(self, url: &str, headers: &[(&str, &str)]) -> Result<Bytes> {
+        self.get_bytes_limited(url, headers, MAX_SKILL_RESP_BYTES)
+            .await
+    }
+
+    /// Bounded GET request with explicit `max_bytes` using the shared trusted HTTP client.
+    pub async fn get_bytes_limited(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Bytes> {
+        fetch_bytes(
+            &self.rt.http.trusted,
+            reqwest::Method::GET,
+            url,
+            headers,
+            max_bytes,
+        )
+        .await
+    }
+
+    /// Bounded SSRF-validated GET + JSON decode using the public HTTP client (`4 MiB` cap).
+    pub async fn get_public_json<T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        fetch_public_json(&self.rt.http, url, headers).await
+    }
+
+    /// Bounded SSRF-validated GET + JSON decode with explicit `max_bytes`.
+    pub async fn get_public_json_limited<T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<T> {
+        fetch_public_json_limited(&self.rt.http, url, headers, max_bytes).await
+    }
+
+    /// Bounded GET + JSON decode using the shared trusted HTTP client.
+    pub async fn get_json<T: DeserializeOwned>(self, url: &str) -> Result<T> {
+        fetch_json(&self.rt.http.trusted, url, &[]).await
+    }
+
+    /// Bounded GET with custom headers + JSON decode using the shared trusted HTTP client.
+    pub async fn get_json_with<T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        fetch_json(&self.rt.http.trusted, url, headers).await
+    }
+
+    /// Bounded POST (with optional JSON body) + JSON decode using the shared trusted HTTP client.
+    pub async fn post_json<B: Serialize, T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<T> {
+        post_json(&self.rt.http.trusted, url, headers, body).await
+    }
+}

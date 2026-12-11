@@ -1,0 +1,16 @@
+[package]
+name = "rachibot-migrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rb-core.workspace = true
+rb-store.workspace = true
+redis.workspace = true
+serde_json.workspace = true

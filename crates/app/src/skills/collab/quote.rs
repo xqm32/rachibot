@@ -1,0 +1,206 @@
+//! Group quote bank (`quote`) persisted in `rb-store` `plugin_kv` (`ns = "quote"`).
+
+use rb_core::i18n::LocaleTable;
+use rb_core::media::{collapse_whitespace, random_usize, truncate_chars};
+use rb_core::time::{format_shanghai_date, format_utc_iso8601, parse_flexible_utc_secs};
+use rb_core::ui::DIVIDER;
+use rb_core::{DomainError, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::skills::{SkillContext, SkillOutcome};
+
+const MAX_SAVED_QUOTES: usize = 100;
+
+struct QuoteText {
+    add_syntax: &'static str,
+    add_example: &'static str,
+    saved: &'static str,
+    rm_syntax: &'static str,
+    not_found: &'static str,
+    deleted: &'static str,
+    empty: &'static str,
+    no_match: &'static str,
+}
+
+static QUOTE_TEXT: LocaleTable<QuoteText> = LocaleTable {
+    zh: &QuoteText {
+        add_syntax: "/x quote add <语录文本>（或回复一条消息发 /x quote add）",
+        add_example: "/x quote add 先跑通测试再重构",
+        saved: "💬 已收录语录 #{id}：{preview}",
+        rm_syntax: "/x quote rm <语录编号>",
+        not_found: "未找到语录 #{id}",
+        deleted: "🗑️ 已删除语录 #{id}",
+        empty: "暂无语录，回复消息发送 /x quote add 即可收录",
+        no_match: "未找到包含该关键词的语录：{kw}",
+    },
+    en: &QuoteText {
+        add_syntax: "/x quote add <text> (or reply to a message with /x quote add)",
+        add_example: "/x quote add Ship early",
+        saved: "💬 Saved quote #{id}: {preview}",
+        rm_syntax: "/x quote rm <quote id>",
+        not_found: "Quote not found: #{id}",
+        deleted: "🗑️ Deleted quote #{id}",
+        empty: "No quotes saved yet; reply to a message with /x quote add to save one",
+        no_match: "No quotes matching: {kw}",
+    },
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct GroupQuote {
+    id: i64,
+    text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    author: String,
+    #[serde(rename = "addedBy", skip_serializing_if = "String::is_empty")]
+    added_by: String,
+    #[serde(rename = "addedAt", skip_serializing_if = "String::is_empty")]
+    added_at: String,
+}
+
+fn load_group_quotes(ctx: SkillContext<'_>, scope: &str) -> Result<Vec<GroupQuote>> {
+    let entries = ctx
+        .ns::<GroupQuote>("quote")
+        .raw()
+        .list_scope(scope, ctx.now_unix)?;
+    let mut quotes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.key == "_seq" {
+            continue;
+        }
+        let Ok(mut q) = serde_json::from_str::<GroupQuote>(&entry.value) else {
+            continue;
+        };
+        if q.text.trim().is_empty() {
+            continue;
+        }
+        if q.id == 0
+            && let Ok(parsed) = entry.key.trim().parse::<i64>()
+        {
+            q.id = parsed;
+        }
+        quotes.push(q);
+    }
+    quotes.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.added_at.cmp(&b.added_at)));
+    Ok(quotes)
+}
+
+fn format_single_quote(q: &GroupQuote) -> String {
+    let who = if q.author.is_empty() {
+        &q.added_by
+    } else {
+        &q.author
+    };
+    let date = parse_flexible_utc_secs(&q.added_at).map_or_else(
+        || truncate_chars(&q.added_at, 10).to_string(),
+        format_shanghai_date,
+    );
+    if q.id > 0 {
+        format!("#{} 💬 「{}」\n✍️ {who} · {date}", q.id, q.text)
+    } else {
+        format!("💬 「{}」\n✍️ {who} · {date}", q.text)
+    }
+}
+
+pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let txt = ctx.text(&QUOTE_TEXT);
+    let scope = ctx.group_scope();
+    let ns = ctx.ns::<GroupQuote>("quote");
+    let (sub, tail) = ctx.split_arg();
+    let sub_lower = sub.to_ascii_lowercase();
+
+    match sub_lower.as_str() {
+        "add" => {
+            let quote_text = if tail.trim().is_empty() {
+                ctx.inv.ref_text.trim()
+            } else {
+                tail.trim()
+            };
+            if quote_text.is_empty() {
+                return Err(ctx.usage(txt.add_syntax, txt.add_example));
+            }
+            let seq = ns
+                .raw()
+                .update_raw(&scope, "_seq", ctx.now_unix, None, |cur| {
+                    let next = cur
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    Ok((Some(Some(next.to_string())), next))
+                })?;
+            let q = GroupQuote {
+                id: seq,
+                text: quote_text.to_string(),
+                author: ctx.inv.ref_author.trim().to_string(),
+                added_by: ctx.owner().to_string(),
+                added_at: format_utc_iso8601(ctx.now_unix),
+            };
+            ns.set(&scope, &format!("{seq:06}"), &q, ctx.now_unix)?;
+
+            if let Ok(quotes) = load_group_quotes(ctx, &scope)
+                && quotes.len() > MAX_SAVED_QUOTES
+            {
+                let excess = quotes.len() - MAX_SAVED_QUOTES;
+                for old in &quotes[..excess] {
+                    let _ = ns.delete(&scope, &format!("{:06}", old.id));
+                    let _ = ns.delete(&scope, &old.id.to_string());
+                }
+            }
+
+            let single_line = collapse_whitespace(quote_text);
+            let preview = truncate_chars(&single_line, 80);
+            let id_s = seq.to_string();
+            return ctx.reply(ctx.render(txt.saved, &[("id", &id_s), ("preview", preview)]));
+        }
+        "rm" | "del" | "remove" => {
+            let id_str = tail.trim().trim_start_matches('#');
+            let Ok(id) = id_str.parse::<i64>() else {
+                return Err(ctx.usage(txt.rm_syntax, "/x quote rm 3"));
+            };
+            let deleted =
+                ns.delete(&scope, &format!("{id:06}"))? || ns.delete(&scope, &id.to_string())?;
+            let id_s = id.to_string();
+            if !deleted {
+                return Err(ctx.not_found(txt.not_found, &[("id", &id_s)]));
+            }
+            return ctx.reply(ctx.render(txt.deleted, &[("id", &id_s)]));
+        }
+        _ => {}
+    }
+
+    let quotes = load_group_quotes(ctx, &scope)?;
+    if quotes.is_empty() {
+        return Err(DomainError::not_found(txt.empty));
+    }
+
+    if matches!(sub_lower.as_str(), "list" | "ls") {
+        let start = quotes.len().saturating_sub(10);
+        let lines: Vec<String> = quotes[start..]
+            .iter()
+            .rev()
+            .map(format_single_quote)
+            .collect();
+        let sep = format!("\n{DIVIDER}\n");
+        return ctx.reply(lines.join(&sep));
+    }
+
+    if matches!(sub_lower.as_str(), "random" | "rand" | "随机") || ctx.arg().trim().is_empty() {
+        let idx = random_usize(quotes.len());
+        return ctx.reply(format_single_quote(&quotes[idx]));
+    }
+
+    let kw = ctx.arg().trim();
+    let lower_kw = kw.to_ascii_lowercase();
+    let matched: Vec<String> = quotes
+        .iter()
+        .rev()
+        .filter(|q| q.text.to_ascii_lowercase().contains(&lower_kw))
+        .take(5)
+        .map(format_single_quote)
+        .collect();
+    if matched.is_empty() {
+        return Err(ctx.not_found(txt.no_match, &[("kw", kw)]));
+    }
+    let sep = format!("\n{DIVIDER}\n");
+    ctx.reply(matched.join(&sep))
+}

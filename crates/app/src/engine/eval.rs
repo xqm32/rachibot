@@ -1,0 +1,413 @@
+//! AI evaluation (streaming, buffered, `#vs` multi-model race), S3 upload, and state persistence.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::{StreamExt, future::join_all};
+use rb_core::media::uuid_v7;
+use rb_core::{
+    DomainError, ErrorKind, ImageFile, MAX_HISTORY_TEXT_BYTES, Message, Part, Reply, Result, Role,
+    SessionKey, TurnEvent, Usage,
+};
+use smallvec::smallvec;
+
+use crate::engine::plan::{
+    ContenderOutput, ResolvedAIPlan, aggregate_versus_usage, build_judge_prompt,
+    extract_image_options, format_contender_label, format_versus_result, validate_target,
+};
+use crate::infra::{GenerateRequest, ProviderEvent, Runtime};
+use rb_core::time::now_unix_secs;
+
+const CONTEXT_TTL_SECS: i64 = 2 * 3600;
+const USAGE_TTL_SECS: i64 = 30 * 86400;
+
+pub(crate) async fn stream_ai_plan(
+    rt: Arc<Runtime>,
+    plan: ResolvedAIPlan,
+    tx: tokio::sync::mpsc::Sender<Result<TurnEvent>>,
+) -> bool {
+    let loc = plan.locale;
+    if !plan.versus.is_empty() {
+        return match evaluate_versus_and_persist(&rt, plan).await {
+            Ok((reply, _)) => {
+                let text = reply.plain_text().into_owned();
+                if !text.is_empty() && tx.send(Ok(TurnEvent::Delta(text))).await.is_err() {
+                    return false;
+                }
+                let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
+                true
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.with_locale(loc))).await;
+                false
+            }
+        };
+    }
+
+    let mut prov_stream = match rt
+        .providers
+        .generate_stream(GenerateRequest {
+            target: &plan.target,
+            instructions: &plan.instructions,
+            messages: &plan.all_messages,
+            image_opts: plan.image_opts.as_ref(),
+            jev_rule_yaml: plan.jev_rule_yaml.as_deref(),
+            enriched_text: &plan.enriched_text,
+            raw_msg: &plan.raw_msg,
+            raw_ref: &plan.raw_ref,
+            user_id: &plan.qq,
+        })
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx.send(Err(err.with_locale(loc))).await;
+            return false;
+        }
+    };
+
+    let mut text = String::new();
+    let mut images = Vec::new();
+    let mut usage = Usage::default();
+    let mut model_id = plan.target.raw_spec().to_string();
+
+    while let Some(ev) = prov_stream.next().await {
+        match ev {
+            Ok(ProviderEvent::Delta(chunk)) => {
+                text.push_str(&chunk);
+                if plan.post_process.is_none()
+                    && tx.send(Ok(TurnEvent::Delta(chunk))).await.is_err()
+                {
+                    return false;
+                }
+            }
+            Ok(ProviderEvent::Image(img)) => {
+                images.push(img);
+            }
+            Ok(ProviderEvent::Usage(u)) => {
+                usage = usage.add(&u);
+            }
+            Ok(ProviderEvent::ModelId(m)) if !m.is_empty() => {
+                model_id = m;
+            }
+            Ok(ProviderEvent::ModelId(_)) => {}
+            Err(err) => {
+                let _ = tx.send(Err(err.with_locale(loc))).await;
+                return false;
+            }
+        }
+    }
+
+    if let Some(pp) = &plan.post_process {
+        text = pp(text);
+        if !text.is_empty() && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err() {
+            return false;
+        }
+    }
+
+    let urls = match upload_images_and_drop(&rt, images).await {
+        Ok(urls) => urls,
+        Err(err) => {
+            let _ = tx.send(Err(err.with_locale(loc))).await;
+            return false;
+        }
+    };
+    for url in &urls {
+        if tx
+            .send(Ok(TurnEvent::ImageUploaded(url.clone())))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+
+    persist_turn_state(&rt, &plan, &text, &model_id, &usage).await;
+    let reply = finalize_reply(urls, text);
+    let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
+    true
+}
+
+/// Evaluates `plan` into `(Reply, memo_body)` for buffered/`race` execution.
+static VERSUS_ALL_FAILED: rb_core::i18n::LocaleTable<&'static str> = rb_core::i18n::LocaleTable {
+    zh: &"所有对比模型均执行失败",
+    en: &"All contenders failed",
+};
+
+pub(crate) async fn evaluate_ai_plan(
+    rt: &Runtime,
+    plan: ResolvedAIPlan,
+) -> Result<(Reply, String)> {
+    let loc = plan.locale;
+    if !plan.versus.is_empty() {
+        return evaluate_versus_and_persist(rt, plan)
+            .await
+            .map_err(|e| e.with_locale(loc));
+    }
+
+    let out = rt
+        .providers
+        .generate(GenerateRequest {
+            target: &plan.target,
+            instructions: &plan.instructions,
+            messages: &plan.all_messages,
+            image_opts: plan.image_opts.as_ref(),
+            jev_rule_yaml: plan.jev_rule_yaml.as_deref(),
+            enriched_text: &plan.enriched_text,
+            raw_msg: &plan.raw_msg,
+            raw_ref: &plan.raw_ref,
+            user_id: &plan.qq,
+        })
+        .await
+        .map_err(|e| e.with_locale(loc))?;
+
+    let text = match &plan.post_process {
+        Some(pp) => pp(out.text),
+        None => out.text,
+    };
+    let model_id = if out.model_id.is_empty() {
+        plan.target.raw_spec().to_string()
+    } else {
+        out.model_id
+    };
+
+    let urls = upload_images_and_drop(rt, out.images)
+        .await
+        .map_err(|e| e.with_locale(loc))?;
+    persist_turn_state(rt, &plan, &text, &model_id, &out.usage).await;
+    let reply = finalize_reply(urls, text);
+    let memo_body = reply.plain_text().into_owned();
+    Ok((reply, memo_body))
+}
+
+async fn evaluate_versus_and_persist(
+    rt: &Runtime,
+    plan: ResolvedAIPlan,
+) -> Result<(Reply, String)> {
+    let mut targets = Vec::with_capacity(1 + plan.versus.len());
+    targets.push(plan.target.clone());
+    targets.extend(plan.versus.iter().cloned());
+
+    let futs = targets.iter().enumerate().map(|(idx, target)| {
+        let rt_ref = rt;
+        let plan_ref = &plan;
+        async move {
+            let started = Instant::now();
+            let (img_opts, _) = extract_image_options(target, &plan_ref.effective_tags);
+            let jev_rule = validate_target(target, &plan_ref.instructions)
+                .ok()
+                .flatten();
+            let res = rt_ref
+                .providers
+                .generate(GenerateRequest {
+                    target,
+                    instructions: &plan_ref.instructions,
+                    messages: &plan_ref.all_messages,
+                    image_opts: img_opts.as_ref(),
+                    jev_rule_yaml: jev_rule.as_deref(),
+                    enriched_text: &plan_ref.enriched_text,
+                    raw_msg: &plan_ref.raw_msg,
+                    raw_ref: &plan_ref.raw_ref,
+                    user_id: &plan_ref.qq,
+                })
+                .await;
+            let latency = started.elapsed();
+            let label = format_contender_label(idx, target);
+            match res {
+                Ok(out) => ContenderOutput {
+                    label,
+                    text: out.text,
+                    images: out.images,
+                    usage: out.usage,
+                    latency,
+                    err: None,
+                },
+                Err(err) => ContenderOutput {
+                    label,
+                    text: String::new(),
+                    images: Vec::new(),
+                    usage: Usage::default(),
+                    latency,
+                    err: Some(err.with_locale(plan_ref.locale)),
+                },
+            }
+        }
+    });
+
+    let mut entries = join_all(futs).await;
+    let succeeded = entries.iter().filter(|e| e.err.is_none()).count();
+    if succeeded == 0 {
+        let first_err = entries.into_iter().find_map(|e| e.err).unwrap_or_else(|| {
+            DomainError::i18n(ErrorKind::Unavailable, |loc| *VERSUS_ALL_FAILED.get(loc))
+                .with_locale(plan.locale)
+        });
+        return Err(first_err);
+    }
+
+    let mut judge_label = String::new();
+    let mut judge_verdict = String::new();
+    let mut judge_usage = Usage::default();
+    if let Some(judge_target) = &plan.judge
+        && succeeded >= 2
+    {
+        judge_label = judge_target.raw_spec().to_string();
+        let judge_prompt = build_judge_prompt(plan.locale, &plan.judge_question, &entries);
+        let judge_msgs = vec![Message {
+            role: Role::User,
+            parts: smallvec![Part::text(judge_prompt.clone())],
+        }];
+        match rt
+            .providers
+            .generate(GenerateRequest {
+                target: judge_target,
+                instructions: &[],
+                messages: &judge_msgs,
+                image_opts: None,
+                jev_rule_yaml: None,
+                enriched_text: "",
+                raw_msg: &judge_prompt,
+                raw_ref: "",
+                user_id: &plan.qq,
+            })
+            .await
+        {
+            Ok(j_out) => {
+                judge_verdict = j_out.text;
+                judge_usage = j_out.usage;
+            }
+            Err(err) => {
+                tracing::warn!(judge = %judge_label, %err, "versus judge failed");
+            }
+        }
+    }
+
+    let combined = format_versus_result(plan.locale, &entries, &judge_label, &judge_verdict);
+    let total_usage = aggregate_versus_usage(&entries, &judge_usage);
+    let mut all_images = Vec::new();
+    for entry in &mut entries {
+        if entry.err.is_none() {
+            all_images.append(&mut entry.images);
+        }
+    }
+
+    let mut model_id = String::from("arena:");
+    for (idx, t) in targets.iter().enumerate() {
+        if idx > 0 {
+            model_id.push('+');
+        }
+        let _ = write!(model_id, "{}", t.raw_spec());
+    }
+
+    let urls = upload_images_and_drop(rt, all_images)
+        .await
+        .map_err(|e| e.with_locale(plan.locale))?;
+    persist_turn_state(rt, &plan, &combined, &model_id, &total_usage).await;
+    let reply = finalize_reply(urls, combined);
+    let memo_body = reply.plain_text().into_owned();
+    Ok((reply, memo_body))
+}
+
+async fn upload_images_and_drop(rt: &Runtime, images: Vec<ImageFile>) -> Result<Vec<String>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut urls = Vec::with_capacity(images.len());
+    for img in images {
+        let key = format!("{}.{}", uuid_v7(), image_ext(&img.media_type));
+        let content_type = img.media_type;
+        // Move `img.data` directly into S3 PutObject so the buffer is dropped immediately after upload.
+        rt.s3.put(&key, img.data, &content_type).await?;
+        let presigned = rt.s3.presign_get(&key, Duration::from_secs(3600))?;
+        urls.push(presigned);
+    }
+    Ok(urls)
+}
+
+fn image_ext(media_type: &str) -> &'static str {
+    let lower = media_type.to_ascii_lowercase();
+    if lower.contains("png") {
+        "png"
+    } else if lower.contains("webp") {
+        "webp"
+    } else if lower.contains("gif") {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
+fn finalize_reply(urls: Vec<String>, text: String) -> Reply {
+    if urls.is_empty() {
+        Reply::text(text)
+    } else {
+        Reply::Images { urls, text }
+    }
+}
+
+async fn persist_turn_state(
+    rt: &Runtime,
+    plan: &ResolvedAIPlan,
+    assistant_text: &str,
+    model_id: &str,
+    usage: &Usage,
+) {
+    let db = rt.db.clone();
+    let qq = plan.qq.clone();
+    let group = plan.group.clone();
+    let skip_context = plan.skip_context;
+    let explicit_len = plan.explicit_len;
+    let turn_messages = if !skip_context && !assistant_text.trim().is_empty() {
+        Some({
+            let mut turn = plan.turn_messages.clone();
+            turn.push(Message {
+                role: Role::Assistant,
+                parts: smallvec![Part::text(rb_core::media::truncate_bytes_utf8(
+                    assistant_text,
+                    MAX_HISTORY_TEXT_BYTES,
+                ))],
+            });
+            turn
+        })
+    } else {
+        None
+    };
+    let model_owned = model_id.to_string();
+    let usage_owned = usage.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let now = now_unix_secs();
+        let sess = SessionKey {
+            qq: &qq,
+            group: &group,
+        };
+        if !skip_context {
+            if let Some(len) = explicit_len {
+                let scope = sess.pref_scope();
+                if let Err(err) = db.prefs().update(&qq, scope, |p| {
+                    p.context_len = Some(len);
+                }) {
+                    tracing::warn!(%err, qq = %qq, "save explicit context length failed");
+                }
+            }
+            if let Some(turn) = turn_messages
+                && let Err(err) =
+                    db.sessions()
+                        .append_turn(sess, &turn, now + CONTEXT_TTL_SECS, now)
+            {
+                tracing::warn!(%err, qq = %qq, "persist context turn failed");
+            }
+        }
+
+        if let Err(err) =
+            db.sessions()
+                .record_usage(sess, &model_owned, &usage_owned, now + USAGE_TTL_SECS, now)
+        {
+            tracing::warn!(%err, qq = %qq, "persist usage stats failed");
+        }
+    })
+    .await;
+    if let Err(err) = res {
+        tracing::warn!(%err, "persist turn state blocking task failed");
+    }
+}

@@ -1,0 +1,389 @@
+//! Pure zero-I/O parser turning Telegram [`Update`]s into [`BotCommand`] ADTs.
+
+use rb_core::Request;
+use rb_core::dsl::peek_raw_header_locale;
+use rb_core::i18n::Locale;
+
+use crate::edge::telegram::types::{ReplyTarget, TgChat, TgMessage, Update};
+
+/// Parsed Telegram update command ADT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotCommand {
+    Start {
+        target: ReplyTarget,
+    },
+    Card {
+        target: ReplyTarget,
+        is_chs: bool,
+        query: String,
+        locale: Locale,
+    },
+    X {
+        target: ReplyTarget,
+        req: Request,
+        file_id: Option<String>,
+        file_mime: Option<String>,
+    },
+    Callback {
+        query_id: String,
+        target: ReplyTarget,
+        chat_type: String,
+        from_user_id: i64,
+        data: String,
+    },
+}
+
+/// Parses `upd` for `bot_username`. When `strict_group_mention` is true and `bot_username`
+/// is empty, `/cmd@otherbot` group mentions are dropped conservatively.
+pub fn parse_update(
+    upd: &Update,
+    bot_username: &str,
+    strict_group_mention: bool,
+) -> Option<BotCommand> {
+    if let Some(cq) = &upd.callback_query
+        && let Some(msg) = &cq.message
+        && !cq.data.trim().is_empty()
+    {
+        return Some(BotCommand::Callback {
+            query_id: cq.id.clone(),
+            target: ReplyTarget {
+                chat_id: msg.chat.id,
+                thread_id: msg.message_thread_id,
+                message_id: msg.message_id,
+            },
+            chat_type: msg.chat.kind.clone(),
+            from_user_id: cq.from.as_ref().map_or(0, |u| u.id),
+            data: cq.data.clone(),
+        });
+    }
+
+    let msg = upd.message.as_ref()?;
+    let target = ReplyTarget {
+        chat_id: msg.chat.id,
+        thread_id: msg.message_thread_id,
+        message_id: msg.message_id,
+    };
+    let raw_text = message_text(msg);
+
+    if let Some(rest) = raw_text.strip_prefix('/') {
+        let (raw_cmd, tail) = match rest.find(char::is_whitespace) {
+            Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+            None => (rest, ""),
+        };
+        let mut raw_cmd_owned = raw_cmd.to_string();
+
+        // Compact DSL directly after `/x` or `/X` (e.g. `/x/g hi`, `/x#en hi`, `/x<10> hi`, `/x> hi`).
+        if is_compact_dsl_prefix(&raw_cmd_owned) {
+            if let Some(last_at) = raw_cmd_owned.rfind('@') {
+                let after = &raw_cmd_owned[last_at + 1..];
+                let mention_len = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let mention = &after[..mention_len];
+                if mention.is_empty() {
+                    return None;
+                }
+                let is_slash_model = raw_cmd_owned.as_bytes().get(1) == Some(&b'/');
+                if !bot_username.is_empty() && mention.eq_ignore_ascii_case(bot_username) {
+                    raw_cmd_owned.drain(last_at..last_at + 1 + mention_len);
+                } else if (!bot_username.is_empty()
+                    || (strict_group_mention && is_group_chat(&msg.chat)))
+                    && (!is_slash_model || is_tg_bot_username(mention))
+                {
+                    return None;
+                }
+            }
+            let mut forwarded = raw_cmd_owned[1..].to_string();
+            if !tail.is_empty() {
+                forwarded.push(' ');
+                forwarded.push_str(tail);
+            }
+            return Some(build_x_command(msg, target, forwarded));
+        }
+
+        let (cmd, bot_mention) = match raw_cmd_owned.split_once('@') {
+            Some((c, m)) => {
+                if m.is_empty() {
+                    return None;
+                }
+                if !bot_username.is_empty() {
+                    if !m.eq_ignore_ascii_case(bot_username) {
+                        return None;
+                    }
+                } else if strict_group_mention && is_group_chat(&msg.chat) {
+                    return None;
+                }
+                (c, Some(m))
+            }
+            None => (raw_cmd_owned.as_str(), None),
+        };
+        let _ = bot_mention;
+
+        if cmd == "7s" || cmd == "card" {
+            let query = tail.trim();
+            let default_loc = if cmd == "7s" { Locale::Zh } else { Locale::En };
+            let locale = peek_raw_header_locale(query).unwrap_or(default_loc);
+            return Some(BotCommand::Card {
+                target,
+                is_chs: cmd == "7s",
+                query: query.to_string(),
+                locale,
+            });
+        }
+        if cmd == "start" {
+            return Some(BotCommand::Start { target });
+        }
+        if cmd == "help" {
+            let mut forwarded = String::from("help");
+            if !tail.is_empty() {
+                forwarded.push(' ');
+                forwarded.push_str(tail);
+            }
+            return Some(build_x_command(msg, target, forwarded));
+        }
+        if cmd.eq_ignore_ascii_case("x") {
+            return Some(build_x_command(msg, target, tail.to_string()));
+        }
+        if cmd.len() > 1 && matches!(cmd.as_bytes()[0], b'x' | b'X') {
+            let sub = &cmd[1..];
+            if crate::skills::is_known_command(sub) {
+                let mut forwarded = sub.to_ascii_lowercase();
+                if !tail.is_empty() {
+                    forwarded.push(' ');
+                    forwarded.push_str(tail);
+                }
+                return Some(build_x_command(msg, target, forwarded));
+            }
+            if msg.chat.kind == "private" {
+                return Some(build_x_command(msg, target, raw_text.to_string()));
+            }
+            return None;
+        }
+        if msg.chat.kind == "private" {
+            return Some(build_x_command(msg, target, raw_text.to_string()));
+        }
+        return None;
+    }
+
+    if msg.chat.kind == "private" {
+        let (fid, _) = pick_attachment(msg);
+        if !raw_text.trim().is_empty() || !fid.is_empty() {
+            return Some(build_x_command(msg, target, raw_text.to_string()));
+        }
+    }
+    None
+}
+
+/// Reports whether a Telegram message contains an explicit `/cmd@mention` header.
+pub fn message_has_at_mention(msg: &TgMessage) -> bool {
+    let txt = message_text(msg);
+    let Some(rest) = txt.strip_prefix('/') else {
+        return false;
+    };
+    let first_word = rest.split_whitespace().next().unwrap_or("");
+    first_word.contains('@')
+}
+
+pub(crate) fn chat_group(chat: &TgChat) -> String {
+    if is_group_chat(chat) {
+        format!("tg_{}", chat.id)
+    } else {
+        String::new()
+    }
+}
+
+fn is_group_chat(chat: &TgChat) -> bool {
+    chat.kind == "group" || chat.kind == "supergroup"
+}
+
+fn is_compact_dsl_prefix(raw_cmd: &str) -> bool {
+    raw_cmd.len() >= 2
+        && matches!(raw_cmd.as_bytes()[0], b'x' | b'X')
+        && matches!(
+            raw_cmd.as_bytes()[1],
+            b'/' | b'#' | b'>' | b'<' | b'$' | b'\\'
+        )
+}
+
+fn is_tg_bot_username(s: &str) -> bool {
+    s.len() > 3
+        && s[s.len() - 3..].eq_ignore_ascii_case("bot")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn message_text(msg: &TgMessage) -> &str {
+    if msg.text.is_empty() {
+        &msg.caption
+    } else {
+        &msg.text
+    }
+}
+
+fn sender_name(user: Option<&crate::edge::telegram::types::TgUser>) -> String {
+    let Some(u) = user else {
+        return String::new();
+    };
+    if !u.first_name.is_empty() || !u.last_name.is_empty() {
+        return format!("{} {}", u.first_name, u.last_name)
+            .trim()
+            .to_string();
+    }
+    if !u.username.is_empty() {
+        return u.username.clone();
+    }
+    u.id.to_string()
+}
+
+fn pick_attachment(msg: &TgMessage) -> (String, String) {
+    let inspect = |m: &TgMessage| -> Option<(String, String)> {
+        if let Some(best) = m.photo.last()
+            && !best.file_id.is_empty()
+        {
+            return Some((best.file_id.clone(), "image/jpeg".to_string()));
+        }
+        if let Some(doc) = &m.document
+            && !doc.file_id.is_empty()
+        {
+            let mime = doc.mime_type.to_ascii_lowercase();
+            if mime.starts_with("image/") || mime == "application/pdf" {
+                return Some((doc.file_id.clone(), mime));
+            }
+        }
+        if let Some(sticker) = &m.sticker
+            && !sticker.is_animated
+            && !sticker.is_video
+            && let Some(thumb) = &sticker.thumbnail
+            && !thumb.file_id.is_empty()
+        {
+            return Some((thumb.file_id.clone(), "image/webp".to_string()));
+        }
+        None
+    };
+
+    if let Some(found) = inspect(msg) {
+        return found;
+    }
+    if let Some(reply) = &msg.reply_to_message
+        && let Some(found) = inspect(reply)
+    {
+        return found;
+    }
+    (String::new(), String::new())
+}
+
+fn build_x_command(msg: &TgMessage, target: ReplyTarget, forwarded: String) -> BotCommand {
+    let qq = msg
+        .from
+        .as_ref()
+        .map_or_else(|| msg.chat.id.to_string(), |u| u.id.to_string());
+    let (file_id, file_mime) = pick_attachment(msg);
+    let (ref_text, ref_author) = match &msg.reply_to_message {
+        Some(reply) => (
+            message_text(reply).to_string(),
+            sender_name(reply.from.as_ref()),
+        ),
+        None => (String::new(), String::new()),
+    };
+
+    BotCommand::X {
+        target,
+        req: Request {
+            qq,
+            group: chat_group(&msg.chat),
+            msg: forwarded,
+            ref_text,
+            ref_author,
+            ..Default::default()
+        },
+        file_id: (!file_id.is_empty()).then_some(file_id),
+        file_mime: (!file_mime.is_empty()).then_some(file_mime),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::edge::telegram::types::{TgUser, Update};
+
+    fn group_msg(text: &str) -> Update {
+        Update {
+            update_id: 1,
+            message: Some(TgMessage {
+                message_id: 10,
+                chat: TgChat {
+                    id: -100,
+                    kind: "supergroup".to_string(),
+                    ..Default::default()
+                },
+                from: Some(TgUser {
+                    id: 42,
+                    first_name: "Alice".to_string(),
+                    ..Default::default()
+                }),
+                text: text.to_string(),
+                ..Default::default()
+            }),
+            callback_query: None,
+        }
+    }
+
+    #[test]
+    fn parse_compact_dsl_mentions_cards_and_private_messages() {
+        match parse_update(&group_msg("/x/g@my_bot#en<5> hello"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.qq, "42");
+                assert_eq!(req.group, "tg_-100");
+                assert_eq!(req.msg, "/g#en<5> hello");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Mentioning a different bot in a group is ignored
+        assert!(parse_update(&group_msg("/help@other_bot"), "my_bot", true).is_none());
+
+        // Compact shortcut `/xm`
+        match parse_update(&group_msg("/xm check"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "m check"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // /7s and /card
+        match parse_update(&group_msg("/7s 可莉"), "my_bot", true).unwrap() {
+            BotCommand::Card { is_chs, query, .. } => {
+                assert!(is_chs);
+                assert_eq!(query, "可莉");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Private plain message forwards directly
+        let pm = Update {
+            update_id: 2,
+            message: Some(TgMessage {
+                message_id: 11,
+                chat: TgChat {
+                    id: 99,
+                    kind: "private".to_string(),
+                    ..Default::default()
+                },
+                from: Some(TgUser {
+                    id: 99,
+                    first_name: "Bob".to_string(),
+                    ..Default::default()
+                }),
+                text: "summarize rust ownership".to_string(),
+                ..Default::default()
+            }),
+            callback_query: None,
+        };
+        match parse_update(&pm, "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.group, "");
+                assert_eq!(req.msg, "summarize rust ownership");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

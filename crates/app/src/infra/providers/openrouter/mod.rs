@@ -1,0 +1,493 @@
+//! Thin `OpenRouter` REST adapter (Chat Completions + SSE, Server-Tool Agent, Alpha Decisions, Models, Credits).
+
+mod wire;
+
+use futures_util::StreamExt;
+use rb_core::error::extract_error_message;
+use rb_core::{
+    CatalogEntry, DomainError, ErrorKind, ImageFile, Message, Part, Result, Role, Usage,
+};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::Value;
+use smallvec::SmallVec;
+
+use self::wire::{
+    ChatCompletionResponse, ChatStreamChunk, ChatUsage, build_chat_request, extract_assistant_text,
+};
+use crate::config::Secret;
+use crate::infra::http::{
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, fetch_media_limited, read_bytes_limited,
+};
+use crate::infra::providers::transport::{
+    SseFrameParser, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
+};
+use crate::infra::providers::{GenerateOutput, ProviderEvent, ProviderStream};
+use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
+
+const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const MAX_OPENROUTER_RESP_BYTES: usize = 32 << 20;
+
+/// Chat/Agent request payload for [`OpenRouterClient`].
+#[derive(Debug, Clone)]
+pub struct OpenRouterRequest<'a> {
+    pub model: &'a str,
+    pub provider: Option<&'a str>,
+    pub variant: Option<&'a str>,
+    pub agent_mode: bool,
+    pub instructions: &'a [String],
+    pub messages: &'a [Message],
+}
+
+/// Thin REST client for `OpenRouter` API v1.
+#[derive(Debug, Clone)]
+pub struct OpenRouterClient {
+    api_key: Secret,
+    base_url: String,
+    trusted: Client,
+    public: Client,
+}
+
+impl OpenRouterClient {
+    pub fn new(api_key: impl Into<String>, trusted: Client, public: Client) -> Self {
+        Self {
+            api_key: Secret::new(api_key),
+            base_url: DEFAULT_OPENROUTER_BASE_URL.to_string(),
+            trusted,
+            public,
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn configured(&self) -> bool {
+        !self.api_key.as_str().trim().is_empty()
+    }
+
+    fn require_ready(&self) -> Result<()> {
+        if !self.configured() {
+            return Err(missing_api_key("OPENROUTER_API_KEY"));
+        }
+        Ok(())
+    }
+
+    /// Buffered chat completion (`/chat/completions`).
+    pub async fn generate(&self, req: OpenRouterRequest<'_>) -> Result<GenerateOutput> {
+        self.require_ready()?;
+        let body = build_chat_request(&req, false);
+        let url = format!("{}/chat/completions", self.base_url);
+        let resp = self
+            .trusted
+            .post(&url)
+            .bearer_auth(self.api_key.as_str().trim())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| map_transport_error("OpenRouter", &e))?;
+
+        let status = resp.status();
+        let bytes = read_bytes_limited(resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        if !status.is_success() {
+            return Err(map_http_status_error("OpenRouter", status.as_u16(), &bytes));
+        }
+
+        let parsed: ChatCompletionResponse =
+            serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
+        let Some(choice) = parsed.choices.into_iter().next() else {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
+                &[("service", "OpenRouter")],
+            ));
+        };
+        let mut text = extract_assistant_text(choice.message.content.as_ref());
+        if text.is_empty()
+            && let Some(refusal) = choice.message.refusal
+        {
+            text = refusal;
+        }
+
+        let mut images = Vec::new();
+        let mut remaining = DEFAULT_MAX_MEDIA_BYTES;
+        for img in choice.message.images {
+            if remaining == 0 {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    HTTP_TEXT.get(loc).media_total_too_large
+                }));
+            }
+            let (data, media_type) =
+                fetch_media_limited(&self.public, &img.image_url.url, "image", remaining).await?;
+            remaining = remaining.saturating_sub(data.len());
+            images.push(ImageFile { media_type, data });
+        }
+
+        if text.is_empty() && images.is_empty() {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
+                &[("service", "OpenRouter")],
+            ));
+        }
+
+        let usage = parsed.usage.map_or_default(ChatUsage::into_domain);
+        let model_id = if parsed.model.is_empty() {
+            req.model.to_string()
+        } else {
+            parsed.model
+        };
+        let messages = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Message {
+                role: Role::Assistant,
+                parts: smallvec::smallvec![Part::text(text.clone())],
+            }]
+        };
+        Ok(GenerateOutput {
+            text,
+            images,
+            usage,
+            model_id,
+            messages,
+        })
+    }
+
+    /// Streaming chat completion (`/chat/completions` with `stream: true`).
+    pub async fn generate_stream(&self, req: OpenRouterRequest<'_>) -> Result<ProviderStream> {
+        self.require_ready()?;
+        let body = build_chat_request(&req, true);
+        let url = format!("{}/chat/completions", self.base_url);
+        let resp = self
+            .trusted
+            .post(&url)
+            .bearer_auth(self.api_key.as_str().trim())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| map_transport_error("OpenRouter", &e))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_bytes = read_bytes_limited(resp, 512 * 1024)
+                .await
+                .unwrap_or_default();
+            return Err(map_http_status_error(
+                "OpenRouter",
+                status.as_u16(),
+                &err_bytes,
+            ));
+        }
+
+        let fallback_model = req.model.to_string();
+        let public = self.public.clone();
+        Ok(ChannelStream::spawn_channel(
+            STREAM_CHANNEL_CAPACITY,
+            move |tx| async move {
+                let mut byte_stream = resp.bytes_stream();
+                let mut sse = SseFrameParser::default();
+                let mut last_model = fallback_model;
+                let mut remaining_img_bytes = DEFAULT_MAX_MEDIA_BYTES;
+
+                while let Some(chunk_res) = byte_stream.next().await {
+                    let chunk = match chunk_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = tx.send(Err(map_transport_error("OpenRouter", &e))).await;
+                            return;
+                        }
+                    };
+                    let mut parsed_batch: SmallVec<[ChatStreamChunk; 4]> = SmallVec::new();
+                    let parse_res = sse.for_each_data(&chunk, |raw_json| {
+                        let parsed: ChatStreamChunk = serde_json::from_str(raw_json)
+                            .map_err(|e| map_decode_error("OpenRouter", e))?;
+                        parsed_batch.push(parsed);
+                        Ok::<(), DomainError>(())
+                    });
+                    if let Err(err) = parse_res {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                    for parsed in parsed_batch {
+                        if !parsed.model.is_empty() {
+                            last_model = parsed.model;
+                        }
+                        if let Some(err_obj) = parsed.error {
+                            let msg = extract_error_message(&err_obj.to_string());
+                            let err = if msg.is_empty() {
+                                DomainError::i18n_tpl(
+                                    ErrorKind::Unavailable,
+                                    |loc| HTTP_TEXT.get(loc).upstream_request_failed,
+                                    &[("service", "OpenRouter")],
+                                )
+                            } else {
+                                DomainError::unavailable(msg)
+                            };
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                        if let Some(choice) = parsed.choices.into_iter().next() {
+                            if let Some(content) = choice.delta.content
+                                && !content.is_empty()
+                                && tx.send(Ok(ProviderEvent::Delta(content))).await.is_err()
+                            {
+                                return;
+                            }
+                            if let Some(refusal) = choice.delta.refusal
+                                && !refusal.is_empty()
+                                && tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err()
+                            {
+                                return;
+                            }
+                            for img in choice.delta.images {
+                                if remaining_img_bytes == 0 {
+                                    let _ = tx
+                                        .send(Err(DomainError::i18n(
+                                            ErrorKind::InvalidInput,
+                                            |loc| HTTP_TEXT.get(loc).media_total_too_large,
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                                let (data, media_type) = match fetch_media_limited(
+                                    &public,
+                                    &img.image_url.url,
+                                    "image",
+                                    remaining_img_bytes,
+                                )
+                                .await
+                                {
+                                    Ok(ok) => ok,
+                                    Err(err) => {
+                                        let _ = tx.send(Err(err)).await;
+                                        return;
+                                    }
+                                };
+                                remaining_img_bytes =
+                                    remaining_img_bytes.saturating_sub(data.len());
+                                if tx
+                                    .send(Ok(ProviderEvent::Image(ImageFile { media_type, data })))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(u) = parsed.usage
+                            && tx
+                                .send(Ok(ProviderEvent::Usage(u.into_domain())))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                let mut tail_usage = None;
+                let _ = sse.finish_with::<std::convert::Infallible>(|tail| {
+                    if let Ok(parsed) = serde_json::from_str::<ChatStreamChunk>(tail) {
+                        if !parsed.model.is_empty() {
+                            last_model = parsed.model;
+                        }
+                        if let Some(u) = parsed.usage {
+                            tail_usage = Some(u.into_domain());
+                        }
+                    }
+                    Ok(())
+                });
+                if let Some(u) = tail_usage
+                    && tx.send(Ok(ProviderEvent::Usage(u))).await.is_err()
+                {
+                    return;
+                }
+                let _ = tx.send(Ok(ProviderEvent::ModelId(last_model))).await;
+            },
+        ))
+    }
+
+    /// Evaluates structured YAML questions (`jev/<model>` via `/alpha/decisions`).
+    pub async fn decide(
+        &self,
+        model: &str,
+        state: &str,
+        questions_yaml: &str,
+        user: &str,
+    ) -> Result<GenerateOutput> {
+        #[derive(Deserialize, Default)]
+        struct DecisionsUsage {
+            #[serde(default)]
+            input_tokens: u64,
+            #[serde(default)]
+            output_tokens: u64,
+            cost: Option<f64>,
+        }
+        #[derive(Deserialize, Default)]
+        struct DecisionsResp {
+            #[serde(default)]
+            model: String,
+            #[serde(default)]
+            answers: Value,
+            #[serde(default)]
+            usage: DecisionsUsage,
+        }
+        self.require_ready()?;
+        let questions: Value = serde_saphyr::from_str(questions_yaml)
+            .map_err(|e| DomainError::bad_input(format!("invalid questions YAML: {e}")))?;
+        if !questions.is_object() {
+            return Err(DomainError::bad_input(
+                "invalid questions schema: expected YAML mapping",
+            ));
+        }
+
+        let mut req_body = serde_json::json!({
+            "model": model,
+            "state": state,
+            "questions": questions,
+        });
+        if !user.is_empty()
+            && let Some(obj) = req_body.as_object_mut()
+        {
+            obj.insert("user".to_string(), Value::String(user.to_string()));
+        }
+
+        let url = format!("{}/alpha/decisions", self.base_url);
+        let resp = self
+            .trusted
+            .post(&url)
+            .bearer_auth(self.api_key.as_str().trim())
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| map_transport_error("OpenRouter", &e))?;
+        let status = resp.status();
+        let bytes = read_bytes_limited(resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        if !status.is_success() {
+            return Err(map_http_status_error("OpenRouter", status.as_u16(), &bytes));
+        }
+
+        let parsed: DecisionsResp =
+            serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
+        let yaml_text = serde_saphyr::to_string(&parsed.answers)
+            .map_err(|e| DomainError::internal(format!("encode answers YAML: {e}")))?;
+
+        let usage = Usage {
+            input_tokens: parsed.usage.input_tokens,
+            output_tokens: parsed.usage.output_tokens,
+            reasoning_tokens: 0,
+            total_tokens: parsed.usage.input_tokens + parsed.usage.output_tokens,
+            cost: parsed.usage.cost,
+        };
+        Ok(GenerateOutput {
+            text: yaml_text,
+            images: Vec::new(),
+            usage,
+            model_id: parsed.model,
+            messages: Vec::new(),
+        })
+    }
+
+    /// Lists `OpenRouter` models (`/models`).
+    pub async fn list_models(&self) -> Result<Vec<CatalogEntry>> {
+        #[derive(Deserialize, Default)]
+        struct Pricing {
+            #[serde(default)]
+            prompt: String,
+            #[serde(default)]
+            completion: String,
+        }
+        #[derive(Deserialize, Default)]
+        struct ModelRow {
+            #[serde(default)]
+            id: String,
+            #[serde(default)]
+            pricing: Pricing,
+        }
+        #[derive(Deserialize, Default)]
+        struct ModelsResp {
+            #[serde(default)]
+            data: Vec<ModelRow>,
+        }
+        self.require_ready()?;
+        let url = format!("{}/models", self.base_url);
+        let resp = self
+            .trusted
+            .get(&url)
+            .bearer_auth(self.api_key.as_str().trim())
+            .send()
+            .await
+            .map_err(|e| map_transport_error("OpenRouter", &e))?;
+        let status = resp.status();
+        let bytes = read_bytes_limited(resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        if !status.is_success() {
+            return Err(map_http_status_error("OpenRouter", status.as_u16(), &bytes));
+        }
+        let parsed: ModelsResp =
+            serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
+        Ok(parsed
+            .data
+            .into_iter()
+            .map(|m| CatalogEntry {
+                id: m.id,
+                prompt_price: m.pricing.prompt,
+                completion_price: m.pricing.completion,
+            })
+            .collect())
+    }
+
+    /// Fetches `OpenRouter` account credits (`total_credits`, `total_usage`).
+    pub async fn get_credits(&self) -> Result<(f64, f64)> {
+        #[derive(Deserialize, Default)]
+        struct CreditsData {
+            #[serde(default)]
+            total_credits: f64,
+            #[serde(default)]
+            total_usage: f64,
+        }
+        #[derive(Deserialize, Default)]
+        struct CreditsResp {
+            #[serde(default)]
+            data: CreditsData,
+        }
+        self.require_ready()?;
+        let url = format!("{}/credits", self.base_url);
+        let resp = self
+            .trusted
+            .get(&url)
+            .bearer_auth(self.api_key.as_str().trim())
+            .send()
+            .await
+            .map_err(|e| map_transport_error("OpenRouter", &e))?;
+        let status = resp.status();
+        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
+        if !status.is_success() {
+            return Err(map_http_status_error("OpenRouter", status.as_u16(), &bytes));
+        }
+        let parsed: CreditsResp =
+            serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
+        Ok((parsed.data.total_credits, parsed.data.total_usage))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use serde_json::Value;
+
+    #[test]
+    fn jev_yaml_mapping_roundtrip_via_serde_saphyr() {
+        let yaml = "route:\n  type: string\n  enum: [fast, smart]\nconfidence:\n  type: number\n";
+        let val: Value = serde_saphyr::from_str(yaml).unwrap();
+        assert!(val.is_object());
+        assert_eq!(val["route"]["enum"][0], "fast");
+
+        let re_encoded = serde_saphyr::to_string(&val).unwrap();
+        let reparsed: Value = serde_saphyr::from_str(&re_encoded).unwrap();
+        assert_eq!(reparsed, val);
+
+        let non_map: Value = serde_saphyr::from_str("- item1\n- item2\n").unwrap();
+        assert!(!non_map.is_object());
+    }
+}

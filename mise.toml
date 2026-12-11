@@ -1,2 +1,26 @@
 [tools]
-go = "1.27.4"
+rust = "1.100.1"
+
+[tasks.fmt]
+description = "Check workspace formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.check]
+description = "Format check and strict pedantic clippy lints"
+run = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings"
+
+[tasks.test]
+description = "Run workspace unit tests and doctests"
+run = "cargo test --workspace --all-features && cargo test --doc --workspace --all-features"
+
+[tasks.audit]
+description = "Check dependency advisories, vulnerabilities, licenses, and bans"
+run = "mise x cargo-deny@0.22.3 -- cargo-deny check && mise x cargo-audit@0.23.0 -- cargo-audit audit"
+
+[tasks.ci]
+description = "Run full local CI quality gate (fmt, clippy, tests, audit)"
+depends = ["check", "test", "audit"]
+
+[tasks.release]
+description = "Build LTO-optimized stripped release binaries"
+run = "cargo build --workspace --release"

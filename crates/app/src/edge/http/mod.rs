@@ -1,0 +1,391 @@
+//! Axum HTTP router, `FromRef` sub-state, tracing layer, security headers, and graceful startup.
+
+pub mod command;
+pub mod error;
+pub mod webhooks;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, FromRef, State};
+use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::serve::ListenerExt;
+use rb_core::{DomainError, ErrorKind, Result};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tower_http::trace::TraceLayer;
+
+use crate::edge::http::command::handle_command;
+use crate::edge::http::error::HttpError;
+use crate::edge::http::webhooks::{
+    handle_memos_webhook, handle_telegram_webhook, is_valid_bot_webhook_token,
+};
+use crate::edge::telegram::TelegramBot;
+use crate::engine::Engine;
+
+const MAX_HTTP_BODY_BYTES: usize = 12 << 20; // 12 MiB
+const MAX_WEBHOOK_CONCURRENT_JOBS: usize = 64;
+
+/// Shared Axum handler state with `FromRef` sub-state extractors.
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub bot: Option<Arc<TelegramBot>>,
+    pub webhook_sem: Arc<Semaphore>,
+}
+
+impl FromRef<AppState> for Arc<Engine> {
+    fn from_ref(state: &AppState) -> Self {
+        Arc::clone(&state.engine)
+    }
+}
+
+impl FromRef<AppState> for Option<Arc<TelegramBot>> {
+    fn from_ref(state: &AppState) -> Self {
+        state.bot.clone()
+    }
+}
+
+impl AppState {
+    /// Builds [`AppState`] from a shared [`Engine`], attaching [`TelegramBot`] when configured.
+    pub fn new(engine: Arc<Engine>) -> Self {
+        let bot = engine
+            .config()
+            .telegram
+            .configured()
+            .then(|| Arc::new(TelegramBot::new(Arc::clone(&engine))));
+        Self {
+            engine,
+            bot,
+            webhook_sem: Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENT_JOBS)),
+        }
+    }
+}
+
+fn redacted_http_uri(uri: &axum::http::Uri, bot_token: &str) -> String {
+    let path = uri.path();
+    if !bot_token.is_empty() && path.strip_prefix('/').is_some_and(|rest| rest == bot_token) {
+        return "/<telegram-webhook>".to_string();
+    }
+    path.to_string()
+}
+
+/// Builds the full Axum [`Router`] with `12 MiB` body limit, structured tracing (with secret token
+/// redaction), and `X-Content-Type-Options: nosniff`.
+pub fn build_router(state: AppState) -> Router {
+    let bot_token = state
+        .engine
+        .config()
+        .telegram
+        .bot_token
+        .as_str()
+        .to_string();
+    let has_bot_route = state.bot.is_some() && is_valid_bot_webhook_token(&bot_token);
+    let trace_token = if has_bot_route {
+        bot_token.clone()
+    } else {
+        String::new()
+    };
+
+    let mut router = Router::new()
+        .route("/", get(handle_health).post(handle_command))
+        .route("/readyz", get(handle_ready))
+        .route("/memos", post(handle_memos_webhook));
+
+    if has_bot_route {
+        let path = format!("/{bot_token}");
+        router = router.route(&path, post(handle_telegram_webhook));
+    }
+
+    let trace =
+        TraceLayer::new_for_http().make_span_with(move |req: &HttpRequest<axum::body::Body>| {
+            let safe_path = redacted_http_uri(req.uri(), &trace_token);
+            tracing::info_span!(
+                "http_request",
+                method = %req.method(),
+                uri = %safe_path,
+                version = ?req.version(),
+            )
+        });
+
+    router
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn(nosniff_middleware))
+        .layer(trace)
+        .with_state(state)
+}
+
+async fn nosniff_middleware(req: HttpRequest<axum::body::Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn handle_health() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Hello rachibot",
+    )
+}
+
+async fn handle_ready(
+    State(engine): State<Arc<Engine>>,
+) -> std::result::Result<impl IntoResponse, HttpError> {
+    match engine.ready() {
+        Ok(()) => Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "ok",
+        )),
+        Err(err) => {
+            tracing::warn!(%err, "readiness check failed");
+            Err(HttpError::service_unavailable("storage unavailable"))
+        }
+    }
+}
+
+/// Starts the Axum HTTP server on `0.0.0.0:<PORT>` with graceful shutdown controlled by `cancel`.
+pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
+    let port = engine.config().server.port;
+    let state = AppState::new(engine);
+    let app = build_router(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| DomainError::wrap(ErrorKind::Unavailable, format!("bind {addr}: {e}"), e))?
+        .tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
+    tracing::info!(%addr, "http server listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(cancel.cancelled_owned())
+        .await
+        .map_err(|e| DomainError::wrap(ErrorKind::Internal, format!("axum serve: {e}"), e))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::Secret;
+    use crate::testing::TestApp;
+
+    #[tokio::test]
+    async fn health_ready_nosniff_and_bearer_auth() {
+        let app = TestApp::with_config(|cfg| {
+            cfg.server.api_token = Secret::from("top-secret");
+        })
+        .router();
+
+        let health = app
+            .clone()
+            .oneshot(HttpRequest::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(
+            health.headers().get("X-Content-Type-Options").unwrap(),
+            "nosniff"
+        );
+
+        let ready = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"qq":"u1","msg":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            redacted_http_uri(&"/12345:SECRET".parse().unwrap(), "12345:SECRET"),
+            "/<telegram-webhook>"
+        );
+        assert_eq!(
+            redacted_http_uri(&"/readyz".parse().unwrap(), "12345:SECRET"),
+            "/readyz"
+        );
+
+        let ok = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::AUTHORIZATION, "Bearer top-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"qq":"u1","msg":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let bytes = to_bytes(ok.into_body(), 4096).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn json_urlencoded_multipart_sse_and_memos_webhook_work() {
+        let app = TestApp::with_config(|cfg| {
+            cfg.memos.webhook_secret = Secret::from("memo-sec");
+        })
+        .router();
+
+        // Form urlencoded JSON reply (snapshot)
+        let form_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("qq=u1&msg=snapshot&ref=quoted"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(form_resp.status(), StatusCode::OK);
+        let form_body = to_bytes(form_resp.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&form_body).unwrap();
+        assert_eq!(parsed["ref"], "quoted");
+
+        // Unsupported media type -> 415
+        let bad_ct = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "text/xml")
+                    .body(Body::from("<req/>"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Multipart form-data command
+        let mp_body = concat!(
+            "--b123\r\n",
+            "Content-Disposition: form-data; name=\"qq\"\r\n\r\n",
+            "u1\r\n",
+            "--b123\r\n",
+            "Content-Disposition: form-data; name=\"msg\"\r\n\r\n",
+            "echo hello multipart\r\n",
+            "--b123--\r\n"
+        );
+        let mp_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b123")
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(mp_resp.into_body(), 4096).await.unwrap().as_ref(),
+            b"hello multipart"
+        );
+
+        // Curl SSE stream
+        let sse_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::ACCEPT, "text/event-stream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"qq":"u1","msg":"#.to_string() + r##""#en clear"}"##,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let ct = sse_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.contains("text/event-stream"));
+        let sse_body = String::from_utf8(
+            to_bytes(sse_resp.into_body(), 16384)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sse_body.contains("event: done"));
+        assert!(sse_body.contains("No conversation memory to clear"));
+
+        // Memos webhook auth check
+        let wh_unauth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/memos")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"activityType":"memos.memo.created"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let wh_ok = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/memos")
+                    .header("X-Memos-Secret", "memo-sec")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"activityType":"memos.memo.updated"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_ok.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(wh_ok.into_body(), 1024).await.unwrap().as_ref(),
+            br#"{"code":0}"#
+        );
+    }
+}

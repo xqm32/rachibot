@@ -1,0 +1,202 @@
+//! Thin typed AI provider adapters (`Gemini`, `OpenRouter`, `OpenCode`) with SSE streaming.
+//!
+//! ## Adding a new AI provider (DX checklist)
+//! 1. Add its variant + route parser arm to `rb_core::Target` (`crates/core/src/types.rs`).
+//! 2. Add endpoint/key fields (using `crate::config::Secret`) to `ProvidersConfig` (`config.rs`) and `CapabilitySummary`.
+//! 3. Implement the adapter in `infra/providers/<name>.rs` using shared `infra::http` / `transport::SseFrameParser` and register it on `Providers`.
+//! 4. Handle its `Target` arm in `Providers::{generate, generate_stream}` and `engine::plan::{validate_target, extract_image_options}`.
+
+pub mod gemini;
+pub mod opencode;
+pub mod openrouter;
+pub(crate) mod transport;
+
+use rb_core::types::is_gemini_image_model;
+use rb_core::{ImageFile, ImageOptions, Message, Result, Target, Usage};
+
+use crate::config::Config;
+use crate::infra::http::HttpClients;
+use crate::infra::providers::gemini::{GeminiClient, GeminiRequest};
+use crate::infra::providers::opencode::{OpenCodeClient, OpenCodeRequest};
+use crate::infra::providers::openrouter::{OpenRouterClient, OpenRouterRequest};
+use crate::infra::stream::ChannelStream;
+
+/// Concrete, cancellable event stream emitted by streaming-capable AI providers.
+pub type ProviderStream = ChannelStream<ProviderEvent>;
+
+/// Unified generation request passed to [`Providers::generate`] / [`Providers::generate_stream`].
+#[derive(Debug, Clone, Copy)]
+pub struct GenerateRequest<'a> {
+    pub target: &'a Target,
+    pub instructions: &'a [String],
+    pub messages: &'a [Message],
+    pub image_opts: Option<&'a ImageOptions>,
+    pub jev_rule_yaml: Option<&'a str>,
+    pub enriched_text: &'a str,
+    pub raw_msg: &'a str,
+    pub raw_ref: &'a str,
+    pub user_id: &'a str,
+}
+
+/// Unified AI provider facade dispatching across `Gemini`, `OpenRouter`, and `OpenCode`.
+#[derive(Debug, Clone)]
+pub struct Providers {
+    pub gemini: GeminiClient,
+    pub openrouter: OpenRouterClient,
+    pub opencode: OpenCodeClient,
+}
+
+impl Providers {
+    /// Builds all upstream provider clients from [`Config`] and shared [`HttpClients`].
+    pub fn from_config(cfg: &Config, http: &HttpClients) -> Self {
+        Self {
+            gemini: GeminiClient::new(
+                cfg.providers.google_api_key.as_str(),
+                &cfg.providers.google_genai_api_version,
+                http.trusted.clone(),
+                http.public.clone(),
+            ),
+            openrouter: OpenRouterClient::new(
+                cfg.providers.openrouter_api_key.as_str(),
+                http.trusted.clone(),
+                http.public.clone(),
+            ),
+            opencode: OpenCodeClient::new(
+                &cfg.providers.opencode_url,
+                cfg.providers.opencode_server_password.as_str(),
+                http.trusted.clone(),
+            ),
+        }
+    }
+
+    /// Executes a buffered model generation request routed by `req.target`.
+    pub async fn generate(&self, req: GenerateRequest<'_>) -> Result<GenerateOutput> {
+        match req.target {
+            Target::Gemini { model, variant, .. } => {
+                self.gemini
+                    .generate(GeminiRequest {
+                        model,
+                        variant: variant.as_deref(),
+                        instructions: req.instructions,
+                        messages: req.messages,
+                        image_opts: req.image_opts,
+                    })
+                    .await
+            }
+            Target::OpenRouter {
+                model,
+                provider,
+                variant,
+                agent_mode,
+                ..
+            } => {
+                self.openrouter
+                    .generate(OpenRouterRequest {
+                        model,
+                        provider: provider.as_deref(),
+                        variant: variant.as_deref(),
+                        agent_mode: *agent_mode,
+                        instructions: req.instructions,
+                        messages: req.messages,
+                    })
+                    .await
+            }
+            Target::OpenCode {
+                provider,
+                model,
+                variant,
+                ..
+            } => {
+                self.opencode
+                    .generate(OpenCodeRequest {
+                        provider,
+                        model,
+                        variant: variant.as_deref(),
+                        raw_msg: req.raw_msg,
+                        raw_ref: req.raw_ref,
+                    })
+                    .await
+            }
+            Target::Jev { model, .. } => {
+                let state = if req.enriched_text.is_empty() {
+                    req.raw_msg
+                } else {
+                    req.enriched_text
+                };
+                self.openrouter
+                    .decide(model, state, req.jev_rule_yaml.unwrap_or(""), req.user_id)
+                    .await
+            }
+        }
+    }
+
+    /// Executes a streaming request when supported by `req.target`, or wraps buffered output
+    /// as a single-turn [`ProviderStream`].
+    pub async fn generate_stream(&self, req: GenerateRequest<'_>) -> Result<ProviderStream> {
+        match req.target {
+            Target::Gemini { model, variant, .. } if !is_gemini_image_model(model) => {
+                self.gemini
+                    .generate_stream(GeminiRequest {
+                        model,
+                        variant: variant.as_deref(),
+                        instructions: req.instructions,
+                        messages: req.messages,
+                        image_opts: req.image_opts,
+                    })
+                    .await
+            }
+            Target::OpenRouter {
+                model,
+                provider,
+                variant,
+                agent_mode,
+                ..
+            } => {
+                self.openrouter
+                    .generate_stream(OpenRouterRequest {
+                        model,
+                        provider: provider.as_deref(),
+                        variant: variant.as_deref(),
+                        agent_mode: *agent_mode,
+                        instructions: req.instructions,
+                        messages: req.messages,
+                    })
+                    .await
+            }
+            _ => {
+                let out = self.generate(req).await?;
+                let mut items = Vec::with_capacity(3 + out.images.len());
+                if !out.text.is_empty() {
+                    items.push(Ok(ProviderEvent::Delta(out.text)));
+                }
+                for img in out.images {
+                    items.push(Ok(ProviderEvent::Image(img)));
+                }
+                items.push(Ok(ProviderEvent::Usage(out.usage)));
+                if !out.model_id.is_empty() {
+                    items.push(Ok(ProviderEvent::ModelId(out.model_id)));
+                }
+                Ok(ChannelStream::from_items(items))
+            }
+        }
+    }
+}
+
+/// Incremental event produced by an AI provider call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderEvent {
+    Delta(String),
+    Image(ImageFile),
+    Usage(Usage),
+    ModelId(String),
+}
+
+/// Normalized output returned by a buffered AI provider call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenerateOutput {
+    pub text: String,
+    pub images: Vec<ImageFile>,
+    pub usage: Usage,
+    pub model_id: String,
+    pub messages: Vec<Message>,
+}

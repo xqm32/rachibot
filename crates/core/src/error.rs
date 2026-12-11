@@ -1,0 +1,534 @@
+//! Transport-agnostic semantic error classification, deferred i18n rendering, and upstream extraction.
+
+use std::borrow::Cow;
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::i18n::{self, Locale, LocaleSelect};
+
+/// Normalized semantic error classes across transport and retry layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    Internal,
+    InvalidInput,
+    NotFound,
+    Forbidden,
+    Unprocessable,
+    Unavailable,
+    RateLimited,
+}
+
+/// Workspace-wide result alias defaulting error type to [`DomainError`].
+pub type Result<T> = std::result::Result<T, DomainError>;
+
+/// Transport, client-classification, and retry policy derived from [`ErrorKind`] or HTTP status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorSpec {
+    pub kind: ErrorKind,
+    pub http_status: u16,
+    pub is_client: bool,
+    pub retryable: bool,
+}
+
+impl ErrorKind {
+    /// Returns the canonical [`ErrorSpec`] for this error kind.
+    pub const fn spec(self) -> ErrorSpec {
+        match self {
+            Self::InvalidInput => ErrorSpec {
+                kind: Self::InvalidInput,
+                http_status: 400,
+                is_client: true,
+                retryable: false,
+            },
+            Self::Forbidden => ErrorSpec {
+                kind: Self::Forbidden,
+                http_status: 403,
+                is_client: true,
+                retryable: false,
+            },
+            Self::NotFound => ErrorSpec {
+                kind: Self::NotFound,
+                http_status: 404,
+                is_client: true,
+                retryable: false,
+            },
+            Self::Unprocessable => ErrorSpec {
+                kind: Self::Unprocessable,
+                http_status: 422,
+                is_client: true,
+                retryable: false,
+            },
+            Self::RateLimited => ErrorSpec {
+                kind: Self::RateLimited,
+                http_status: 429,
+                is_client: true,
+                retryable: true,
+            },
+            Self::Unavailable => ErrorSpec {
+                kind: Self::Unavailable,
+                http_status: 503,
+                is_client: false,
+                retryable: true,
+            },
+            Self::Internal => ErrorSpec {
+                kind: Self::Internal,
+                http_status: 500,
+                is_client: false,
+                retryable: true,
+            },
+        }
+    }
+
+    /// Maps an upstream HTTP status code to an [`ErrorSpec`].
+    pub const fn from_http_status(code: u16) -> ErrorSpec {
+        match code {
+            429 => Self::RateLimited.spec(),
+            408 => ErrorSpec {
+                kind: Self::Unavailable,
+                http_status: 408,
+                is_client: true,
+                retryable: true,
+            },
+            400 => Self::InvalidInput.spec(),
+            401 | 403 => ErrorSpec {
+                kind: Self::Forbidden,
+                http_status: code,
+                is_client: true,
+                retryable: false,
+            },
+            404 => Self::NotFound.spec(),
+            422 => Self::Unprocessable.spec(),
+            401..=499 => ErrorSpec {
+                kind: Self::InvalidInput,
+                http_status: code,
+                is_client: true,
+                retryable: false,
+            },
+            500..=599 => ErrorSpec {
+                kind: Self::Unavailable,
+                http_status: code,
+                is_client: false,
+                retryable: true,
+            },
+            _ => Self::Internal.spec(),
+        }
+    }
+
+    /// Canonical fallback description for this kind.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid input",
+            Self::NotFound => "not found",
+            Self::Forbidden => "forbidden",
+            Self::Unprocessable => "unprocessable",
+            Self::Unavailable => "unavailable",
+            Self::RateLimited => "unavailable: rate limited",
+            Self::Internal => "domain error",
+        }
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Boxed thread-safe error cause.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Clone)]
+enum ErrorMessage {
+    Raw(Box<str>),
+    Static(LocaleSelect),
+    Template(LocaleSelect, Box<[(&'static str, String)]>),
+}
+
+impl fmt::Debug for ErrorMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raw(s) => f.debug_tuple("Raw").field(s).finish(),
+            Self::Static(sel) => f.debug_tuple("Static").field(&sel(Locale::En)).finish(),
+            Self::Template(select, args) => f
+                .debug_struct("Template")
+                .field("template", &select(Locale::En))
+                .field("args", args)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DomainErrorInner {
+    kind: ErrorKind,
+    message: ErrorMessage,
+    locale: Locale,
+    http_status: Option<u16>,
+    source: Option<BoxError>,
+}
+
+/// Thin pointer-sized (8-byte) domain error with deferred i18n rendering and optional cause.
+#[derive(Debug)]
+pub struct DomainError(Box<DomainErrorInner>);
+
+impl fmt::Display for DomainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render(self.0.locale))
+    }
+}
+
+impl std::error::Error for DomainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0
+            .source
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl DomainError {
+    /// Returns the semantic [`ErrorKind`] classifying this error.
+    pub fn kind(&self) -> ErrorKind {
+        self.0.kind
+    }
+
+    /// Constructs a raw [`DomainError`] with no wrapped cause.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self(Box::new(DomainErrorInner {
+            kind,
+            message: ErrorMessage::Raw(message.into().into_boxed_str()),
+            locale: Locale::default(),
+            http_status: None,
+            source: None,
+        }))
+    }
+
+    /// Wraps an arbitrary error source with a raw message.
+    pub fn wrap<E>(kind: ErrorKind, message: impl Into<String>, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self(Box::new(DomainErrorInner {
+            kind,
+            message: ErrorMessage::Raw(message.into().into_boxed_str()),
+            locale: Locale::default(),
+            http_status: None,
+            source: Some(Box::new(source)),
+        }))
+    }
+
+    /// Constructs a deferred-translation [`DomainError`] using a stateless [`LocaleSelect`].
+    pub fn i18n(kind: ErrorKind, select: LocaleSelect) -> Self {
+        Self(Box::new(DomainErrorInner {
+            kind,
+            message: ErrorMessage::Static(select),
+            locale: Locale::default(),
+            http_status: None,
+            source: None,
+        }))
+    }
+
+    /// Constructs a deferred-translation [`DomainError`] with `{key}` template arguments.
+    pub fn i18n_tpl(kind: ErrorKind, select: LocaleSelect, args: &[(&'static str, &str)]) -> Self {
+        let boxed: Box<[(&'static str, String)]> = args
+            .iter()
+            .map(|&(k, v)| (k, v.to_string()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self(Box::new(DomainErrorInner {
+            kind,
+            message: ErrorMessage::Template(select, boxed),
+            locale: Locale::default(),
+            http_status: None,
+            source: None,
+        }))
+    }
+
+    /// Wraps an underlying error source with a deferred-translation [`LocaleSelect`] template.
+    pub fn i18n_wrap<E>(
+        kind: ErrorKind,
+        select: LocaleSelect,
+        args: &[(&'static str, &str)],
+        source: E,
+    ) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let boxed: Box<[(&'static str, String)]> = args
+            .iter()
+            .map(|&(k, v)| (k, v.to_string()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self(Box::new(DomainErrorInner {
+            kind,
+            message: ErrorMessage::Template(select, boxed),
+            locale: Locale::default(),
+            http_status: None,
+            source: Some(Box::new(source)),
+        }))
+    }
+
+    /// Stamps `loc` onto this error so boundary `user_message()` / `Display` renders in `loc`.
+    pub fn with_locale(mut self, loc: Locale) -> Self {
+        self.0.locale = loc;
+        self
+    }
+
+    pub fn bad_input(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidInput, msg)
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::NotFound, msg)
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Forbidden, msg)
+    }
+
+    pub fn unprocessable(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unprocessable, msg)
+    }
+
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unavailable, msg)
+    }
+
+    pub fn rate_limited(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::RateLimited, msg)
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Internal, msg)
+    }
+
+    pub fn with_http_status(mut self, status: u16) -> Self {
+        self.0.http_status = Some(status);
+        self
+    }
+
+    /// Returns the transport [`ErrorSpec`] for this error.
+    pub fn spec(&self) -> ErrorSpec {
+        if let Some(status) = self.0.http_status {
+            return ErrorKind::from_http_status(status);
+        }
+        self.0.kind.spec()
+    }
+
+    /// Renders a clean plain-text message localized to `loc` (never raw JSON).
+    pub fn render(&self, loc: Locale) -> Cow<'_, str> {
+        match &self.0.message {
+            ErrorMessage::Static(select) => Cow::Borrowed(select(loc)),
+            ErrorMessage::Template(select, args) => {
+                let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(args.len());
+                for (k, v) in args {
+                    pairs.push((*k, v.as_str()));
+                }
+                Cow::Owned(i18n::render(select(loc), &pairs))
+            }
+            ErrorMessage::Raw(raw) => {
+                if !raw.is_empty() {
+                    let extracted = extract_error_message(raw);
+                    if !extracted.is_empty() {
+                        return if extracted == raw.as_ref() {
+                            Cow::Borrowed(raw.as_ref())
+                        } else {
+                            Cow::Owned(extracted)
+                        };
+                    }
+                }
+                if let Some(src) = &self.0.source {
+                    let extracted = extract_error_message(&src.to_string());
+                    if !extracted.is_empty() {
+                        return Cow::Owned(extracted);
+                    }
+                }
+                Cow::Borrowed(self.0.kind.label())
+            }
+        }
+    }
+
+    /// Returns a clean plain-text message using `self.locale`.
+    pub fn user_message(&self) -> Cow<'_, str> {
+        self.render(self.0.locale)
+    }
+}
+
+/// Extracts a clean plain-text message from raw upstream error text,
+/// stripping embedded JSON containers while preserving ordinary plain-text errors.
+pub fn extract_error_message(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    let mut i = 0;
+    while i < s.len() {
+        let Some(rel) = s[i..].find(['{', '[']) else {
+            break;
+        };
+        let idx = i + rel;
+        if let Some((parsed, trailing_non_empty)) = decode_json_container(&s[idx..]) {
+            let msg = extract_from_json_value(&parsed, 0);
+            if msg.is_empty() && parsed.is_array() && trailing_non_empty {
+                i = idx + 1;
+                continue;
+            }
+            let prefix = s[..idx]
+                .trim_end_matches([':', ' ', '\t', '\r', '\n'])
+                .trim();
+            if !msg.is_empty() {
+                if !prefix.is_empty() && !prefix.starts_with("API error occurred") {
+                    return format!("{prefix}: {msg}");
+                }
+                return msg;
+            }
+            if !prefix.is_empty() {
+                return prefix.to_string();
+            }
+            return "upstream request failed".to_string();
+        }
+        // Advance to next UTF-8 boundary past `{` or `[` (both are 1 ASCII byte).
+        i = idx + 1;
+    }
+
+    s.to_string()
+}
+
+fn decode_json_container(s: &str) -> Option<(Value, bool)> {
+    let mut stream = serde_json::Deserializer::from_str(s).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    if !matches!(value, Value::Object(_) | Value::Array(_)) {
+        return None;
+    }
+    let offset = stream.byte_offset().min(s.len());
+    let trailing_non_empty = !s[offset..].trim().is_empty();
+    Some((value, trailing_non_empty))
+}
+
+fn extract_from_json_value(v: &Value, depth: u8) -> String {
+    if depth > 8 {
+        return String::new();
+    }
+    match v {
+        Value::String(text) => {
+            let s = text.trim();
+            if s.is_empty() {
+                return String::new();
+            }
+            if (s.starts_with('{') || s.starts_with('['))
+                && let Some((parsed, false)) = decode_json_container(s)
+            {
+                return extract_from_json_value(&parsed, depth + 1);
+            }
+            s.to_string()
+        }
+        Value::Object(map) => {
+            if let Some(err_obj) = map.get("error") {
+                let msg = extract_from_json_value(err_obj, depth + 1);
+                if !msg.is_empty() {
+                    return msg;
+                }
+            }
+            if let Some(msg_val) = map.get("message") {
+                let msg = extract_from_json_value(msg_val, depth + 1);
+                if !msg.is_empty() {
+                    if msg == "Provider returned error"
+                        && let Some(raw_meta) = map.get("metadata").and_then(|m| m.get("raw"))
+                    {
+                        let raw_msg = extract_from_json_value(raw_meta, depth + 1);
+                        if !raw_msg.is_empty() {
+                            return raw_msg;
+                        }
+                    }
+                    return msg;
+                }
+            }
+            for key in [
+                "Message",
+                "msg",
+                "detail",
+                "error_description",
+                "title",
+                "reason",
+                "status",
+            ] {
+                if let Some(sub) = map.get(key) {
+                    let msg = extract_from_json_value(sub, depth + 1);
+                    if !msg.is_empty() {
+                        return msg;
+                    }
+                }
+            }
+            String::new()
+        }
+        Value::Array(items) => {
+            for item in items {
+                let msg = extract_from_json_value(item, depth + 1);
+                if !msg.is_empty() {
+                    return msg;
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_nested_provider_error() {
+        let raw = r#"API error occurred: {"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"quota exceeded\"}}"}}}"#;
+        assert_eq!(extract_error_message(raw), "quota exceeded");
+    }
+
+    #[test]
+    fn extract_preserves_prefix_and_plain_text() {
+        assert_eq!(
+            extract_error_message(r#"OpenRouter 429: {"error":{"detail":"slow down"}}"#),
+            "OpenRouter 429: slow down"
+        );
+        assert_eq!(
+            extract_error_message("plain connection reset"),
+            "plain connection reset"
+        );
+        assert_eq!(
+            extract_error_message("[warn] upstream timeout"),
+            "[warn] upstream timeout"
+        );
+    }
+
+    #[test]
+    fn http_status_mapping() {
+        assert_eq!(
+            ErrorKind::from_http_status(429).kind,
+            ErrorKind::RateLimited
+        );
+        assert!(ErrorKind::from_http_status(429).retryable);
+        assert!(!ErrorKind::from_http_status(400).retryable);
+        assert!(ErrorKind::from_http_status(502).retryable);
+    }
+
+    #[test]
+    fn deferred_i18n_renders_in_target_locale() {
+        static TEST_TEXT: crate::i18n::LocaleTable<&'static str> = crate::i18n::LocaleTable {
+            zh: &"未找到键 {key}",
+            en: &"Key {key} not found",
+        };
+        let err = DomainError::i18n_tpl(
+            ErrorKind::NotFound,
+            |loc| *TEST_TEXT.get(loc),
+            &[("key", "/fast")],
+        );
+        assert_eq!(err.render(Locale::Zh), "未找到键 /fast");
+        assert_eq!(err.render(Locale::En), "Key /fast not found");
+        assert_eq!(
+            err.with_locale(Locale::En).user_message(),
+            "Key /fast not found"
+        );
+    }
+}

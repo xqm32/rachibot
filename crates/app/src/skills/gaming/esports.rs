@@ -1,0 +1,569 @@
+//! Esports schedules & LPL post-match analysis (`match`, `lol`, `lolm`, `csm`, `valm`).
+
+use std::collections::HashMap;
+
+use futures_util::stream::{self, StreamExt};
+use rb_core::dsl::TagSet;
+use rb_core::i18n::{self, LocaleTable};
+use rb_core::media::split_first_word;
+use rb_core::time::{
+    SHANGHAI_OFFSET_SECS, days_from_civil, format_shanghai_date, format_shanghai_datetime,
+    parse_date_ymd, parse_datetime_with_default_offset,
+};
+use rb_core::{DomainError, ErrorKind, Part, Result};
+use rb_store::EntryKind;
+use serde::Deserialize;
+
+use crate::skills::net::percent_encode_component;
+use crate::skills::{PromptPatch, SkillContext, SkillOutcome};
+
+const ESPORTS_MATCHES_URL: &str = "https://api.bilibili.com/x/esports/matchs/list";
+const LOL_BRIEF_URL: &str = "https://lpl.qq.com/web201612/data/LOL_MATCH2_GAME_LIST_BRIEF.js";
+const MAX_ESPORTS_BYTES: usize = 4 << 20;
+
+struct EsportsText {
+    invalid_start_date: &'static str,
+    invalid_end_date: &'static str,
+    bili_api_err: &'static str,
+    empty_matches: &'static str,
+    lol_no_active_games: &'static str,
+    lol_no_matches_day: &'static str,
+    lol_match_not_found: &'static str,
+    lol_missing_token: &'static str,
+    lol_analyst_prompt: &'static str,
+}
+
+static ESPORTS_TEXT: LocaleTable<EsportsText> = LocaleTable {
+    zh: &EsportsText {
+        invalid_start_date: "开始日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
+        invalid_end_date: "结束日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
+        bili_api_err: "B站赛程接口返回错误 (code {code})",
+        empty_matches: "📭 当日暂无该赛事赛程",
+        lol_no_active_games: "📭 当前暂无进行中的 LOL 赛事",
+        lol_no_matches_day: "📭 当日暂无 LOL 赛程",
+        lol_match_not_found: "未找到匹配的 LOL 赛程：{q}",
+        lol_missing_token: "未配置 LOL 数据接口授权（LOL_API_TOKEN 或 $lol）",
+        lol_analyst_prompt: "你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘，使用清晰分点列表，不要输出 Markdown 表格。",
+    },
+    en: &EsportsText {
+        invalid_start_date: "Invalid start date format; use YYYY-MM-DD (e.g. 2026-12-10)",
+        invalid_end_date: "Invalid end date format; use YYYY-MM-DD (e.g. 2026-12-10)",
+        bili_api_err: "Bilibili esports API error (code {code})",
+        empty_matches: "📭 No matches scheduled for that date",
+        lol_no_active_games: "📭 No active LOL tournaments right now",
+        lol_no_matches_day: "📭 No LOL matches scheduled for that date",
+        lol_match_not_found: "No matching LOL match found: {q}",
+        lol_missing_token: "LOL match API token is not configured (LOL_API_TOKEN)",
+        lol_analyst_prompt: "You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance using clean bullet points without Markdown tables.",
+    },
+};
+
+fn game_gid(game: &str) -> &'static str {
+    match game {
+        "cs" => "7",
+        "val" => "48",
+        _ => "2",
+    }
+}
+
+fn shanghai_day_bounds(ymd: &str) -> Option<(i64, i64)> {
+    let (y, m, d) = parse_date_ymd(ymd)?;
+    let start_sh = days_from_civil(y, m, d) * 86_400;
+    let start_utc = start_sh - SHANGHAI_OFFSET_SECS;
+    Some((start_utc, start_utc + 86_400 - 1))
+}
+
+fn current_shanghai_ymd(now_unix: i64) -> String {
+    format_shanghai_date(now_unix)
+}
+
+pub(crate) async fn run_match(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let (first, tail) = split_first_word(ctx.arg());
+    let first_lower = first.to_ascii_lowercase();
+    let (game, game_rest) = match first_lower.as_str() {
+        "lol" => ("lol", tail),
+        "cs" => ("cs", tail),
+        "val" => ("val", tail),
+        _ => ("lol", ctx.arg()),
+    };
+
+    let use_lol_detail = game == "lol"
+        && !ctx.has_tag("grade")
+        && (ctx.has_tag("gaming")
+            || ctx.has_tag("last")
+            || ctx.has_tag("news")
+            || ctx.has_tag("detail")
+            || {
+                let (arg1, _) = split_first_word(game_rest);
+                !arg1.is_empty() && parse_date_ymd(arg1).is_none()
+            });
+
+    if use_lol_detail {
+        run_lol_inner(ctx, game_rest).await
+    } else {
+        run_bili_esports(ctx, game, game_rest).await
+    }
+}
+
+pub(crate) async fn run_lolm(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    run_bili_esports(ctx, "lol", ctx.arg()).await
+}
+
+pub(crate) async fn run_csm(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    run_bili_esports(ctx, "cs", ctx.arg()).await
+}
+
+pub(crate) async fn run_valm(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    run_bili_esports(ctx, "val", ctx.arg()).await
+}
+
+pub(crate) async fn run_lol(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    run_lol_inner(ctx, ctx.arg()).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliEsportsResp {
+    code: i64,
+    message: String,
+    data: BiliEsportsData,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliEsportsData {
+    list: Vec<BiliMatch>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliMatch {
+    game_stage: String,
+    stime: i64,
+    etime: i64,
+    home_score: i64,
+    away_score: i64,
+    season: BiliSeason,
+    home: BiliSide,
+    away: BiliSide,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliSeason {
+    title: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliSide {
+    name: String,
+    player_grade_detail: Vec<BiliGrade>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliGrade {
+    nickname: String,
+    grade_users: i64,
+    avg_grade: String,
+    position: String,
+}
+
+async fn run_bili_esports(ctx: SkillContext<'_>, game: &str, rest: &str) -> Result<SkillOutcome> {
+    let txt = ctx.text(&ESPORTS_TEXT);
+    let mut fields = rest.split_whitespace();
+    let start = match fields.next() {
+        Some(s) => {
+            if parse_date_ymd(s).is_none() {
+                return Err(DomainError::bad_input(txt.invalid_start_date));
+            }
+            s.to_string()
+        }
+        None => current_shanghai_ymd(ctx.now_unix),
+    };
+    let end = match fields.next() {
+        Some(e) => {
+            if parse_date_ymd(e).is_none() {
+                return Err(DomainError::bad_input(txt.invalid_end_date));
+            }
+            e.to_string()
+        }
+        None => start.clone(),
+    };
+
+    let url = format!(
+        "{ESPORTS_MATCHES_URL}?mid=0&gid={}&tid=0&pn=1&ps=10&contest_status=&stime={}&etime={}",
+        game_gid(game),
+        percent_encode_component(&start),
+        percent_encode_component(&end)
+    );
+    let payload: BiliEsportsResp = ctx.get_json(&url).await?;
+    if payload.code != 0 {
+        let msg = if payload.message.trim().is_empty() {
+            let code_s = payload.code.to_string();
+            i18n::render(txt.bili_api_err, &[("code", &code_s)])
+        } else {
+            payload.message.trim().to_string()
+        };
+        return Err(DomainError::unavailable(msg));
+    }
+
+    if payload.data.list.is_empty() {
+        return ctx.reply(txt.empty_matches);
+    }
+    let with_grade = ctx.has_tag("grade");
+    let out: Vec<String> = payload
+        .data
+        .list
+        .into_iter()
+        .map(|m| {
+            let st = format_shanghai_datetime(m.stime);
+            let et = format_shanghai_datetime(m.etime);
+            let mut lines = vec![
+                format!("{} {}", m.season.title, m.game_stage),
+                format!("{st} ~ {et}"),
+                format!(
+                    "{} {} - {} {}",
+                    m.home.name, m.home_score, m.away_score, m.away.name
+                ),
+            ];
+            if with_grade {
+                for g in m.home.player_grade_detail {
+                    lines.push(format!(
+                        "{} {} {} {} ({})",
+                        m.home.name, g.nickname, g.position, g.avg_grade, g.grade_users
+                    ));
+                }
+                for g in m.away.player_grade_detail {
+                    lines.push(format!(
+                        "{} {} {} {} ({})",
+                        m.away.name, g.nickname, g.position, g.avg_grade, g.grade_users
+                    ));
+                }
+            }
+            lines.join("\n")
+        })
+        .collect();
+    ctx.reply(out.join("\n"))
+}
+
+// ---------- LPL Official API + Stage-2 Match Analyst ----------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LolBriefResp {
+    msg: LolBriefMsg,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct LolBriefMsg {
+    s_game_list: HashMap<String, Vec<LolGame>>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub(crate) struct LolGame {
+    #[serde(rename = "GameId")]
+    game_id: String,
+    #[serde(rename = "GameName")]
+    game_name: String,
+    #[serde(rename = "sDate")]
+    s_date: String,
+    #[serde(rename = "eDate")]
+    e_date: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LolMatchListResp {
+    msg: Vec<LolMatch>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+struct LolMatch {
+    #[serde(rename = "bMatchId")]
+    b_match_id: String,
+    #[serde(rename = "bMatchName")]
+    b_match_name: String,
+    #[serde(rename = "GameName")]
+    game_name: String,
+    #[serde(rename = "GameModeName")]
+    game_mode_name: String,
+    #[serde(rename = "GameTypeName")]
+    game_type_name: String,
+    #[serde(rename = "GameProcName")]
+    game_proc_name: String,
+    #[serde(rename = "ScoreA")]
+    score_a: String,
+    #[serde(rename = "ScoreB")]
+    score_b: String,
+    #[serde(rename = "MatchDate")]
+    match_date: String,
+}
+
+fn format_lol_match(m: &LolMatch) -> String {
+    format!(
+        "{} {} {} {} ({})\n{} : {}\n{}",
+        m.game_name,
+        m.b_match_name,
+        m.game_type_name,
+        m.game_proc_name,
+        m.game_mode_name,
+        m.score_a,
+        m.score_b,
+        m.match_date
+    )
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LolNewsDetail {
+    #[serde(rename = "sExt4")]
+    s_ext4: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LolNewsTitle {
+    #[serde(rename = "Title")]
+    title: String,
+}
+
+pub(crate) fn decode_lol_brief_games(raw: &str) -> Result<Vec<LolGame>> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("var GameList=")
+        .unwrap_or(raw.trim())
+        .trim_end_matches(';');
+    let parsed: LolBriefResp = serde_json::from_str(trimmed)
+        .map_err(|e| DomainError::unavailable(format!("decode lol brief json: {e}")))?;
+    Ok(parsed.msg.s_game_list.into_values().flatten().collect())
+}
+
+async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome> {
+    let txt = ctx.text(&ESPORTS_TEXT);
+    let mut fields = rest.split_whitespace();
+    let filter = fields
+        .next()
+        .map_or_else(String::new, str::to_ascii_lowercase);
+    let has_start;
+    let (start_day_start, end_unix, end_day_end) = if let Some(s) = fields.next() {
+        let Some((s0, s1)) = shanghai_day_bounds(s) else {
+            return Err(DomainError::bad_input(txt.invalid_start_date));
+        };
+        has_start = true;
+        if let Some(e) = fields.next() {
+            let Some((_, e1)) = shanghai_day_bounds(e) else {
+                return Err(DomainError::bad_input(txt.invalid_end_date));
+            };
+            (s0, e1, e1)
+        } else {
+            (s0, s1, s1)
+        }
+    } else {
+        has_start = false;
+        let today = current_shanghai_ymd(ctx.now_unix);
+        let (s0, s1) = shanghai_day_bounds(&today).unwrap_or((ctx.now_unix, ctx.now_unix));
+        (s0, ctx.now_unix, s1)
+    };
+
+    let raw_brief_bytes = ctx
+        .get_bytes_limited(LOL_BRIEF_URL, &[], MAX_ESPORTS_BYTES)
+        .await?;
+    let all_games = decode_lol_brief_games(&String::from_utf8_lossy(&raw_brief_bytes))?;
+    let active_games: Vec<LolGame> = all_games
+        .into_iter()
+        .filter(|g| {
+            let Some((gs, _)) = shanghai_day_bounds(g.s_date.trim()) else {
+                return false;
+            };
+            let Some((_, ge)) = shanghai_day_bounds(g.e_date.trim()) else {
+                return false;
+            };
+            gs < end_day_end && ge > start_day_start
+        })
+        .collect();
+
+    if ctx.has_tag("gaming") {
+        if active_games.is_empty() {
+            return ctx.reply(txt.lol_no_active_games);
+        }
+        let lines: Vec<String> = active_games
+            .into_iter()
+            .map(|g| format!("{} {} ~ {}", g.game_name, g.s_date, g.e_date))
+            .collect();
+        return ctx.reply(lines.join("\n"));
+    }
+
+    let per_game: Vec<(usize, Result<Vec<LolMatch>>)> =
+        stream::iter(active_games.iter().cloned().enumerate())
+            .map(|(idx, g)| async move {
+                let url = format!(
+                    "https://lpl.qq.com/web201612/data/LOL_MATCH2_MATCH_HOMEPAGE_BMATCH_LIST_{}.js",
+                    percent_encode_component(&g.game_id)
+                );
+                let res = ctx.get_json::<LolMatchListResp>(&url).await.map(|r| r.msg);
+                (idx, res)
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+    let mut ordered = vec![Vec::new(); active_games.len()];
+    let mut first_err = None;
+    let mut any_ok = false;
+    for (idx, res) in per_game {
+        match res {
+            Ok(list) => {
+                any_ok = true;
+                ordered[idx] = list;
+            }
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    if !active_games.is_empty()
+        && !any_ok
+        && let Some(e) = first_err
+    {
+        return Err(e);
+    }
+
+    let all_matches: Vec<LolMatch> = ordered.into_iter().flatten().collect();
+    if filter == "all" {
+        let matched: Vec<String> = all_matches
+            .iter()
+            .filter(|m| {
+                parse_datetime_with_default_offset(m.match_date.trim(), SHANGHAI_OFFSET_SECS)
+                    .is_some_and(|ts| ts >= start_day_start && ts <= end_day_end)
+            })
+            .map(format_lol_match)
+            .collect();
+        if matched.is_empty() {
+            return ctx.reply(txt.lol_no_matches_day);
+        }
+        return ctx.reply(matched.join("\n"));
+    }
+
+    let selected = all_matches
+        .into_iter()
+        .filter(|m| m.b_match_name.to_ascii_lowercase().contains(&filter))
+        .rfind(|m| {
+            parse_datetime_with_default_offset(m.match_date.trim(), SHANGHAI_OFFSET_SECS)
+                .is_some_and(|ts| {
+                    if has_start {
+                        ts >= start_day_start && ts <= end_day_end
+                    } else {
+                        ts < end_unix
+                    }
+                })
+        })
+        .ok_or_else(|| ctx.not_found(txt.lol_match_not_found, &[("q", &filter)]))?;
+
+    if ctx.has_tag("last") {
+        return ctx.reply(format_lol_match(&selected));
+    }
+
+    if ctx.has_tag("news") {
+        let news_url = format!(
+            "https://lpl.qq.com/web201612/data/LOL_MATCH_DETAIL_{}.js",
+            percent_encode_component(&selected.b_match_id)
+        );
+        let bytes = ctx
+            .get_bytes_limited(&news_url, &[], MAX_ESPORTS_BYTES)
+            .await?;
+        let raw_news = String::from_utf8_lossy(&bytes);
+        let trimmed = raw_news
+            .trim()
+            .strip_prefix("var dataObj=")
+            .unwrap_or(raw_news.trim())
+            .trim_end_matches(';');
+        let detail_obj: LolNewsDetail = serde_json::from_str(trimmed)
+            .map_err(|e| DomainError::unavailable(format!("decode lol news wrapper: {e}")))?;
+        let titles = if let Some(ext) = detail_obj.s_ext4 {
+            let items: Vec<LolNewsTitle> = serde_json::from_str(&ext)
+                .map_err(|e| DomainError::unavailable(format!("decode lol news titles: {e}")))?;
+            items.into_iter().map(|it| it.title).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        return ctx.reply(titles.join("\n"));
+    }
+
+    let mut auth = ctx
+        .rt
+        .cfg
+        .integrations
+        .lol_api_token
+        .as_str()
+        .trim()
+        .to_string();
+    if auth.is_empty()
+        && let Some(val) = ctx.db().entries().get(EntryKind::Cfg, "lol")?
+    {
+        auth = val.trim().to_string();
+    }
+    if auth.is_empty() {
+        return Err(DomainError::new(
+            ErrorKind::Forbidden,
+            txt.lol_missing_token,
+        ));
+    }
+
+    let detail_url = format!(
+        "https://open.tjstats.com/match-auth-app/open/v1/compound/matchDetail?matchId={}",
+        percent_encode_component(&selected.b_match_id)
+    );
+    let detail_bytes = ctx
+        .get_bytes_limited(&detail_url, &[("authorization", &auth)], MAX_ESPORTS_BYTES)
+        .await?;
+    let detail = String::from_utf8_lossy(&detail_bytes).into_owned();
+
+    if ctx.has_tag("detail") {
+        return ctx.reply(detail);
+    }
+
+    let custom_lol = ctx
+        .db()
+        .entries()
+        .get(EntryKind::Prompt, "lol")?
+        .is_some_and(|v| !v.trim().is_empty());
+
+    let mut patch = PromptPatch {
+        extra_parts: vec![Part::text(detail)],
+        consumed_tags: vec![
+            "gaming".to_string(),
+            "last".to_string(),
+            "news".to_string(),
+            "detail".to_string(),
+            "grade".to_string(),
+        ],
+        msg_override: Some(String::new()),
+        ..Default::default()
+    };
+    if custom_lol {
+        patch.extra_tags = TagSet::from_bare(["lol"]);
+    } else {
+        patch.system_notes.push(txt.lol_analyst_prompt.to_string());
+        patch.consumed_tags.push("lol".to_string());
+    }
+    ctx.prompt(patch)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_lol_brief_strips_js_assignment() {
+        let js = r#"var GameList={"msg":{"sGameList":{"2026":[{"GameId":"210","GameName":"LPL","sDate":"2026-12-01","eDate":"2026-12-20"}]}}};"#;
+        let games = decode_lol_brief_games(js).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].game_id, "210");
+        assert_eq!(games[0].game_name, "LPL");
+    }
+}

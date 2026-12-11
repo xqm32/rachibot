@@ -1,0 +1,486 @@
+//! Software registry & quick lookup skills (`gh`, `pkg`, `tldr`, HTTP cat fallback).
+
+use rb_core::i18n::LocaleTable;
+use rb_core::media::{collapse_whitespace, truncate_chars};
+use rb_core::time::{format_shanghai_date, parse_flexible_utc_secs};
+use rb_core::ui::compact_metric;
+use rb_core::{ErrorKind, Result};
+use serde::Deserialize;
+use url::Url;
+
+use crate::skills::net::{APP_UA, github_headers, is_safe_slug, percent_encode_component};
+use crate::skills::{SkillContext, SkillOutcome};
+
+const GITHUB_API_BASE: &str = "https://api.github.com";
+const NPM_REGISTRY_BASE: &str = "https://registry.npmjs.org";
+const PYPI_BASE: &str = "https://pypi.org/pypi";
+const CRATES_API_BASE: &str = "https://crates.io/api/v1/crates";
+const GO_PROXY_BASE: &str = "https://proxy.golang.org";
+const TLDR_PAGES_BASE: &str = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages";
+
+struct RegistryText {
+    gh_syntax: &'static str,
+    pkg_syntax: &'static str,
+    tldr_syntax: &'static str,
+    tldr_not_found: &'static str,
+    updated_prefix: &'static str,
+}
+
+static REGISTRY_TEXT: LocaleTable<RegistryText> = LocaleTable {
+    zh: &RegistryText {
+        gh_syntax: "/x gh <owner/repo>（或仓库 URL）",
+        pkg_syntax: "/x pkg <npm|pypi|crate|go> <包名>",
+        tldr_syntax: "/x tldr [linux|osx|common] <命令名>",
+        tldr_not_found: "未找到命令手册：{cmd}",
+        updated_prefix: "⏱️ 更新于 ",
+    },
+    en: &RegistryText {
+        gh_syntax: "/x gh <owner/repo> (or repo URL)",
+        pkg_syntax: "/x pkg <npm|pypi|crate|go> <package>",
+        tldr_syntax: "/x tldr [linux|osx|common] <command>",
+        tldr_not_found: "Command manual not found: {cmd}",
+        updated_prefix: "⏱️ Updated ",
+    },
+};
+
+fn parse_github_repo(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (owner, repo) = if s.contains("://") || s.to_ascii_lowercase().contains("github.com/") {
+        let raw_url = if s.contains("://") {
+            s.to_string()
+        } else {
+            format!("https://{s}")
+        };
+        let u = Url::parse(&raw_url).ok()?;
+        let host = u.host_str()?.to_ascii_lowercase();
+        if host != "github.com" && host != "www.github.com" {
+            return None;
+        }
+        let mut parts = u.path().trim_matches('/').split('/');
+        let o = parts.next()?.to_string();
+        let r = parts.next()?.trim_end_matches(".git").to_string();
+        (o, r)
+    } else {
+        let (o, r) = s.split_once('/')?;
+        if r.contains('/') {
+            return None;
+        }
+        (o.to_string(), r.trim_end_matches(".git").to_string())
+    };
+    (is_safe_slug(&owner) && is_safe_slug(&repo)).then_some((owner, repo))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GhRepoResp {
+    full_name: String,
+    description: Option<String>,
+    language: Option<String>,
+    stargazers_count: i64,
+    forks_count: i64,
+    open_issues_count: i64,
+    pushed_at: String,
+    html_url: String,
+    license: Option<GhLicense>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GhLicense {
+    spdx_id: String,
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GhReleaseResp {
+    tag_name: String,
+}
+
+pub(crate) async fn run_gh(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let txt = ctx.text(&REGISTRY_TEXT);
+    let arg = ctx.arg_or_ref().split_whitespace().next().unwrap_or("");
+    let Some((owner, repo)) = parse_github_repo(arg) else {
+        return Err(ctx.usage(txt.gh_syntax, "/x gh rust-lang/rust"));
+    };
+
+    let owned_hdrs = github_headers(ctx.rt.cfg.integrations.github_token.as_str());
+    let hdrs: Vec<(&str, &str)> = owned_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let base = format!(
+        "{GITHUB_API_BASE}/repos/{}/{}",
+        percent_encode_component(&owner),
+        percent_encode_component(&repo)
+    );
+    let rel_url = format!("{base}/releases/latest");
+    let (repo_res, rel_res) = tokio::join!(
+        ctx.get_json_with::<GhRepoResp>(&base, &hdrs),
+        ctx.get_json_with::<GhReleaseResp>(&rel_url, &hdrs),
+    );
+    let info = repo_res?;
+    let latest_tag = rel_res.map_or(String::new(), |r| r.tag_name);
+
+    let license = info.license.map_or_default(|l| {
+        if !l.spdx_id.is_empty() && l.spdx_id != "NOASSERTION" {
+            l.spdx_id
+        } else {
+            l.name
+        }
+    });
+
+    let mut lines = vec![format!("🐙 {}", info.full_name)];
+    if let Some(desc) = info.description.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(truncate_chars(desc.trim(), 180).to_string());
+    }
+    let stats: Vec<String> = [
+        Some(format!("⭐ {}", compact_metric(info.stargazers_count))),
+        Some(format!("🍴 {}", compact_metric(info.forks_count))),
+        Some(format!("🐛 {}", compact_metric(info.open_issues_count))),
+        info.language
+            .filter(|s| !s.is_empty())
+            .map(|l| format!("💻 {l}")),
+        (!license.is_empty()).then(|| format!("⚖️ {license}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    lines.push(stats.join(" · "));
+
+    let mut tail_meta = Vec::new();
+    if !latest_tag.is_empty() {
+        tail_meta.push(format!("🏷️ {latest_tag}"));
+    }
+    if let Some(ts) = parse_flexible_utc_secs(&info.pushed_at) {
+        let d = format_shanghai_date(ts);
+        tail_meta.push(format!("{}{d}", txt.updated_prefix));
+    }
+    if !tail_meta.is_empty() {
+        lines.push(tail_meta.join(" · "));
+    }
+    if !info.html_url.is_empty() {
+        lines.push(format!("🔗 {}", info.html_url));
+    }
+    ctx.reply(lines.join("\n"))
+}
+
+// ---------- Package Registry (`pkg`) ----------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eco {
+    Npm,
+    PyPI,
+    Crate,
+    Go,
+}
+
+fn parse_pkg_query(raw: &str) -> Option<(Eco, String)> {
+    let mut parts = raw.split_whitespace();
+    let eco_s = parts.next()?.to_ascii_lowercase();
+    let name = parts.next()?.to_string();
+    if name.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let eco = match eco_s.as_str() {
+        "npm" => Eco::Npm,
+        "pypi" | "pip" | "py" => Eco::PyPI,
+        "crate" | "crates" | "cargo" => Eco::Crate,
+        "go" | "golang" => Eco::Go,
+        _ => return None,
+    };
+    let valid = if eco == Eco::Go {
+        !name.starts_with('/') && !name.ends_with('/') && name.split('/').all(is_safe_slug)
+    } else if name.contains("..") {
+        false
+    } else if let Some(rest) = name.strip_prefix('@') {
+        rest.split_once('/')
+            .is_some_and(|(s, p)| !s.is_empty() && !p.is_empty() && !p.contains('/'))
+    } else {
+        !name.contains('/')
+    };
+    valid.then_some((eco, name))
+}
+
+#[derive(Default)]
+struct PkgCard {
+    ecosystem: &'static str,
+    name: String,
+    version: String,
+    license: String,
+    description: String,
+    published_at: String,
+    homepage: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum NpmLicense {
+    Str(String),
+    Obj {
+        #[serde(rename = "type", default)]
+        kind: String,
+    },
+    #[default]
+    None,
+}
+
+impl NpmLicense {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Str(s) => s,
+            Self::Obj { kind } => kind,
+            Self::None => "",
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NpmResp {
+    name: String,
+    description: String,
+    license: NpmLicense,
+    homepage: String,
+    #[serde(rename = "dist-tags")]
+    dist_tags: std::collections::HashMap<String, String>,
+    time: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PyPiResp {
+    info: PyPiInfo,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PyPiInfo {
+    name: String,
+    version: String,
+    summary: String,
+    license: String,
+    home_page: String,
+    package_url: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CrateResp {
+    #[serde(rename = "crate")]
+    krate: CrateInfo,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CrateInfo {
+    name: String,
+    max_stable_version: String,
+    newest_version: String,
+    description: String,
+    updated_at: String,
+    homepage: String,
+    repository: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct GoProxyResp {
+    version: String,
+    time: String,
+}
+
+fn go_module_escape(m: &str) -> String {
+    let mut out = String::with_capacity(m.len());
+    for c in m.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('!');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let txt = ctx.text(&REGISTRY_TEXT);
+    let Some((eco, name)) = parse_pkg_query(ctx.arg()) else {
+        return Err(ctx.usage(txt.pkg_syntax, "/x pkg npm react"));
+    };
+    let hdrs = [("User-Agent", "rachibot"), ("Accept", "application/json")];
+
+    let card = match eco {
+        Eco::Npm => {
+            let url = format!("{NPM_REGISTRY_BASE}/{}", percent_encode_component(&name));
+            let res: NpmResp = ctx.get_json_with(&url, &hdrs).await?;
+            let ver = res.dist_tags.get("latest").cloned().unwrap_or_default();
+            let pub_at = res.time.get(&ver).cloned().unwrap_or_default();
+            let pkg_name = if res.name.is_empty() { name } else { res.name };
+            let homepage = if res.homepage.is_empty() {
+                format!("https://www.npmjs.com/package/{pkg_name}")
+            } else {
+                res.homepage
+            };
+            PkgCard {
+                ecosystem: "npm",
+                name: pkg_name,
+                version: ver,
+                license: res.license.as_str().to_string(),
+                description: res.description,
+                published_at: pub_at,
+                homepage,
+            }
+        }
+        Eco::PyPI => {
+            let url = format!("{PYPI_BASE}/{}/json", percent_encode_component(&name));
+            let res: PyPiResp = ctx.get_json_with(&url, &hdrs).await?;
+            let info = res.info;
+            let pkg_name = if info.name.is_empty() {
+                name
+            } else {
+                info.name
+            };
+            let homepage = if info.home_page.is_empty() {
+                info.package_url
+            } else {
+                info.home_page
+            };
+            PkgCard {
+                ecosystem: "PyPI",
+                name: pkg_name,
+                version: info.version,
+                license: info.license,
+                description: info.summary,
+                homepage,
+                ..Default::default()
+            }
+        }
+        Eco::Crate => {
+            let url = format!("{CRATES_API_BASE}/{}", percent_encode_component(&name));
+            let res: CrateResp = ctx.get_json_with(&url, &hdrs).await?;
+            let c = res.krate;
+            let ver = if c.max_stable_version.is_empty() {
+                c.newest_version
+            } else {
+                c.max_stable_version
+            };
+            let homepage = if c.repository.is_empty() {
+                c.homepage
+            } else {
+                c.repository
+            };
+            PkgCard {
+                ecosystem: "crates.io",
+                name: if c.name.is_empty() { name } else { c.name },
+                version: ver,
+                description: c.description,
+                published_at: c.updated_at,
+                homepage,
+                ..Default::default()
+            }
+        }
+        Eco::Go => {
+            let url = format!("{GO_PROXY_BASE}/{}/@latest", go_module_escape(&name));
+            let res: GoProxyResp = ctx.get_json_with(&url, &hdrs).await?;
+            let homepage = format!("https://pkg.go.dev/{name}");
+            PkgCard {
+                ecosystem: "Go",
+                name,
+                version: res.version,
+                published_at: res.time,
+                homepage,
+                ..Default::default()
+            }
+        }
+    };
+
+    let ver = if card.version.is_empty() {
+        "—"
+    } else {
+        &card.version
+    };
+    let mut lines = vec![format!("📦 [{}] {} @ {ver}", card.ecosystem, card.name)];
+    let mut meta = Vec::new();
+    if !card.license.is_empty() {
+        meta.push(format!("⚖️ {}", card.license));
+    }
+    if let Some(ts) = parse_flexible_utc_secs(&card.published_at) {
+        meta.push(format!("⏱️ {}", format_shanghai_date(ts)));
+    } else if card.published_at.len() >= 10 {
+        meta.push(format!("⏱️ {}", &card.published_at[..10]));
+    }
+    if !meta.is_empty() {
+        lines.push(meta.join(" · "));
+    }
+    let desc = collapse_whitespace(&card.description);
+    if !desc.is_empty() {
+        lines.push(truncate_chars(&desc, 180).to_string());
+    }
+    if !card.homepage.is_empty() {
+        lines.push(format!("🔗 {}", card.homepage));
+    }
+    ctx.reply(lines.join("\n"))
+}
+
+// ---------- tldr-pages CLI Cheat Sheets ----------
+
+fn parse_tldr_cmd(raw: &str) -> Option<(Option<&'static str>, String)> {
+    const PLATFORMS: [&str; 9] = [
+        "common", "linux", "osx", "windows", "android", "sunos", "freebsd", "openbsd", "netbsd",
+    ];
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((p, c)) = s.split_once('/') {
+        let matched = PLATFORMS.into_iter().find(|&pl| pl == p)?;
+        return is_safe_slug(c).then(|| (Some(matched), c.to_string()));
+    }
+    let mut parts = s.split_whitespace();
+    let first = parts.next()?;
+    if let Some(second) = parts.next()
+        && let Some(plat) = PLATFORMS.into_iter().find(|&pl| pl == first)
+    {
+        return is_safe_slug(second).then(|| (Some(plat), second.to_string()));
+    }
+    is_safe_slug(first).then(|| (None, first.to_string()))
+}
+
+pub(crate) async fn run_tldr(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let txt = ctx.text(&REGISTRY_TEXT);
+    let Some((plat, cmd)) = parse_tldr_cmd(ctx.arg()) else {
+        return Err(ctx.usage(txt.tldr_syntax, "/x tldr tar"));
+    };
+    let single_plat;
+    let candidates: &[&str] = match plat {
+        Some(p) => {
+            single_plat = [p];
+            &single_plat
+        }
+        None => &["common", "linux", "osx"],
+    };
+    for &p in candidates {
+        let url = format!(
+            "{TLDR_PAGES_BASE}/{p}/{}.md",
+            percent_encode_component(&cmd)
+        );
+        match ctx.get_bytes(&url, &[("User-Agent", APP_UA)]).await {
+            Ok(bytes) => return ctx.reply(String::from_utf8_lossy(&bytes).trim().to_string()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ctx.not_found(txt.tldr_not_found, &[("cmd", &cmd)]))
+}
+
+// ---------- HTTP Cat Fallback ----------
+
+pub(crate) fn is_http_cat_code(msg: &str) -> bool {
+    msg.len() == 3 && msg.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn http_cat_url(code: &str) -> String {
+    format!("https://http.cat/{code}.jpg")
+}

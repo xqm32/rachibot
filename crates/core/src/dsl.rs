@@ -1,0 +1,747 @@
+//! Pure zero-I/O, zero-regex LL(1) DSL parser and URL extractor.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use smallvec::{SmallVec, smallvec};
+use url::Url;
+
+use crate::error::{DomainError, ErrorKind, Result};
+use crate::i18n::{Locale, LocaleTable};
+
+struct DslText {
+    context_format: &'static str,
+    context_range: &'static str,
+}
+
+static TEXT: LocaleTable<DslText> = LocaleTable {
+    zh: &DslText {
+        context_format: "上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下",
+        context_range: "上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下",
+    },
+    en: &DslText {
+        context_format: "Invalid context length format; use <N> (0-42)\nExample: /x/g<10> summarize",
+        context_range: "Context length must be between 0 and 42\nExample: /x/g<10> summarize",
+    },
+};
+use crate::media::normalize_mime;
+use crate::types::{Part, Request};
+
+/// Maximum persisted conversation turns `[0, 42]`.
+pub const MAX_CONTEXT_LENGTH: u8 = 42;
+
+/// Single parsed tag entry preserving insertion order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagEntry {
+    pub key: String,
+    pub values: SmallVec<[String; 2]>,
+    pub has_bare: bool,
+}
+
+/// Ordered collection of unique tag keys and optional `#key:value` parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagSet {
+    entries: SmallVec<[TagEntry; 4]>,
+}
+
+impl TagSet {
+    pub fn new() -> Self {
+        Self {
+            entries: SmallVec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn from_bare<I, S>(keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut b = TagSetBuilder::new();
+        for k in keys {
+            b.add_bare(k);
+        }
+        b.build()
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.entries.iter().any(|e| e.key == key)
+    }
+
+    pub fn has_bare(&self, key: &str) -> bool {
+        self.entries.iter().any(|e| e.key == key && e.has_bare)
+    }
+
+    pub fn values(&self, key: &str) -> &[String] {
+        self.entries
+            .iter()
+            .find(|e| e.key == key)
+            .map_or(&[], |e| e.values.as_slice())
+    }
+
+    pub fn first(&self, key: &str) -> Option<&str> {
+        self.values(key).first().map(String::as_str)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
+        self.entries.iter().map(|e| e.key.as_str())
+    }
+
+    pub fn bare_keys(&self) -> impl Iterator<Item = &str> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.has_bare)
+            .map(|e| e.key.as_str())
+    }
+
+    pub fn entries(&self) -> &[TagEntry] {
+        &self.entries
+    }
+
+    /// Returns a new [`TagSet`] merging `self` and `other` without mutating either.
+    pub fn merge(&self, other: &Self) -> Self {
+        let mut b = TagSetBuilder::new();
+        for src in [self, other] {
+            for e in &src.entries {
+                let dst = b.ensure_entry(&e.key);
+                dst.has_bare = dst.has_bare || e.has_bare;
+                dst.values.extend(e.values.iter().cloned());
+            }
+        }
+        b.build()
+    }
+
+    /// Returns a new [`TagSet`] excluding any entries whose key appears in `omit`.
+    pub fn without(&self, omit: &[&str]) -> Self {
+        Self {
+            entries: self
+                .entries
+                .iter()
+                .filter(|e| !omit.contains(&e.key.as_str()))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// Builder for constructing a [`TagSet`].
+#[derive(Debug, Default)]
+pub struct TagSetBuilder {
+    entries: SmallVec<[TagEntry; 4]>,
+}
+
+impl TagSetBuilder {
+    pub fn new() -> Self {
+        Self {
+            entries: SmallVec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn ensure_entry(&mut self, key: &str) -> &mut TagEntry {
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            return &mut self.entries[pos];
+        }
+        self.entries.push(TagEntry {
+            key: key.to_string(),
+            values: SmallVec::new(),
+            has_bare: false,
+        });
+        let last = self.entries.len() - 1;
+        &mut self.entries[last]
+    }
+
+    pub fn add_bare(&mut self, key: impl AsRef<str>) -> &mut Self {
+        self.ensure_entry(key.as_ref()).has_bare = true;
+        self
+    }
+
+    pub fn add_label(&mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> &mut Self {
+        self.ensure_entry(key.as_ref())
+            .values
+            .push(value.as_ref().to_string());
+        self
+    }
+
+    pub fn build(self) -> TagSet {
+        TagSet {
+            entries: self.entries,
+        }
+    }
+}
+
+/// Tail context modifier of a DSL header: disabled, default length (`>`), or fixed length (`<N>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ContextDirective {
+    #[default]
+    Off,
+    Default,
+    Fixed(u8),
+}
+
+impl ContextDirective {
+    pub fn with_length(n: u8) -> Self {
+        Self::Fixed(n.min(MAX_CONTEXT_LENGTH))
+    }
+
+    pub const fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn length(self) -> Option<u8> {
+        match self {
+            Self::Fixed(n) => Some(n),
+            Self::Off | Self::Default => None,
+        }
+    }
+}
+
+/// Parsed representation of an incoming request ("Parse, don't validate").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub qq: String,
+    pub group: String,
+    pub raw_msg: String,
+    pub msg: String,
+    pub ref_text: String,
+    pub ref_author: String,
+    pub image: String,
+    pub attachment: Option<Part>,
+    pub name: String,
+    pub chain: SmallVec<[String; 2]>,
+    pub tags: TagSet,
+    pub context: ContextDirective,
+    pub escaped: bool,
+}
+
+/// Lightweight value object unifying `(qq, group)` preference and board scoping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionKey<'a> {
+    pub qq: &'a str,
+    pub group: &'a str,
+}
+
+impl<'a> SessionKey<'a> {
+    /// Returns `group` when non-empty, otherwise `"global"` (preference scoping).
+    pub const fn pref_scope(self) -> &'a str {
+        if self.group.is_empty() {
+            "global"
+        } else {
+            self.group
+        }
+    }
+
+    /// Returns `group` when non-empty, otherwise `qq` (shared board / vote scoping).
+    pub const fn board_scope(self) -> &'a str {
+        if self.group.is_empty() {
+            self.qq
+        } else {
+            self.group
+        }
+    }
+}
+
+impl Invocation {
+    /// Returns the borrowed [`SessionKey`] identifying the sender and group scope.
+    pub fn session(&self) -> SessionKey<'_> {
+        SessionKey {
+            qq: &self.qq,
+            group: &self.group,
+        }
+    }
+}
+
+/// Typed DSL syntax failure codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseErrorCode {
+    ContextFormat,
+    ContextRange,
+}
+
+impl ParseErrorCode {
+    /// Converts this syntax failure into a locale-deferred [`DomainError`].
+    pub fn into_domain_error(self) -> DomainError {
+        match self {
+            Self::ContextFormat => {
+                DomainError::i18n(ErrorKind::InvalidInput, |loc| TEXT.get(loc).context_format)
+            }
+            Self::ContextRange => {
+                DomainError::i18n(ErrorKind::InvalidInput, |loc| TEXT.get(loc).context_range)
+            }
+        }
+    }
+}
+
+/// Scans the leading DSL header token in `msg` for an explicit `#zh`, `#en`, or `#lang:<val>`
+/// tag even when `<N>` context syntax is malformed, so parse errors can be localized.
+pub fn peek_raw_header_locale(msg: &str) -> Option<Locale> {
+    let (mut head, _) = split_header(msg);
+    if !is_header_token(head) {
+        return None;
+    }
+    if head.ends_with('>') {
+        if let Some(lt_idx) = head.rfind('<') {
+            head = &head[..lt_idx];
+        } else {
+            head = &head[..head.len() - 1];
+        }
+    }
+    let idx = head.find('#')?;
+    let mut found = None;
+    for seg in head[idx + 1..].split('#') {
+        if let Some(loc) = Locale::from_tag(seg) {
+            found = Some(loc);
+        } else if let Some((k, v)) = seg.split_once(':')
+            && k.eq_ignore_ascii_case("lang")
+            && let Some(loc) = Locale::parse(v)
+        {
+            found = Some(loc);
+        }
+    }
+    found
+}
+
+/// Parses `req` into a typed [`Invocation`] (syntax errors carry deferred i18n selectors).
+pub fn parse(req: Request) -> Result<Invocation> {
+    let attachment = parse_attachment(
+        &req.image,
+        req.image_data.clone(),
+        req.image_mime.as_deref().unwrap_or(""),
+    );
+    let raw_msg = req.msg;
+    let mut inv = Invocation {
+        qq: req.qq,
+        group: req.group,
+        raw_msg: String::new(),
+        msg: String::new(),
+        ref_text: req.ref_text,
+        ref_author: req.ref_author,
+        image: req.image,
+        attachment,
+        name: String::new(),
+        chain: smallvec![String::new()],
+        tags: TagSet::new(),
+        context: ContextDirective::Off,
+        escaped: false,
+    };
+    if raw_msg.is_empty() {
+        return Ok(inv);
+    }
+
+    let (mut head, tail) = split_header(&raw_msg);
+    if !is_header_token(head) {
+        inv.raw_msg.clone_from(&raw_msg);
+        inv.msg = raw_msg;
+        return Ok(inv);
+    }
+
+    if head.ends_with('>') {
+        if let Some(lt_idx) = head.rfind('<') {
+            let num_str = &head[lt_idx + 1..head.len() - 1];
+            let Some(n) = parse_non_neg_digits(num_str) else {
+                return Err(ParseErrorCode::ContextFormat.into_domain_error());
+            };
+            if n > u32::from(MAX_CONTEXT_LENGTH) {
+                return Err(ParseErrorCode::ContextRange.into_domain_error());
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                inv.context = ContextDirective::with_length(n as u8);
+            }
+            head = &head[..lt_idx];
+        } else {
+            inv.context = ContextDirective::Default;
+            head = &head[..head.len() - 1];
+        }
+    }
+
+    if head.contains(['<', '>']) {
+        return Err(ParseErrorCode::ContextFormat.into_domain_error());
+    }
+
+    if !head.is_empty() {
+        let hash_idx = head.find('#');
+        if let Some(rest) = head.strip_prefix('/') {
+            inv.name = match hash_idx {
+                Some(idx) => head[1..idx].to_string(),
+                None => rest.to_string(),
+            };
+        }
+        if let Some(idx) = hash_idx {
+            let mut tb = TagSetBuilder::new();
+            for seg in head[idx + 1..].split('#') {
+                if let Some((k, v)) = seg.split_once(':') {
+                    tb.add_label(k, v);
+                } else {
+                    tb.add_bare(seg);
+                }
+            }
+            inv.tags = tb.build();
+        }
+    }
+
+    inv.escaped = inv.tags.has_bare("");
+    inv.chain = smallvec![inv.name.clone()];
+    inv.msg = tail.to_string();
+    inv.raw_msg = raw_msg;
+    Ok(inv)
+}
+
+fn parse_attachment(raw_url: &str, data: Option<bytes::Bytes>, mime_type: &str) -> Option<Part> {
+    if let Some(bytes) = data
+        && !bytes.is_empty()
+    {
+        let mut ct = normalize_mime(mime_type);
+        if ct.is_empty() {
+            ct = "application/octet-stream".to_string();
+        }
+        return Some(Part::InlineFile {
+            data: bytes,
+            media_type: ct,
+        });
+    }
+    let img = raw_url.trim();
+    if !img.is_empty()
+        && let Some(media_type) = parse_supported_image_url(img, mime_type)
+    {
+        return Some(Part::File {
+            url: img.to_string(),
+            media_type,
+        });
+    }
+    None
+}
+
+fn parse_supported_image_url(raw: &str, hint_mime: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:") {
+        let (meta, _) = raw[5..].split_once(',')?;
+        let raw_mime = meta.split(';').next().unwrap_or("");
+        let media_type = normalize_mime(raw_mime);
+        if media_type
+            .strip_prefix("image/")
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Some(media_type);
+        }
+        return None;
+    }
+    let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    let hint = normalize_mime(hint_mime);
+    if hint.strip_prefix("image/").is_some_and(|s| !s.is_empty()) {
+        return Some(hint);
+    }
+    Some("image".to_string())
+}
+
+/// Renders the canonical whitespace-free DSL header for `inv`.
+pub fn format_header(inv: &Invocation) -> String {
+    let mut out = String::new();
+    if !inv.name.is_empty() {
+        out.push('/');
+        out.push_str(&inv.name);
+    }
+    for entry in inv.tags.entries() {
+        for val in &entry.values {
+            let _ = write!(out, "#{}:{}", entry.key, val);
+        }
+        if entry.has_bare || entry.values.is_empty() {
+            out.push('#');
+            out.push_str(&entry.key);
+        }
+    }
+    match inv.context {
+        ContextDirective::Fixed(n) => {
+            let _ = write!(out, "<{n}>");
+        }
+        ContextDirective::Default => out.push('>'),
+        ContextDirective::Off => {}
+    }
+    out
+}
+
+/// Renders `inv` back into canonical DSL text satisfying `parse(format_invocation(inv)) == inv`.
+pub fn format_invocation(inv: &Invocation) -> String {
+    let hdr = format_header(inv);
+    if hdr.is_empty() {
+        if inv.msg.is_empty() {
+            return String::new();
+        }
+        let (first, _) = split_header(&inv.msg);
+        if is_header_token(first) {
+            return format!("/ {}", inv.msg);
+        }
+        return inv.msg.clone();
+    }
+    if inv.msg.is_empty() {
+        return hdr;
+    }
+    format!("{hdr} {}", inv.msg)
+}
+
+fn split_header(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn is_header_token(head: &str) -> bool {
+    let Some(first) = head.as_bytes().first().copied() else {
+        return false;
+    };
+    match first {
+        b'/' | b'#' => true,
+        b'>' => head == ">",
+        b'<' => {
+            head.len() >= 3
+                && head.ends_with('>')
+                && parse_non_neg_digits(&head[1..head.len() - 1]).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn parse_non_neg_digits(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        if n <= u32::from(MAX_CONTEXT_LENGTH) {
+            n = n * 10 + u32::from(b - b'0');
+        }
+    }
+    Some(n)
+}
+
+/// Extracts deduplicated `http://` / `https://` URLs from `ref_text` followed by `msg`,
+/// balancing parentheses and trimming trailing sentence punctuation without regex.
+pub fn extract_urls(ref_text: &str, msg: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut seen: Option<HashSet<String>> = None;
+    for src in [ref_text, msg] {
+        if src.is_empty() {
+            continue;
+        }
+        scan_urls(src, |u| {
+            if let Some(set) = seen.as_mut() {
+                if set.insert(u.to_string()) {
+                    urls.push(u.to_string());
+                }
+            } else if !urls.iter().any(|existing| existing == u) {
+                urls.push(u.to_string());
+                if urls.len() > 8 {
+                    seen = Some(urls.iter().cloned().collect());
+                }
+            }
+        });
+    }
+    urls
+}
+
+fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
+    let mut i = 0;
+    while let Some(rel_http) = src[i..].find("http") {
+        i += rel_http;
+        let rest = &src[i..];
+        let scheme_len = if rest.starts_with("https://") {
+            "https://".len()
+        } else if rest.starts_with("http://") {
+            "http://".len()
+        } else {
+            i += "http".len();
+            continue;
+        };
+
+        let mut end = i + scheme_len;
+        for (rel, ch) in src[end..].char_indices() {
+            if is_url_stop_char(ch) {
+                end = i + scheme_len + rel;
+                break;
+            }
+            end = i + scheme_len + rel + ch.len_utf8();
+        }
+        let candidate = trim_trailing_url_punct(&src[i..end]);
+        if candidate.len() > scheme_len {
+            emit(candidate);
+        }
+        i = end;
+    }
+}
+
+fn is_url_stop_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '`' | '<'
+                | '>'
+                | '"'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '、'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '《'
+                | '》'
+        )
+}
+
+fn trim_trailing_url_punct(mut raw: &str) -> &str {
+    while let Some(ch) = raw.chars().next_back() {
+        let drop_last = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' | '。' | '，' | '；' | '！' | '？' | '、' | '>'
+            | '"' | '\'' => true,
+            ')' => raw.matches(')').count() > raw.matches('(').count(),
+            ']' => raw.matches(']').count() > raw.matches('[').count(),
+            '}' => raw.matches('}').count() > raw.matches('{').count(),
+            _ => false,
+        };
+        if drop_last {
+            raw = &raw[..raw.len() - ch.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    raw
+}
+
+// Re-export Part::text convenience under dsl tests.
+impl Invocation {
+    pub fn with_msg(mut self, msg: impl Into<String>) -> Self {
+        self.msg = msg.into();
+        self
+    }
+
+    pub fn text_part(s: impl Into<Arc<str>>) -> Part {
+        Part::Text(s.into())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn parse_route_tags_and_context() {
+        let inv = parse(Request {
+            msg: "/g#concise#vs:claude<12> summarize this".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(inv.name, "g");
+        assert!(inv.tags.has_bare("concise"));
+        assert_eq!(inv.tags.first("vs"), Some("claude"));
+        assert_eq!(inv.context, ContextDirective::Fixed(12));
+        assert_eq!(inv.msg, "summarize this");
+        assert!(!inv.escaped);
+    }
+
+    #[test]
+    fn parse_escape_and_errors() {
+        let esc = parse(Request {
+            msg: "# ping".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(esc.escaped);
+        assert_eq!(esc.msg, "ping");
+
+        let err_range = parse(Request {
+            msg: "/g<43> hi".to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err_range.render(Locale::Zh).contains("0~42"));
+        assert!(err_range.render(Locale::En).contains("between 0 and 42"));
+
+        let err_fmt = parse(Request {
+            msg: "/g#lang:english<abc> hi".to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            err_fmt
+                .render(Locale::En)
+                .contains("Invalid context length format")
+        );
+
+        assert_eq!(peek_raw_header_locale("/g#en<abc> hi"), Some(Locale::En));
+        assert_eq!(
+            peek_raw_header_locale("/x#lang:zh-CN<99> hi"),
+            Some(Locale::Zh)
+        );
+        assert_eq!(peek_raw_header_locale("plain text"), None);
+    }
+
+    #[test]
+    fn extract_urls_balances_parens_and_dedups() {
+        let urls = extract_urls(
+            "see https://en.wikipedia.org/wiki/Rust_(programming_language).",
+            "and https://example.com/a, https://en.wikipedia.org/wiki/Rust_(programming_language)!",
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://example.com/a"
+            ]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn parse_format_retract_invariant(
+            name in "[a-z0-9_-]{0,8}",
+            tag in "[a-z0-9]{1,6}",
+            val in "[a-z0-9]{1,6}",
+            ctx in 0u8..=42u8,
+            use_ctx in any::<bool>(),
+            msg in "[a-zA-Z0-9 \\u{4e00}-\\u{4e20}]{0,24}",
+        ) {
+            let mut tags = TagSetBuilder::new();
+            tags.add_bare(&tag);
+            tags.add_label("k", &val);
+            let prefix = if name.is_empty() { String::new() } else { format!("/{name}") };
+            let ctx_suffix = if use_ctx { format!("<{ctx}>") } else { String::new() };
+            let req_msg = format!("{prefix}#{tag}#k:{val}{ctx_suffix}");
+            let full = if msg.trim().is_empty() {
+                req_msg
+            } else {
+                format!("{req_msg} {}", msg.trim_start())
+            };
+            let mut inv1 = parse(Request { msg: full, ..Default::default() }).unwrap();
+            let rendered = format_invocation(&inv1);
+            let inv2 = parse(Request { msg: rendered.clone(), ..Default::default() }).unwrap();
+            inv1.raw_msg = rendered.clone();
+            prop_assert_eq!(&inv1, &inv2);
+            prop_assert_eq!(format_invocation(&inv2), rendered);
+        }
+    }
+}

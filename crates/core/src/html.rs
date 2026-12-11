@@ -1,0 +1,440 @@
+//! Streaming HTML5 text and metadata extraction via `html5gum` (zero DOM allocation).
+
+use std::convert::Infallible;
+use std::io::Read;
+
+use html5gum::emitters::callback::{CallbackEmitter, CallbackEvent};
+use html5gum::{IoReader, Span, Tokenizer};
+use smallvec::SmallVec;
+
+const MAX_HTML_STACK_DEPTH: usize = 256;
+const MAX_HTML_OVERFLOW_DEPTH: usize = 1024;
+type TagName = SmallVec<[u8; 16]>;
+
+fn push_utf8_lossy(out: &mut String, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        out.push_str(s);
+    } else {
+        out.push_str(&String::from_utf8_lossy(bytes));
+    }
+}
+
+fn push_compact_utf8_lossy(out: &mut String, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        for ch in s.chars() {
+            if !ch.is_whitespace() {
+                out.push(ch);
+            }
+        }
+    } else {
+        for ch in String::from_utf8_lossy(bytes).chars() {
+            if !ch.is_whitespace() {
+                out.push(ch);
+            }
+        }
+    }
+}
+
+/// Streams HTML from `html` and concatenates all text node contents without materializing a DOM tree.
+pub fn extract_text(html: &str) -> String {
+    let mut out = String::with_capacity((html.len() / 4).min(64 * 1024));
+    let mut emitter = CallbackEmitter::new(
+        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
+            if let CallbackEvent::String { value } = event {
+                push_utf8_lossy(&mut out, value);
+            }
+            None
+        },
+    );
+    emitter.naively_switch_states(true);
+    let _ = Tokenizer::new_with_emitter(html, emitter).finish();
+    out
+}
+
+/// Streams HTML from a [`Read`] source and concatenates all text node contents.
+pub fn extract_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
+    let mut out = String::new();
+    let mut emitter = CallbackEmitter::new(
+        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
+            if let CallbackEvent::String { value } = event {
+                push_utf8_lossy(&mut out, value);
+            }
+            None
+        },
+    );
+    emitter.naively_switch_states(true);
+    Tokenizer::new_with_emitter(IoReader::new(reader), emitter).finish()?;
+    Ok(out)
+}
+
+/// Streams HTML from `html` and concatenates all non-whitespace characters directly during tokenization.
+pub fn extract_compact_text(html: &str) -> String {
+    let mut out = String::with_capacity((html.len() / 4).min(64 * 1024));
+    let mut emitter = CallbackEmitter::new(
+        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
+            if let CallbackEvent::String { value } = event {
+                push_compact_utf8_lossy(&mut out, value);
+            }
+            None
+        },
+    );
+    emitter.naively_switch_states(true);
+    let _ = Tokenizer::new_with_emitter(html, emitter).finish();
+    out
+}
+
+/// Streams HTML from a [`Read`] source and concatenates all non-whitespace characters.
+pub fn extract_compact_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
+    let mut out = String::new();
+    let mut emitter = CallbackEmitter::new(
+        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
+            if let CallbackEvent::String { value } = event {
+                push_compact_utf8_lossy(&mut out, value);
+            }
+            None
+        },
+    );
+    emitter.naively_switch_states(true);
+    Tokenizer::new_with_emitter(IoReader::new(reader), emitter).finish()?;
+    Ok(out)
+}
+
+#[derive(Default)]
+struct ByIdState<'a> {
+    target_id: &'a [u8],
+    out: String,
+    stack: Vec<TagName>,
+    overflow: Vec<TagName>,
+    overflow_depth: usize,
+    cur_tag: TagName,
+    reading_start_tag: bool,
+    attr_is_id: bool,
+    matched_id: bool,
+    done: bool,
+}
+
+impl ByIdState<'_> {
+    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
+        if self.done {
+            return;
+        }
+        match event {
+            CallbackEvent::OpenStartTag { name } => {
+                self.cur_tag.clear();
+                self.cur_tag.extend_from_slice(name);
+                self.reading_start_tag = true;
+                self.attr_is_id = false;
+                self.matched_id = false;
+            }
+            CallbackEvent::AttributeName { name } if self.reading_start_tag => {
+                self.attr_is_id = name == b"id";
+            }
+            CallbackEvent::AttributeValue { value }
+                if self.reading_start_tag && self.attr_is_id =>
+            {
+                if *value == self.target_id {
+                    self.matched_id = true;
+                }
+                self.attr_is_id = false;
+            }
+            CallbackEvent::CloseStartTag { self_closing } => {
+                self.reading_start_tag = false;
+                self.attr_is_id = false;
+                if self.stack.is_empty() {
+                    if self.matched_id {
+                        if *self_closing || is_void_html_tag(&self.cur_tag) {
+                            self.done = true;
+                        } else {
+                            self.stack.push(self.cur_tag.clone());
+                        }
+                    }
+                    return;
+                }
+                if *self_closing || is_void_html_tag(&self.cur_tag) {
+                    return;
+                }
+                if self.overflow_depth > 0 {
+                    self.overflow_depth += 1;
+                    return;
+                }
+                if let Some(top) = self.overflow.last() {
+                    if (top.as_slice() == b"p" && is_block_closable_for_p(&self.cur_tag))
+                        || (top.as_slice() == b"li" && self.cur_tag.as_slice() == b"li")
+                    {
+                        self.overflow.pop();
+                    }
+                } else if self.stack.len() > 1
+                    && let Some(top) = self.stack.last()
+                    && ((top.as_slice() == b"p" && is_block_closable_for_p(&self.cur_tag))
+                        || (top.as_slice() == b"li" && self.cur_tag.as_slice() == b"li"))
+                {
+                    self.stack.pop();
+                }
+
+                if self.stack.len() < MAX_HTML_STACK_DEPTH {
+                    self.stack.push(self.cur_tag.clone());
+                } else if self.overflow.len() < MAX_HTML_OVERFLOW_DEPTH {
+                    self.overflow.push(self.cur_tag.clone());
+                } else {
+                    self.overflow_depth += 1;
+                }
+            }
+            CallbackEvent::EndTag { name } => {
+                self.reading_start_tag = false;
+                if self.stack.is_empty() || is_void_html_tag(name) {
+                    return;
+                }
+                if self.overflow_depth > 0 {
+                    self.overflow_depth -= 1;
+                    return;
+                }
+                if let Some(idx) = self.overflow.iter().rposition(|t| t.as_slice() == *name) {
+                    self.overflow.truncate(idx);
+                    return;
+                }
+                if let Some(idx) = self.stack.iter().rposition(|t| t.as_slice() == *name) {
+                    self.stack.truncate(idx);
+                    self.overflow.clear();
+                    if self.stack.is_empty() {
+                        self.done = true;
+                    }
+                }
+            }
+            CallbackEvent::String { value } if !self.stack.is_empty() => {
+                push_utf8_lossy(&mut self.out, value);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Streams HTML from `html` and extracts text inside the first element with matching `id`,
+/// using a bounded tag pushdown stack so stray closing tags or unclosed `<p>`/`<li>` do not prematurely truncate.
+pub fn extract_element_text_by_id(html: &str, id: &str) -> String {
+    let mut state = ByIdState {
+        target_id: id.as_bytes(),
+        stack: Vec::with_capacity(16),
+        ..Default::default()
+    };
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            state.handle_event(&event);
+            state.done.then_some(())
+        });
+    emitter.naively_switch_states(true);
+    let _ = Tokenizer::new_with_emitter(html, emitter).next();
+    state.out
+}
+
+/// Streams HTML from a [`Read`] source and extracts text inside the first element with matching `id`.
+pub fn extract_element_text_by_id_reader<R: Read>(reader: R, id: &str) -> std::io::Result<String> {
+    let mut state = ByIdState {
+        target_id: id.as_bytes(),
+        stack: Vec::with_capacity(16),
+        ..Default::default()
+    };
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            state.handle_event(&event);
+            state.done.then_some(())
+        });
+    emitter.naively_switch_states(true);
+    if let Some(res) = Tokenizer::new_with_emitter(IoReader::new(reader), emitter).next() {
+        res?;
+    }
+    Ok(state.out)
+}
+
+#[derive(Clone, Copy)]
+enum MetaAttr {
+    None,
+    Property,
+    Content,
+}
+
+struct OgImageState {
+    in_meta: bool,
+    cur_attr: MetaAttr,
+    prop: Vec<u8>,
+    content: Vec<u8>,
+    result: Option<String>,
+    done: bool,
+}
+
+impl Default for OgImageState {
+    fn default() -> Self {
+        Self {
+            in_meta: false,
+            cur_attr: MetaAttr::None,
+            prop: Vec::new(),
+            content: Vec::new(),
+            result: None,
+            done: false,
+        }
+    }
+}
+
+impl OgImageState {
+    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
+        if self.done {
+            return;
+        }
+        match event {
+            CallbackEvent::OpenStartTag { name } => {
+                self.in_meta = name.eq_ignore_ascii_case(b"meta");
+                self.cur_attr = MetaAttr::None;
+                self.prop.clear();
+                self.content.clear();
+            }
+            CallbackEvent::AttributeName { name } if self.in_meta => {
+                if name.eq_ignore_ascii_case(b"property") {
+                    self.cur_attr = MetaAttr::Property;
+                } else if name.eq_ignore_ascii_case(b"content") {
+                    self.cur_attr = MetaAttr::Content;
+                } else {
+                    self.cur_attr = MetaAttr::None;
+                }
+            }
+            CallbackEvent::AttributeValue { value } if self.in_meta => {
+                match self.cur_attr {
+                    MetaAttr::Property if self.prop.is_empty() => {
+                        self.prop.extend_from_slice(value);
+                    }
+                    MetaAttr::Content if self.content.is_empty() => {
+                        self.content.extend_from_slice(value);
+                    }
+                    _ => {}
+                }
+                self.cur_attr = MetaAttr::None;
+            }
+            CallbackEvent::CloseStartTag { .. } => {
+                if self.in_meta && self.prop == b"og:image" && !self.content.is_empty() {
+                    self.result = Some(String::from_utf8_lossy(&self.content).into_owned());
+                    self.done = true;
+                }
+                self.in_meta = false;
+                self.cur_attr = MetaAttr::None;
+            }
+            CallbackEvent::EndTag { name } if name.eq_ignore_ascii_case(b"head") => {
+                self.done = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Streams HTML from `html` and returns the `content` attribute of `<meta property="og:image" content="...">`,
+/// stopping early on match or `</head>`.
+pub fn extract_og_image(html: &str) -> Option<String> {
+    let mut state = OgImageState::default();
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            state.handle_event(&event);
+            state.done.then_some(())
+        });
+    emitter.naively_switch_states(true);
+    let _ = Tokenizer::new_with_emitter(html, emitter).next();
+    state.result
+}
+
+/// Streams HTML from a [`Read`] source and returns the `og:image` content URL if found before `</head>`.
+pub fn extract_og_image_reader<R: Read>(reader: R) -> std::io::Result<Option<String>> {
+    let mut state = OgImageState::default();
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            state.handle_event(&event);
+            state.done.then_some(())
+        });
+    emitter.naively_switch_states(true);
+    if let Some(res) = Tokenizer::new_with_emitter(IoReader::new(reader), emitter).next() {
+        res?;
+    }
+    Ok(state.result)
+}
+
+fn is_block_closable_for_p(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"p" | b"div"
+            | b"section"
+            | b"article"
+            | b"ul"
+            | b"ol"
+            | b"table"
+            | b"blockquote"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+    )
+}
+
+fn is_void_html_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"area"
+            | b"base"
+            | b"br"
+            | b"col"
+            | b"embed"
+            | b"hr"
+            | b"img"
+            | b"input"
+            | b"link"
+            | b"meta"
+            | b"param"
+            | b"source"
+            | b"track"
+            | b"wbr"
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn extract_text_and_compact() {
+        let html = "<div>Hello <b>World</b>!\n<span>  你好 </span></div>";
+        assert_eq!(extract_text(html), "Hello World!\n  你好 ");
+        assert_eq!(extract_compact_text(html), "HelloWorld!你好");
+        assert_eq!(
+            extract_text_reader(Cursor::new(html.as_bytes())).unwrap(),
+            "Hello World!\n  你好 "
+        );
+    }
+
+    #[test]
+    fn extract_by_id_handles_unclosed_p_and_stray_close() {
+        let html = r#"
+            <div>noise</div>
+            <div id="js_content"><p>First<p>Second</span><ul><li>Item1<li>Item2</ul></div>
+            <div>after</div>
+        "#;
+        assert_eq!(
+            extract_element_text_by_id(html, "js_content"),
+            "FirstSecondItem1Item2"
+        );
+        assert_eq!(
+            extract_element_text_by_id(r#"<div id="js_content" />after"#, "js_content"),
+            ""
+        );
+    }
+
+    #[test]
+    fn extract_og_image_stops_at_head() {
+        let html = r#"<html><head><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png"></head><body><meta property="og:image" content="https://bad.example/x.png"></body></html>"#;
+        assert_eq!(
+            extract_og_image(html).as_deref(),
+            Some("https://imgs.xkcd.com/comics/test.png")
+        );
+
+        let after_head = r#"<html><head></head><body><meta property="og:image" content="https://bad.example/x.png"></body></html>"#;
+        assert_eq!(extract_og_image(after_head), None);
+    }
+}

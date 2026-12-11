@@ -1,0 +1,694 @@
+//! Core domain Algebraic Data Types (ADTs): Requests, Replies, Messages, Targets, and `TurnEvents`.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use smallvec::SmallVec;
+
+use crate::error::{DomainError, ErrorKind, Result};
+use crate::i18n::LocaleTable;
+use crate::media::truncate_bytes_utf8;
+
+struct TargetText {
+    invalid_model_target: &'static str,
+    invalid_model_path: &'static str,
+    empty_model_name: &'static str,
+    gemini_model_empty: &'static str,
+    opencode_model_format: &'static str,
+    agent_model_empty: &'static str,
+    jev_model_empty: &'static str,
+}
+
+static TEXT: LocaleTable<TargetText> = LocaleTable {
+    zh: &TargetText {
+        invalid_model_target: "模型配置无效，请检查 set 别名设置",
+        invalid_model_path: "模型路径格式无效：{path}",
+        empty_model_name: "模型名不能为空",
+        gemini_model_empty: "Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro",
+        opencode_model_format: "OpenCode 模型格式需为 opencode/<provider>/<model>",
+        agent_model_empty: "Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4",
+        jev_model_empty: "Jev 决策模型名不能为空\n示例：jev/openai/gpt-5",
+    },
+    en: &TargetText {
+        invalid_model_target: "Invalid model target; check your set alias settings",
+        invalid_model_path: "Invalid model path format: {path}",
+        empty_model_name: "Model name cannot be empty",
+        gemini_model_empty: "Gemini model name cannot be empty\nExample: gemini/gemini-2.5-pro",
+        opencode_model_format: "OpenCode target must be opencode/<provider>/<model>",
+        agent_model_empty: "Agent model name cannot be empty\nExample: agent/anthropic/claude-sonnet-4",
+        jev_model_empty: "Jev decision model name cannot be empty\nExample: jev/openai/gpt-5",
+    },
+};
+
+/// Maximum UTF-8 byte length kept for each persisted `Part::Text` in conversation history.
+pub const MAX_HISTORY_TEXT_BYTES: usize = 8192;
+
+/// Incoming bot or HTTP command request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Request {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub qq: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default)]
+    pub msg: String,
+    #[serde(rename = "ref", default, skip_serializing_if = "String::is_empty")]
+    pub ref_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ref_author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    #[serde(skip)]
+    pub image_data: Option<Bytes>,
+    #[serde(skip)]
+    pub image_mime: Option<String>,
+}
+
+/// Interactive inline keyboard button attached to a Telegram reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionButton {
+    pub label: String,
+    pub data: String,
+}
+
+/// Unified result produced by a skill or the AI engine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Text {
+        text: Cow<'static, str>,
+        buttons: Vec<Vec<ActionButton>>,
+    },
+    Json(serde_json::Value),
+    Images {
+        urls: Vec<String>,
+        text: String,
+    },
+}
+
+impl Reply {
+    pub fn text(text: impl Into<Cow<'static, str>>) -> Self {
+        Self::Text {
+            text: text.into(),
+            buttons: Vec::new(),
+        }
+    }
+
+    pub fn text_with_buttons(
+        text: impl Into<Cow<'static, str>>,
+        buttons: Vec<Vec<ActionButton>>,
+    ) -> Self {
+        Self::Text {
+            text: text.into(),
+            buttons,
+        }
+    }
+
+    /// Extracts a plain-text representation suitable for text-only surfaces (e.g., Memos).
+    pub fn plain_text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text { text, .. } => Cow::Borrowed(text.as_ref()),
+            Self::Images { urls, text } => {
+                let urls_joined = urls.join("\n");
+                let txt = text.trim();
+                if txt.is_empty() {
+                    Cow::Owned(urls_joined)
+                } else if urls_joined.is_empty() {
+                    Cow::Borrowed(txt)
+                } else {
+                    Cow::Owned(format!("{urls_joined}\n\n{txt}"))
+                }
+            }
+            Self::Json(val) => Cow::Owned(serde_json::to_string(val).unwrap_or_default()),
+        }
+    }
+}
+
+/// Conversation speaker role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[default]
+    User,
+    Assistant,
+    System,
+    Tool,
+}
+
+impl Role {
+    /// Parses a wire role string, accepting legacy Gemini `"model"` as [`Role::Assistant`].
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(Self::User),
+            "assistant" | "model" => Ok(Self::Assistant),
+            "system" => Ok(Self::System),
+            "tool" => Ok(Self::Tool),
+            other => Err(DomainError::bad_input(format!(
+                "unknown message role {other:?}"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+/// A single multimodal content part inside a [`Message`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Text(Arc<str>),
+    File { url: String, media_type: String },
+    InlineFile { data: Bytes, media_type: String },
+}
+
+impl Part {
+    pub fn text(s: impl Into<Arc<str>>) -> Self {
+        Self::Text(s.into())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WirePartDe {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "mediaType", default)]
+    media_type: String,
+}
+
+impl Serialize for Part {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => {
+                let mut st = serializer.serialize_struct("Part", 2)?;
+                st.serialize_field("type", "text")?;
+                st.serialize_field("text", text.as_ref())?;
+                st.end()
+            }
+            Self::File { url, media_type } => {
+                let mut st = serializer.serialize_struct("Part", 3)?;
+                st.serialize_field("type", "file")?;
+                st.serialize_field("url", url)?;
+                if !media_type.is_empty() {
+                    st.serialize_field("mediaType", media_type)?;
+                }
+                st.end()
+            }
+            Self::InlineFile { .. } => {
+                // Binary uploads are never persisted inline into history.
+                let mut st = serializer.serialize_struct("Part", 2)?;
+                st.serialize_field("type", "text")?;
+                st.serialize_field("text", "[image omitted from history]")?;
+                st.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Part {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let wp = WirePartDe::deserialize(deserializer)?;
+        match wp.kind.as_str() {
+            "text" => Ok(Self::Text(Arc::from(wp.text))),
+            "file" => Ok(Self::File {
+                url: wp.url,
+                media_type: wp.media_type,
+            }),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown message part type {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Normalized conversation turn message compatible with legacy Redis JSON `{"role":...,"parts":[...]}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Message {
+    pub role: Role,
+    pub parts: SmallVec<[Part; 2]>,
+}
+
+impl Message {
+    /// Returns a sanitized copy safe for SQLite history persistence:
+    /// strips binary/file attachments and caps `Part::Text` at `max_text_bytes` UTF-8 bytes.
+    pub fn sanitize_for_history(&self, max_text_bytes: usize) -> Self {
+        let mut out_parts = SmallVec::with_capacity(self.parts.len());
+        for part in &self.parts {
+            match part {
+                Part::Text(text) => {
+                    let trimmed = truncate_bytes_utf8(text, max_text_bytes);
+                    out_parts.push(Part::Text(if trimmed.len() == text.len() {
+                        Arc::clone(text)
+                    } else {
+                        Arc::from(trimmed)
+                    }));
+                }
+                Part::File { .. } | Part::InlineFile { .. } => {
+                    out_parts.push(Part::Text(Arc::from("[attachment omitted from history]")));
+                }
+            }
+        }
+        Self {
+            role: self.role,
+            parts: out_parts,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageWireDe {
+    role: String,
+    #[serde(default)]
+    parts: SmallVec<[Part; 2]>,
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = MessageWireDe::deserialize(deserializer)?;
+        let role = Role::parse(&raw.role).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            role,
+            parts: raw.parts,
+        })
+    }
+}
+
+/// Generated image bytes returned by an AI provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFile {
+    pub media_type: String,
+    pub data: Bytes,
+}
+
+/// Model pricing entry returned by a catalog provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub prompt_price: String,
+    pub completion_price: String,
+}
+
+/// Token consumption and optional credit cost reported by AI providers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub cost: Option<f64>,
+}
+
+impl Usage {
+    pub const fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.reasoning_tokens == 0
+            && self.total_tokens == 0
+            && self.cost.is_none()
+    }
+
+    pub const fn effective_total(&self) -> u64 {
+        if self.total_tokens > 0 {
+            self.total_tokens
+        } else {
+            self.input_tokens + self.output_tokens
+        }
+    }
+
+    pub fn add(&self, other: &Self) -> Self {
+        let cost = match (self.cost, other.cost) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            input_tokens: self.input_tokens + other.input_tokens,
+            output_tokens: self.output_tokens + other.output_tokens,
+            reasoning_tokens: self.reasoning_tokens + other.reasoning_tokens,
+            total_tokens: self.effective_total() + other.effective_total(),
+            cost,
+        }
+    }
+
+    /// Serializes usage directly into a JSON string without intermediate `serde_json::Map` nodes.
+    pub fn to_last_json_string(&self, model_id: &str) -> String {
+        let wire = self.to_last_wire(model_id);
+        serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Serializes usage into a JSON value preserving legacy `rb:v2:usage:` `last` keys.
+    pub fn to_last_json(&self, model_id: &str) -> serde_json::Value {
+        serde_json::to_value(self.to_last_wire(model_id))
+            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+    }
+
+    const fn to_last_wire<'a>(&self, model_id: &'a str) -> LastUsageWire<'a> {
+        let nonzero = !self.is_zero();
+        LastUsageWire {
+            model_id,
+            prompt_tokens: if nonzero {
+                Some(self.input_tokens)
+            } else {
+                None
+            },
+            completion_tokens: if nonzero {
+                Some(self.output_tokens)
+            } else {
+                None
+            },
+            total_tokens: if nonzero {
+                Some(self.effective_total())
+            } else {
+                None
+            },
+            reasoning_tokens: if nonzero && self.reasoning_tokens > 0 {
+                Some(self.reasoning_tokens)
+            } else {
+                None
+            },
+            cost: if nonzero { self.cost } else { None },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LastUsageWire<'a> {
+    #[serde(rename = "modelId")]
+    model_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+}
+
+/// Native image generation options (`#ratio:`, `#size:`, `#bg:`, `#task:`, `#search`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageOptions {
+    pub aspect_ratio: String,
+    pub image_size: String,
+    pub background: String,
+    pub task: String,
+    pub search: bool,
+}
+
+impl ImageOptions {
+    pub fn is_zero(&self) -> bool {
+        self.aspect_ratio.is_empty()
+            && self.image_size.is_empty()
+            && self.background.is_empty()
+            && self.task.is_empty()
+            && !self.search
+    }
+}
+
+/// Reports whether `model` identifies a Gemini native image generation model.
+pub fn is_gemini_image_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("nano-banana") || lower.contains("-image")
+}
+
+/// Parsed AI backend routing target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Gemini {
+        raw: String,
+        model: String,
+        variant: Option<String>,
+    },
+    OpenRouter {
+        raw: String,
+        model: String,
+        provider: Option<String>,
+        variant: Option<String>,
+        agent_mode: bool,
+    },
+    OpenCode {
+        raw: String,
+        provider: String,
+        model: String,
+        variant: Option<String>,
+    },
+    Jev {
+        raw: String,
+        model: String,
+    },
+}
+
+impl Target {
+    pub const fn backend(&self) -> &'static str {
+        match self {
+            Self::Gemini { .. } => "gemini",
+            Self::OpenRouter {
+                agent_mode: true, ..
+            } => "agent",
+            Self::OpenRouter {
+                agent_mode: false, ..
+            } => "openrouter",
+            Self::OpenCode { .. } => "opencode",
+            Self::Jev { .. } => "jev",
+        }
+    }
+
+    pub fn model_id(&self) -> &str {
+        match self {
+            Self::Gemini { model, .. }
+            | Self::OpenRouter { model, .. }
+            | Self::OpenCode { model, .. }
+            | Self::Jev { model, .. } => model,
+        }
+    }
+
+    pub fn raw_spec(&self) -> &str {
+        match self {
+            Self::Gemini { raw, .. }
+            | Self::OpenRouter { raw, .. }
+            | Self::OpenCode { raw, .. }
+            | Self::Jev { raw, .. } => raw,
+        }
+    }
+
+    /// Parses a model target specification (locale-independent; render errors at boundary):
+    /// - `gemini/<model>[$variant]`
+    /// - `opencode/<provider>/<model>[$variant]` (legacy `/<variant>` also supported)
+    /// - `agent/<model>[@provider][$variant]`
+    /// - `jev/<model>`
+    /// - `<model>[@provider][$variant]`
+    pub fn parse(raw: &str) -> Result<Self> {
+        let cleaned = raw.trim().trim_start_matches('/');
+        if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+            return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                TEXT.get(loc).invalid_model_target
+            }));
+        }
+        if cleaned.ends_with('/') || cleaned.contains("//") {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::InvalidInput,
+                |loc| TEXT.get(loc).invalid_model_path,
+                &[("path", cleaned)],
+            ));
+        }
+        if let Some(rest) = cleaned.strip_prefix("gemini/") {
+            let (m, variant) = split_variant(rest);
+            if m.trim().is_empty() {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).gemini_model_empty
+                }));
+            }
+            return Ok(Self::Gemini {
+                raw: cleaned.to_string(),
+                model: m.to_string(),
+                variant,
+            });
+        }
+        if let Some(rest) = cleaned.strip_prefix("opencode/") {
+            let (base, mut variant) = split_variant(rest);
+            let (provider, model) = if variant.is_some() {
+                match base.split_once('/') {
+                    Some((p, m)) => (p.to_string(), m.to_string()),
+                    None => (base.to_string(), String::new()),
+                }
+            } else {
+                let parts: Vec<&str> = base.split('/').collect();
+                match parts.as_slice() {
+                    [p] => ((*p).to_string(), String::new()),
+                    [p, m] => ((*p).to_string(), (*m).to_string()),
+                    [p, m, v] if is_known_reasoning_variant(v) => {
+                        variant = Some((*v).to_string());
+                        ((*p).to_string(), (*m).to_string())
+                    }
+                    _ => (parts[0].to_string(), parts[1..].join("/")),
+                }
+            };
+            if provider.trim().is_empty() || model.trim().is_empty() {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).opencode_model_format
+                }));
+            }
+            return Ok(Self::OpenCode {
+                raw: cleaned.to_string(),
+                provider,
+                model,
+                variant,
+            });
+        }
+        if let Some(rest) = cleaned.strip_prefix("agent/") {
+            let (m, provider, variant) = split_model_provider_variant(rest);
+            if m.trim().is_empty() {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).agent_model_empty
+                }));
+            }
+            return Ok(Self::OpenRouter {
+                raw: cleaned.to_string(),
+                model: m.to_string(),
+                provider,
+                variant,
+                agent_mode: true,
+            });
+        }
+        if let Some(rest) = cleaned.strip_prefix("jev/") {
+            if rest.trim().is_empty() {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).jev_model_empty
+                }));
+            }
+            return Ok(Self::Jev {
+                raw: cleaned.to_string(),
+                model: rest.to_string(),
+            });
+        }
+
+        let (m, provider, variant) = split_model_provider_variant(cleaned);
+        if m.trim().is_empty() {
+            return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                TEXT.get(loc).empty_model_name
+            }));
+        }
+        Ok(Self::OpenRouter {
+            raw: cleaned.to_string(),
+            model: m.to_string(),
+            provider,
+            variant,
+            agent_mode: false,
+        })
+    }
+}
+
+fn is_known_reasoning_variant(s: &str) -> bool {
+    matches!(
+        s,
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "none" | "max"
+    )
+}
+
+fn split_variant(s: &str) -> (&str, Option<String>) {
+    match s.split_once('$') {
+        Some((model_name, variant)) => (
+            model_name,
+            (!variant.is_empty()).then(|| variant.to_string()),
+        ),
+        None => (s, None),
+    }
+}
+
+fn split_model_provider_variant(s: &str) -> (&str, Option<String>, Option<String>) {
+    let (base, variant) = split_variant(s);
+    match base.split_once('@') {
+        Some((m, p)) => (m, (!p.is_empty()).then(|| p.to_string()), variant),
+        None => (base, None, variant),
+    }
+}
+
+/// Streaming-first output events emitted by `rb-engine` and consumed by HTTP/SSE/Telegram edges.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnEvent {
+    Delta(String),
+    ImageUploaded(String),
+    Detached { memo_url: String },
+    Done(Reply),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_json_roundtrip_and_sanitization() {
+        let raw = r#"{"role":"model","parts":[{"type":"text","text":"hi"},{"type":"file","url":"https://a.com/x.png","mediaType":"image/png"}]}"#;
+        let msg: Message = serde_json::from_str(raw).unwrap();
+        assert_eq!(msg.role, Role::Assistant);
+        assert_eq!(msg.parts.len(), 2);
+
+        let sanitized = msg.sanitize_for_history(8);
+        assert_eq!(
+            sanitized.parts[1],
+            Part::Text(Arc::from("[attachment omitted from history]"))
+        );
+
+        let long_msg = Message {
+            role: Role::User,
+            parts: smallvec::smallvec![Part::text("你好世界abc")],
+        };
+        let capped = long_msg.sanitize_for_history(6);
+        assert_eq!(capped.parts[0], Part::Text(Arc::from("你好")));
+    }
+
+    #[test]
+    fn target_parse_variants() {
+        assert_eq!(
+            Target::parse("gemini/gemini-2.5-pro$high").unwrap(),
+            Target::Gemini {
+                raw: "gemini/gemini-2.5-pro$high".to_string(),
+                model: "gemini-2.5-pro".to_string(),
+                variant: Some("high".to_string()),
+            }
+        );
+        assert_eq!(
+            Target::parse("opencode/openai/gpt-5/xhigh").unwrap(),
+            Target::OpenCode {
+                raw: "opencode/openai/gpt-5/xhigh".to_string(),
+                provider: "openai".to_string(),
+                model: "gpt-5".to_string(),
+                variant: Some("xhigh".to_string()),
+            }
+        );
+        assert_eq!(
+            Target::parse("agent/anthropic/claude-sonnet-4@anthropic$medium")
+                .unwrap()
+                .backend(),
+            "agent"
+        );
+        let err_path = Target::parse("gemini/").unwrap_err();
+        assert!(
+            err_path
+                .render(crate::i18n::Locale::En)
+                .contains("Invalid model path format")
+        );
+        let err_empty = Target::parse("gemini/$high").unwrap_err();
+        assert!(
+            err_empty
+                .render(crate::i18n::Locale::En)
+                .contains("cannot be empty")
+        );
+        assert!(Target::parse("opencode/onlyprov").is_err());
+    }
+}

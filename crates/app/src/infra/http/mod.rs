@@ -1,0 +1,523 @@
+//! Shared dual HTTP client pools (`trusted` vs SSRF-hardened `public`) and bounded body helpers.
+
+pub mod netguard;
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
+use netguard::{
+    SafePublicResolver, is_blocked_fetch_error, safe_redirect_policy, validate_public_url,
+};
+use rb_core::error::extract_error_message;
+use rb_core::i18n::LocaleTable;
+use rb_core::media::{decode_data_url, normalize_mime};
+use rb_core::{DomainError, ErrorKind, Result};
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use url::Url;
+
+/// Shared localized templates for HTTP transport, upstream errors, service checks, and media fetching.
+pub(crate) struct HttpText {
+    pub missing_api_key: &'static str,
+    pub service_not_configured: &'static str,
+    pub upstream_timeout: &'static str,
+    pub upstream_transport: &'static str,
+    pub upstream_http_status: &'static str,
+    pub upstream_http_detail: &'static str,
+    pub upstream_decode_failed: &'static str,
+    pub upstream_request_failed: &'static str,
+    pub upstream_empty_reply: &'static str,
+    pub media_too_large: &'static str,
+    pub media_total_too_large: &'static str,
+    pub media_read_failed: &'static str,
+    pub media_fetch_failed: &'static str,
+    pub media_url_blocked: &'static str,
+    pub media_url_expired: &'static str,
+    pub media_data_invalid: &'static str,
+    pub media_url_invalid: &'static str,
+}
+
+pub(crate) static HTTP_TEXT: LocaleTable<HttpText> = LocaleTable {
+    zh: &HttpText {
+        missing_api_key: "未配置 {key}",
+        service_not_configured: "未配置 {service} 服务",
+        upstream_timeout: "{service} 请求超时",
+        upstream_transport: "{service} 网络请求失败: {err}",
+        upstream_http_status: "{service} 请求失败（状态码 {status}）",
+        upstream_http_detail: "{service} 错误 ({status}): {detail}",
+        upstream_decode_failed: "解析 {service} 响应失败: {err}",
+        upstream_request_failed: "{service} 请求失败",
+        upstream_empty_reply: "{service} 返回了空响应",
+        media_too_large: "媒体体积超过限制",
+        media_total_too_large: "媒体总大小超过 25 MiB 限制",
+        media_read_failed: "读取媒体数据失败",
+        media_fetch_failed: "下载媒体失败",
+        media_url_blocked: "媒体链接无效或被安全策略拦截",
+        media_url_expired: "媒体链接无效或已过期",
+        media_data_invalid: "媒体数据格式无效",
+        media_url_invalid: "媒体链接无效",
+    },
+    en: &HttpText {
+        missing_api_key: "{key} is not set",
+        service_not_configured: "{service} is not configured",
+        upstream_timeout: "{service} request timed out",
+        upstream_transport: "{service} network error: {err}",
+        upstream_http_status: "{service} failed (status {status})",
+        upstream_http_detail: "{service} error ({status}): {detail}",
+        upstream_decode_failed: "Failed to decode {service} response: {err}",
+        upstream_request_failed: "{service} request failed",
+        upstream_empty_reply: "{service} returned an empty response",
+        media_too_large: "Media exceeds size limit",
+        media_total_too_large: "Total media size exceeds 25 MiB limit",
+        media_read_failed: "Failed to read media response",
+        media_fetch_failed: "Failed to download media",
+        media_url_blocked: "Media URL is invalid or blocked",
+        media_url_expired: "Media URL is invalid or expired",
+        media_data_invalid: "Invalid media data URL",
+        media_url_invalid: "Media URL is invalid",
+    },
+};
+
+/// Returns a deferred-i18n error indicating an external service is not configured.
+pub(crate) fn service_not_configured(service: &str) -> DomainError {
+    DomainError::i18n_tpl(
+        ErrorKind::Unavailable,
+        |loc| HTTP_TEXT.get(loc).service_not_configured,
+        &[("service", service)],
+    )
+}
+
+/// Returns a deferred-i18n error indicating a required API key environment variable is missing.
+pub(crate) fn missing_api_key(key: &str) -> DomainError {
+    DomainError::i18n_tpl(
+        ErrorKind::Unavailable,
+        |loc| HTTP_TEXT.get(loc).missing_api_key,
+        &[("key", key)],
+    )
+}
+
+/// Default cumulative media byte limit (`25 MiB`).
+pub const DEFAULT_MAX_MEDIA_BYTES: usize = 25 << 20;
+
+/// Pair of shared `reqwest` connection pools reused across the entire process.
+#[derive(Debug, Clone)]
+pub struct HttpClients {
+    /// Pooled client for trusted APIs (AI providers, S3, Memos, Telegram, GitHub, etc.).
+    pub trusted: Client,
+    /// SSRF-hardened client for user-supplied URLs and untrusted public fetches.
+    pub public: Client,
+}
+
+impl HttpClients {
+    /// Constructs the two shared HTTP client pools with minimal connection & memory overhead.
+    pub fn new() -> Result<Self> {
+        let trusted = Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(45))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .http2_adaptive_window(true)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| {
+                DomainError::wrap(
+                    ErrorKind::Internal,
+                    format!("build trusted http client: {e}"),
+                    e,
+                )
+            })?;
+
+        let public = Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
+            .dns_resolver(Arc::new(SafePublicResolver))
+            .redirect(safe_redirect_policy())
+            .build()
+            .map_err(|e| {
+                DomainError::wrap(
+                    ErrorKind::Internal,
+                    format!("build public http client: {e}"),
+                    e,
+                )
+            })?;
+
+        Ok(Self { trusted, public })
+    }
+
+    /// Validates an untrusted URL against SSRF rules and constructs a `GET` builder on [`Self::public`].
+    pub fn public_get(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
+        let parsed = Url::parse(raw_url).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_invalid
+            })
+        })?;
+        validate_public_url(&parsed).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_blocked
+            })
+        })?;
+        Ok(self.public.get(parsed))
+    }
+}
+
+/// Returns a process-wide `rustls::ClientConfig` populated with `webpki-roots` for TLS inspection.
+pub fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
+    static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS_CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = match rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+        {
+            Ok(b) => b.with_root_certificates(roots).with_no_client_auth(),
+            Err(_) => rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        };
+        Arc::new(cfg)
+    })
+}
+
+/// Classifies a `reqwest` transport failure into a deferred-i18n [`DomainError`].
+pub fn map_transport_error(service: &str, err: &reqwest::Error) -> DomainError {
+    if err.is_timeout() {
+        return DomainError::i18n_wrap(
+            ErrorKind::Unavailable,
+            |loc| HTTP_TEXT.get(loc).upstream_timeout,
+            &[("service", service)],
+            std::io::Error::other(err.to_string()),
+        );
+    }
+    let detail = extract_error_message(&err.to_string());
+    if detail.is_empty() {
+        DomainError::i18n_wrap(
+            ErrorKind::Unavailable,
+            |loc| HTTP_TEXT.get(loc).upstream_request_failed,
+            &[("service", service)],
+            std::io::Error::other(err.to_string()),
+        )
+    } else {
+        DomainError::i18n_wrap(
+            ErrorKind::Unavailable,
+            |loc| HTTP_TEXT.get(loc).upstream_transport,
+            &[("service", service), ("err", &detail)],
+            std::io::Error::other(err.to_string()),
+        )
+    }
+}
+
+/// Classifies an upstream non-2xx HTTP response body into a deferred-i18n [`DomainError`].
+pub fn map_http_status_error(service: &str, status: u16, body: &[u8]) -> DomainError {
+    let raw = String::from_utf8_lossy(body);
+    let detail = extract_error_message(raw.trim());
+    let status_str = status.to_string();
+    let kind = ErrorKind::from_http_status(status).kind;
+    let err = if detail.is_empty() {
+        DomainError::i18n_tpl(
+            kind,
+            |loc| HTTP_TEXT.get(loc).upstream_http_status,
+            &[("service", service), ("status", &status_str)],
+        )
+    } else {
+        DomainError::i18n_tpl(
+            kind,
+            |loc| HTTP_TEXT.get(loc).upstream_http_detail,
+            &[
+                ("service", service),
+                ("status", &status_str),
+                ("detail", &detail),
+            ],
+        )
+    };
+    err.with_http_status(status)
+}
+
+/// Wraps an upstream decode/parse failure into a deferred-i18n [`DomainError`].
+pub fn map_decode_error(
+    service: &str,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> DomainError {
+    let msg = err.to_string();
+    DomainError::i18n_wrap(
+        ErrorKind::Unavailable,
+        |loc| HTTP_TEXT.get(loc).upstream_decode_failed,
+        &[("service", service), ("err", &msg)],
+        err,
+    )
+}
+
+/// Executes `req`, bounds response bytes to `max_bytes`, and maps HTTP/transport errors uniformly.
+pub async fn send_bytes(
+    service: &str,
+    req: reqwest::RequestBuilder,
+    max_bytes: usize,
+) -> Result<Bytes> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| map_transport_error(service, &e))?;
+    let status = resp.status();
+    let bytes = read_bytes_limited(resp, max_bytes).await?;
+    if !status.is_success() {
+        return Err(map_http_status_error(service, status.as_u16(), &bytes));
+    }
+    Ok(bytes)
+}
+
+/// Executes `req` via [`send_bytes`] and JSON-decodes `T` with unified error localization.
+pub async fn send_json<T: DeserializeOwned>(
+    service: &str,
+    req: reqwest::RequestBuilder,
+    max_bytes: usize,
+) -> Result<T> {
+    let bytes = send_bytes(service, req, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| map_decode_error(service, e))
+}
+
+/// Streams a `reqwest::Response` body into `Bytes`, rejecting payloads exceeding `max_bytes`.
+///
+/// Zero-copy fast path returns single-chunk bodies without extra buffer allocation.
+pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
+    let hinted_len = resp.content_length();
+    if let Some(len) = hinted_len
+        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
+    {
+        return Err(DomainError::bad_input(format!(
+            "response body exceeds {max_bytes} bytes limit"
+        )));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let Some(first_res) = stream.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first_res.map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("read response stream: {e}"),
+            e,
+        )
+    })?;
+    if first.len() > max_bytes {
+        return Err(DomainError::bad_input(format!(
+            "response body exceeds {max_bytes} bytes limit"
+        )));
+    }
+
+    let Some(second_res) = stream.next().await else {
+        return Ok(first);
+    };
+    let second = second_res.map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("read response stream: {e}"),
+            e,
+        )
+    })?;
+    if first.len().saturating_add(second.len()) > max_bytes {
+        return Err(DomainError::bad_input(format!(
+            "response body exceeds {max_bytes} bytes limit"
+        )));
+    }
+
+    let initial_cap = hinted_len.and_then(|n| usize::try_from(n).ok()).map_or(
+        first.len().saturating_add(second.len()),
+        |n| {
+            n.min(max_bytes)
+                .min(256 * 1024)
+                .max(first.len().saturating_add(second.len()))
+        },
+    );
+    let mut buf = BytesMut::with_capacity(initial_cap);
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            DomainError::wrap(
+                ErrorKind::Unavailable,
+                format!("read response stream: {e}"),
+                e,
+            )
+        })?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DomainError::bad_input(format!(
+                "response body exceeds {max_bytes} bytes limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+/// Fetches a media payload from an RFC 2397 `data:` URL or public HTTP(S) URL using `public_client`.
+pub async fn fetch_media_limited(
+    public_client: &Client,
+    raw_url: &str,
+    fallback_mime: &str,
+    max_bytes: usize,
+) -> Result<(Bytes, String)> {
+    let limit = if max_bytes == 0 {
+        DEFAULT_MAX_MEDIA_BYTES
+    } else {
+        max_bytes
+    };
+
+    if raw_url.len() >= 5 && raw_url[..5].eq_ignore_ascii_case("data:") {
+        let (data, declared_mime) = decode_data_url(raw_url, limit).map_err(|e| {
+            if e.user_message().contains("exceeds") {
+                DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    HTTP_TEXT.get(loc).media_too_large
+                })
+            } else {
+                DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    HTTP_TEXT.get(loc).media_data_invalid
+                })
+            }
+        })?;
+        let mime = resolve_mime_type(&declared_mime, fallback_mime, &data);
+        return Ok((Bytes::from(data), mime));
+    }
+
+    let parsed = Url::parse(raw_url).map_err(|_| {
+        DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+            HTTP_TEXT.get(loc).media_url_invalid
+        })
+    })?;
+    validate_public_url(&parsed).map_err(|_| {
+        DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+            HTTP_TEXT.get(loc).media_url_blocked
+        })
+    })?;
+
+    let resp = public_client.get(parsed).send().await.map_err(|e| {
+        if is_blocked_fetch_error(&e) {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_blocked
+            })
+        } else {
+            DomainError::i18n(ErrorKind::Unavailable, |loc| {
+                HTTP_TEXT.get(loc).media_fetch_failed
+            })
+        }
+    })?;
+
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
+            return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_expired
+            }));
+        }
+        return Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
+            HTTP_TEXT.get(loc).media_fetch_failed
+        }));
+    }
+
+    if let Some(len) = resp.content_length()
+        && usize::try_from(len).is_ok_and(|n| n > limit)
+    {
+        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+            HTTP_TEXT.get(loc).media_too_large
+        }));
+    }
+
+    let header_ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let data = read_bytes_limited(resp, limit).await.map_err(|e| {
+        if e.kind() == ErrorKind::InvalidInput {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_too_large
+            })
+        } else {
+            DomainError::i18n(ErrorKind::Unavailable, |loc| {
+                HTTP_TEXT.get(loc).media_read_failed
+            })
+        }
+    })?;
+
+    let mime = resolve_mime_type(&header_ct, fallback_mime, &data);
+    Ok((data, mime))
+}
+
+/// Resolves normalized MIME type from HTTP header, fallback hint, or magic bytes.
+pub fn resolve_mime_type(header_ct: &str, fallback: &str, data: &[u8]) -> String {
+    let ct = normalize_mime(header_ct);
+    if is_usable_mime(&ct, fallback) {
+        return ct;
+    }
+    if fallback.contains('/') {
+        let fb = normalize_mime(fallback);
+        if is_usable_mime(&fb, fallback) {
+            return fb;
+        }
+    }
+    sniff_magic_mime(data).to_string()
+}
+
+fn is_usable_mime(ct: &str, fallback: &str) -> bool {
+    if ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+        return false;
+    }
+    if fallback.trim().eq_ignore_ascii_case("image") && !ct.starts_with("image/") {
+        return false;
+    }
+    true
+}
+
+/// Lightweight magic-byte sniffer for common media formats.
+pub fn sniff_magic_mime(data: &[u8]) -> &'static str {
+    if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        "image/png"
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "image/webp"
+    } else if data.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else if data.starts_with(b"<svg") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mime_sniffing_and_resolution() {
+        assert_eq!(sniff_magic_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");
+        assert_eq!(sniff_magic_mime(b"\xff\xd8\xff\xe0"), "image/jpeg");
+        assert_eq!(sniff_magic_mime(b"RIFF1234WEBP"), "image/webp");
+        assert_eq!(sniff_magic_mime(b"%PDF-1.7"), "application/pdf");
+        assert_eq!(
+            resolve_mime_type("application/octet-stream", "image", b"\x89PNG\r\n\x1a\n"),
+            "image/png"
+        );
+        assert_eq!(
+            resolve_mime_type("image/jpg; charset=utf-8", "", b""),
+            "image/jpeg"
+        );
+    }
+}

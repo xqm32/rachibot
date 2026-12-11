@@ -1,0 +1,301 @@
+//! Normalized conversation sessions (`sessions` + `session_turns`) with O(1) TTL refresh,
+//! cascade cleanup, and structured per-session token/cost telemetry (`session_usage`).
+
+use rb_core::{DomainError, ErrorKind, MAX_HISTORY_TEXT_BYTES, Message, Result, SessionKey, Usage};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{Db, sqlite_err};
+
+const MAX_CONTEXT_TURNS: i64 = 42;
+
+/// Structured usage summary stored per `(user_id, group_id)` in `session_usage`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummary {
+    pub last_model: String,
+    pub last_in: u64,
+    pub last_out: u64,
+    pub last_reasoning: u64,
+    pub last_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_cost: Option<f64>,
+    pub total_calls: u64,
+    pub total_in: u64,
+    pub total_out: u64,
+    pub total_cost: f64,
+    pub updated_at: i64,
+}
+
+/// Typed repository view over `sessions`, `session_turns`, and `session_usage`.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionsRepo<'a> {
+    db: &'a Db,
+}
+
+impl<'a> SessionsRepo<'a> {
+    pub(crate) const fn new(db: &'a Db) -> Self {
+        Self { db }
+    }
+
+    /// Loads up to `limit` non-expired conversation turns in chronological order.
+    pub fn load_context(
+        &self,
+        session: SessionKey<'_>,
+        limit: usize,
+        now_unix: i64,
+    ) -> Result<Vec<Message>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped_limit = i64::try_from(limit)
+            .unwrap_or(MAX_CONTEXT_TURNS)
+            .min(MAX_CONTEXT_TURNS);
+        self.db.with_read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT messages_json FROM (
+                        SELECT t.id, t.messages_json
+                        FROM session_turns t
+                        JOIN sessions s ON s.id = t.session_id
+                        WHERE s.user_id = ?1 AND s.group_id = ?2 AND s.thread = '' AND s.expires_at > ?3
+                        ORDER BY t.id DESC
+                        LIMIT ?4
+                     ) ORDER BY id ASC",
+                )
+                .map_err(sqlite_err("prepare load_context"))?;
+            let rows = stmt
+                .query_map(params![session.qq, session.group, now_unix, capped_limit], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(sqlite_err("query load_context"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(sqlite_err("read context row"))?;
+                match serde_json::from_str::<Vec<Message>>(&raw) {
+                    Ok(turn) => out.extend(turn),
+                    Err(err) => {
+                        tracing::warn!(qq = session.qq, group = session.group, %err, "skipping corrupt context turn");
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Appends one sanitized conversation turn, refreshes the parent session TTL in O(1),
+    /// and trims history to the newest 42 turns atomically.
+    pub fn append_turn(
+        &self,
+        session: SessionKey<'_>,
+        turn: &[Message],
+        expires_at: i64,
+        now_unix: i64,
+    ) -> Result<()> {
+        if turn.is_empty() {
+            return Ok(());
+        }
+        let sanitized: Vec<Message> = turn
+            .iter()
+            .map(|m| m.sanitize_for_history(MAX_HISTORY_TEXT_BYTES))
+            .collect();
+        let messages_json = serde_json::to_string(&sanitized).map_err(|e| {
+            DomainError::wrap(
+                ErrorKind::Internal,
+                format!("serialize context turn: {e}"),
+                e,
+            )
+        })?;
+
+        self.db.with_write(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err("begin append_turn"))?;
+            {
+                let mut prune_stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM sessions
+                         WHERE user_id = ?1 AND group_id = ?2 AND thread = '' AND expires_at <= ?3",
+                    )
+                    .map_err(sqlite_err("prepare prune expired session"))?;
+                prune_stmt
+                    .execute(params![session.qq, session.group, now_unix])
+                    .map_err(sqlite_err("prune expired session"))?;
+
+                let mut upsert_sess = tx
+                    .prepare_cached(
+                        "INSERT INTO sessions (user_id, group_id, thread, expires_at, updated_at)
+                         VALUES (?1, ?2, '', ?3, ?4)
+                         ON CONFLICT(user_id, group_id, thread) DO UPDATE SET
+                           expires_at = excluded.expires_at,
+                           updated_at = excluded.updated_at
+                         RETURNING id",
+                    )
+                    .map_err(sqlite_err("prepare upsert session"))?;
+                let session_id: i64 = upsert_sess
+                    .query_row(
+                        params![session.qq, session.group, expires_at, now_unix],
+                        |row| row.get(0),
+                    )
+                    .map_err(sqlite_err("upsert session"))?;
+
+                let mut insert_turn = tx
+                    .prepare_cached(
+                        "INSERT INTO session_turns (session_id, messages_json, created_at)
+                         VALUES (?1, ?2, ?3)",
+                    )
+                    .map_err(sqlite_err("prepare insert session_turn"))?;
+                insert_turn
+                    .execute(params![session_id, messages_json, now_unix])
+                    .map_err(sqlite_err("insert session_turn"))?;
+
+                let mut trim_stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM session_turns
+                         WHERE session_id = ?1
+                           AND id NOT IN (
+                               SELECT id FROM session_turns
+                               WHERE session_id = ?1
+                               ORDER BY id DESC
+                               LIMIT ?2
+                           )",
+                    )
+                    .map_err(sqlite_err("prepare trim session_turns"))?;
+                trim_stmt
+                    .execute(params![session_id, MAX_CONTEXT_TURNS])
+                    .map_err(sqlite_err("trim session_turns"))?;
+            }
+            tx.commit().map_err(sqlite_err("commit append_turn"))?;
+            Ok(())
+        })
+    }
+
+    /// Clears conversation context for `session` (`ON DELETE CASCADE` removes child turns).
+    /// Returns `true` when an active/stored session existed and was deleted.
+    pub fn clear_context(&self, session: SessionKey<'_>) -> Result<bool> {
+        self.db.with_write(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "DELETE FROM sessions WHERE user_id = ?1 AND group_id = ?2 AND thread = ''",
+                )
+                .map_err(sqlite_err("prepare clear_context"))?;
+            let deleted = stmt
+                .execute(params![session.qq, session.group])
+                .map_err(sqlite_err("clear_context"))?;
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Atomically records token and cost statistics for `session` in a single SQLite `UPSERT`,
+    /// resetting cumulative counters automatically when the prior TTL has expired.
+    pub fn record_usage(
+        &self,
+        session: SessionKey<'_>,
+        model_id: &str,
+        usage: &Usage,
+        expires_at: i64,
+        now_unix: i64,
+    ) -> Result<()> {
+        let last_in = to_i64_saturating(usage.input_tokens);
+        let last_out = to_i64_saturating(usage.output_tokens);
+        let last_reasoning = to_i64_saturating(usage.reasoning_tokens);
+        let last_total = to_i64_saturating(usage.effective_total());
+        let last_cost = usage.cost;
+        let cost_delta = last_cost.unwrap_or(0.0);
+
+        self.db.with_write(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO session_usage (
+                         user_id, group_id,
+                         last_model, last_in, last_out, last_reasoning, last_total, last_cost,
+                         total_calls, total_in, total_out, total_cost, updated_at, expires_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?4, ?5, ?9, ?10, ?11)
+                     ON CONFLICT(user_id, group_id) DO UPDATE SET
+                         last_model     = excluded.last_model,
+                         last_in        = excluded.last_in,
+                         last_out       = excluded.last_out,
+                         last_reasoning = excluded.last_reasoning,
+                         last_total     = excluded.last_total,
+                         last_cost      = excluded.last_cost,
+                         total_calls    = CASE
+                             WHEN session_usage.expires_at <= excluded.updated_at THEN 1
+                             ELSE session_usage.total_calls + 1
+                         END,
+                         total_in       = CASE
+                             WHEN session_usage.expires_at <= excluded.updated_at THEN excluded.total_in
+                             ELSE session_usage.total_in + excluded.total_in
+                         END,
+                         total_out      = CASE
+                             WHEN session_usage.expires_at <= excluded.updated_at THEN excluded.total_out
+                             ELSE session_usage.total_out + excluded.total_out
+                         END,
+                         total_cost     = CASE
+                             WHEN session_usage.expires_at <= excluded.updated_at THEN excluded.total_cost
+                             ELSE session_usage.total_cost + excluded.total_cost
+                         END,
+                         updated_at     = excluded.updated_at,
+                         expires_at     = excluded.expires_at",
+                )
+                .map_err(sqlite_err("prepare record_usage"))?;
+            stmt.execute(params![
+                session.qq,
+                session.group,
+                model_id,
+                last_in,
+                last_out,
+                last_reasoning,
+                last_total,
+                last_cost,
+                cost_delta,
+                now_unix,
+                expires_at,
+            ])
+            .map_err(sqlite_err("record_usage"))?;
+            Ok(())
+        })
+    }
+
+    /// Reads non-expired typed usage stats for `session`.
+    pub fn get_usage(
+        &self,
+        session: SessionKey<'_>,
+        now_unix: i64,
+    ) -> Result<Option<UsageSummary>> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT last_model, last_in, last_out, last_reasoning, last_total, last_cost,
+                            total_calls, total_in, total_out, total_cost, updated_at
+                     FROM session_usage
+                     WHERE user_id = ?1 AND group_id = ?2 AND expires_at > ?3",
+                )
+                .map_err(sqlite_err("prepare get_usage"))?;
+            stmt.query_row(params![session.qq, session.group, now_unix], |row| {
+                Ok(UsageSummary {
+                    last_model: row.get(0)?,
+                    last_in: to_u64_clamped(row.get(1)?),
+                    last_out: to_u64_clamped(row.get(2)?),
+                    last_reasoning: to_u64_clamped(row.get(3)?),
+                    last_total: to_u64_clamped(row.get(4)?),
+                    last_cost: row.get(5)?,
+                    total_calls: to_u64_clamped(row.get(6)?),
+                    total_in: to_u64_clamped(row.get(7)?),
+                    total_out: to_u64_clamped(row.get(8)?),
+                    total_cost: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            })
+            .optional()
+            .map_err(sqlite_err("get_usage"))
+        })
+    }
+}
+
+fn to_i64_saturating(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn to_u64_clamped(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}

@@ -1,0 +1,5 @@
+[build]
+# Rust 1.90+ uses rust-lld by default on x86_64-unknown-linux-gnu.
+
+[term]
+color = "always"

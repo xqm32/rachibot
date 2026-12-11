@@ -1,0 +1,449 @@
+//! In-memory bounded request guards: O(1) GCRA rate limiter and ABA-safe TTL deduplicator.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+const DEFAULT_MAX_ENTRIES: usize = 4096;
+const DEFAULT_DEDUP_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug)]
+struct GcraNode {
+    key: Arc<str>,
+    tat: Instant,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+#[derive(Debug)]
+struct GcraInner {
+    interval: Duration,
+    delay_variation: Duration,
+    max_entries: usize,
+    index: HashMap<Arc<str>, usize>,
+    nodes: Vec<Option<GcraNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl GcraInner {
+    fn new(rate_per_min: u32, max_entries: usize) -> Self {
+        let interval = if rate_per_min == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60) / rate_per_min
+        };
+        let burst = (rate_per_min / 4).max(3);
+        let delay_variation = interval.saturating_mul(burst.saturating_sub(1));
+        Self {
+            interval,
+            delay_variation,
+            max_entries: max_entries.max(1),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let Some(node) = self.nodes.get(idx).and_then(Option::as_ref) else {
+            return;
+        };
+        let prev = node.prev;
+        let next = node.next;
+
+        if let Some(p) = prev {
+            if let Some(Some(pn)) = self.nodes.get_mut(p) {
+                pn.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(Some(nn)) = self.nodes.get_mut(n) {
+                nn.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(Some(cur)) = self.nodes.get_mut(idx) {
+            cur.prev = None;
+            cur.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(Some(cur)) = self.nodes.get_mut(idx) {
+            cur.prev = None;
+            cur.next = old_head;
+        }
+        if let Some(h) = old_head
+            && let Some(Some(hn)) = self.nodes.get_mut(h)
+        {
+            hn.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front(idx);
+    }
+
+    fn evict_slot(&mut self, idx: usize) {
+        self.detach(idx);
+        if let Some(slot) = self.nodes.get_mut(idx)
+            && let Some(node) = slot.take()
+        {
+            self.index.remove(&node.key);
+            self.free.push(idx);
+        }
+    }
+
+    fn allow_at(&mut self, key: &str, now: Instant) -> bool {
+        if self.interval.is_zero() {
+            return true;
+        }
+        let norm_key = if key.is_empty() { "_anonymous" } else { key };
+        if let Some(&idx) = self.index.get(norm_key) {
+            self.move_to_front(idx);
+            let Some(Some(node)) = self.nodes.get_mut(idx) else {
+                return true;
+            };
+            let allow_at = node.tat.checked_sub(self.delay_variation);
+            if allow_at.is_some_and(|t| now < t) {
+                return false;
+            }
+            node.tat = if node.tat > now {
+                node.tat + self.interval
+            } else {
+                now + self.interval
+            };
+            return true;
+        }
+
+        while self.index.len() >= self.max_entries {
+            let Some(tail_idx) = self.tail else {
+                break;
+            };
+            self.evict_slot(tail_idx);
+        }
+
+        let arc_key: Arc<str> = Arc::from(norm_key);
+        let node = GcraNode {
+            key: Arc::clone(&arc_key),
+            tat: now + self.interval,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(reused) = self.free.pop() {
+            self.nodes[reused] = Some(node);
+            reused
+        } else {
+            let next_idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            next_idx
+        };
+        self.index.insert(arc_key, idx);
+        self.push_front(idx);
+        true
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(tail_idx) = self.tail {
+            let expired = self
+                .nodes
+                .get(tail_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|n| n.tat <= now);
+            if !expired {
+                break;
+            }
+            self.evict_slot(tail_idx);
+        }
+    }
+}
+
+/// Safe, zero-`unsafe`, bounded O(1) GCRA per-sender rate limiter.
+#[derive(Debug, Clone)]
+pub struct RateLimiter {
+    enabled: bool,
+    inner: Arc<Mutex<GcraInner>>,
+}
+
+impl RateLimiter {
+    /// Creates a rate limiter permitting `rate_per_min` sustained requests per key (`0` disables).
+    pub fn new(rate_per_min: u32) -> Self {
+        Self {
+            enabled: rate_per_min > 0,
+            inner: Arc::new(Mutex::new(GcraInner::new(
+                rate_per_min,
+                DEFAULT_MAX_ENTRIES,
+            ))),
+        }
+    }
+
+    /// Reports whether `key` is permitted to issue a request at the current instant.
+    pub fn allow(&self, key: &str) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        self.inner.lock().allow_at(key, Instant::now())
+    }
+
+    /// Prunes idle entries whose theoretical arrival time is already in the past.
+    pub fn prune(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.inner.lock().prune(Instant::now());
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DedupSlot {
+    expires: Instant,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct DedupNode {
+    key: Arc<str>,
+    expires: Instant,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct DedupInner {
+    ttl: Duration,
+    max_entries: usize,
+    next_gen: u64,
+    entries: HashMap<Arc<str>, DedupSlot>,
+    queue: VecDeque<DedupNode>,
+}
+
+impl DedupInner {
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some(front) = self.queue.front() {
+            let live = self
+                .entries
+                .get(&front.key)
+                .is_some_and(|s| s.generation == front.generation);
+            if !live {
+                self.queue.pop_front();
+                continue;
+            }
+            if front.expires > now {
+                break;
+            }
+            self.entries.remove(&front.key);
+            self.queue.pop_front();
+        }
+    }
+
+    fn claim(&mut self, key: &str, now: Instant) -> Option<u64> {
+        self.purge_expired(now);
+        if self.entries.get(key).is_some_and(|slot| slot.expires > now) {
+            return None;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.queue.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest.key)
+                .is_some_and(|s| s.generation == oldest.generation)
+            {
+                self.entries.remove(&oldest.key);
+            }
+        }
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let generation = self.next_gen;
+        let expires = now + self.ttl;
+        let arc_key: Arc<str> = Arc::from(key);
+        self.entries.insert(
+            Arc::clone(&arc_key),
+            DedupSlot {
+                expires,
+                generation,
+            },
+        );
+        self.queue.push_back(DedupNode {
+            key: arc_key,
+            expires,
+            generation,
+        });
+        Some(generation)
+    }
+
+    fn release(&mut self, key: &str, generation: u64) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|s| s.generation == generation)
+        {
+            self.entries.remove(key);
+        }
+    }
+}
+
+/// RAII generational lease returned by [`RequestDedup::claim`].
+///
+/// Automatically releases on drop unless [`ClaimLease::commit`] is called, preventing
+/// ABA races when delayed failures unwind.
+#[derive(Debug)]
+pub struct ClaimLease {
+    inner: Option<Arc<Mutex<DedupInner>>>,
+    key: String,
+    generation: u64,
+}
+
+impl ClaimLease {
+    /// Marks the deduplicated work as completed so the key remains claimed through its TTL.
+    pub fn commit(mut self) {
+        self.inner = None;
+    }
+}
+
+impl Drop for ClaimLease {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take()
+            && !self.key.is_empty()
+            && self.generation != 0
+        {
+            inner.lock().release(&self.key, self.generation);
+        }
+    }
+}
+
+/// Bounded-memory, ABA-safe TTL deduplicator.
+#[derive(Debug, Clone)]
+pub struct RequestDedup {
+    inner: Arc<Mutex<DedupInner>>,
+}
+
+impl Default for RequestDedup {
+    fn default() -> Self {
+        Self::new(DEFAULT_DEDUP_TTL, DEFAULT_MAX_ENTRIES)
+    }
+}
+
+impl RequestDedup {
+    /// Constructs a deduplicator retaining claimed keys for `ttl` up to `max_entries`.
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DedupInner {
+                ttl: if ttl.is_zero() {
+                    DEFAULT_DEDUP_TTL
+                } else {
+                    ttl
+                },
+                max_entries: max_entries.max(1),
+                next_gen: 0,
+                entries: HashMap::new(),
+                queue: VecDeque::new(),
+            })),
+        }
+    }
+
+    /// Attempts to claim `key`, returning `None` if an active duplicate exists.
+    pub fn claim(&self, key: &str) -> Option<ClaimLease> {
+        if key.is_empty() {
+            return Some(ClaimLease {
+                inner: None,
+                key: String::new(),
+                generation: 0,
+            });
+        }
+        let generation = self.inner.lock().claim(key, Instant::now())?;
+        Some(ClaimLease {
+            inner: Some(Arc::clone(&self.inner)),
+            key: key.to_string(),
+            generation,
+        })
+    }
+
+    /// Purges expired claim entries.
+    pub fn prune(&self) {
+        self.inner.lock().purge_expired(Instant::now());
+    }
+}
+
+/// Shared request guard bundle owned by [`crate::Engine`].
+#[derive(Debug, Clone)]
+pub struct Guards {
+    pub limiter: RateLimiter,
+    pub dedup: RequestDedup,
+}
+
+impl Guards {
+    /// Builds guards from the configured per-minute request limit.
+    pub fn new(rate_limit_per_min: u32) -> Self {
+        Self {
+            limiter: RateLimiter::new(rate_limit_per_min),
+            dedup: RequestDedup::default(),
+        }
+    }
+
+    /// Periodically prunes stale rate-limiter and dedup entries.
+    pub fn prune(&self) {
+        self.limiter.prune();
+        self.dedup.prune();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcra_limiter_enforces_burst_and_evicts_lru() {
+        let mut inner = GcraInner::new(60, 2);
+        let t0 = Instant::now();
+        // burst = max(15, 3) = 15 -> allows initial calls, caps entries at 2
+        assert!(inner.allow_at("u1", t0));
+        assert!(inner.allow_at("u2", t0));
+        // Touch u1 again so u2 is LRU tail
+        assert!(inner.allow_at("u1", t0));
+        assert!(inner.allow_at("u3", t0));
+        assert_eq!(inner.index.len(), 2);
+        assert!(inner.index.contains_key("u1"));
+        assert!(!inner.index.contains_key("u2"));
+        assert!(inner.index.contains_key("u3"));
+
+        // Burst exhaustion test: 60 req/min => 1s interval, burst=15
+        let mut tight = GcraInner::new(12, 16);
+        assert!(tight.allow_at("flood", t0));
+        assert!(tight.allow_at("flood", t0));
+        assert!(tight.allow_at("flood", t0));
+        assert!(!tight.allow_at("flood", t0));
+    }
+
+    #[test]
+    fn dedup_lease_releases_on_drop_and_stays_claimed_on_commit() {
+        let dedup = RequestDedup::new(Duration::from_secs(60), 16);
+        {
+            let _lease = dedup.claim("msg-1").unwrap();
+            assert!(dedup.claim("msg-1").is_none());
+        }
+        // Dropped without commit -> released
+        let lease2 = dedup.claim("msg-1").unwrap();
+        lease2.commit();
+        // Committed -> remains claimed until TTL expires
+        assert!(dedup.claim("msg-1").is_none());
+    }
+}

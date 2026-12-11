@@ -1,0 +1,220 @@
+//! Bilibili video card & Stage-2 enricher (`bv <bvid|url> [question]`).
+
+use rb_core::i18n::LocaleTable;
+use rb_core::media::{collapse_whitespace, truncate_chars};
+use rb_core::ui::compact_count;
+use rb_core::{DomainError, Part, Result};
+use serde::Deserialize;
+
+use crate::skills::net::{BROWSER_UA, percent_encode_component};
+use crate::skills::{PromptPatch, SkillContext, SkillOutcome};
+
+const BILIBILI_VIEW_URL: &str = "https://api.bilibili.com/x/web-interface/view";
+
+struct BvText {
+    syntax: &'static str,
+    api_err: &'static str,
+}
+
+static BV_TEXT: LocaleTable<BvText> = LocaleTable {
+    zh: &BvText {
+        syntax: "/x bv <BV号或视频链接> [提问]",
+        api_err: "获取 B 站视频信息失败",
+    },
+    en: &BvText {
+        syntax: "/x bv <BV ID or video URL> [question]",
+        api_err: "Failed to fetch Bilibili video info",
+    },
+};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliResp {
+    code: i64,
+    message: String,
+    data: BiliVideo,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliVideo {
+    bvid: String,
+    title: String,
+    tname: String,
+    desc: String,
+    duration: i64,
+    owner: BiliOwner,
+    stat: BiliStat,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliOwner {
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BiliStat {
+    view: i64,
+    danmaku: i64,
+    favorite: i64,
+    coin: i64,
+    like: i64,
+}
+
+pub(crate) fn find_bvid_span(s: &str) -> Option<(String, usize, usize)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len().saturating_sub(11) {
+        if (bytes[i] == b'B' || bytes[i] == b'b')
+            && (bytes[i + 1] == b'V' || bytes[i + 1] == b'v')
+            && bytes[i + 2] == b'1'
+            && bytes[i + 3..i + 12].iter().all(u8::is_ascii_alphanumeric)
+            && (i + 12 == bytes.len() || !bytes[i + 12].is_ascii_alphanumeric())
+        {
+            return Some((format!("BV{}", &s[i + 2..i + 12]), i, i + 12));
+        }
+    }
+    None
+}
+
+fn strip_matched_bv_span(s: &str, bv_start: usize, bv_end: usize) -> String {
+    let mut tok_start = bv_start;
+    while tok_start > 0 && !s.as_bytes()[tok_start - 1].is_ascii_whitespace() {
+        tok_start -= 1;
+    }
+    let mut tok_end = bv_end;
+    while tok_end < s.len() && !s.as_bytes()[tok_end].is_ascii_whitespace() {
+        tok_end += 1;
+    }
+    let tok = &s[tok_start..tok_end];
+    let lower_tok = tok.to_ascii_lowercase();
+    let (strip_start, strip_end) = if let Some(idx) = lower_tok
+        .find("https://")
+        .or_else(|| lower_tok.find("http://"))
+        && tok_start + idx <= bv_start
+    {
+        (tok_start + idx, tok_end)
+    } else if lower_tok.contains("bilibili.com/") || (bv_start == tok_start && bv_end == tok_end) {
+        (tok_start, tok_end)
+    } else {
+        (bv_start, bv_end)
+    };
+    let left = s[..strip_start].trim();
+    let right = s[strip_end..].trim();
+    match (left, right) {
+        ("", r) => r.to_string(),
+        (l, "") => l.to_string(),
+        (l, r) => format!("{l} {r}"),
+    }
+}
+
+fn format_duration_clock(sec: i64) -> String {
+    let sec = sec.max(0);
+    let (h, m, s) = (sec / 3600, (sec % 3600) / 60, sec % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let txt = ctx.text(&BV_TEXT);
+    let (first, tail) = ctx.split_arg();
+    let (bvid, prompt) = if let Some((id, _, _)) = find_bvid_span(first) {
+        (id, tail.to_string())
+    } else if let Some((id, s, e)) = find_bvid_span(ctx.arg()) {
+        (id, strip_matched_bv_span(ctx.arg(), s, e))
+    } else if let Some((id, _, _)) = find_bvid_span(&ctx.inv.ref_text) {
+        (id, ctx.arg().trim().to_string())
+    } else {
+        return Err(ctx.usage(txt.syntax, "/x bv BV1xx411c7mD"));
+    };
+
+    let url = format!(
+        "{BILIBILI_VIEW_URL}?bvid={}",
+        percent_encode_component(&bvid)
+    );
+    let payload: BiliResp = ctx
+        .get_json_with(
+            &url,
+            &[
+                ("User-Agent", BROWSER_UA),
+                ("Referer", "https://www.bilibili.com/"),
+                ("Accept", "application/json"),
+            ],
+        )
+        .await?;
+    if payload.code != 0 || payload.data.bvid.is_empty() {
+        let msg = if payload.message.is_empty() {
+            txt.api_err.to_string()
+        } else {
+            payload.message
+        };
+        return Err(DomainError::not_found(msg));
+    }
+    let v = payload.data;
+    let loc = ctx.locale;
+
+    if ctx.has_tag("card") || (ctx.inv.name.is_empty() && prompt.trim().is_empty()) {
+        let mut lines = vec![
+            format!("📺 {} ({})", v.title, v.bvid),
+            format!(
+                "👤 UP: {} · 🏷️ {} · ⏱️ {}",
+                v.owner.name,
+                v.tname,
+                format_duration_clock(v.duration)
+            ),
+            format!(
+                "▶️ {} · 💬 {} · 👍 {} · 🪙 {} · ⭐ {}",
+                compact_count(loc, v.stat.view),
+                compact_count(loc, v.stat.danmaku),
+                compact_count(loc, v.stat.like),
+                compact_count(loc, v.stat.coin),
+                compact_count(loc, v.stat.favorite),
+            ),
+        ];
+        let desc = collapse_whitespace(&v.desc);
+        if !desc.is_empty() && desc != "-" {
+            lines.push(truncate_chars(&desc, 140).to_string());
+        }
+        lines.push(format!("🔗 https://www.bilibili.com/video/{}", v.bvid));
+        return ctx.reply(lines.join("\n"));
+    }
+
+    let enrich_text = format!(
+        "<bilibili-video bvid=\"{}\">\nTitle: {}\nUP: {}\nCategory: {}\nDuration: {}\nStats: views={} danmaku={} likes={} coins={} favorites={}\nDescription: {}\n</bilibili-video>",
+        v.bvid,
+        v.title,
+        v.owner.name,
+        v.tname,
+        format_duration_clock(v.duration),
+        compact_count(loc, v.stat.view),
+        compact_count(loc, v.stat.danmaku),
+        compact_count(loc, v.stat.like),
+        compact_count(loc, v.stat.coin),
+        compact_count(loc, v.stat.favorite),
+        v.desc.trim()
+    );
+    ctx.prompt(PromptPatch {
+        extra_parts: vec![Part::text(enrich_text)],
+        consumed_tags: vec!["card".to_string()],
+        msg_override: Some(prompt),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_bvid_from_url_and_strip_cleanly() {
+        let s = "https://www.bilibili.com/video/BV1xx411c7mD/ 总结这个视频";
+        let (id, start, end) = find_bvid_span(s).unwrap();
+        assert_eq!(id, "BV1xx411c7mD");
+        assert_eq!(strip_matched_bv_span(s, start, end), "总结这个视频");
+    }
+}
