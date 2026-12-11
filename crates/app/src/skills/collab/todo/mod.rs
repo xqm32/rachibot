@@ -194,5 +194,18 @@ mod tests {
             extract_json_object(nested),
             Some(r#"{"reply": "ok", "actions": []}"#)
         );
+
+        let non_ascii_due_raw = r#"{"reply": "Added.", "actions": [{"op": "add", "title": "Review", "due": "本周五下午之前"}]}"#;
+        let _ =
+            apply_todo_ai_response(&db, "u1", false, false, Locale::Zh, "u1", non_ascii_due_raw);
+        let board = load_board(&db, "u1", 1_796_947_200).unwrap();
+        let rendered = format_board(
+            TODO_TEXT.get(Locale::Zh),
+            &board,
+            "pending",
+            false,
+            1_796_947_200,
+        );
+        assert!(rendered.contains("本周五下午之前"));
     }
 }

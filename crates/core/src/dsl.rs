@@ -25,7 +25,7 @@ static TEXT: LocaleTable<DslText> = LocaleTable {
         context_range: "Context length must be between 0 and 42\nExample: /x/g<10> summarize",
     },
 };
-use crate::media::normalize_mime;
+use crate::media::{normalize_mime, strip_data_url_prefix};
 use crate::types::{Part, Request};
 
 /// Maximum persisted conversation turns `[0, 42]`.
@@ -427,8 +427,8 @@ fn parse_supported_image_url(raw: &str, hint_mime: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:") {
-        let (meta, _) = raw[5..].split_once(',')?;
+    if let Some(rest) = strip_data_url_prefix(raw) {
+        let (meta, _) = rest.split_once(',')?;
         let raw_mime = meta.split(';').next().unwrap_or("");
         let media_type = normalize_mime(raw_mime);
         if media_type
@@ -702,6 +702,17 @@ mod tests {
             Some(Locale::Zh)
         );
         assert_eq!(peek_raw_header_locale("plain text"), None);
+    }
+
+    #[test]
+    fn non_ascii_image_fields_do_not_panic() {
+        let inv = parse(Request {
+            msg: "hello".to_string(),
+            image: "未找到图片".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(inv.attachment.is_none());
     }
 
     #[test]

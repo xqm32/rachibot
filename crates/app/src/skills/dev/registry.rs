@@ -435,8 +435,8 @@ pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
     if let Some(ts) = parse_flexible_utc_secs(&card.published_at) {
         meta.push(format!("⏱️ {}", format_shanghai_date(ts)));
-    } else if card.published_at.len() >= 10 {
-        meta.push(format!("⏱️ {}", &card.published_at[..10]));
+    } else if let Some(date) = card.published_at.get(..10) {
+        meta.push(format!("⏱️ {date}"));
     }
     if !meta.is_empty() {
         lines.push(meta.join(" · "));

@@ -26,15 +26,27 @@ pub fn normalize_mime(raw: &str) -> String {
     }
 }
 
+/// Strips an ASCII case-insensitive `"data:"` prefix without slicing across UTF-8 boundaries.
+pub fn strip_data_url_prefix(raw: &str) -> Option<&str> {
+    if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        raw.get(5..)
+    } else {
+        None
+    }
+}
+
 /// Decodes an RFC 2397 `data:` URL while enforcing an optional `max_bytes` decoded cap (`0` = unbounded).
 /// Returns `(decoded_bytes, declared_mime)`.
 pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, String), DomainError> {
-    if raw_url.len() < 5 || !raw_url[..5].eq_ignore_ascii_case("data:") {
+    let Some(rest) = strip_data_url_prefix(raw_url) else {
         return Err(DomainError::bad_input(
             "invalid data url: missing data: prefix",
         ));
-    }
-    let Some((meta, payload)) = raw_url[5..].split_once(',') else {
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
         return Err(DomainError::bad_input("invalid data url: missing comma"));
     };
 
@@ -296,6 +308,12 @@ mod tests {
         assert_eq!(mime2, "text/plain");
 
         assert!(decode_data_url("data:image/png;base64,aGVsbG8=", 3).is_err());
+        assert_eq!(strip_data_url_prefix("未找到图片"), None);
+        assert!(decode_data_url("未找到图片", 1024).is_err());
+        assert_eq!(
+            strip_data_url_prefix("DATA:text/plain,hi"),
+            Some("text/plain,hi")
+        );
         assert_eq!(uuid_v4().len(), 36);
         assert_eq!(uuid_v7().len(), 36);
         assert!(random_u128() != 0 || random_u128() != 0);

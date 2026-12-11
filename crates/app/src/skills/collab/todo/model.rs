@@ -381,9 +381,10 @@ fn format_item_line(txt: &TodoText, it: &TodoItem, now_unix: i64) -> String {
     if !it.due.is_empty() {
         let today = format_shanghai_date(now_unix);
         let overdue = !it.done
-            && it.due.len() >= 10
-            && rb_core::time::parse_date_ymd(&it.due[..10]).is_some()
-            && it.due[..10] < *today;
+            && it
+                .due
+                .get(..10)
+                .is_some_and(|d| rb_core::time::parse_date_ymd(d).is_some() && d < today.as_str());
         meta.push(if overdue {
             format!("📅 {}{}", it.due, txt.overdue)
         } else {

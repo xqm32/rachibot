@@ -12,7 +12,7 @@ use netguard::{
 };
 use rb_core::error::extract_error_message;
 use rb_core::i18n::LocaleTable;
-use rb_core::media::{decode_data_url, normalize_mime};
+use rb_core::media::{decode_data_url, normalize_mime, strip_data_url_prefix};
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -375,7 +375,7 @@ pub async fn fetch_media_limited(
         max_bytes
     };
 
-    if raw_url.len() >= 5 && raw_url[..5].eq_ignore_ascii_case("data:") {
+    if strip_data_url_prefix(raw_url).is_some() {
         let (data, declared_mime) = decode_data_url(raw_url, limit).map_err(|e| {
             if e.user_message().contains("exceeds") {
                 DomainError::i18n(ErrorKind::InvalidInput, |loc| {

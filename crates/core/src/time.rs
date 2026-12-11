@@ -133,7 +133,7 @@ pub fn format_sigv4_timestamps(unix_secs: i64) -> (String, String) {
 /// Parses `"YYYY-MM-DD"` into validated `(year, month, day)`.
 pub fn parse_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
     let s = s.trim();
-    if s.len() != 10 {
+    if !s.is_ascii() || s.len() != 10 {
         return None;
     }
     let bytes = s.as_bytes();
@@ -153,6 +153,9 @@ pub fn parse_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
 /// into Unix UTC seconds. When no timezone offset is present, `default_offset_secs` is subtracted.
 pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> Option<i64> {
     let s = s.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     if let Some((y, m, d)) = parse_date_ymd(s) {
         let secs = days_from_civil(y, m, d).saturating_mul(86_400);
         return Some(secs.saturating_sub(default_offset_secs));
@@ -221,7 +224,7 @@ pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> 
 
 fn parse_rfc3339_offset(tail: &str) -> Option<i64> {
     let bytes = tail.as_bytes();
-    if bytes.len() != 6 || bytes[3] != b':' {
+    if !tail.is_ascii() || bytes.len() != 6 || bytes[3] != b':' {
         return None;
     }
     let sign = match bytes[0] {
@@ -409,5 +412,8 @@ mod tests {
             city_utc_offset_secs("Australia/Sydney", summer),
             Some((10 * 3_600, "AEST"))
         );
+        assert_eq!(parse_date_ymd("未找到日期测试"), None);
+        assert_eq!(parse_flexible_utc_secs("今天下午三点开会啦测试时间"), None);
+        assert_eq!(parse_flexible_utc_secs("2026-01-01 中文:中文"), None);
     }
 }

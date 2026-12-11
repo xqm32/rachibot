@@ -222,8 +222,8 @@ fn format_card(p: &ArxivPaper) -> String {
     if !p.category.is_empty() {
         meta.push(format!("🏷️ {}", p.category));
     }
-    if p.published.len() >= 10 {
-        meta.push(format!("📅 {}", &p.published[..10]));
+    if let Some(date) = p.published.get(..10) {
+        meta.push(format!("📅 {date}"));
     }
     if !meta.is_empty() {
         lines.push(meta.join(" | "));
