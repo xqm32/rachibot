@@ -6,6 +6,7 @@ Designed for single-container cloud deployment with embedded SQLite (WAL, 2 MiB 
 - **QQ Bot / Fixed HTTP (`POST /`)** — `text/plain`, `application/json`, `X-Images`, and 90s Memos async fallback
 - **`curl` / Streaming HTTP (`POST /` with `Accept: text/event-stream`)** — real-time Server-Sent Events (`delta`, `images`, `done`, `error`)
 - **Telegram Bot (Webhook & Long Polling)** — progressive in-place message editing, Markdown→HTML formatting, inline keyboards, PDF/image attachments, and `/7s` / `/card` rendering
+- **Discord Bot (Gateway v10 + REST)** — progressive message editing, Slash Commands, interactive buttons, replies/attachments, and 2,000-char fence-aware splitting
 
 ## Quickstart & Owner CLI
 
@@ -20,10 +21,10 @@ cargo run -p rachibot -- doctor --json
 cargo run -p rachibot -- exec "ping"
 cargo run -p rachibot -- exec "/x echo ok"
 
-# Start the HTTP + webhook server
+# Start the HTTP + webhook server (also starts Discord Gateway when DISCORD_BOT_TOKEN is set)
 cargo run -p rachibot -- serve
 
-# Start long-polling Telegram bot mode
+# Start standalone Telegram long-polling and/or Discord Gateway bot mode
 BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
 ```
 
@@ -70,10 +71,10 @@ crates/
 ├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, single WAL connection, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
 └── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
     ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
-    ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
+    ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
     ├── skills/                  Compact single-line `registry.rs` (`define_skills!`), `dispatch.rs`, `context.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
     ├── engine/                  Modular prepare, spawn_blocking persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
-    ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Memos/Telegram webhooks + Telegram long polling & callbacks
+    ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Memos/Telegram webhooks + Telegram long polling & Discord Gateway/REST + callbacks
     └── testing.rs               In-memory TestApp & shared TLS/HTTP test fixture (#[cfg(test)])
 ```
 
@@ -109,7 +110,7 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION` | Main S3 bucket for generated images (`S3_REGION` defaults to `auto`) | — |
 | `LOGS_S3_ACCESS_KEY_ID`, `LOGS_S3_SECRET_ACCESS_KEY`, `LOGS_S3_BUCKET`, `LOGS_S3_ENDPOINT`, `LOGS_S3_REGION` | Logs S3 bucket (`LOGS_S3_REGION` defaults to `auto`) | — |
 | `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `ALIBABA_CLOUD_SECURITY_TOKEN` | Alibaba Cloud BSS credentials (`ly` / `yy` / `💰💰`) | — |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED` | Optional OpenTelemetry traces export (`http/protobuf`, disabled when unset) | — |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_EXPORTER`, `OTEL_SERVICE_NAME`, `OTEL_SERVICE_VERSION`, `OTEL_SDK_DISABLED` | Optional OpenTelemetry traces export (`http/protobuf`, disabled when unset) | — |
 
 ## Development & Verification
 

@@ -7,7 +7,7 @@
 //! 2. Implement `pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome>` (or `async fn`)
 //!    using `ctx.text(&TEXT)`, `ctx.render(...)`, `ctx.ns::<T>(...)`, `ctx.get_json*`, and
 //!    `ctx.reply(...)` / `ctx.prompt(...)` / `ctx.usage(...)`.
-//! 3. Add one declarative entry to `define_skills!` in [registry](registry) specifying variant,
+//! 3. Add one declarative entry to `define_skills!` in [`registry`] specifying variant,
 //!    triggers, optional tags, and handler.
 
 pub mod collab;

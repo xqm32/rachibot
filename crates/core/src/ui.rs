@@ -1,4 +1,4 @@
-//! Proportional-font-safe, multi-surface (QQ + Telegram) presentation primitives.
+//! Proportional-font-safe, multi-surface (QQ, Telegram, Discord) presentation primitives.
 
 use std::fmt::Write as _;
 
@@ -23,7 +23,7 @@ static TEXT: LocaleTable<UiText> = LocaleTable {
     },
 };
 
-/// Light box-drawing rule that renders cleanly on mobile QQ and Telegram.
+/// Light box-drawing rule that renders cleanly across QQ, Telegram, and Discord.
 pub const DIVIDER: &str = "────────";
 
 /// Renders an equal-cell proportional-font progress bar clamped to `[0, 1]`.

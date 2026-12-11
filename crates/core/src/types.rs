@@ -93,7 +93,7 @@ pub struct Request {
     pub image_mime: Option<String>,
 }
 
-/// Interactive inline keyboard button attached to a Telegram reply.
+/// Interactive inline action button attached to a Telegram or Discord reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionButton {
     pub label: String,
@@ -258,7 +258,7 @@ impl<'de> Deserialize<'de> for Part {
     }
 }
 
-/// Normalized conversation turn message compatible with legacy Redis JSON `{"role":...,"parts":[...]}`.
+/// Normalized conversation turn message persisted in SQLite session history as JSON `{"role":...,"parts":[...]}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
     pub role: Role,
@@ -374,7 +374,7 @@ impl Usage {
         serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Serializes usage into a JSON value preserving legacy `rb:v2:usage:` `last` keys.
+    /// Serializes usage into a compact JSON payload for `#raw` / diagnostics output.
     pub fn to_last_json(&self, model_id: &str) -> serde_json::Value {
         serde_json::to_value(self.to_last_wire(model_id))
             .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
@@ -643,7 +643,7 @@ fn split_model_provider_variant(s: &str) -> (&str, Option<String>, Option<String
     }
 }
 
-/// Streaming-first output events emitted by `rb-engine` and consumed by HTTP/SSE/Telegram edges.
+/// Streaming-first output events emitted by the engine and consumed by HTTP/SSE, Telegram, and Discord edges.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnEvent {
     Delta(String),

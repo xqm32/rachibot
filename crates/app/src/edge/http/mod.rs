@@ -164,7 +164,8 @@ async fn handle_ready(
     }
 }
 
-/// Starts the Axum HTTP server on `0.0.0.0:<PORT>` with graceful shutdown controlled by `cancel`.
+/// Starts the Axum HTTP server on `0.0.0.0:<PORT>` (plus Discord Gateway when configured) with
+/// graceful shutdown controlled by `cancel`.
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
     let port = engine.config().server.port;
     let state = AppState::new(Arc::clone(&engine));

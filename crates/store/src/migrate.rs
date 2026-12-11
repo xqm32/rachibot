@@ -13,7 +13,7 @@ pub(crate) const MIGRATIONS: &[(u32, &str)] = &[(1, SCHEMA_V1_SQL)];
 /// Latest embedded SQLite schema version (`PRAGMA user_version`).
 pub const LATEST_SCHEMA_VERSION: u32 = 1;
 
-/// Summary returned by [`Db::open_and_migrate`].
+/// Summary returned by [`crate::Db::open_and_migrate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaMigrationReport {
     pub from_version: u32,

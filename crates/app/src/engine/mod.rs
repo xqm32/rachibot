@@ -1,4 +1,4 @@
-//! Unified streaming-first AI & skill orchestration engine (`rb-engine`).
+//! Unified streaming-first AI & skill orchestration engine.
 
 mod eval;
 pub mod guards;
@@ -207,7 +207,7 @@ impl Engine {
         res
     }
 
-    /// Runs `req` and yields incremental [`TurnEvent`]s for `curl` SSE and Telegram progressive edit.
+    /// Runs `req` and yields incremental [`TurnEvent`]s for `curl` SSE and Telegram/Discord progressive editing.
     pub fn run_stream(&self, req: Request) -> TurnStream {
         let rt = Arc::clone(&self.rt);
         let guards = Arc::clone(&self.guards);

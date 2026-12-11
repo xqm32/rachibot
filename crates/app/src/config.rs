@@ -1,7 +1,7 @@
 //! Application configuration loaded from environment variables.
 //!
 //! Fields are grouped by domain (`server`, `providers`, `s3`, `logs_s3`,
-//! `telegram`, `memos`, `integrations`), and sensitive credentials are wrapped
+//! `telegram`, `discord`, `memos`, `integrations`), and sensitive credentials are wrapped
 //! in [`Secret`] so accidental `{cfg:?}` logging never leaks key material.
 
 use std::fmt;

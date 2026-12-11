@@ -101,20 +101,30 @@ fn render_skill_detail(skill: SkillId, loc: Locale, txt: &HelpText) -> String {
         cat.slug(),
         skill.summary(loc)
     );
+    let colon = if matches!(loc, Locale::Zh) {
+        "："
+    } else {
+        ": "
+    };
     let trigs: Vec<String> = skill.triggers().iter().map(|t| format!("/x {t}")).collect();
     if !trigs.is_empty() {
-        let _ = write!(out, "\n• {}：{}", txt.triggers_label, trigs.join(" · "));
+        let _ = write!(
+            out,
+            "\n• {}{colon}{}",
+            txt.triggers_label,
+            trigs.join(" · ")
+        );
     }
     if !skill.tags().is_empty() {
         let tags: Vec<String> = skill.tags().iter().map(|t| format!("#{t}")).collect();
-        let _ = write!(out, "\n• {}：{}", txt.tags_label, tags.join(" · "));
+        let _ = write!(out, "\n• {}{colon}{}", txt.tags_label, tags.join(" · "));
     }
     let prefixed = if skill.supports_prefixed_model() {
         txt.yes
     } else {
         txt.no
     };
-    let _ = write!(out, "\n• {}：{prefixed}", txt.prefixed_label);
+    let _ = write!(out, "\n• {}{colon}{prefixed}", txt.prefixed_label);
     out
 }
 

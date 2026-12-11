@@ -243,7 +243,7 @@ impl<'a> SkillContext<'a> {
         self.inv.tags.has(name)
     }
 
-    /// Returns the latest value for tag `name`, if provided.
+    /// Returns the first value for tag `name`, if provided.
     pub fn tag(self, name: &str) -> Option<&'a str> {
         self.inv.tags.first(name)
     }

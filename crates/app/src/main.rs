@@ -1,4 +1,4 @@
-//! Main production binary (`rachibot`) with zero Redis dependencies.
+//! Main production binary (`rachibot`) backed by embedded SQLite.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,9 +24,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the HTTP server (QQ fixed protocol, curl SSE, Memos & Telegram webhooks).
+    /// Start the HTTP server (QQ fixed protocol, curl SSE, webhooks) and Discord Gateway if configured.
     Serve,
-    /// Start the Telegram long-polling bot.
+    /// Start standalone Telegram long-polling and/or Discord Gateway bot mode.
     Bot,
     /// Apply embedded SQLite schema migrations (`PRAGMA user_version`) and exit.
     Migrate {
@@ -240,6 +240,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             discord = caps.discord,
             memos = caps.memos,
             fuzzy_match = caps.fuzzy_match,
+            cer = caps.cer,
             aliyun = caps.aliyun,
             api_auth = caps.api_auth,
             otel = otel.is_enabled(),

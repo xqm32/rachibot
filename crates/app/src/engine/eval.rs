@@ -143,12 +143,12 @@ async fn stream_ai_plan_inner(
     true
 }
 
-/// Evaluates `plan` into `(Reply, memo_body)` for buffered/`race` execution.
 static VERSUS_ALL_FAILED: rb_core::i18n::LocaleTable<&'static str> = rb_core::i18n::LocaleTable {
     zh: &"所有对比模型均执行失败",
     en: &"All contenders failed",
 };
 
+/// Evaluates `plan` into `(Reply, memo_body)` for buffered/`race` execution.
 pub(crate) async fn evaluate_ai_plan(
     rt: &Runtime,
     plan: ResolvedAIPlan,

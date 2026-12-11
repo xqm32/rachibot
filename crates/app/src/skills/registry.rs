@@ -333,7 +333,7 @@ define_skills! {
     Arxiv    => "arxiv", Geek, async, geek::arxiv::run,    ["arxiv", "paper", "论文"]   prefixed: true,
         "获取 arXiv 论文摘要卡或交由 AI 精读", "Fetch arXiv paper card or AI breakdown";
     Bilibili => "bv",    Geek, async, geek::bilibili::run, ["bv", "bili", "b站"]        prefixed: true,
-        "提取 B 站视频信息或结合字幕 AI 总结", "Inspect Bilibili video details or AI summary";
+        "提取 B 站视频信息或由 AI 结合简介总结", "Inspect Bilibili video details or AI summary";
     Wiki     => "wiki",  Geek, async, geek::wiki::run,     ["wiki", "维基"]             prefixed: true,
         "检索维基百科摘要或结合提问回答", "Lookup Wikipedia summary or ask AI with context";
     Xkcd     => "xkcd",  Geek, async, geek::xkcd::run,     ["xkcd"]                     prefixed: true,
@@ -369,7 +369,7 @@ define_skills! {
     Ip      => "ip",      Dev, async, dev::network::run_ip,       ["ip"],
         "查询 IP 归属地与 ASN 信息（支持 #z 摘要）", "Lookup IP geolocation & ASN info (#z compact)";
     Resolve => "resolve", Dev, async, dev::network::run_resolve,  ["resolve", "dns"],
-        "执行 DNS A/AAAA 解析", "Resolve DNS A/AAAA records";
+        "执行 DNS 记录解析（Google DoH）", "Resolve DNS records (Google DoH)";
     Tls     => "tls",     Dev, async, dev::network::run_tls,      ["tls", "cert"],
         "检测域名 TLS 证书链、SAN 与过期时间", "Inspect remote TLS certificate chain & expiry";
     Gh      => "gh",      Dev, async, dev::registry::run_gh,      ["gh"],
@@ -399,9 +399,9 @@ define_skills! {
     Lol          => "lol",   Gaming, async, gaming::esports::run_lol,   ["lol"]   prefixed: true,
         "查询英雄联盟赛事数据或结合 AI 战报分析", "Inspect LOL esports data or AI match analysis";
     Lolm         => "lolm",  Gaming, async, gaming::esports::run_lolm,  ["lolm"],
-        "查询最近一场已结束的 LOL 对局详情", "Show latest finished LOL match details";
+        "查询 LOL 赛事赛程与评分（/x match lol 快捷命令）", "Show LOL esports schedule & grades (shorthand for /x match lol)";
     Csm          => "csm",   Gaming, async, gaming::esports::run_csm,   ["csm"],
-        "查询最近一场 CS 赛事战报", "Show latest CS esports match report";
+        "查询 CS 赛事赛程与评分（/x match cs 快捷命令）", "Show CS esports schedule & grades (shorthand for /x match cs)";
     Valm         => "valm",  Gaming, async, gaming::esports::run_valm,  ["valm"],
-        "查询最近一场 VALORANT 赛事战报", "Show latest VALORANT esports match report";
+        "查询 VALORANT 赛事赛程与评分（/x match val 快捷命令）", "Show VALORANT esports schedule & grades (shorthand for /x match val)";
 }

@@ -22,5 +22,5 @@ description = "Run full local CI quality gate (fmt, clippy, tests, audit)"
 depends = ["check", "test", "audit"]
 
 [tasks.release]
-description = "Build LTO-optimized stripped release binaries"
+description = "Build LTO-optimized stripped release binary"
 run = "cargo build --workspace --release"

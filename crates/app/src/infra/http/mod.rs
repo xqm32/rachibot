@@ -171,7 +171,8 @@ impl HttpClients {
     }
 }
 
-/// Returns a process-wide `rustls::ClientConfig` populated with `webpki-roots` for TLS inspection.
+/// Returns a process-wide `rustls::ClientConfig` populated with `webpki-roots` for TLS inspection
+/// and Discord Gateway WebSocket connections.
 pub fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
     static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     TLS_CFG.get_or_init(|| {

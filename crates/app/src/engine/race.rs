@@ -25,7 +25,7 @@ const MEMO_DETACH_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MEMO_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Executes an AI plan under `race_timeout`, detaching into a Memos placeholder if it exceeds
-/// the timeout (or aborting and returning `TimeoutUnavailable` when Memos is unconfigured).
+/// the timeout (or aborting with `ErrorKind::Unavailable` when Memos is unconfigured).
 pub(crate) async fn execute_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,

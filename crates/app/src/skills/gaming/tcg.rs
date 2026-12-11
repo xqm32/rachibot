@@ -42,7 +42,7 @@ static TCG_TEXT: LocaleTable<TcgText> = LocaleTable {
     },
 };
 
-/// Ordered YAML key-value list preserving declaration order (mirrors Go `yaml.Node`).
+/// Ordered YAML key-value list preserving declaration order.
 struct OrderedPairs(Vec<(String, String)>);
 
 impl<'de> Deserialize<'de> for OrderedPairs {

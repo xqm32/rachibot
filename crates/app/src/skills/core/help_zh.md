@@ -25,7 +25,7 @@
 
 2. 链接抓取与流式输出
 • 网页抓正文 — 消息或引用带链接时加 #links 自动抓取网页/PDF（如 /x/g#links），搭配 #cheerio 或 /x pref cheerio on 提取纯净正文
-• 流式推送 — `curl` 请求携带 Accept: text/event-stream 时实时输出 SSE 事件流；Telegram 会流式渐进编辑消息
+• 流式推送 — `curl` 请求携带 Accept: text/event-stream 时实时输出 SSE 事件流；Telegram / Discord 会流式渐进编辑消息
 
 3. 上下文与偏好切换
 • /x clear — 清空当前会话记忆

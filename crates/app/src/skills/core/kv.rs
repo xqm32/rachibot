@@ -1,4 +1,4 @@
-//! Persistent alias/prompt/config KV skills (`set`, `get`, `history`, `del`).
+//! Persistent alias/prompt/config KV skills (`set`, `get`, `ls`, `history`, `del`).
 
 use rb_core::i18n::LocaleTable;
 use rb_core::media::{collapse_whitespace, split_first_word, truncate_chars};

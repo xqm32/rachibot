@@ -25,7 +25,7 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 
 1.2 Links & Streaming
 • Web link reader — Add #links (e.g. /x/g#links) to fetch URLs/PDFs from the message or reply; pair with #cheerio or /x pref cheerio on for clean HTML5 text extraction
-• Streaming output — Send Accept: text/event-stream with curl for live SSE events; Telegram edits messages progressively
+• Streaming output — Send Accept: text/event-stream with curl for live SSE events; Telegram and Discord edit messages progressively
 
 1.3 Context & Preferences
 • /x clear — Clear conversation memory in this chat

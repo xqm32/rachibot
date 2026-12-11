@@ -254,7 +254,7 @@ const fn last_sunday_day(year: i64, month: u32) -> u32 {
     dim - last_wd
 }
 
-/// Computes `(offset_secs, tz_abbr)` for supported city IANA names or `UTC±H[:MM]` specs at `unix_secs`.
+/// Computes `(offset_secs, tz_abbr)` for supported city IANA zone names at `unix_secs`.
 pub fn city_utc_offset_secs(zone: &str, unix_secs: i64) -> Option<(i64, &'static str)> {
     let (year, ..) = unix_secs_to_utc_parts(unix_secs);
     match zone {

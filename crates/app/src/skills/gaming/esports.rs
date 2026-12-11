@@ -53,7 +53,7 @@ static ESPORTS_TEXT: LocaleTable<EsportsText> = LocaleTable {
         lol_no_active_games: "📭 No active LOL tournaments right now",
         lol_no_matches_day: "📭 No LOL matches scheduled for that date",
         lol_match_not_found: "No matching LOL match found: {q}",
-        lol_missing_token: "LOL match API token is not configured (LOL_API_TOKEN)",
+        lol_missing_token: "LOL match API token is not configured (LOL_API_TOKEN or $lol)",
         lol_analyst_prompt: "You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance using clean bullet points without Markdown tables.",
     },
 };

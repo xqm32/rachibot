@@ -54,7 +54,7 @@ static HOYO_TEXT: LocaleTable<HoyoText> = LocaleTable {
         hours_only: "{h}小时",
         hours_mins: "{h}小时{m}分",
         mins_only: "{m}分",
-        footer_overview: "💡 仅展示核心期数；指定游戏名（/x hoyo 原神）或加 /x#all 查看全部，筛选：/x hoyo bp / 卡池 / 7d",
+        footer_overview: "💡 仅展示核心期数；指定游戏名（/x hoyo 原神）或加 #all 查看全部，筛选：/x hoyo bp / 卡池 / 7d",
         footer_filtered: "💡 图例：🔴 ≤3天  🟡 ≤7天  🟢 >7天  🔜 即将开始",
         game_names: [
             ("ys", "原神"),

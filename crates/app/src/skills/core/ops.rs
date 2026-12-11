@@ -1,4 +1,4 @@
-//! Operational catalog, usage, credit, cloud balance, and logs skills.
+//! Operational status, catalog, usage, credit, cloud balance, and logs skills.
 
 use std::fmt::Write as _;
 use std::time::Duration;

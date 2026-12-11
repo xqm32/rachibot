@@ -382,7 +382,7 @@ impl RequestDedup {
     }
 }
 
-/// Shared request guard bundle owned by [`crate::Engine`].
+/// Shared request guard bundle owned by [`crate::engine::Engine`].
 #[derive(Debug, Clone)]
 pub struct Guards {
     pub limiter: RateLimiter,

@@ -1,5 +1,5 @@
 //! Unified `rachibot` application crate: configuration, runtime adapters, static skills,
-//! streaming AI orchestration engine, and HTTP/SSE + Telegram edge delivery.
+//! streaming AI orchestration engine, and HTTP/SSE, Telegram, and Discord edge delivery.
 //!
 //! ## Internal Layering (Strictly Acyclic DAG, enforced by `architecture_tests`)
 //!
@@ -11,7 +11,7 @@
 //! - [`infra`]: Pooled SSRF-safe HTTP, SQLite runtime container (`Runtime`), clients, AI providers.
 //! - [`skills`]: Static `SkillId` dispatch, `SkillContext`, and decentralized domain skills.
 //! - [`engine`]: Request preparation, race/eval/plan orchestration, rate/dedup guards, metrics.
-//! - [`edge`]: Axum HTTP/SSE endpoints, webhook handlers, and Telegram polling/rendering.
+//! - [`edge`]: Axum HTTP/SSE endpoints, webhook handlers, Telegram polling/rendering, and Discord Gateway/REST.
 
 pub mod config;
 pub mod edge;
