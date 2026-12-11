@@ -4,7 +4,6 @@ members = [
     "crates/core",
     "crates/store",
     "crates/app",
-    "crates/migrate",
 ]
 
 [workspace.package]
@@ -47,9 +46,7 @@ memchr = "2"
 mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 proptest = "1"
-quick_cache = { version = "0.8", default-features = false, features = ["custom-hasher", "stats"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
-redis = { version = "1", default-features = false, features = ["tls-rustls", "tls-rustls-webpki-roots"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "gzip", "deflate", "multipart"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }

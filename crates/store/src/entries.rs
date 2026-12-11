@@ -9,7 +9,6 @@ use rb_core::{DomainError, ErrorKind, Result};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::cache::CacheLookup;
 use crate::{Db, next_prefix_bound, sqlite_err};
 
 const MAX_REVISIONS_PER_ENTRY: i64 = 42;
@@ -130,14 +129,9 @@ impl<'a> EntriesRepo<'a> {
         Self { db }
     }
 
-    /// Reads an entry value as a shared `Arc<str>` via O(1) hot cache and read-only WAL connection.
+    /// Reads an entry value as a shared `Arc<str>` from SQLite.
     pub fn get_arc(&self, kind: EntryKind, name: &str) -> Result<Option<Arc<str>>> {
-        match self.db.caches.get_entry(kind, name) {
-            CacheLookup::Present(v) => return Ok(Some(v)),
-            CacheLookup::Absent => return Ok(None),
-            CacheLookup::Miss => {}
-        }
-        let val = self.db.with_read(|conn| {
+        let val = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
                 .map_err(sqlite_err("prepare get entry"))?;
@@ -145,48 +139,40 @@ impl<'a> EntriesRepo<'a> {
                 .optional()
                 .map_err(sqlite_err("get entry"))
         })?;
-        let arc_val: Option<Arc<str>> = val.map(Arc::from);
-        self.db.caches.put_entry(kind, name, arc_val.clone());
-        Ok(arc_val)
+        Ok(val.map(Arc::from))
     }
 
-    /// Reads a single entry value via O(1) hot cache + read-only WAL connection.
+    /// Reads a single entry value from SQLite.
     pub fn get(&self, kind: EntryKind, name: &str) -> Result<Option<String>> {
-        Ok(self.get_arc(kind, name)?.map(|v| v.as_ref().to_string()))
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
+                .map_err(sqlite_err("prepare get entry"))?;
+            stmt.query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(sqlite_err("get entry"))
+        })
     }
 
-    /// Reads multiple entries of `kind` in order, resolving hits from the O(1) hot cache without cloning.
+    /// Reads multiple entries of `kind` in order using one locked SQLite pass.
     pub fn get_batch(&self, kind: EntryKind, names: &[&str]) -> Result<Vec<Option<Arc<str>>>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let (mut out, missing_indices) = self.db.caches.get_entries_batch(kind, names);
-
-        if !missing_indices.is_empty() {
-            let fetched = self.db.with_read(|conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
-                    .map_err(sqlite_err("prepare get_batch entries"))?;
-                let mut res = Vec::with_capacity(missing_indices.len());
-                for &idx in &missing_indices {
-                    let val = stmt
-                        .query_row(params![kind.as_str(), names[idx]], |row| {
-                            row.get::<_, String>(0)
-                        })
-                        .optional()
-                        .map_err(sqlite_err("query get_batch entries"))?;
-                    res.push((idx, val));
-                }
-                Ok(res)
-            })?;
-            for (idx, val) in fetched {
-                let arc_val: Option<Arc<str>> = val.map(Arc::from);
-                self.db.caches.put_entry(kind, names[idx], arc_val.clone());
-                out[idx] = arc_val;
+        self.db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
+                .map_err(sqlite_err("prepare get_batch entries"))?;
+            let mut out = Vec::with_capacity(names.len());
+            for &name in names {
+                let val = stmt
+                    .query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
+                    .optional()
+                    .map_err(sqlite_err("query get_batch entries"))?;
+                out.push(val.map(Arc::from));
             }
-        }
-
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Lists entries under `kind` matching optional name `prefix` using an index-backed range scan.
@@ -195,7 +181,7 @@ impl<'a> EntriesRepo<'a> {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut out = Vec::new();
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Entry> {
                 Ok(Entry {
@@ -264,7 +250,7 @@ impl<'a> EntriesRepo<'a> {
         updated_by: &str,
         now_unix: i64,
     ) -> Result<()> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin entries::set"))?;
@@ -311,14 +297,12 @@ impl<'a> EntriesRepo<'a> {
             }
             tx.commit().map_err(sqlite_err("commit entries::set"))?;
             Ok(())
-        })?;
-        self.db.caches.put_entry(kind, name, Some(Arc::from(value)));
-        Ok(())
+        })
     }
 
     /// Deletes an entry (returns `true` if deleted). Revision history stays intact unless manually cleared.
     pub fn delete(&self, kind: EntryKind, name: &str) -> Result<bool> {
-        let deleted = self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("DELETE FROM entries WHERE kind = ?1 AND name = ?2")
                 .map_err(sqlite_err("prepare delete entry"))?;
@@ -326,14 +310,12 @@ impl<'a> EntriesRepo<'a> {
                 .execute(params![kind.as_str(), name])
                 .map_err(sqlite_err("delete entry"))?;
             Ok(count > 0)
-        })?;
-        self.db.caches.put_entry(kind, name, None);
-        Ok(deleted)
+        })
     }
 
     /// Returns typed revisions in chronological order (oldest -> newest, up to 42).
     pub fn revisions(&self, kind: EntryKind, name: &str) -> Result<Vec<EntryRevision>> {
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, value, updated_by, updated_at
@@ -360,7 +342,7 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Resolves alias chains up to `max_hops` (`42`), hitting the O(1) cache first and rejecting cycles.
+    /// Resolves alias chains up to `max_hops` (`42`), rejecting empty targets and cycles.
     pub fn resolve_alias(&self, start: &[String], max_hops: usize) -> Result<ResolvedChain> {
         if start.is_empty() {
             return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {

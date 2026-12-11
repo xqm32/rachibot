@@ -6,7 +6,6 @@ use std::sync::Arc;
 use rb_core::{DomainError, Locale, Result, SessionKey};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::cache::CacheLookup;
 use crate::{Db, sqlite_err};
 
 /// Scoped user preferences row (`user_prefs`).
@@ -90,15 +89,10 @@ impl<'a> PrefsRepo<'a> {
         Self { db }
     }
 
-    /// Reads raw preference overrides for `(user_id, scope)` via O(1) hot cache + read-only WAL connection.
+    /// Reads raw preference overrides for `(user_id, scope)` from SQLite.
     pub fn get(&self, user_id: &str, scope: &str) -> Result<Option<UserPref>> {
         let scope = if scope.is_empty() { "global" } else { scope };
-        match self.db.caches.get_pref(user_id, scope) {
-            CacheLookup::Present(v) => return Ok(Some(v)),
-            CacheLookup::Absent => return Ok(None),
-            CacheLookup::Miss => {}
-        }
-        let pref = self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT context_enabled, cheerio_enabled, context_len, lang, extra_json
@@ -108,9 +102,7 @@ impl<'a> PrefsRepo<'a> {
             stmt.query_row(params![user_id, scope], row_to_pref)
                 .optional()
                 .map_err(sqlite_err("get user_pref"))
-        })?;
-        self.db.caches.put_pref(user_id, scope, pref.clone());
-        Ok(pref)
+        })
     }
 
     /// Loads effective preferences merging `session.group` override on top of `"global"`.
@@ -125,7 +117,7 @@ impl<'a> PrefsRepo<'a> {
         Ok(scoped.merge_over(&global))
     }
 
-    /// Atomically updates `(user_id, scope)` preferences under `BEGIN IMMEDIATE` and refreshes cache.
+    /// Atomically updates `(user_id, scope)` preferences under `BEGIN IMMEDIATE`.
     pub fn update(
         &self,
         user_id: &str,
@@ -133,7 +125,7 @@ impl<'a> PrefsRepo<'a> {
         f: impl FnOnce(&mut UserPref),
     ) -> Result<UserPref> {
         let scope = if scope.is_empty() { "global" } else { scope };
-        let updated = self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin update_pref"))?;
@@ -179,26 +171,20 @@ impl<'a> PrefsRepo<'a> {
             }
             tx.commit().map_err(sqlite_err("commit update_pref"))?;
             Ok(pref)
-        })?;
-        self.db
-            .caches
-            .put_pref(user_id, scope, Some(updated.clone()));
-        Ok(updated)
+        })
     }
 
-    /// Deletes preference overrides for `(user_id, scope)` and caches absence.
+    /// Deletes preference overrides for `(user_id, scope)`.
     pub fn reset(&self, user_id: &str, scope: &str) -> Result<()> {
         let scope = if scope.is_empty() { "global" } else { scope };
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("DELETE FROM user_prefs WHERE user_id = ?1 AND scope = ?2")
                 .map_err(sqlite_err("prepare reset user_prefs"))?;
             stmt.execute(params![user_id, scope])
                 .map_err(sqlite_err("reset user_prefs"))?;
             Ok(())
-        })?;
-        self.db.caches.put_pref(user_id, scope, None);
-        Ok(())
+        })
     }
 }
 

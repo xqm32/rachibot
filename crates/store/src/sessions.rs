@@ -51,7 +51,7 @@ impl<'a> SessionsRepo<'a> {
         let capped_limit = i64::try_from(limit)
             .unwrap_or(MAX_CONTEXT_TURNS)
             .min(MAX_CONTEXT_TURNS);
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT messages_json FROM (
@@ -107,7 +107,7 @@ impl<'a> SessionsRepo<'a> {
             )
         })?;
 
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin append_turn"))?;
@@ -173,7 +173,7 @@ impl<'a> SessionsRepo<'a> {
     /// Clears conversation context for `session` (`ON DELETE CASCADE` removes child turns).
     /// Returns `true` when an active/stored session existed and was deleted.
     pub fn clear_context(&self, session: SessionKey<'_>) -> Result<bool> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "DELETE FROM sessions WHERE user_id = ?1 AND group_id = ?2 AND thread = ''",
@@ -203,7 +203,7 @@ impl<'a> SessionsRepo<'a> {
         let last_cost = usage.cost;
         let cost_delta = last_cost.unwrap_or(0.0);
 
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "INSERT INTO session_usage (
@@ -262,7 +262,7 @@ impl<'a> SessionsRepo<'a> {
         session: SessionKey<'_>,
         now_unix: i64,
     ) -> Result<Option<UsageSummary>> {
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT last_model, last_in, last_out, last_reasoning, last_total, last_cost,

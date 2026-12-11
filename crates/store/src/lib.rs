@@ -1,10 +1,9 @@
 //! SQLite-native, DX-first embedded storage layer (`rb-store`).
 //!
-//! Built on `STRICT` + `WITHOUT ROWID` SQLite tables, WAL split reader/writer connections,
-//! transactional `PRAGMA user_version` schema migrations, `quick_cache` S3-FIFO hot caches, and
-//! zero-cost typed domain repositories (`db.entries()`, `db.prefs()`, `db.sessions()`, `db.namespace()`).
+//! Built on `STRICT` + `WITHOUT ROWID` SQLite tables, WAL mode, transactional
+//! `PRAGMA user_version` schema migrations, and zero-cost typed domain repositories
+//! (`db.entries()`, `db.prefs()`, `db.sessions()`, `db.namespace()`).
 
-mod cache;
 pub mod entries;
 mod migrate;
 pub mod plugin_kv;
@@ -21,32 +20,20 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub use cache::CacheStatsSnapshot;
-use cache::HotCaches;
 pub use entries::{
     EntriesRepo, Entry, EntryKind, EntryRevision, ResolvedChain, normalize_alias_name,
     parse_logical_key,
 };
 use migrate::run_schema_migrations;
-pub use migrate::{ImportStats, LATEST_SCHEMA_VERSION, MigrationSnapshot, SchemaMigrationReport};
+pub use migrate::{LATEST_SCHEMA_VERSION, SchemaMigrationReport};
 pub use plugin_kv::{KvMutation, Namespace, PluginEntry, RawNamespace};
 pub use prefs::{PrefsRepo, UserPref};
 pub use sessions::{SessionsRepo, UsageSummary};
 
-#[derive(Debug, Clone)]
-enum DbPool {
-    Shared(Arc<Mutex<Connection>>),
-    Split {
-        reader: Arc<Mutex<Connection>>,
-        writer: Arc<Mutex<Connection>>,
-    },
-}
-
-/// Embedded SQLite repository handle with WAL reader/writer pooling, S3-FIFO caches, and typed sub-repos.
+/// Embedded SQLite repository handle with WAL connection and typed sub-repos.
 #[derive(Debug, Clone)]
 pub struct Db {
-    pool: DbPool,
-    caches: Arc<HotCaches>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 /// Aggregate row counts and SQLite storage page metrics returned by [`Db::stats`].
@@ -74,7 +61,7 @@ pub struct MetaRepo<'a> {
 impl MetaRepo<'_> {
     /// Reads a metadata value from `meta`.
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM meta WHERE key = ?1")
                 .map_err(sqlite_err("prepare get meta"))?;
@@ -86,7 +73,7 @@ impl MetaRepo<'_> {
 
     /// Upserts a metadata key-value pair in `meta`.
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -101,7 +88,7 @@ impl MetaRepo<'_> {
 
     /// Deletes a metadata key from `meta`, returning `true` if it existed.
     pub fn delete(&self, key: &str) -> Result<bool> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("DELETE FROM meta WHERE key = ?1")
                 .map_err(sqlite_err("prepare delete meta"))?;
@@ -120,8 +107,8 @@ impl Db {
         Ok(db)
     }
 
-    /// Opens (or creates) a SQLite WAL database at `path` with split reader/writer WAL connections,
-    /// runs versioned schema migrations, and returns both [`Db`] and a [`SchemaMigrationReport`].
+    /// Opens (or creates) a SQLite WAL database at `path`, runs versioned schema migrations,
+    /// and returns both [`Db`] and a [`SchemaMigrationReport`].
     pub fn open_and_migrate(path: &Path) -> Result<(Self, SchemaMigrationReport)> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -134,48 +121,29 @@ impl Db {
                 )
             })?;
         }
-        let writer_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut writer = Connection::open_with_flags(path, writer_flags)
-            .map_err(sqlite_err("open sqlite writer connection"))?;
-        writer
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
-                 PRAGMA busy_timeout = 5000;
-                 PRAGMA cache_size = -2000;
-                 PRAGMA mmap_size = 0;
-                 PRAGMA temp_store = FILE;
-                 PRAGMA journal_size_limit = 4194304;
-                 PRAGMA auto_vacuum = INCREMENTAL;
-                 PRAGMA foreign_keys = ON;",
-            )
-            .map_err(sqlite_err("apply sqlite writer pragmas"))?;
-        let report = run_schema_migrations(&mut writer)?;
-        writer.set_prepared_statement_cache_capacity(64);
-
-        let reader_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let reader = Connection::open_with_flags(path, reader_flags)
-            .map_err(sqlite_err("open sqlite reader connection"))?;
-        reader
-            .execute_batch(
-                "PRAGMA busy_timeout = 5000;
-                 PRAGMA cache_size = -512;
-                 PRAGMA mmap_size = 0;
-                 PRAGMA temp_store = FILE;
-                 PRAGMA query_only = ON;",
-            )
-            .map_err(sqlite_err("apply sqlite reader pragmas"))?;
-        reader.set_prepared_statement_cache_capacity(64);
+        let mut conn = Connection::open_with_flags(path, flags)
+            .map_err(sqlite_err("open sqlite connection"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -2000;
+             PRAGMA mmap_size = 0;
+             PRAGMA temp_store = FILE;
+             PRAGMA journal_size_limit = 4194304;
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(sqlite_err("apply sqlite pragmas"))?;
+        let report = run_schema_migrations(&mut conn)?;
+        conn.set_prepared_statement_cache_capacity(64);
 
         Ok((
             Self {
-                pool: DbPool::Split {
-                    reader: Arc::new(Mutex::new(reader)),
-                    writer: Arc::new(Mutex::new(writer)),
-                },
-                caches: Arc::new(HotCaches::default()),
+                conn: Arc::new(Mutex::new(conn)),
             },
             report,
         ))
@@ -195,26 +163,12 @@ impl Db {
         let _report = run_schema_migrations(&mut conn)?;
         conn.set_prepared_statement_cache_capacity(64);
         Ok(Self {
-            pool: DbPool::Shared(Arc::new(Mutex::new(conn))),
-            caches: Arc::new(HotCaches::default()),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    pub(crate) fn with_read<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let lock = match &self.pool {
-            DbPool::Shared(conn) => conn,
-            DbPool::Split { reader, .. } => reader,
-        };
-        let mut guard = lock.lock();
-        f(&mut guard)
-    }
-
-    pub(crate) fn with_write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let lock = match &self.pool {
-            DbPool::Shared(conn) => conn,
-            DbPool::Split { writer, .. } => writer,
-        };
-        let mut guard = lock.lock();
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut guard = self.conn.lock();
         f(&mut guard)
     }
 
@@ -253,20 +207,15 @@ impl Db {
 
     /// Returns the current SQLite `PRAGMA user_version`.
     pub fn schema_version(&self) -> Result<u32> {
-        self.with_read(|conn| {
+        self.with_conn(|conn| {
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .map_err(sqlite_err("read sqlite schema version"))
         })
     }
 
-    /// Returns a point-in-time snapshot of S3-FIFO hot-cache hits and misses.
-    pub fn cache_stats(&self) -> CacheStatsSnapshot {
-        self.caches.stats()
-    }
-
     /// Checks database readiness.
     pub fn ping(&self) -> Result<()> {
-        self.with_read(|conn| {
+        self.with_conn(|conn| {
             conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
                 .map_err(sqlite_err("sqlite ping"))?;
             Ok(())
@@ -275,7 +224,7 @@ impl Db {
 
     /// Returns table row counts and SQLite page/freelist metrics (useful for `rachibot doctor`).
     pub fn stats(&self) -> Result<DbStats> {
-        self.with_read(|conn| {
+        self.with_conn(|conn| {
             let (entries, revisions, user_prefs, sessions, session_turns, session_usage, plugin_kv) = conn
                 .query_row(
                     "SELECT
@@ -332,7 +281,7 @@ impl Db {
     /// Purges expired rows across TTL tables and runs incremental vacuum, `optimize`,
     /// passive WAL checkpoint, and SQLite memory shrinking.
     pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
-        self.with_write(|conn| {
+        self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin purge_expired"))?;
@@ -543,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn prefs_extra_typed_plugin_kv_and_cache_stats() {
+    fn prefs_extra_typed_plugin_kv_and_ttl_purge() {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         struct Note {
             title: String,
@@ -603,25 +552,12 @@ mod tests {
         let purged = db.purge_expired(1300).unwrap();
         assert_eq!(purged, 1);
         assert_eq!(notes.list_scope("grp1", 1300).unwrap().len(), 1);
-
-        // quick_cache tracks hits & misses
-        assert_eq!(db.entries().get(EntryKind::Kv, "alpha").unwrap(), None);
-        db.entries()
-            .set(EntryKind::Kv, "alpha", "one", "u1", 10)
-            .unwrap();
-        assert_eq!(
-            db.entries().get(EntryKind::Kv, "alpha").unwrap().as_deref(),
-            Some("one")
-        );
-        let stats = db.cache_stats();
-        assert!(stats.entry_hits >= 1);
-        assert!(stats.entry_misses >= 1);
     }
 
     #[test]
-    fn wal_split_reader_writer_and_schema_version_guards() {
+    fn wal_mode_and_schema_version_guards() {
         let dir = std::env::temp_dir().join(format!(
-            "rb-wal-split-{}",
+            "rb-wal-check-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
@@ -634,11 +570,9 @@ mod tests {
         assert_eq!(r1.applied, 1);
         assert_eq!(db1.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
 
-        // Writer commits; read-only WAL connection reads it immediately
         db1.entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 42)
             .unwrap();
-        db1.caches.clear_all();
         assert_eq!(
             db1.entries().get(EntryKind::Alias, "g").unwrap().as_deref(),
             Some("gemini/gemini-2.5-flash")
@@ -652,7 +586,7 @@ mod tests {
         let (db2, r2) = Db::open_and_migrate(&db_path).unwrap();
         assert_eq!(r2.from_version, LATEST_SCHEMA_VERSION);
         assert_eq!(r2.applied, 0);
-        db2.with_write(|conn| {
+        db2.with_conn(|conn| {
             conn.pragma_update(None, "user_version", 999)
                 .map_err(sqlite_err("set future user_version"))
         })

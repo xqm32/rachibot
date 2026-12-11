@@ -31,14 +31,11 @@ BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
 
 1. Attach a persistent Volume mounted at `/data`.
 2. Set `DB_PATH=/data/rachibot.db` (defaults to `./data/rachibot.db`).
-3. Deploy from the [Dockerfile](Dockerfile) (`FROM scratch` minimal image containing static `musl` binaries `/rachibot` and `/rachibot-migrate` + CA bundle, default `serve` on `$PORT` `3000`, zero shell wrapper).
+3. Deploy from the [Dockerfile](Dockerfile) (`FROM scratch` minimal image containing the static `musl` binary `/rachibot` + CA bundle, default `serve` on `$PORT` `3000`, zero shell wrapper).
 
-### Database & One-Shot Redis Migration
+### Database & Schema Migrations
 
-- **Automatic SQLite Schema Migrations**: Every `rachibot serve`, `rachibot bot`, `rachibot migrate`, `rachibot doctor`, and `rachibot-migrate` startup runs embedded `PRAGMA user_version` schema migrations before handling requests.
-- **One-Shot Migration from Legacy Redis (`rb:v2:*`)**:
-  1. **Automatic on startup** (recommended for volume-mounted containers): when `REDIS_URL` / `REDIS_PRIVATE_URL` / `VALKEY_URL` (or `AUTO_MIGRATE_REDIS=1`) is present and SQLite `meta.migrated_from_redis` is not yet set, `rachibot` automatically invokes `/rachibot-migrate --skip-if-migrated` after mounting `/data` and before starting listeners (set `SKIP_STARTUP_MIGRATE=1` to bypass). Subsequent restarts skip spawning the migrator in ~5µs while `rachibot` itself maintains zero `redis` crate dependencies.
-  2. **Manual dry-run / import**:
+Every `rachibot serve`, `rachibot bot`, `rachibot migrate`, and `rachibot doctor` startup automatically runs embedded `PRAGMA user_version` schema migrations before handling requests.
 
 ```bash
 # Run SQLite schema migrations only
@@ -46,12 +43,6 @@ BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
 
 # Verify DB + runtime capability matrix in container
 /rachibot doctor --db-path /data/rachibot.db
-
-# Preview Redis rb:v2:* keys & counts without writing
-/rachibot-migrate --redis-url "$REDIS_URL" --db-path /data/rachibot.db --dry-run
-
-# Perform atomic import into SQLite during maintenance window
-/rachibot-migrate --redis-url "$REDIS_URL" --db-path /data/rachibot.db --skip-if-migrated
 ```
 
 ## DSL Syntax
@@ -76,22 +67,21 @@ Commands use a single whitespace-free header followed by the message:
 ```text
 crates/
 ├── core/      (rb-core)         Zero-I/O domain core: ADTs, decentralized `LocaleTable<T>` & stateless `LocaleSelect` i18n (`i18n.rs`), deferred `DomainError`, LL(1) DSL, HTML5, calendar time, lean `ui` primitives (`usage`, `compact_count`, `bar`, `DIVIDER`), `TurnEvent`
-├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, split WAL reader/writer, transactional `PRAGMA user_version` migrations, `quick_cache` S3-FIFO hot caches, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
-├── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
-│   ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
-│   ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
-│   ├── skills/                  Modular `context.rs` / `registry.rs` (`define_skills!`) / `dispatch.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
-│   ├── engine/                  Modular prepare, spawn_blocking persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
-│   ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Memos/Telegram webhooks + Telegram long polling & callbacks
-│   └── testing.rs               In-memory TestApp & shared TLS/HTTP test fixture (#[cfg(test)])
-└── migrate/   (rachibot-migrate)Isolated one-shot Redis rb:v2:* -> SQLite CLI (`parse.rs`, `import.rs`, `lib.rs`; zero HTTP/AI dependencies)
+├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, single WAL connection, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
+└── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
+    ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
+    ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
+    ├── skills/                  Compact single-line `registry.rs` (`define_skills!`), `dispatch.rs`, `context.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
+    ├── engine/                  Modular prepare, spawn_blocking persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
+    ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Memos/Telegram webhooks + Telegram long polling & callbacks
+    └── testing.rs               In-memory TestApp & shared TLS/HTTP test fixture (#[cfg(test)])
 ```
 
 ### Extending i18n Languages
 
 Every crate and module owns its own co-located user-facing copy using `LocaleTable<T>` (in `crates/core/src/i18n.rs`) and deferred `LocaleSelect` (`fn(Locale) -> &'static str`) on `DomainError`:
 1. **Add the `Locale` variant**: Update `crates/core/src/i18n.rs` (`Locale` enum, `Locale::ALL`, `Locale::as_str`, `Locale::native_name`, `Locale::parse`), add the new field to `LocaleTable<T>` and `LocaleTable::get`.
-2. **Compiler-guided translation**: The Rust compiler immediately flags every co-located `LocaleTable<T>` and `LocaleSelect` across `rb-core`, `rb-store`, `rachibot` (`infra/`, `engine/`, `edge/`, `skills/`), and `rachibot-migrate` that needs the new language.
+2. **Compiler-guided translation**: The Rust compiler immediately flags every co-located `LocaleTable<T>` and `LocaleSelect` across `rb-core`, `rb-store`, and `rachibot` (`infra/`, `engine/`, `edge/`, `skills/`) that needs the new language.
 
 ## Environment Variables
 

@@ -40,17 +40,13 @@ pub enum SkillCategory {
 
 macro_rules! define_skills {
     ($(
-        $variant:ident {
-            name: $name:literal,
-            category: $cat:expr,
-            triggers: [$($trig:literal),* $(,)?],
-            $(phrases: [$($phrase:literal),* $(,)?],)?
-            $(tags: [$($tag:literal),* $(,)?],)?
-            $(prefixed: $prefixed:expr,)?
-            mode: $mode:ident,
-            handler: $handler:path,
-        }
-    ),* $(,)?) => {
+        $variant:ident => $name:literal, $cat:ident, $mode:ident, $handler:path,
+        [$($trig:literal),* $(,)?]
+        $(phrases [$($phrase:literal),* $(,)?])?
+        $(tags [$($tag:literal),* $(,)?])?
+        $(prefixed: $prefixed:expr)?
+        ;
+    )*) => {
         /// Compile-time closed set of vertical-slice skills dispatched without dynamic boxing or vtables.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum SkillId {
@@ -76,7 +72,7 @@ macro_rules! define_skills {
             /// Functional category to which this skill belongs.
             pub const fn category(self) -> SkillCategory {
                 match self {
-                    $(Self::$variant => $cat,)*
+                    $(Self::$variant => SkillCategory::$cat,)*
                 }
             }
 
@@ -154,454 +150,75 @@ fn match_ascii_or_utf8(raw: &str, f: fn(&str) -> Option<SkillId>) -> Option<Skil
 
 define_skills! {
     // --- Core / Basic / Storage / Ops ---
-    Help {
-        name: "help",
-        category: SkillCategory::Basic,
-        triggers: ["help", "?"],
-        prefixed: true,
-        mode: sync,
-        handler: core::help::run,
-    },
-    Ping {
-        name: "ping",
-        category: SkillCategory::Basic,
-        triggers: ["ping"],
-        mode: sync,
-        handler: core::basic::run_ping,
-    },
-    Echo {
-        name: "echo",
-        category: SkillCategory::Basic,
-        triggers: ["echo"],
-        mode: sync,
-        handler: core::basic::run_echo,
-    },
-    Tags {
-        name: "tags",
-        category: SkillCategory::Basic,
-        triggers: ["tags"],
-        mode: sync,
-        handler: core::basic::run_tags,
-    },
-    Labels {
-        name: "labels",
-        category: SkillCategory::Basic,
-        triggers: ["labels"],
-        mode: sync,
-        handler: core::basic::run_labels,
-    },
-    Snapshot {
-        name: "snapshot",
-        category: SkillCategory::Basic,
-        triggers: ["snapshot"],
-        mode: sync,
-        handler: core::basic::run_snapshot,
-    },
-    Lang {
-        name: "lang",
-        category: SkillCategory::Basic,
-        triggers: ["lang"],
-        mode: sync,
-        handler: core::basic::run_lang,
-    },
-    Set {
-        name: "set",
-        category: SkillCategory::Storage,
-        triggers: ["set"],
-        mode: sync,
-        handler: core::kv::run_set,
-    },
-    Get {
-        name: "get",
-        category: SkillCategory::Storage,
-        triggers: ["get"],
-        mode: sync,
-        handler: core::kv::run_get,
-    },
-    History {
-        name: "history",
-        category: SkillCategory::Storage,
-        triggers: ["history"],
-        phrases: ["get history"],
-        mode: sync,
-        handler: core::kv::run_history,
-    },
-    Del {
-        name: "del",
-        category: SkillCategory::Storage,
-        triggers: ["del"],
-        mode: sync,
-        handler: core::kv::run_del,
-    },
-    Pref {
-        name: "pref",
-        category: SkillCategory::Session,
-        triggers: ["pref", "features", "enable", "disable"],
-        mode: sync,
-        handler: core::pref::run,
-    },
-    Usage {
-        name: "usage",
-        category: SkillCategory::Session,
-        triggers: ["usage"],
-        mode: sync,
-        handler: core::ops::run_usage,
-    },
-    Models {
-        name: "models",
-        category: SkillCategory::Ops,
-        triggers: ["models"],
-        phrases: ["list models"],
-        mode: async,
-        handler: core::ops::run_models,
-    },
-    Credits {
-        name: "credits",
-        category: SkillCategory::Ops,
-        triggers: ["credits"],
-        mode: async,
-        handler: core::ops::run_credits,
-    },
-    Balance {
-        name: "balance",
-        category: SkillCategory::Ops,
-        triggers: ["balance", "ly", "yy", "💰💰"],
-        mode: async,
-        handler: core::ops::run_balance,
-    },
-    Logs {
-        name: "logs",
-        category: SkillCategory::Ops,
-        triggers: ["logs"],
-        mode: async,
-        handler: core::ops::run_logs,
-    },
-    LogItem {
-        name: "log_item",
-        category: SkillCategory::Ops,
-        triggers: ["log"],
-        mode: async,
-        handler: core::ops::run_log_item,
-    },
-    Memo {
-        name: "memo",
-        category: SkillCategory::Utility,
-        triggers: ["memo"],
-        mode: async,
-        handler: core::memo::run,
-    },
-    MemoPoll {
-        name: "memo_poll",
-        category: SkillCategory::Utility,
-        triggers: ["m"],
-        mode: async,
-        handler: core::memo::run_poll,
-    },
-    Links {
-        name: "links",
-        category: SkillCategory::Utility,
-        triggers: ["links"],
-        tags: ["links"],
-        prefixed: true,
-        mode: async,
-        handler: core::links::run,
-    },
+    Help     => "help",     Basic,   sync,  core::help::run,         ["help", "?"] prefixed: true;
+    Ping     => "ping",     Basic,   sync,  core::basic::run_ping,   ["ping"];
+    Echo     => "echo",     Basic,   sync,  core::basic::run_echo,   ["echo"];
+    Tags     => "tags",     Basic,   sync,  core::basic::run_tags,   ["tags"];
+    Labels   => "labels",   Basic,   sync,  core::basic::run_labels, ["labels"];
+    Snapshot => "snapshot", Basic,   sync,  core::basic::run_snapshot, ["snapshot"];
+    Lang     => "lang",     Basic,   sync,  core::basic::run_lang,   ["lang"];
+    Set      => "set",      Storage, sync,  core::kv::run_set,       ["set"];
+    Get      => "get",      Storage, sync,  core::kv::run_get,       ["get"];
+    History  => "history",  Storage, sync,  core::kv::run_history,   ["history"] phrases ["get history"];
+    Del      => "del",      Storage, sync,  core::kv::run_del,       ["del"];
+    Pref     => "pref",     Session, sync,  core::pref::run,         ["pref", "features", "enable", "disable"];
+    Usage    => "usage",    Session, sync,  core::ops::run_usage,    ["usage"];
+    Models   => "models",   Ops,     async, core::ops::run_models,   ["models"] phrases ["list models"];
+    Credits  => "credits",  Ops,     async, core::ops::run_credits,  ["credits"];
+    Balance  => "balance",  Ops,     async, core::ops::run_balance,  ["balance", "ly", "yy", "💰💰"];
+    Logs     => "logs",     Ops,     async, core::ops::run_logs,     ["logs"];
+    LogItem  => "log_item", Ops,     async, core::ops::run_log_item, ["log"];
+    Memo     => "memo",     Utility, async, core::memo::run,         ["memo"];
+    MemoPoll => "memo_poll", Utility, async, core::memo::run_poll,   ["m"];
+    Links    => "links",    Utility, async, core::links::run,        ["links"] tags ["links"] prefixed: true;
 
     // --- Collaboration ---
-    Todo {
-        name: "todo",
-        category: SkillCategory::Collab,
-        triggers: ["todo", "td", "待办"],
-        prefixed: true,
-        mode: sync,
-        handler: collab::todo::run,
-    },
-    Vote {
-        name: "vote",
-        category: SkillCategory::Collab,
-        triggers: ["vote"],
-        mode: sync,
-        handler: collab::vote::run,
-    },
-    Quote {
-        name: "quote",
-        category: SkillCategory::Collab,
-        triggers: ["quote"],
-        mode: sync,
-        handler: collab::quote::run,
-    },
+    Todo  => "todo",  Collab, sync, collab::todo::run,  ["todo", "td", "待办"] prefixed: true;
+    Vote  => "vote",  Collab, sync, collab::vote::run,  ["vote"];
+    Quote => "quote", Collab, sync, collab::quote::run, ["quote"];
 
     // --- Market & Weather ---
-    Watch {
-        name: "watch",
-        category: SkillCategory::Market,
-        triggers: ["watch", "w"],
-        mode: async,
-        handler: market::quotes::run_watch,
-    },
-    Weather {
-        name: "weather",
-        category: SkillCategory::Market,
-        triggers: ["weather", "天气"],
-        mode: async,
-        handler: market::weather::run_weather,
-    },
+    Watch   => "watch",   Market, async, market::quotes::run_watch,   ["watch", "w"];
+    Weather => "weather", Market, async, market::weather::run_weather, ["weather", "天气"];
 
     // --- Geek / Knowledge / Academic ---
-    News {
-        name: "news",
-        category: SkillCategory::Geek,
-        triggers: ["news", "热榜"],
-        prefixed: true,
-        mode: async,
-        handler: geek::news::run,
-    },
-    Arxiv {
-        name: "arxiv",
-        category: SkillCategory::Geek,
-        triggers: ["arxiv", "paper", "论文"],
-        prefixed: true,
-        mode: async,
-        handler: geek::arxiv::run,
-    },
-    Bilibili {
-        name: "bv",
-        category: SkillCategory::Geek,
-        triggers: ["bv", "bili", "b站"],
-        prefixed: true,
-        mode: async,
-        handler: geek::bilibili::run,
-    },
-    Wiki {
-        name: "wiki",
-        category: SkillCategory::Geek,
-        triggers: ["wiki", "维基"],
-        prefixed: true,
-        mode: async,
-        handler: geek::wiki::run,
-    },
-    Xkcd {
-        name: "xkcd",
-        category: SkillCategory::Geek,
-        triggers: ["xkcd"],
-        prefixed: true,
-        mode: async,
-        handler: geek::xkcd::run,
-    },
+    News     => "news",  Geek, async, geek::news::run,     ["news", "热榜"]             prefixed: true;
+    Arxiv    => "arxiv", Geek, async, geek::arxiv::run,    ["arxiv", "paper", "论文"]   prefixed: true;
+    Bilibili => "bv",    Geek, async, geek::bilibili::run, ["bv", "bili", "b站"]        prefixed: true;
+    Wiki     => "wiki",  Geek, async, geek::wiki::run,     ["wiki", "维基"]             prefixed: true;
+    Xkcd     => "xkcd",  Geek, async, geek::xkcd::run,     ["xkcd"]                     prefixed: true;
 
     // --- Developer Tools ---
-    Calc {
-        name: "calc",
-        category: SkillCategory::Dev,
-        triggers: ["calc"],
-        mode: sync,
-        handler: dev::calc::run_calc,
-    },
-    Cidr {
-        name: "cidr",
-        category: SkillCategory::Dev,
-        triggers: ["cidr"],
-        mode: sync,
-        handler: dev::cidr::run_cidr,
-    },
-    Cron {
-        name: "cron",
-        category: SkillCategory::Dev,
-        triggers: ["cron"],
-        mode: sync,
-        handler: dev::cron::run_cron,
-    },
-    Jwt {
-        name: "jwt",
-        category: SkillCategory::Dev,
-        triggers: ["jwt"],
-        mode: sync,
-        handler: dev::codec::run_jwt,
-    },
-    B64e {
-        name: "b64e",
-        category: SkillCategory::Dev,
-        triggers: ["b64e"],
-        mode: sync,
-        handler: dev::codec::run_b64e,
-    },
-    B64d {
-        name: "b64d",
-        category: SkillCategory::Dev,
-        triggers: ["b64d"],
-        mode: sync,
-        handler: dev::codec::run_b64d,
-    },
-    Hash {
-        name: "hash",
-        category: SkillCategory::Dev,
-        triggers: ["hash"],
-        mode: sync,
-        handler: dev::codec::run_hash,
-    },
-    Uuid {
-        name: "uuid",
-        category: SkillCategory::Dev,
-        triggers: ["uuid"],
-        mode: sync,
-        handler: dev::codec::run_uuid,
-    },
-    Pick {
-        name: "pick",
-        category: SkillCategory::Dev,
-        triggers: ["pick"],
-        mode: sync,
-        handler: dev::random::run_pick,
-    },
-    Roll {
-        name: "roll",
-        category: SkillCategory::Dev,
-        triggers: ["roll"],
-        mode: sync,
-        handler: dev::random::run_roll,
-    },
-    Jrrp {
-        name: "jrrp",
-        category: SkillCategory::Dev,
-        triggers: ["jrrp", "今日人品"],
-        mode: sync,
-        handler: dev::random::run_jrrp,
-    },
-    Time {
-        name: "time",
-        category: SkillCategory::Dev,
-        triggers: ["time"],
-        mode: async,
-        handler: dev::time::run_time,
-    },
-    Ip {
-        name: "ip",
-        category: SkillCategory::Dev,
-        triggers: ["ip"],
-        mode: async,
-        handler: dev::network::run_ip,
-    },
-    Resolve {
-        name: "resolve",
-        category: SkillCategory::Dev,
-        triggers: ["resolve", "dns"],
-        mode: async,
-        handler: dev::network::run_resolve,
-    },
-    Tls {
-        name: "tls",
-        category: SkillCategory::Dev,
-        triggers: ["tls", "cert"],
-        mode: async,
-        handler: dev::network::run_tls,
-    },
-    Gh {
-        name: "gh",
-        category: SkillCategory::Dev,
-        triggers: ["gh"],
-        mode: async,
-        handler: dev::registry::run_gh,
-    },
-    Pkg {
-        name: "pkg",
-        category: SkillCategory::Dev,
-        triggers: ["pkg"],
-        mode: async,
-        handler: dev::registry::run_pkg,
-    },
-    Tldr {
-        name: "tldr",
-        category: SkillCategory::Dev,
-        triggers: ["tldr"],
-        mode: async,
-        handler: dev::registry::run_tldr,
-    },
+    Calc    => "calc",    Dev, sync,  dev::calc::run_calc,        ["calc"];
+    Cidr    => "cidr",    Dev, sync,  dev::cidr::run_cidr,        ["cidr"];
+    Cron    => "cron",    Dev, sync,  dev::cron::run_cron,        ["cron"];
+    Jwt     => "jwt",     Dev, sync,  dev::codec::run_jwt,        ["jwt"];
+    B64e    => "b64e",    Dev, sync,  dev::codec::run_b64e,       ["b64e"];
+    B64d    => "b64d",    Dev, sync,  dev::codec::run_b64d,       ["b64d"];
+    Hash    => "hash",    Dev, sync,  dev::codec::run_hash,       ["hash"];
+    Uuid    => "uuid",    Dev, sync,  dev::codec::run_uuid,       ["uuid"];
+    Pick    => "pick",    Dev, sync,  dev::random::run_pick,      ["pick"];
+    Roll    => "roll",    Dev, sync,  dev::random::run_roll,      ["roll"];
+    Jrrp    => "jrrp",    Dev, sync,  dev::random::run_jrrp,      ["jrrp", "今日人品"];
+    Time    => "time",    Dev, async, dev::time::run_time,        ["time"];
+    Ip      => "ip",      Dev, async, dev::network::run_ip,       ["ip"];
+    Resolve => "resolve", Dev, async, dev::network::run_resolve,  ["resolve", "dns"];
+    Tls     => "tls",     Dev, async, dev::network::run_tls,      ["tls", "cert"];
+    Gh      => "gh",      Dev, async, dev::registry::run_gh,      ["gh"];
+    Pkg     => "pkg",     Dev, async, dev::registry::run_pkg,     ["pkg"];
+    Tldr    => "tldr",    Dev, async, dev::registry::run_tldr,    ["tldr"];
 
     // --- Gaming / Esports / ACG ---
-    Hoyo {
-        name: "hoyo",
-        category: SkillCategory::Gaming,
-        triggers: ["hoyo", "mhy", "米哈游日历", "米游日历"],
-        mode: async,
-        handler: gaming::hoyo::run,
-    },
-    Rooms {
-        name: "rooms",
-        category: SkillCategory::Gaming,
-        triggers: ["rooms", "r"],
-        mode: async,
-        handler: gaming::tcg::run_rooms,
-    },
-    Decks {
-        name: "decks",
-        category: SkillCategory::Gaming,
-        triggers: ["decks", "d", "牌组", "来点牌组", "来点儿牌组"],
-        mode: async,
-        handler: gaming::tcg::run_decks,
-    },
-    Guyu {
-        name: "guyu",
-        category: SkillCategory::Gaming,
-        triggers: ["guyu", "gy"],
-        mode: async,
-        handler: gaming::tcg::run_guyu,
-    },
-    Steam {
-        name: "steam",
-        category: SkillCategory::Gaming,
-        triggers: ["steam"],
-        mode: async,
-        handler: gaming::store::run_steam,
-    },
-    Free {
-        name: "free",
-        category: SkillCategory::Gaming,
-        triggers: ["free", "喜加一"],
-        mode: async,
-        handler: gaming::store::run_free,
-    },
-    Bgm {
-        name: "bgm",
-        category: SkillCategory::Gaming,
-        triggers: ["bgm"],
-        mode: async,
-        handler: gaming::store::run_bgm,
-    },
-    EsportsMatch {
-        name: "match",
-        category: SkillCategory::Gaming,
-        triggers: ["match"],
-        prefixed: true,
-        mode: async,
-        handler: gaming::esports::run_match,
-    },
-    Lol {
-        name: "lol",
-        category: SkillCategory::Gaming,
-        triggers: ["lol"],
-        prefixed: true,
-        mode: async,
-        handler: gaming::esports::run_lol,
-    },
-    Lolm {
-        name: "lolm",
-        category: SkillCategory::Gaming,
-        triggers: ["lolm"],
-        mode: async,
-        handler: gaming::esports::run_lolm,
-    },
-    Csm {
-        name: "csm",
-        category: SkillCategory::Gaming,
-        triggers: ["csm"],
-        mode: async,
-        handler: gaming::esports::run_csm,
-    },
-    Valm {
-        name: "valm",
-        category: SkillCategory::Gaming,
-        triggers: ["valm"],
-        mode: async,
-        handler: gaming::esports::run_valm,
-    },
+    Hoyo         => "hoyo",  Gaming, async, gaming::hoyo::run,         ["hoyo", "mhy", "米哈游日历", "米游日历"];
+    Rooms        => "rooms", Gaming, async, gaming::tcg::run_rooms,     ["rooms", "r"];
+    Decks        => "decks", Gaming, async, gaming::tcg::run_decks,     ["decks", "d", "牌组", "来点牌组", "来点儿牌组"];
+    Guyu         => "guyu",  Gaming, async, gaming::tcg::run_guyu,      ["guyu", "gy"];
+    Steam        => "steam", Gaming, async, gaming::store::run_steam,   ["steam"];
+    Free         => "free",  Gaming, async, gaming::store::run_free,    ["free", "喜加一"];
+    Bgm          => "bgm",   Gaming, async, gaming::store::run_bgm,     ["bgm"];
+    EsportsMatch => "match", Gaming, async, gaming::esports::run_match, ["match"] prefixed: true;
+    Lol          => "lol",   Gaming, async, gaming::esports::run_lol,   ["lol"]   prefixed: true;
+    Lolm         => "lolm",  Gaming, async, gaming::esports::run_lolm,  ["lolm"];
+    Csm          => "csm",   Gaming, async, gaming::esports::run_csm,   ["csm"];
+    Valm         => "valm",  Gaming, async, gaming::esports::run_valm,  ["valm"];
 }

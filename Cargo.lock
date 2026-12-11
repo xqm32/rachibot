@@ -70,12 +70,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arcstr"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
-
-[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1327,17 +1321,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quick_cache"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
-dependencies = [
- "equivalent",
- "foldhash",
- "hashbrown",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1445,17 +1428,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rachibot-migrate"
-version = "3.0.0"
-dependencies = [
- "clap",
- "rb-core",
- "rb-store",
- "redis",
- "serde_json",
-]
-
-[[package]]
 name = "rand"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1510,31 +1482,11 @@ name = "rb-store"
 version = "3.0.0"
 dependencies = [
  "parking_lot",
- "quick_cache",
  "rb-core",
  "rusqlite",
  "serde",
  "serde_json",
  "tracing",
-]
-
-[[package]]
-name = "redis"
-version = "1.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ece4ecb6aedca8e106b6c9adde031be35d31e0e8573cc90c4370e4709a2e715f"
-dependencies = [
- "arcstr",
- "combine",
- "itoa",
- "percent-encoding",
- "rustls",
- "rustls-native-certs",
- "ryu",
- "socket2",
- "url",
- "webpki-roots",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -1752,12 +1704,6 @@ dependencies = [
  "tempfile",
  "wait-timeout",
 ]
-
-[[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "same-file"
@@ -2659,12 +2605,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xxhash-rust"
-version = "0.8.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

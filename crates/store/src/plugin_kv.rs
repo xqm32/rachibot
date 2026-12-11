@@ -37,7 +37,7 @@ impl<'a> RawNamespace<'a> {
 
     /// Reads a non-expired value for `(scope, key)`.
     pub fn get(&self, scope: &str, key: &str, now_unix: i64) -> Result<Option<String>> {
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT value FROM plugin_kv
@@ -60,7 +60,7 @@ impl<'a> RawNamespace<'a> {
         now_unix: i64,
         expires_at: Option<i64>,
     ) -> Result<()> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
@@ -79,7 +79,7 @@ impl<'a> RawNamespace<'a> {
 
     /// Deletes a single key under `scope`, returning `true` if present.
     pub fn delete(&self, scope: &str, key: &str) -> Result<bool> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2 AND key = ?3")
                 .map_err(sqlite_err("prepare plugin_kv delete"))?;
@@ -92,7 +92,7 @@ impl<'a> RawNamespace<'a> {
 
     /// Deletes all keys under `scope` in this namespace, returning deleted row count.
     pub fn delete_scope(&self, scope: &str) -> Result<usize> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2")
                 .map_err(sqlite_err("prepare plugin_kv delete_scope"))?;
@@ -118,7 +118,7 @@ impl<'a> RawNamespace<'a> {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_read(|conn| {
+        self.db.with_conn(|conn| {
             let mut out = Vec::new();
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PluginEntry> {
                 Ok(PluginEntry {
@@ -193,7 +193,7 @@ impl<'a> RawNamespace<'a> {
         now_unix: i64,
         expires_at: Option<i64>,
     ) -> Result<()> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin plugin_kv replace_scope_entry"))?;
@@ -228,7 +228,7 @@ impl<'a> RawNamespace<'a> {
         expires_at: Option<i64>,
         f: impl FnOnce(Option<&str>) -> Result<(Option<Option<String>>, R)>,
     ) -> Result<R> {
-        self.db.with_write(|conn| {
+        self.db.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin plugin_kv update_raw"))?;
