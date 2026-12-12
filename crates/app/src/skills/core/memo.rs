@@ -1,5 +1,7 @@
 //! Memos creation and background status polling skills (`/x memo`, `/xm`).
 
+use std::time::Duration;
+
 use rb_core::Result;
 use rb_core::dsl::extract_urls;
 use rb_core::i18n::{LocaleTable, is_memo_pending};
@@ -8,11 +10,13 @@ use url::Url;
 use crate::infra::http::service_not_configured;
 use crate::skills::{SkillContext, SkillOutcome};
 
+const MEMO_POLL_TIMEOUT: Duration = Duration::from_secs(90);
+const MEMO_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
 struct MemoText {
     usage: &'static str,
     example: &'static str,
     poll_usage: &'static str,
-    still_pending: &'static str,
 }
 
 static TEXT: LocaleTable<MemoText> = LocaleTable {
@@ -20,13 +24,11 @@ static TEXT: LocaleTable<MemoText> = LocaleTable {
         usage: "/x memo <内容>（或回复消息 / Memos 链接发 /x memo）",
         example: "/x memo 明天记得更新依赖",
         poll_usage: "回复一条 Memos 链接发送 /xm（或 /x#now m 立即拉取）",
-        still_pending: "⏳ 任务仍在后台生成中，稍后回复链接发 /xm 查看，或加 #now 强制拉取：\n{url}",
     },
     en: &MemoText {
         usage: "/x memo <text> (or reply to a message / Memos link)",
         example: "/x memo Upgrade dependencies tomorrow",
         poll_usage: "Reply to a Memos link with /xm (or /x#now m to fetch immediately)",
-        still_pending: "⏳ Response is still generating in the background; reply with /xm shortly or pass #now:\n{url}",
     },
 };
 
@@ -60,18 +62,31 @@ fn match_memo_url(raw_url: &str, memos_host: &str) -> Option<String> {
     Some(format!("memos/{rest}"))
 }
 
-async fn check_memo_status(
+async fn poll_memo_status(ctx: SkillContext<'_>, memo_name: &str) -> Result<SkillOutcome> {
+    poll_memo_status_with(ctx, memo_name, MEMO_POLL_TIMEOUT, MEMO_POLL_INTERVAL).await
+}
+
+async fn poll_memo_status_with(
     ctx: SkillContext<'_>,
-    txt: &MemoText,
     memo_name: &str,
+    timeout: Duration,
+    interval: Duration,
 ) -> Result<SkillOutcome> {
-    let raw = ctx.rt.memos.get_content(memo_name).await?;
-    let trimmed = raw.trim();
-    if is_memo_pending(trimmed) && !ctx.has_tag("now") {
-        let url = ctx.rt.memos.memo_url(memo_name);
-        return ctx.reply(ctx.render(txt.still_pending, &[("url", &url)]));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut content;
+    loop {
+        let raw = ctx.rt.memos.get_content(memo_name).await?;
+        content = raw.trim().to_string();
+        if ctx.has_tag("now") || !is_memo_pending(&content) {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(interval.min(deadline - now)).await;
     }
-    ctx.reply(trimmed.to_string())
+    ctx.reply(content)
 }
 
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -84,7 +99,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         && !ctx.inv.ref_text.trim().is_empty()
         && let Some(memo_name) = parse_memo_ref_path(&ctx.inv.ref_text, ctx.rt.memos.base_url())
     {
-        return check_memo_status(ctx, txt, &memo_name).await;
+        return poll_memo_status(ctx, &memo_name).await;
     }
 
     let content = if arg.is_empty() {
@@ -112,8 +127,7 @@ pub(crate) async fn run_poll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let Some(memo_name) = parse_memo_ref_path(arg, ctx.rt.memos.base_url()) else {
             return Ok(SkillOutcome::Pass);
         };
-        let txt = ctx.text(&TEXT);
-        return check_memo_status(ctx, txt, &memo_name).await;
+        return poll_memo_status(ctx, &memo_name).await;
     }
 
     if !ctx.rt.memos.configured() {
@@ -123,7 +137,7 @@ pub(crate) async fn run_poll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some(memo_name) = parse_memo_ref_path(&ctx.inv.ref_text, ctx.rt.memos.base_url()) else {
         return Err(ctx.usage(txt.poll_usage, "/xm"));
     };
-    check_memo_status(ctx, txt, &memo_name).await
+    poll_memo_status(ctx, &memo_name).await
 }
 
 #[cfg(test)]
@@ -155,5 +169,161 @@ mod tests {
             ),
             None
         );
+    }
+
+    async fn spawn_memos_sequence(
+        contents: Vec<&'static str>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let idx = hits_bg.fetch_add(1, Ordering::AcqRel);
+                let text = contents
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| *contents.last().unwrap());
+                let body = serde_json::json!({ "name": "memos/1", "content": text }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), hits, srv)
+    }
+
+    fn runtime_with_memos(base_url: String) -> std::sync::Arc<crate::infra::Runtime> {
+        let mut cfg = crate::config::Config::default();
+        cfg.memos.url = base_url;
+        cfg.memos.token = crate::config::Secret::new("memo-tok");
+        crate::infra::Runtime::with_http(
+            cfg,
+            rb_store::Db::open_in_memory().unwrap(),
+            crate::testing::shared_http(),
+        )
+    }
+
+    #[tokio::test]
+    async fn memo_poll_retries_until_ready_respects_now_and_returns_raw_on_timeout() {
+        use crate::skills::TriggerKind;
+        use rb_core::dsl::parse;
+        use rb_core::i18n::Locale;
+        use rb_core::{Reply, Request};
+        use std::sync::atomic::Ordering;
+
+        // 1. Retries while "少女祈祷中...", then returns finished body immediately.
+        let (url1, hits1, srv1) =
+            spawn_memos_sequence(vec!["少女祈祷中...", "少女祈祷中...", "  最终回答正文  "]).await;
+        let rt1 = runtime_with_memos(url1.clone());
+        let inv1 = parse(Request {
+            qq: "u1".to_string(),
+            ref_text: format!("{url1}/memos/1"),
+            msg: "m".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ctx1 = SkillContext {
+            rt: &rt1,
+            inv: &inv1,
+            trigger: TriggerKind::Command { word: "m", arg: "" },
+            locale: Locale::Zh,
+            now_unix: 100,
+        };
+        let out1 = poll_memo_status_with(
+            ctx1,
+            "memos/1",
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1, SkillOutcome::Reply(Reply::text("最终回答正文")));
+        assert_eq!(hits1.load(Ordering::Acquire), 3);
+        srv1.abort();
+
+        // 2. `#now` skips polling and returns pending content on the first fetch.
+        let (url2, hits2, srv2) = spawn_memos_sequence(vec!["少女祈祷中...", "之后才完成"]).await;
+        let rt2 = runtime_with_memos(url2.clone());
+        let inv2 = parse(Request {
+            qq: "u1".to_string(),
+            ref_text: format!("{url2}/memos/1"),
+            msg: "#now m".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ctx2 = SkillContext {
+            rt: &rt2,
+            inv: &inv2,
+            trigger: TriggerKind::Command { word: "m", arg: "" },
+            locale: Locale::Zh,
+            now_unix: 100,
+        };
+        let out2 = poll_memo_status_with(
+            ctx2,
+            "memos/1",
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2, SkillOutcome::Reply(Reply::text("少女祈祷中...")));
+        assert_eq!(hits2.load(Ordering::Acquire), 1);
+        srv2.abort();
+
+        // 3. On timeout while still pending, returns raw content verbatim (no ⏳ wrapper).
+        let (url3, hits3, srv3) = spawn_memos_sequence(vec!["少女祈祷中..."]).await;
+        let rt3 = runtime_with_memos(url3.clone());
+        let inv3 = parse(Request {
+            qq: "u1".to_string(),
+            ref_text: format!("{url3}/memos/1"),
+            msg: "m".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ctx3 = SkillContext {
+            rt: &rt3,
+            inv: &inv3,
+            trigger: TriggerKind::Command { word: "m", arg: "" },
+            locale: Locale::Zh,
+            now_unix: 100,
+        };
+        let out3 = poll_memo_status_with(
+            ctx3,
+            "memos/1",
+            Duration::from_millis(45),
+            Duration::from_millis(15),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out3, SkillOutcome::Reply(Reply::text("少女祈祷中...")));
+        assert!(hits3.load(Ordering::Acquire) >= 2);
+        srv3.abort();
     }
 }
