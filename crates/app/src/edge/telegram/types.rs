@@ -107,6 +107,13 @@ pub struct CallbackQuery {
     pub data: String,
 }
 
+/// Telegram Bot API response error parameters.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ResponseParameters {
+    pub retry_after: Option<u64>,
+}
+
 /// Bot API JSON response envelope.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiResponse<T> {
@@ -116,6 +123,8 @@ pub struct ApiResponse<T> {
     #[serde(default)]
     pub description: String,
     pub result: Option<T>,
+    #[serde(default)]
+    pub parameters: Option<ResponseParameters>,
 }
 
 /// Result of `getMe`.

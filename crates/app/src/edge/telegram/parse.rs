@@ -11,6 +11,8 @@ use crate::edge::telegram::types::{ReplyTarget, TgChat, TgMessage, Update};
 pub enum BotCommand {
     Start {
         target: ReplyTarget,
+        from_user_id: i64,
+        group: String,
     },
     Card {
         target: ReplyTarget,
@@ -134,7 +136,11 @@ pub fn parse_update(
             });
         }
         if cmd == "start" {
-            return Some(BotCommand::Start { target });
+            return Some(BotCommand::Start {
+                target,
+                from_user_id: msg.from.as_ref().map_or(0, |u| u.id),
+                group: chat_group(&msg.chat),
+            });
         }
         if cmd == "help" {
             let mut forwarded = String::from("help");

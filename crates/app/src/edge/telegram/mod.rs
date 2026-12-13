@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
+use rb_core::media::truncate_chars;
 use rb_core::time::now_unix_secs;
-use rb_core::{ActionButton, Request, Result, SessionKey, Surface};
+use rb_core::{Request, Result, SessionKey, Surface};
 use tracing::Instrument as _;
 
 struct TelegramText {
@@ -33,6 +34,7 @@ static TEXT: LocaleTable<TelegramText> = LocaleTable {
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::edge::common::{build_card_suggestion_rows, parse_card_callback};
 use crate::edge::telegram::api::TelegramApi;
 use crate::edge::telegram::html::{MAX_TELEGRAM_CHARS, markdown_to_telegram_html};
 use crate::edge::telegram::parse::{BotCommand, chat_group, message_has_at_mention, parse_update};
@@ -72,6 +74,9 @@ impl TelegramBot {
 
     /// Non-blocking webhook dispatcher (`503` backpressure when concurrency permits are exhausted).
     pub fn try_handle_update(self: &Arc<Self>, upd: Update) -> bool {
+        if upd.message.is_none() && upd.callback_query.is_none() {
+            return true;
+        }
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return false;
         };
@@ -95,6 +100,9 @@ impl TelegramBot {
 
     /// Bounded async dispatcher used by the `getUpdates` long-polling loop.
     pub async fn handle_update(self: &Arc<Self>, upd: Update) {
+        if upd.message.is_none() && upd.callback_query.is_none() {
+            return;
+        }
         let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
             return;
         };
@@ -214,14 +222,23 @@ impl TelegramBot {
         };
 
         match cmd {
-            BotCommand::Start { target } => {
+            BotCommand::Start {
+                target,
+                from_user_id,
+                group,
+            } => {
+                let qq = if from_user_id > 0 {
+                    from_user_id.to_string()
+                } else {
+                    String::new()
+                };
                 let loc = self
                     .engine
                     .db()
                     .prefs()
                     .effective(rb_core::SessionKey {
-                        qq: "",
-                        group: &target.chat_id.to_string(),
+                        qq: &qq,
+                        group: &group,
                     })
                     .ok()
                     .and_then(|p| p.lang)
@@ -337,28 +354,7 @@ impl TelegramBot {
                     .await?;
             }
             CardRenderOutput::Suggestions(names) => {
-                let prefix = if is_chs { "c:zh:" } else { "c:en:" };
-                let mut rows = Vec::new();
-                let mut cur_row = Vec::new();
-                for name in &names {
-                    if prefix.len() + name.len() > 64 {
-                        continue;
-                    }
-                    cur_row.push(ActionButton {
-                        label: name.clone(),
-                        data: format!("{prefix}{name}"),
-                    });
-                    if cur_row.len() == 2 {
-                        rows.push(cur_row);
-                        cur_row = Vec::new();
-                    }
-                    if rows.len() == 3 {
-                        break;
-                    }
-                }
-                if !cur_row.is_empty() && rows.len() < 3 {
-                    rows.push(cur_row);
-                }
+                let rows = build_card_suggestion_rows(&names, is_chs, 64);
                 let mut prompt = render(TEXT.get(loc).card_choose, &[("query", query)]);
                 if rows.is_empty() {
                     prompt.push('\n');
@@ -379,20 +375,7 @@ impl TelegramBot {
         from_user_name: String,
         data: String,
     ) {
-        if let Some(card_spec) = data
-            .strip_prefix("c:zh:")
-            .map(|q| (true, Locale::Zh, q))
-            .or_else(|| data.strip_prefix("c:en:").map(|q| (false, Locale::En, q)))
-            .or_else(|| {
-                data.strip_prefix("card:chs:")
-                    .map(|q| (true, Locale::Zh, q))
-            })
-            .or_else(|| {
-                data.strip_prefix("card:en:")
-                    .map(|q| (false, Locale::En, q))
-            })
-        {
-            let (is_chs, loc, card_name) = card_spec;
+        if let Some((is_chs, loc, card_name)) = parse_card_callback(&data) {
             let _ = self.api.answer_callback_query(&query_id, "").await;
             if let Err(err) = self.handle_card(target, is_chs, card_name, loc).await {
                 let msg = err.render(loc);
@@ -412,6 +395,11 @@ impl TelegramBot {
             let _ = self.api.answer_callback_query(&query_id, "").await;
             return;
         };
+
+        let is_command = matches!(action, CallbackAction::Command(_));
+        if is_command {
+            let _ = self.api.answer_callback_query(&query_id, "").await;
+        }
 
         let res = match action {
             CallbackAction::TodoComplete { group_mode, id } => {
@@ -463,19 +451,30 @@ impl TelegramBot {
                 let (body, is_html) = if html.chars().count() <= MAX_TELEGRAM_CHARS {
                     (html.as_str(), true)
                 } else {
-                    (text.as_ref(), false)
+                    (truncate_chars(text.as_ref(), MAX_TELEGRAM_CHARS), false)
                 };
                 let _ = self
                     .api
                     .edit_message_text(target.chat_id, target.message_id, body, is_html, &buttons)
                     .await;
-                let _ = self.api.answer_callback_query(&query_id, "✅").await;
+                if !is_command {
+                    let _ = self.api.answer_callback_query(&query_id, "✅").await;
+                }
             }
             Err(err) => {
-                let _ = self
-                    .api
-                    .answer_callback_query(&query_id, &err.user_message())
-                    .await;
+                if is_command {
+                    let raw = err.user_message();
+                    let msg = truncate_chars(raw.as_ref(), MAX_TELEGRAM_CHARS);
+                    let _ = self
+                        .api
+                        .send_message(target.without_reply(), msg, false, &[])
+                        .await;
+                } else {
+                    let _ = self
+                        .api
+                        .answer_callback_query(&query_id, &err.user_message())
+                        .await;
+                }
             }
         }
     }

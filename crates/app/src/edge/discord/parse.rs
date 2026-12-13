@@ -13,7 +13,7 @@ pub enum DiscordCommand {
         channel_id: String,
         message_id: String,
         req: Request,
-        attachment: Option<(String, Option<String>)>,
+        attachment: Option<(String, Option<String>, u64)>,
     },
     MessageCard {
         channel_id: String,
@@ -79,7 +79,7 @@ pub(crate) fn user_qq(user_id: &str) -> String {
     format!("dc_{user_id}")
 }
 
-fn is_supported_attachment(att: &DcAttachment) -> Option<(String, Option<String>)> {
+fn is_supported_attachment(att: &DcAttachment) -> Option<(String, Option<String>, u64)> {
     if att.url.trim().is_empty() {
         return None;
     }
@@ -102,10 +102,10 @@ fn is_supported_attachment(att: &DcAttachment) -> Option<(String, Option<String>
                 "png" | "jpg" | "jpeg" | "webp" | "gif" | "pdf"
             )
         });
-    (by_mime || by_ext).then(|| (att.url.clone(), mime))
+    (by_mime || by_ext).then(|| (att.url.clone(), mime, att.size))
 }
 
-fn pick_attachment(msg: &DcMessage) -> Option<(String, Option<String>)> {
+fn pick_attachment(msg: &DcMessage) -> Option<(String, Option<String>, u64)> {
     if let Some(found) = msg.attachments.iter().find_map(is_supported_attachment) {
         return Some(found);
     }

@@ -13,7 +13,7 @@ use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::serve::ListenerExt;
+use axum::serve::{Listener, ListenerExt};
 use rb_core::{DomainError, ErrorKind, Result};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -21,21 +21,20 @@ use tower_http::trace::TraceLayer;
 
 use crate::edge::http::command::handle_command;
 use crate::edge::http::error::HttpError;
-use crate::edge::http::webhooks::{
-    handle_memos_webhook, handle_telegram_webhook, is_valid_bot_webhook_token,
-};
+use crate::edge::http::webhooks::{handle_telegram_webhook, is_valid_bot_webhook_token};
 use crate::edge::telegram::TelegramBot;
 use crate::engine::Engine;
 
 const MAX_HTTP_BODY_BYTES: usize = 12 << 20; // 12 MiB
-const MAX_WEBHOOK_CONCURRENT_JOBS: usize = 64;
+const MAX_CONCURRENT_COMMANDS: usize = 64;
 
 /// Shared Axum handler state with `FromRef` sub-state extractors.
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub bot: Option<Arc<TelegramBot>>,
-    pub webhook_sem: Arc<Semaphore>,
+    pub command_sem: Arc<Semaphore>,
+    pub cancel: tokio_util::sync::CancellationToken,
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -53,6 +52,11 @@ impl FromRef<AppState> for Option<Arc<TelegramBot>> {
 impl AppState {
     /// Builds [`AppState`] from a shared [`Engine`], attaching [`TelegramBot`] when configured.
     pub fn new(engine: Arc<Engine>) -> Self {
+        Self::with_cancel(engine, tokio_util::sync::CancellationToken::new())
+    }
+
+    /// Builds [`AppState`] with a parent graceful-shutdown token for long-lived streams.
+    pub fn with_cancel(engine: Arc<Engine>, cancel: tokio_util::sync::CancellationToken) -> Self {
         let bot = engine
             .config()
             .telegram
@@ -61,17 +65,18 @@ impl AppState {
         Self {
             engine,
             bot,
-            webhook_sem: Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENT_JOBS)),
+            command_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)),
+            cancel,
         }
     }
 }
 
 fn redacted_http_uri(uri: &axum::http::Uri, bot_token: &str) -> String {
     let path = uri.path();
-    if !bot_token.is_empty() && path.strip_prefix('/').is_some_and(|rest| rest == bot_token) {
-        return "/<telegram-webhook>".to_string();
+    if bot_token.is_empty() {
+        return path.to_string();
     }
-    path.to_string()
+    path.replace(bot_token, "<telegram-webhook>")
 }
 
 /// Builds the full Axum [`Router`] with `12 MiB` body limit, structured tracing (with secret token
@@ -94,8 +99,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let mut router = Router::new()
         .route("/", get(handle_health).post(handle_command))
-        .route("/readyz", get(handle_ready))
-        .route("/memos", post(handle_memos_webhook));
+        .route("/readyz", get(handle_ready));
 
     if has_bot_route {
         let path = format!("/{bot_token}");
@@ -104,6 +108,11 @@ pub fn build_router(state: AppState) -> Router {
 
     let trace = TraceLayer::new_for_http()
         .make_span_with(move |req: &HttpRequest<axum::body::Body>| {
+            if req.method() == axum::http::Method::GET
+                && matches!(req.uri().path(), "/" | "/readyz")
+            {
+                return tracing::Span::none();
+            }
             let safe_path = redacted_http_uri(req.uri(), &trace_token);
             let span_name = format!("{} {safe_path}", req.method());
             let request_id = req
@@ -250,7 +259,7 @@ async fn handle_ready(
 /// graceful shutdown controlled by `cancel`.
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
     let port = engine.config().server.port;
-    let state = AppState::new(Arc::clone(&engine));
+    let state = AppState::with_cancel(Arc::clone(&engine), cancel.clone());
     if let Some(bot) = state.bot.clone() {
         tokio::spawn(async move {
             bot.register_commands().await;
@@ -274,7 +283,8 @@ pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()>
         .tap_io(|tcp_stream| {
             let _ = tcp_stream.set_nodelay(true);
         });
-    tracing::info!(%addr, "http server listening");
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    tracing::info!(addr = %bound_addr, "http server listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(cancel.cancelled_owned())
@@ -337,13 +347,15 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
-            redacted_http_uri(&"/12345:SECRET".parse().unwrap(), "12345:SECRET"),
+            redacted_http_uri(&"/12345:SECRET?foo=bar".parse().unwrap(), "12345:SECRET"),
             "/<telegram-webhook>"
         );
         assert_eq!(
-            redacted_http_uri(&"/readyz".parse().unwrap(), "12345:SECRET"),
+            redacted_http_uri(&"/readyz?debug=1".parse().unwrap(), "12345:SECRET"),
             "/readyz"
         );
+        assert!(!is_valid_bot_webhook_token("readyz"));
+        assert!(is_valid_bot_webhook_token("12345:ABC_def"));
 
         let ok = app
             .oneshot(
@@ -363,11 +375,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_urlencoded_multipart_sse_and_memos_webhook_work() {
-        let app = TestApp::with_config(|cfg| {
-            cfg.memos.webhook_secret = Secret::from("memo-sec");
-        })
-        .router();
+    async fn json_urlencoded_multipart_sse_and_removed_memos_webhook_work() {
+        let app = TestApp::new().router();
 
         // Form urlencoded JSON reply (snapshot)
         let form_resp = app
@@ -464,9 +473,8 @@ mod tests {
         assert!(sse_body.contains("event: done"));
         assert!(sse_body.contains("No conversation memory to clear"));
 
-        // Memos webhook auth check
-        let wh_unauth = app
-            .clone()
+        // Removed Memos webhook must return 404 Not Found
+        let wh_removed = app
             .oneshot(
                 HttpRequest::builder()
                     .method(Method::POST)
@@ -477,24 +485,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(wh_unauth.status(), StatusCode::UNAUTHORIZED);
-
-        let wh_ok = app
-            .oneshot(
-                HttpRequest::builder()
-                    .method(Method::POST)
-                    .uri("/memos")
-                    .header("X-Memos-Secret", "memo-sec")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"activityType":"memos.memo.updated"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(wh_ok.status(), StatusCode::OK);
-        assert_eq!(
-            to_bytes(wh_ok.into_body(), 1024).await.unwrap().as_ref(),
-            br#"{"code":0}"#
-        );
+        assert_eq!(wh_removed.status(), StatusCode::NOT_FOUND);
     }
 }

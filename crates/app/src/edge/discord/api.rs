@@ -1,22 +1,25 @@
-//! Thin `reqwest`-based Discord REST v10 client reusing `Runtime::http::trusted`.
+//! Thin `reqwest`-based Discord REST v10 client reusing [`HttpClients`].
 
 use std::fmt;
+use std::time::Duration;
 
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
 use rb_core::media::truncate_chars;
 use rb_core::{ActionButton, DomainError, ErrorKind, Result};
-use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, USER_AGENT};
 use reqwest::multipart::{Form, Part as MultipartPart};
 use serde::de::DeserializeOwned;
 
 use crate::edge::discord::types::{DcSentMessage, GatewayBotResp};
-use crate::infra::{read_bytes_limited, resolve_mime_type};
+use crate::infra::{HttpClients, read_bytes_limited, resolve_mime_type};
 
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const DISCORD_UA: &str = "DiscordBot (https://github.com/xqm32/rachibot, 3.0.0)";
 const MAX_DISCORD_RESP_BYTES: usize = 12 << 20;
+const DISCORD_API_TIMEOUT: Duration = Duration::from_secs(20);
+const DISCORD_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const DISCORD_MAX_RATE_LIMIT_RETRIES: u8 = 2;
 
 struct DiscordApiText {
     file_too_big: &'static str,
@@ -41,7 +44,7 @@ static TEXT: LocaleTable<DiscordApiText> = LocaleTable {
 #[derive(Clone)]
 pub struct DiscordApi {
     auth_header: String,
-    http: Client,
+    http: HttpClients,
 }
 
 impl fmt::Debug for DiscordApi {
@@ -53,8 +56,8 @@ impl fmt::Debug for DiscordApi {
 }
 
 impl DiscordApi {
-    /// Creates a new Discord REST API client reusing a pooled [`Client`].
-    pub fn new(token: &str, http: Client) -> Self {
+    /// Creates a new Discord REST API client reusing pooled [`HttpClients`].
+    pub fn new(token: &str, http: HttpClients) -> Self {
         let trimmed = token.trim();
         let auth_header = if trimmed.is_empty() {
             String::new()
@@ -71,7 +74,12 @@ impl DiscordApi {
     /// Queries the recommended Gateway WebSocket URL via `GET /gateway/bot`.
     pub async fn get_gateway_bot(&self) -> Result<String> {
         let resp: GatewayBotResp = self
-            .request_json(reqwest::Method::GET, "/gateway/bot", None::<&()>)
+            .request_json(
+                reqwest::Method::GET,
+                "/gateway/bot",
+                "/gateway/bot",
+                None::<&()>,
+            )
             .await?;
         if resp.url.trim().is_empty() {
             return Err(DomainError::unavailable(
@@ -153,7 +161,12 @@ impl DiscordApi {
         ]);
         let path = format!("/applications/{app_id}/commands");
         let _: serde_json::Value = self
-            .request_json(reqwest::Method::PUT, &path, Some(&commands))
+            .request_json(
+                reqwest::Method::PUT,
+                &path,
+                "/applications/{id}/commands",
+                Some(&commands),
+            )
             .await?;
         Ok(())
     }
@@ -162,7 +175,12 @@ impl DiscordApi {
     pub async fn trigger_typing(&self, channel_id: &str) -> Result<()> {
         let path = format!("/channels/{channel_id}/typing");
         let _: serde_json::Value = self
-            .request_json(reqwest::Method::POST, &path, Some(&serde_json::json!({})))
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                "/channels/{id}/typing",
+                Some(&serde_json::json!({})),
+            )
             .await?;
         Ok(())
     }
@@ -198,6 +216,7 @@ impl DiscordApi {
             .request_json(
                 reqwest::Method::POST,
                 &path,
+                "/channels/{id}/messages",
                 Some(&serde_json::Value::Object(body)),
             )
             .await?;
@@ -226,6 +245,7 @@ impl DiscordApi {
             .request_json(
                 reqwest::Method::PATCH,
                 &path,
+                "/channels/{id}/messages/{mid}",
                 Some(&serde_json::Value::Object(body)),
             )
             .await?;
@@ -236,7 +256,12 @@ impl DiscordApi {
     pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
         let path = format!("/channels/{channel_id}/messages/{message_id}");
         let _: serde_json::Value = self
-            .request_json(reqwest::Method::DELETE, &path, None::<&()>)
+            .request_json(
+                reqwest::Method::DELETE,
+                &path,
+                "/channels/{id}/messages/{mid}",
+                None::<&()>,
+            )
             .await?;
         Ok(())
     }
@@ -266,6 +291,7 @@ impl DiscordApi {
         let path = format!("/channels/{channel_id}/messages");
         self.post_multipart_file(
             &path,
+            "/channels/{id}/messages",
             &serde_json::Value::Object(payload),
             filename,
             bytes,
@@ -285,7 +311,12 @@ impl DiscordApi {
         let path = format!("/interactions/{interaction_id}/{token}/callback");
         let body = serde_json::json!({ "type": kind });
         let _: serde_json::Value = self
-            .request_json(reqwest::Method::POST, &path, Some(&body))
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                "/interactions/{id}/callback",
+                Some(&body),
+            )
             .await?;
         Ok(())
     }
@@ -312,6 +343,7 @@ impl DiscordApi {
             .request_json(
                 reqwest::Method::PATCH,
                 &path,
+                "/webhooks/{id}/messages/@original",
                 Some(&serde_json::Value::Object(body)),
             )
             .await?;
@@ -322,7 +354,12 @@ impl DiscordApi {
     pub async fn delete_interaction_original(&self, app_id: &str, token: &str) -> Result<()> {
         let path = format!("/webhooks/{app_id}/{token}/messages/@original");
         let _: serde_json::Value = self
-            .request_json(reqwest::Method::DELETE, &path, None::<&()>)
+            .request_json(
+                reqwest::Method::DELETE,
+                &path,
+                "/webhooks/{id}/messages/@original",
+                None::<&()>,
+            )
             .await?;
         Ok(())
     }
@@ -352,6 +389,7 @@ impl DiscordApi {
             .request_json(
                 reqwest::Method::POST,
                 &path,
+                "/webhooks/{id}",
                 Some(&serde_json::Value::Object(body)),
             )
             .await?;
@@ -377,6 +415,7 @@ impl DiscordApi {
         let path = format!("/webhooks/{app_id}/{token}");
         self.post_multipart_file(
             &path,
+            "/webhooks/{id}",
             &serde_json::Value::Object(payload),
             filename,
             bytes,
@@ -385,21 +424,35 @@ impl DiscordApi {
         .await
     }
 
-    /// Downloads a Discord attachment URL up to `max_bytes` without forwarding bot auth headers.
+    /// Downloads a Discord attachment URL via the SSRF-guarded public pool without bot auth headers.
     pub async fn download_attachment(
         &self,
         url: &str,
         hint_mime: Option<&str>,
+        expected_size: Option<u64>,
         max_bytes: usize,
     ) -> Result<(Bytes, String)> {
+        let mb = (max_bytes >> 20).max(1).to_string();
+        if expected_size.is_some_and(|sz| usize::try_from(sz).is_ok_and(|n| n > max_bytes)) {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::InvalidInput,
+                |loc| TEXT.get(loc).file_too_big,
+                &[("mb", &mb)],
+            ));
+        }
+        if !is_allowed_discord_cdn_url(url) {
+            return Err(DomainError::bad_input("disallowed attachment host"));
+        }
+
         let resp = self
             .http
-            .get(url)
+            .public_get(url)?
+            .timeout(DISCORD_FILE_TIMEOUT)
             .header(USER_AGENT, DISCORD_UA)
             .send()
             .await
             .map_err(|e| {
-                let err_s = e.to_string();
+                let err_s = e.without_url().to_string();
                 DomainError::i18n_tpl(
                     ErrorKind::Unavailable,
                     |loc| TEXT.get(loc).download_failed,
@@ -408,7 +461,6 @@ impl DiscordApi {
             })?;
         let status = resp.status();
         let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
-            let mb = (max_bytes >> 20).max(1).to_string();
             DomainError::i18n_tpl(err.kind(), |loc| TEXT.get(loc).file_too_big, &[("mb", &mb)])
         })?;
         if !status.is_success() {
@@ -429,6 +481,7 @@ impl DiscordApi {
     async fn post_multipart_file(
         &self,
         path: &str,
+        route: &'static str,
         payload_json: &serde_json::Value,
         filename: &str,
         bytes: Bytes,
@@ -442,14 +495,21 @@ impl DiscordApi {
         let url = format!("{DISCORD_API_BASE}{path}");
         let mut req = self
             .http
+            .trusted
             .post(&url)
+            .timeout(DISCORD_FILE_TIMEOUT)
             .header(USER_AGENT, DISCORD_UA)
             .multipart(form);
         if !webhook {
             req = req.header(AUTHORIZATION, &self.auth_header);
         }
         let resp = req.send().await.map_err(|e| {
-            DomainError::wrap(ErrorKind::Unavailable, format!("discord {path}: {e}"), e)
+            let clean = e.without_url();
+            DomainError::wrap(
+                ErrorKind::Unavailable,
+                format!("discord {route}: {clean}"),
+                clean,
+            )
         })?;
         let status = resp.status();
         let resp_bytes = read_bytes_limited(resp, MAX_DISCORD_RESP_BYTES).await?;
@@ -461,38 +521,70 @@ impl DiscordApi {
         &self,
         method: reqwest::Method,
         path: &str,
+        route: &'static str,
         body: Option<&P>,
     ) -> Result<T> {
         let url = format!("{DISCORD_API_BASE}{path}");
-        let mut req = self
-            .http
-            .request(method, &url)
-            .header(USER_AGENT, DISCORD_UA);
-        if !path.starts_with("/webhooks/") && !path.starts_with("/interactions/") {
-            req = req.header(AUTHORIZATION, &self.auth_header);
+        let is_public_interaction =
+            path.starts_with("/webhooks/") || path.starts_with("/interactions/");
+        let mut attempt = 0u8;
+
+        loop {
+            let mut req = self
+                .http
+                .trusted
+                .request(method.clone(), &url)
+                .timeout(DISCORD_API_TIMEOUT)
+                .header(USER_AGENT, DISCORD_UA);
+            if !is_public_interaction {
+                req = req.header(AUTHORIZATION, &self.auth_header);
+            }
+            if let Some(payload) = body {
+                req = req.json(payload);
+            }
+            let resp = req.send().await.map_err(|e| {
+                let clean = e.without_url();
+                DomainError::wrap(
+                    ErrorKind::Unavailable,
+                    format!("discord {route}: {clean}"),
+                    clean,
+                )
+            })?;
+            let status = resp.status().as_u16();
+            let header_retry = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            let bytes = read_bytes_limited(resp, MAX_DISCORD_RESP_BYTES).await?;
+
+            if status == 429 && attempt < DISCORD_MAX_RATE_LIMIT_RETRIES {
+                let body_retry = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("retry_after")?.as_f64());
+                let wait = body_retry.or(header_retry).unwrap_or(1.0);
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs_f64(wait.clamp(0.1, 10.0))).await;
+                continue;
+            }
+
+            return decode_discord_json(status, &bytes);
         }
-        if let Some(payload) = body {
-            req = req.json(payload);
-        }
-        let resp = req.send().await.map_err(|e| {
-            DomainError::wrap(ErrorKind::Unavailable, format!("discord {path}: {e}"), e)
-        })?;
-        let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_DISCORD_RESP_BYTES).await?;
-        decode_discord_json(status.as_u16(), &bytes)
     }
 }
 
+fn is_allowed_discord_cdn_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("cdn.discordapp.com")
+                || h.eq_ignore_ascii_case("media.discordapp.net")
+        })
+}
+
 fn decode_discord_json<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result<T> {
-    if status == 204 || bytes.is_empty() {
-        return serde_json::from_slice(b"null").map_err(|e| {
-            DomainError::wrap(
-                ErrorKind::Unavailable,
-                format!("decode discord empty response (status {status}): {e}"),
-                e,
-            )
-        });
-    }
     if status >= 400 {
         let detail = String::from_utf8_lossy(bytes);
         return Err(DomainError::new(
@@ -503,6 +595,15 @@ fn decode_discord_json<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result
             ),
         )
         .with_http_status(status));
+    }
+    if status == 204 || bytes.is_empty() {
+        return serde_json::from_slice(b"null").map_err(|e| {
+            DomainError::wrap(
+                ErrorKind::Unavailable,
+                format!("decode discord empty response (status {status}): {e}"),
+                e,
+            )
+        });
     }
     serde_json::from_slice(bytes).map_err(|e| {
         DomainError::wrap(
@@ -542,4 +643,36 @@ pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value>
         }
     }
     rows
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_discord_json_checks_error_status_before_empty_body() {
+        let err = decode_discord_json::<()>(500, b"").unwrap_err();
+        assert_eq!(err.spec().http_status, 500);
+        let err_400 = decode_discord_json::<serde_json::Value>(400, b"").unwrap_err();
+        assert_eq!(err_400.spec().http_status, 400);
+        decode_discord_json::<()>(204, b"").unwrap();
+    }
+
+    #[test]
+    fn allowed_discord_cdn_url_filters_schemes_and_hosts() {
+        assert!(is_allowed_discord_cdn_url(
+            "https://cdn.discordapp.com/attachments/1/2/a.png"
+        ));
+        assert!(is_allowed_discord_cdn_url(
+            "https://media.discordapp.net/attachments/1/2/a.webp"
+        ));
+        assert!(!is_allowed_discord_cdn_url(
+            "http://cdn.discordapp.com/attachments/1/2/a.png"
+        ));
+        assert!(!is_allowed_discord_cdn_url(
+            "https://cdn.discordapp.com.evil.com/a.png"
+        ));
+        assert!(!is_allowed_discord_cdn_url("http://169.254.169.254/latest"));
+    }
 }

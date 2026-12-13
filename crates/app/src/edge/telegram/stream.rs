@@ -1,11 +1,11 @@
 //! Progressive in-place `editMessageText` streaming consumer over [`TurnStream`].
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt;
-use rb_core::media::truncate_chars;
 use rb_core::{ActionButton, Reply, TurnEvent};
 
+use crate::edge::common::{PreviewTracker, TypingHeartbeat};
 use crate::edge::telegram::api::TelegramApi;
 use crate::edge::telegram::html::{
     MAX_TELEGRAM_CHARS, markdown_to_telegram_html, split_telegram_chunks,
@@ -22,24 +22,14 @@ const PREVIEW_MAX_CHARS: usize = MAX_TELEGRAM_CHARS - 8;
 // Leave headroom before Markdown->HTML escaping expands `<`, `>`, `&`.
 const SPLIT_MD_BUDGET_CHARS: usize = 3500;
 
-struct TypingHeartbeat(tokio::task::JoinHandle<()>);
-
-impl Drop for TypingHeartbeat {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn start_typing(api: &TelegramApi, target: ReplyTarget) -> TypingHeartbeat {
     let api = api.clone();
-    let handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(TYPING_INTERVAL);
-        loop {
-            interval.tick().await;
+    TypingHeartbeat::spawn(TYPING_INTERVAL, move || {
+        let api = api.clone();
+        async move {
             let _ = api.send_chat_action(target, "typing").await;
         }
-    });
-    TypingHeartbeat(handle)
+    })
 }
 
 /// Drives `stream` to completion, progressively editing a Telegram preview message roughly
@@ -51,37 +41,37 @@ pub async fn deliver_streaming_reply(
 ) {
     let mut typing = Some(start_typing(api, target));
     let mut sent_msg_id: Option<i64> = None;
-    let mut buf = String::new();
-    let started = Instant::now();
-    let mut last_edit = Instant::now();
+    let mut tracker = PreviewTracker::new(
+        FIRST_PREVIEW_DELAY,
+        FIRST_PREVIEW_CHARS,
+        EDIT_THROTTLE,
+        PREVIEW_MAX_CHARS,
+    );
 
     while let Some(item) = stream.next().await {
         match item {
             Ok(TurnEvent::Delta(chunk)) => {
-                buf.push_str(&chunk);
-                let trimmed_non_empty = !buf.trim().is_empty();
-                let should_send_initial = sent_msg_id.is_none()
-                    && trimmed_non_empty
-                    && (started.elapsed() >= FIRST_PREVIEW_DELAY
-                        || buf.chars().count() >= FIRST_PREVIEW_CHARS);
-                let should_edit = sent_msg_id.is_some() && last_edit.elapsed() >= EDIT_THROTTLE;
-
-                if should_send_initial {
-                    let preview =
-                        format!("{}{STREAM_CURSOR}", truncate_chars(&buf, PREVIEW_MAX_CHARS));
-                    if let Ok(msg_id) = api.send_message(target, &preview, false, &[]).await {
-                        sent_msg_id = Some(msg_id);
-                        last_edit = Instant::now();
-                    }
-                } else if should_edit && let Some(msg_id) = sent_msg_id {
-                    let preview =
-                        format!("{}{STREAM_CURSOR}", truncate_chars(&buf, PREVIEW_MAX_CHARS));
-                    if api
-                        .edit_message_text(target.chat_id, msg_id, &preview, false, &[])
-                        .await
-                        .is_ok()
+                tracker.push_delta(&chunk);
+                if tracker.ready_to_flush()
+                    && let Some(preview) =
+                        tracker.next_preview_text(|raw| format!("{raw}{STREAM_CURSOR}"))
+                {
+                    if let Some(msg_id) = sent_msg_id {
+                        if api
+                            .edit_message_text(target.chat_id, msg_id, &preview, false, &[])
+                            .await
+                            .is_ok()
+                        {
+                            tracker.record_success(preview);
+                        } else {
+                            tracker.record_failure();
+                        }
+                    } else if let Ok(msg_id) = api.send_message(target, &preview, false, &[]).await
                     {
-                        last_edit = Instant::now();
+                        sent_msg_id = Some(msg_id);
+                        tracker.record_success(preview);
+                    } else {
+                        tracker.record_failure();
                     }
                 }
             }
@@ -105,6 +95,11 @@ pub async fn deliver_streaming_reply(
                 return;
             }
         }
+    }
+
+    drop(typing.take());
+    if let Some(msg_id) = sent_msg_id {
+        let _ = api.delete_message(target.chat_id, msg_id).await;
     }
 }
 
@@ -183,6 +178,9 @@ async fn deliver_text_chunks(
 ) {
     let md_chunks = split_telegram_chunks(raw_text, SPLIT_MD_BUDGET_CHARS);
     if md_chunks.is_empty() {
+        if let Some(msg_id) = sent_msg_id {
+            let _ = api.delete_message(target.chat_id, msg_id).await;
+        }
         return;
     }
 

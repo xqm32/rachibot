@@ -14,6 +14,23 @@ pub struct GatewayPayload {
     pub t: Option<String>,
 }
 
+/// Outbound Gateway OP 1 heartbeat payload (`d` must serialize as `null` before first dispatch).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HeartbeatPayload {
+    pub op: u8,
+    pub d: Option<u64>,
+}
+
+/// Lightweight Gateway envelope header used to inspect `op`, `s`, and `t` without buffering full `d`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatewayHeader {
+    pub op: u8,
+    #[serde(default)]
+    pub s: Option<u64>,
+    #[serde(default)]
+    pub t: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct GatewayBotResp {

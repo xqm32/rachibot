@@ -10,11 +10,16 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use tokio_util::sync::CancellationToken;
 
 use crate::edge::discord::DiscordBot;
-use crate::edge::discord::types::{DcInteraction, DcMessage, GatewayPayload, HelloData, ReadyData};
+use crate::edge::discord::types::{
+    DcInteraction, DcMessage, GatewayHeader, GatewayPayload, HeartbeatPayload, HelloData, ReadyData,
+};
 use crate::infra::http::shared_tls_config;
 
 // GUILDS (1 << 0) | GUILD_MESSAGES (1 << 9) | DIRECT_MESSAGES (1 << 12) | MESSAGE_CONTENT (1 << 15)
 const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct GatewaySession {
@@ -25,7 +30,10 @@ struct GatewaySession {
 }
 
 enum LoopExit {
-    Reconnect { reset_session: bool },
+    Reconnect {
+        reset_session: bool,
+        was_healthy: bool,
+    },
     Fatal(DomainError),
     Cancelled,
 }
@@ -51,6 +59,10 @@ fn is_fatal_close_code(code: u16) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+const fn is_reset_session_close_code(code: u16) -> bool {
+    matches!(code, 4007 | 4009)
 }
 
 /// Runs the Discord Gateway v10 loop with automatic resume and exponential backoff until `cancel`.
@@ -80,7 +92,8 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             }
         }
 
-        let target_base = if !sess.resume_url.is_empty() && !sess.session_id.is_empty() {
+        let using_resume_url = !sess.resume_url.is_empty() && !sess.session_id.is_empty();
+        let target_base = if using_resume_url {
             &sess.resume_url
         } else {
             &sess.gateway_url
@@ -88,22 +101,38 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
         let ws_url = gateway_ws_url(target_base);
         let connector = Connector::Rustls(Arc::clone(shared_tls_config()));
 
-        let ws_stream =
-            match connect_async_tls_with_config(ws_url, None, false, Some(connector)).await {
-                Ok((stream, _)) => {
-                    retry_delay = Duration::from_secs(1);
-                    stream
+        let connect_res = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async_tls_with_config(ws_url, None, false, Some(connector)),
+        )
+        .await;
+        let ws_stream = match connect_res {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(err)) => {
+                tracing::error!(%err, "discord gateway connect failed");
+                if using_resume_url {
+                    sess.resume_url.clear();
                 }
-                Err(err) => {
-                    tracing::error!(%err, "discord gateway connect failed");
-                    tokio::select! {
-                        () = tokio::time::sleep(retry_delay) => {}
-                        () = cancel.cancelled() => return Ok(()),
-                    }
-                    retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
-                    continue;
+                tokio::select! {
+                    () = tokio::time::sleep(retry_delay) => {}
+                    () = cancel.cancelled() => return Ok(()),
                 }
-            };
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            Err(_) => {
+                tracing::error!("discord gateway connect timed out");
+                if using_resume_url {
+                    sess.resume_url.clear();
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(retry_delay) => {}
+                    () = cancel.cancelled() => return Ok(()),
+                }
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
 
         match drive_connection(&bot, ws_stream, &mut sess, &cancel).await {
             LoopExit::Cancelled => return Ok(()),
@@ -111,15 +140,24 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                 tracing::error!(%err, "discord gateway stopped with fatal error");
                 return Err(err);
             }
-            LoopExit::Reconnect { reset_session } => {
+            LoopExit::Reconnect {
+                reset_session,
+                was_healthy,
+            } => {
                 if reset_session {
                     sess.session_id.clear();
                     sess.resume_url.clear();
                     sess.seq = None;
                 }
+                if was_healthy {
+                    retry_delay = Duration::from_secs(1);
+                }
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    () = tokio::time::sleep(retry_delay) => {}
                     () = cancel.cancelled() => return Ok(()),
+                }
+                if !was_healthy {
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
                 }
             }
         }
@@ -135,25 +173,44 @@ async fn drive_connection(
     cancel: &CancellationToken,
 ) -> LoopExit {
     let (mut write, mut read) = ws_stream.split();
+    let mut was_healthy = false;
 
     let hello_interval_ms = loop {
         let frame = tokio::select! {
-            msg = read.next() => msg,
-            () = cancel.cancelled() => return LoopExit::Cancelled,
+            res = tokio::time::timeout(HELLO_TIMEOUT, read.next()) => if let Ok(item) = res {
+                item
+            } else {
+                tracing::warn!("discord gateway hello timed out");
+                return LoopExit::Reconnect {
+                    reset_session: false,
+                    was_healthy,
+                };
+            },
+            () = cancel.cancelled() => {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, write.send(WsMessage::Close(None))).await;
+                return LoopExit::Cancelled;
+            }
         };
         let Some(Ok(msg)) = frame else {
             return LoopExit::Reconnect {
                 reset_session: false,
+                was_healthy,
             };
         };
         if let WsMessage::Close(cf) = msg {
-            if let Some(frame) = cf
-                && let Some(reason) = is_fatal_close_code(frame.code.into())
-            {
-                return LoopExit::Fatal(DomainError::unavailable(reason));
+            if let Some(frame) = cf {
+                let code: u16 = frame.code.into();
+                if let Some(reason) = is_fatal_close_code(code) {
+                    return LoopExit::Fatal(DomainError::unavailable(reason));
+                }
+                return LoopExit::Reconnect {
+                    reset_session: is_reset_session_close_code(code),
+                    was_healthy,
+                };
             }
             return LoopExit::Reconnect {
                 reset_session: false,
+                was_healthy,
             };
         }
         if let WsMessage::Text(txt) = msg
@@ -200,55 +257,71 @@ async fn drive_connection(
     {
         return LoopExit::Reconnect {
             reset_session: false,
+            was_healthy,
         };
     }
 
     let hb_dur = Duration::from_millis(hello_interval_ms);
     let mut hb_timer = tokio::time::interval_at(tokio::time::Instant::now() + hb_dur / 4, hb_dur);
+    hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut acked = true;
 
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                let _ = write.send(WsMessage::Close(None)).await;
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, write.send(WsMessage::Close(None))).await;
                 return LoopExit::Cancelled;
             }
             _ = hb_timer.tick() => {
                 if !acked {
                     tracing::warn!("discord heartbeat ACK missed; reconnecting");
-                    return LoopExit::Reconnect { reset_session: false };
+                    return LoopExit::Reconnect { reset_session: false, was_healthy };
                 }
                 acked = false;
-                let hb = GatewayPayload {
+                let hb = HeartbeatPayload {
                     op: 1,
-                    d: sess.seq.map(serde_json::Value::from),
-                    ..Default::default()
+                    d: sess.seq,
                 };
                 if let Ok(raw) = serde_json::to_string(&hb)
                     && write.send(WsMessage::Text(raw.into())).await.is_err()
                 {
-                    return LoopExit::Reconnect { reset_session: false };
+                    return LoopExit::Reconnect { reset_session: false, was_healthy };
                 }
             }
             frame = read.next() => {
                 let Some(Ok(msg)) = frame else {
-                    return LoopExit::Reconnect { reset_session: false };
+                    return LoopExit::Reconnect { reset_session: false, was_healthy };
                 };
                 match msg {
                     WsMessage::Text(txt) => {
+                        let Ok(header) = serde_json::from_str::<GatewayHeader>(&txt) else {
+                            continue;
+                        };
+                        if let Some(seq) = header.s {
+                            sess.seq = Some(seq);
+                        }
+                        if header.op == 0
+                            && !matches!(
+                                header.t.as_deref(),
+                                Some("READY" | "RESUMED" | "MESSAGE_CREATE" | "INTERACTION_CREATE")
+                            )
+                        {
+                            continue;
+                        }
                         let Ok(payload) = serde_json::from_str::<GatewayPayload>(&txt) else {
                             continue;
                         };
-                        if let Some(seq) = payload.s {
-                            sess.seq = Some(seq);
-                        }
                         match payload.op {
-                            0 => handle_dispatch(bot, sess, payload.t.as_deref(), payload.d),
+                            0 => {
+                                if matches!(payload.t.as_deref(), Some("READY" | "RESUMED")) {
+                                    was_healthy = true;
+                                }
+                                handle_dispatch(bot, sess, payload.t.as_deref(), payload.d);
+                            }
                             1 => {
-                                let hb = GatewayPayload {
+                                let hb = HeartbeatPayload {
                                     op: 1,
-                                    d: sess.seq.map(serde_json::Value::from),
-                                    ..Default::default()
+                                    d: sess.seq,
                                 };
                                 if let Ok(raw) = serde_json::to_string(&hb) {
                                     let _ = write.send(WsMessage::Text(raw.into())).await;
@@ -256,12 +329,12 @@ async fn drive_connection(
                             }
                             7 => {
                                 tracing::info!("discord gateway requested reconnect");
-                                return LoopExit::Reconnect { reset_session: false };
+                                return LoopExit::Reconnect { reset_session: false, was_healthy };
                             }
                             9 => {
                                 let resumable = payload.d.as_ref().and_then(serde_json::Value::as_bool).unwrap_or(false);
                                 tracing::warn!(resumable, "discord gateway invalid session");
-                                return LoopExit::Reconnect { reset_session: !resumable };
+                                return LoopExit::Reconnect { reset_session: !resumable, was_healthy };
                             }
                             11 => {
                                 acked = true;
@@ -270,14 +343,16 @@ async fn drive_connection(
                         }
                     }
                     WsMessage::Close(cf) => {
+                        let mut reset_session = false;
                         if let Some(frame) = cf {
                             let code: u16 = frame.code.into();
                             if let Some(reason) = is_fatal_close_code(code) {
                                 return LoopExit::Fatal(DomainError::unavailable(reason));
                             }
-                            tracing::warn!(code, reason = %frame.reason, "discord gateway closed");
+                            reset_session = is_reset_session_close_code(code);
+                            tracing::warn!(code, reason = %frame.reason, reset_session, "discord gateway closed");
                         }
-                        return LoopExit::Reconnect { reset_session: false };
+                        return LoopExit::Reconnect { reset_session, was_healthy };
                     }
                     WsMessage::Ping(data) => {
                         let _ = write.send(WsMessage::Pong(data)).await;
@@ -331,5 +406,19 @@ fn handle_dispatch(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_payload_serializes_explicit_null_when_seq_none() {
+        let s = serde_json::to_string(&HeartbeatPayload { op: 1, d: None }).unwrap();
+        assert_eq!(s, r#"{"op":1,"d":null}"#);
+        let s2 = serde_json::to_string(&HeartbeatPayload { op: 1, d: Some(42) }).unwrap();
+        assert_eq!(s2, r#"{"op":1,"d":42}"#);
     }
 }

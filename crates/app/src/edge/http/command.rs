@@ -139,15 +139,22 @@ fn wants_sse(headers: &HeaderMap) -> bool {
 /// Handles `POST /` across QQ fixed HTTP and `curl` SSE streams.
 pub async fn handle_command(
     _auth: BearerAuth,
-    State(engine): State<Arc<Engine>>,
+    State(state): State<AppState>,
     headers: HeaderMap,
     CommandRequest(req): CommandRequest,
 ) -> std::result::Result<Response, HttpError> {
+    let Ok(permit) = state.command_sem.clone().try_acquire_owned() else {
+        return Err(HttpError::service_unavailable(
+            "too many concurrent requests",
+        ));
+    };
+
     if wants_sse(&headers) {
-        return Ok(handle_sse(&engine, req));
+        return Ok(handle_sse(&state.engine, req, state.cancel.clone(), permit));
     }
 
-    match engine.execute(req).await? {
+    let _permit = permit;
+    match state.engine.execute(req).await? {
         Reply::Json(val) => {
             let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
             Ok((StatusCode::OK, [(header::CONTENT_TYPE, JSON_UTF8)], body).into_response())
@@ -214,58 +221,70 @@ fn to_json_line<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn handle_sse(engine: &Arc<Engine>, req: Request) -> Response {
-    let stream = engine.run_stream(req).map(|item| {
-        let ev = match item {
-            Ok(TurnEvent::Delta(ref text)) => Event::default()
-                .event("delta")
-                .data(to_json_line(&SseDelta { text })),
-            Ok(TurnEvent::ImageUploaded(ref url)) => Event::default()
-                .event("images")
-                .data(to_json_line(&SseImage { url })),
-            Ok(TurnEvent::Detached { ref memo_url }) => {
-                Event::default()
-                    .event("done")
-                    .data(to_json_line(&SseDoneText {
-                        kind: "detached",
-                        text: memo_url,
-                    }))
-            }
-            Ok(TurnEvent::Done(ref reply)) => match reply {
-                Reply::Text { text, .. } => {
-                    Event::default()
-                        .event("done")
-                        .data(to_json_line(&SseDoneText {
-                            kind: "text",
-                            text: text.as_ref(),
-                        }))
-                }
-                Reply::Json(value) => {
-                    Event::default()
-                        .event("done")
-                        .data(to_json_line(&SseDoneJson {
-                            kind: "json",
-                            value,
-                        }))
-                }
-                Reply::Images { urls, text } => {
-                    Event::default()
-                        .event("done")
-                        .data(to_json_line(&SseDoneImages {
-                            kind: "images",
-                            urls,
-                            text,
-                        }))
-                }
+fn handle_sse(
+    engine: &Arc<Engine>,
+    req: Request,
+    cancel: tokio_util::sync::CancellationToken,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let raw_stream = engine.run_stream(req);
+    let stream =
+        futures_util::stream::unfold(
+            (raw_stream, cancel, permit),
+            |(mut inner, cancel, permit)| async move {
+                let item = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return None,
+                    next = inner.next() => next?,
+                };
+                let ev =
+                    match item {
+                        Ok(TurnEvent::Delta(ref text)) => Event::default()
+                            .event("delta")
+                            .data(to_json_line(&SseDelta { text })),
+                        Ok(TurnEvent::ImageUploaded(ref url)) => Event::default()
+                            .event("images")
+                            .data(to_json_line(&SseImage { url })),
+                        Ok(TurnEvent::Detached { ref memo_url }) => Event::default()
+                            .event("done")
+                            .data(to_json_line(&SseDoneText {
+                                kind: "detached",
+                                text: memo_url,
+                            })),
+                        Ok(TurnEvent::Done(ref reply)) => {
+                            match reply {
+                                Reply::Text { text, .. } => Event::default().event("done").data(
+                                    to_json_line(&SseDoneText {
+                                        kind: "text",
+                                        text: text.as_ref(),
+                                    }),
+                                ),
+                                Reply::Json(value) => Event::default().event("done").data(
+                                    to_json_line(&SseDoneJson {
+                                        kind: "json",
+                                        value,
+                                    }),
+                                ),
+                                Reply::Images { urls, text } => Event::default()
+                                    .event("done")
+                                    .data(to_json_line(&SseDoneImages {
+                                        kind: "images",
+                                        urls,
+                                        text,
+                                    })),
+                            }
+                        }
+                        Err(ref err) => {
+                            Event::default()
+                                .event("error")
+                                .data(to_json_line(&SseError {
+                                    error: err.user_message().as_ref(),
+                                }))
+                        }
+                    };
+                Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit)))
             },
-            Err(ref err) => Event::default()
-                .event("error")
-                .data(to_json_line(&SseError {
-                    error: err.user_message().as_ref(),
-                })),
-        };
-        Ok::<Event, Infallible>(ev)
-    });
+        );
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()

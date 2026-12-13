@@ -62,7 +62,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
                 if !quote_buf.is_empty() {
                     quote_buf.push('\n');
                 }
-                quote_buf.push_str(&render_inline_markdown(qline, true));
+                quote_buf.push_str(&render_inline_markdown(qline, true, 0));
                 continue;
             }
             flush_blockquote(&mut out, &mut in_quote, &mut quote_buf);
@@ -71,10 +71,10 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
             }
             if let Some(heading) = parse_atx_heading(line) {
                 out.push_str("<b>");
-                out.push_str(&render_inline_markdown(heading, true));
+                out.push_str(&render_inline_markdown(heading, true, 0));
                 out.push_str("</b>");
             } else {
-                out.push_str(&render_inline_markdown(line, true));
+                out.push_str(&render_inline_markdown(line, true, 0));
             }
             continue;
         }
@@ -176,21 +176,42 @@ fn parse_atx_heading(line: &str) -> Option<&str> {
     (!body.is_empty()).then_some(body)
 }
 
-fn render_inline_markdown(s: &str, allow_links: bool) -> String {
+const MAX_INLINE_MD_DEPTH: usize = 16;
+const MAX_LINK_LABEL_BYTES: usize = 256;
+const MAX_LINK_HREF_BYTES: usize = 2048;
+
+enum SpanScan<'a> {
+    Matched(&'a str, usize),
+    WhitespaceStart,
+    DeadUntil(usize),
+}
+
+fn render_inline_markdown(s: &str, allow_links: bool, depth: usize) -> String {
+    if depth >= MAX_INLINE_MD_DEPTH {
+        return escape_html(s);
+    }
     let mut b = String::with_capacity(s.len());
     let mut i = 0;
     let bytes = s.as_bytes();
+    let mut no_backtick = false;
+    let mut triple_dead_until = 0usize;
+    let mut double_dead_until = 0usize;
+    let mut tilde_dead_until = 0usize;
+    let mut single_dead_until = 0usize;
 
     while i < bytes.len() {
         match bytes[i] {
             b'`' => {
-                if let Some(rel_close) = s[i + 1..].find('`') {
-                    let end = i + 1 + rel_close;
-                    b.push_str("<code>");
-                    b.push_str(&escape_html(&s[i + 1..end]));
-                    b.push_str("</code>");
-                    i = end + 1;
-                    continue;
+                if !no_backtick {
+                    if let Some(rel_close) = s[i + 1..].find('`') {
+                        let end = i + 1 + rel_close;
+                        b.push_str("<code>");
+                        b.push_str(&escape_html(&s[i + 1..end]));
+                        b.push_str("</code>");
+                        i = end + 1;
+                        continue;
+                    }
+                    no_backtick = true;
                 }
                 b.push('`');
                 i += 1;
@@ -201,7 +222,7 @@ fn render_inline_markdown(s: &str, allow_links: bool) -> String {
                         b,
                         "<a href=\"{}\">{}</a>",
                         escape_attr(href),
-                        render_inline_markdown(label, false)
+                        render_inline_markdown(label, false, depth + 1)
                     );
                     i = next;
                     continue;
@@ -210,45 +231,67 @@ fn render_inline_markdown(s: &str, allow_links: bool) -> String {
                 i += 1;
             }
             b'*' => {
-                if s[i..].starts_with("***")
-                    && let Some((inner, next)) = find_delimited_span(s, i, "***")
-                {
-                    b.push_str("<b><i>");
-                    b.push_str(&render_inline_markdown(inner, allow_links));
-                    b.push_str("</i></b>");
-                    i = next;
-                    continue;
+                if s[i..].starts_with("***") && i >= triple_dead_until {
+                    match find_delimited_span(s, i, "***") {
+                        SpanScan::Matched(inner, next) => {
+                            b.push_str("<b><i>");
+                            b.push_str(&render_inline_markdown(inner, allow_links, depth + 1));
+                            b.push_str("</i></b>");
+                            i = next;
+                            continue;
+                        }
+                        SpanScan::DeadUntil(until) => triple_dead_until = until,
+                        SpanScan::WhitespaceStart => {}
+                    }
                 }
                 if s[i..].starts_with("**") {
-                    if let Some((inner, next)) = find_delimited_span(s, i, "**") {
-                        b.push_str("<b>");
-                        b.push_str(&render_inline_markdown(inner, allow_links));
-                        b.push_str("</b>");
-                        i = next;
-                        continue;
+                    if i >= double_dead_until {
+                        match find_delimited_span(s, i, "**") {
+                            SpanScan::Matched(inner, next) => {
+                                b.push_str("<b>");
+                                b.push_str(&render_inline_markdown(inner, allow_links, depth + 1));
+                                b.push_str("</b>");
+                                i = next;
+                                continue;
+                            }
+                            SpanScan::DeadUntil(until) => double_dead_until = until,
+                            SpanScan::WhitespaceStart => {}
+                        }
                     }
                     b.push_str("**");
                     i += 2;
                     continue;
                 }
-                if let Some((inner, next)) = find_single_star_span(s, i) {
-                    b.push_str("<i>");
-                    b.push_str(&render_inline_markdown(inner, allow_links));
-                    b.push_str("</i>");
-                    i = next;
-                    continue;
+                if i >= single_dead_until {
+                    match find_single_star_span(s, i) {
+                        SpanScan::Matched(inner, next) => {
+                            b.push_str("<i>");
+                            b.push_str(&render_inline_markdown(inner, allow_links, depth + 1));
+                            b.push_str("</i>");
+                            i = next;
+                            continue;
+                        }
+                        SpanScan::DeadUntil(until) => single_dead_until = until,
+                        SpanScan::WhitespaceStart => {}
+                    }
                 }
                 b.push('*');
                 i += 1;
             }
             b'~' => {
                 if s[i..].starts_with("~~") {
-                    if let Some((inner, next)) = find_delimited_span(s, i, "~~") {
-                        b.push_str("<s>");
-                        b.push_str(&render_inline_markdown(inner, allow_links));
-                        b.push_str("</s>");
-                        i = next;
-                        continue;
+                    if i >= tilde_dead_until {
+                        match find_delimited_span(s, i, "~~") {
+                            SpanScan::Matched(inner, next) => {
+                                b.push_str("<s>");
+                                b.push_str(&render_inline_markdown(inner, allow_links, depth + 1));
+                                b.push_str("</s>");
+                                i = next;
+                                continue;
+                            }
+                            SpanScan::DeadUntil(until) => tilde_dead_until = until,
+                            SpanScan::WhitespaceStart => {}
+                        }
                     }
                     b.push_str("~~");
                     i += 2;
@@ -281,9 +324,13 @@ fn render_inline_markdown(s: &str, allow_links: bool) -> String {
 
 fn parse_inline_link(s: &str, start: usize) -> Option<(&str, &str, usize)> {
     let bytes = s.as_bytes();
+    let label_limit = bytes.len().min(start + 1 + MAX_LINK_LABEL_BYTES);
     let mut depth = 1usize;
     let mut close_bracket = None;
-    for (idx, &b) in bytes.iter().enumerate().skip(start + 1) {
+    for (idx, &b) in bytes[..label_limit].iter().enumerate().skip(start + 1) {
+        if b == b'\n' {
+            return None;
+        }
         if b == b'[' {
             depth += 1;
         } else if b == b']' {
@@ -299,15 +346,19 @@ fn parse_inline_link(s: &str, start: usize) -> Option<(&str, &str, usize)> {
         return None;
     }
 
+    let href_start = close_bracket + 2;
     let mut paren_depth = 1usize;
     let mut close_paren = None;
-    for (rel, ch) in s[close_bracket + 2..].char_indices() {
+    for (rel, ch) in s[href_start..].char_indices() {
+        if rel >= MAX_LINK_HREF_BYTES {
+            return None;
+        }
         match ch {
             '(' => paren_depth += 1,
             ')' => {
                 paren_depth -= 1;
                 if paren_depth == 0 {
-                    close_paren = Some(close_bracket + 2 + rel);
+                    close_paren = Some(href_start + rel);
                     break;
                 }
             }
@@ -317,42 +368,46 @@ fn parse_inline_link(s: &str, start: usize) -> Option<(&str, &str, usize)> {
     }
     let close_paren = close_paren?;
     let label = &s[start + 1..close_bracket];
-    let href = &s[close_bracket + 2..close_paren];
+    let href = &s[href_start..close_paren];
     if label.is_empty() || (!href.starts_with("http://") && !href.starts_with("https://")) {
         return None;
     }
     Some((label, href, close_paren + 1))
 }
 
-fn find_delimited_span<'a>(s: &'a str, start: usize, delim: &str) -> Option<(&'a str, usize)> {
+fn find_delimited_span<'a>(s: &'a str, start: usize, delim: &str) -> SpanScan<'a> {
     let body_start = start + delim.len();
     let rest = &s[body_start..];
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        return None;
+        return SpanScan::WhitespaceStart;
     }
+    let (searchable, dead_until) = match rest.find('`') {
+        Some(tick) => (&rest[..tick], body_start + tick),
+        None => (rest, s.len()),
+    };
     let mut offset = 0usize;
-    while let Some(rel) = rest[offset..].find(delim) {
+    while let Some(rel) = searchable[offset..].find(delim) {
         let end = body_start + offset + rel;
         let inner = &s[body_start..end];
-        if !inner.is_empty() && !inner.ends_with(char::is_whitespace) && !inner.contains('`') {
-            return Some((inner, end + delim.len()));
+        if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+            return SpanScan::Matched(inner, end + delim.len());
         }
         offset += rel + delim.len();
     }
-    None
+    SpanScan::DeadUntil(dead_until)
 }
 
-fn find_single_star_span(s: &str, start: usize) -> Option<(&str, usize)> {
+fn find_single_star_span(s: &str, start: usize) -> SpanScan<'_> {
     let body_start = start + 1;
     let rest = &s[body_start..];
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        return None;
+        return SpanScan::WhitespaceStart;
     }
     let bytes = s.as_bytes();
     let mut i = body_start;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            return None;
+            return SpanScan::DeadUntil(i);
         }
         if bytes[i] == b'*' {
             if bytes.get(i + 1) == Some(&b'*') {
@@ -361,134 +416,25 @@ fn find_single_star_span(s: &str, start: usize) -> Option<(&str, usize)> {
             }
             let inner = &s[body_start..i];
             if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
-                return Some((inner, i + 1));
+                return SpanScan::Matched(inner, i + 1);
             }
-            return None;
+            return SpanScan::DeadUntil(i);
         }
         let ch = s[i..].chars().next().unwrap_or(' ');
         i += ch.len_utf8();
     }
-    None
+    SpanScan::DeadUntil(s.len())
 }
 
 /// Splits `text` into Telegram-safe chunks of at most `max_chars` Unicode scalar values,
 /// closing and re-opening fenced Markdown code blocks cleanly across chunk boundaries.
 pub fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    const CLOSE_MARKER: &str = "\n```";
-    if text.trim().is_empty() {
-        return Vec::new();
-    }
     let limit = if max_chars == 0 {
         MAX_TELEGRAM_CHARS
     } else {
         max_chars
     };
-    if text.chars().count() <= limit {
-        return vec![text.to_string()];
-    }
-
-    let mut chunks = Vec::new();
-    let mut rem = text;
-    while rem.chars().count() > limit {
-        let (mut split_at, mut chunk) = split_chunk_bounds(rem, limit);
-        let (mut in_fence, mut fence_lang) = fence_state_at_end(chunk);
-        let mut open_marker = format!("```{fence_lang}\n");
-        let mut can_wrap = in_fence && limit > open_marker.chars().count() + 4;
-        if can_wrap && chunk.chars().count() + 4 > limit && limit > 4 {
-            (split_at, chunk) = split_chunk_bounds(rem, limit - 4);
-            (in_fence, fence_lang) = fence_state_at_end(chunk);
-            open_marker = format!("```{fence_lang}\n");
-            can_wrap = in_fence && limit > open_marker.chars().count() + 4;
-        }
-
-        if can_wrap {
-            if !chunk.is_empty() {
-                chunks.push(format!("{chunk}{CLOSE_MARKER}"));
-            }
-            let mut after = rem[split_at..].trim_start_matches(['\r', '\n']);
-            if let Some(nl) = after.find('\n') {
-                if is_fence_close(&after[..nl]) {
-                    after = after[nl + 1..].trim_start();
-                    in_fence = false;
-                }
-            } else if is_fence_close(after) {
-                after = "";
-                in_fence = false;
-            }
-            if in_fence && !after.trim().is_empty() {
-                let combined = format!("{open_marker}{after}");
-                if combined.chars().count() <= limit {
-                    chunks.push(combined);
-                    return chunks;
-                }
-                // Fall back to un-wrapped remainder if recursion needs allocation.
-                chunks.extend(split_telegram_chunks(&combined, limit));
-                return chunks;
-            }
-            rem = after;
-            continue;
-        }
-
-        if !chunk.is_empty() {
-            chunks.push(chunk.to_string());
-        }
-        rem = rem[split_at..].trim_start();
-    }
-
-    if !rem.trim().is_empty() {
-        chunks.push(rem.to_string());
-    }
-    chunks
-}
-
-fn split_chunk_bounds(rem: &str, budget: usize) -> (usize, &str) {
-    let byte_cut = char_byte_offset(rem, budget);
-    let half_cut = char_byte_offset(rem, (budget / 2).max(1));
-    let window = &rem[..byte_cut];
-
-    let mut split_at = byte_cut;
-    if let Some(idx) = window.rfind("\n\n")
-        && idx >= half_cut
-    {
-        split_at = idx + 2;
-    } else if let Some(idx) = window.rfind('\n')
-        && idx >= half_cut
-    {
-        split_at = idx + 1;
-    } else if let Some((idx, ch)) = window.char_indices().rfind(|&(_, c)| c.is_whitespace())
-        && idx >= half_cut
-    {
-        split_at = idx + ch.len_utf8();
-    }
-
-    (split_at, rem[..split_at].trim_end())
-}
-
-fn char_byte_offset(s: &str, max_chars: usize) -> usize {
-    if max_chars == 0 {
-        return 0;
-    }
-    s.char_indices()
-        .nth(max_chars)
-        .map_or(s.len(), |(idx, _)| idx)
-}
-
-fn fence_state_at_end(s: &str) -> (bool, String) {
-    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
-    let mut in_fence = false;
-    let mut lang = String::new();
-    for line in normalized.split('\n') {
-        if !in_fence {
-            if let Some(l) = parse_fence_open(line) {
-                in_fence = true;
-                lang = l.to_string();
-            }
-        } else if is_fence_close(line) {
-            in_fence = false;
-            lang.clear();
-        }
-    }
-    (in_fence, lang)
+    crate::edge::common::split_fenced_chunks(text, limit)
 }
 
 #[cfg(test)]
@@ -519,5 +465,34 @@ mod tests {
         for c in chunks {
             assert!(c.chars().count() <= MAX_TELEGRAM_CHARS);
         }
+    }
+
+    #[test]
+    fn inline_markdown_handles_pathological_unmatched_and_deeply_nested_inputs() {
+        let deep = format!("{}text{}", "***".repeat(64), "***".repeat(64));
+        let rendered_deep = markdown_to_telegram_html(&deep);
+        assert!(rendered_deep.contains("text"));
+
+        let pathological = format!(
+            "{} {} {} {}",
+            "[".repeat(5000),
+            "** ".repeat(5000),
+            "*a ".repeat(5000),
+            "~~b ".repeat(5000)
+        );
+        let rendered = markdown_to_telegram_html(&pathological);
+        assert_ne!(rendered, "");
+    }
+
+    #[test]
+    fn split_telegram_chunks_preserves_indentation_inside_fences() {
+        let mut big = String::from("```python\n");
+        for i in 0..400 {
+            let _ = writeln!(big, "    item_{i} = {i}");
+        }
+        big.push_str("```");
+        let chunks = split_telegram_chunks(&big, 512);
+        assert!(chunks.len() >= 2);
+        assert!(chunks[1].starts_with("```python\n    item_"));
     }
 }

@@ -1,5 +1,6 @@
 //! HTTP (QQ fixed protocol, `curl` SSE, webhooks), Telegram, and Discord Bot delivery adapters.
 
+pub(crate) mod common;
 pub mod discord;
 pub mod http;
 pub mod telegram;
@@ -21,10 +22,14 @@ pub fn spawn_shutdown_listener(cancel: CancellationToken) {
         };
         #[cfg(unix)]
         let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sig.recv().await;
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to install SIGTERM handler");
+                    std::future::pending::<()>().await;
+                }
             }
         };
         #[cfg(not(unix))]
@@ -53,17 +58,32 @@ pub async fn run_bot(engine: Arc<Engine>, cancel: CancellationToken) -> Result<(
         (true, true) => {
             let tg = Arc::new(TelegramBot::new(Arc::clone(&engine)));
             let dc = Arc::new(DiscordBot::new(engine));
-            let (r1, r2) = tokio::join!(tg.run_polling(cancel.clone()), dc.run_gateway(cancel));
-            r1?;
-            r2
+            let tg_cancel = cancel.child_token();
+            let dc_cancel = cancel.child_token();
+            let mut tg_fut = Box::pin(tg.run_polling(tg_cancel.clone()));
+            let mut dc_fut = Box::pin(dc.run_gateway(dc_cancel.clone()));
+            tokio::select! {
+                r1 = &mut tg_fut => {
+                    dc_cancel.cancel();
+                    let r2 = dc_fut.await;
+                    r1?;
+                    r2
+                }
+                r2 = &mut dc_fut => {
+                    tg_cancel.cancel();
+                    let r1 = tg_fut.await;
+                    r2?;
+                    r1
+                }
+            }
         }
         (true, false) => {
             let tg = Arc::new(TelegramBot::new(engine));
-            tg.run_polling(cancel).await
+            Box::pin(tg.run_polling(cancel)).await
         }
         (false, true) => {
             let dc = Arc::new(DiscordBot::new(engine));
-            dc.run_gateway(cancel).await
+            Box::pin(dc.run_gateway(cancel)).await
         }
         (false, false) => Err(DomainError::unavailable(
             "neither BOT_TOKEN nor DISCORD_BOT_TOKEN is set",

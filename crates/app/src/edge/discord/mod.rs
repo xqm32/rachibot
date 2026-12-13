@@ -17,6 +17,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::edge::common::{build_card_suggestion_rows, parse_card_callback};
 use crate::edge::discord::api::DiscordApi;
 use crate::edge::discord::parse::{
     DiscordCommand, channel_group, parse_interaction, parse_message, user_qq,
@@ -68,7 +69,7 @@ impl std::fmt::Debug for DiscordBot {
 }
 
 impl DiscordBot {
-    /// Builds a [`DiscordBot`] sharing `engine`'s pooled HTTP client.
+    /// Builds a [`DiscordBot`] sharing `engine`'s pooled HTTP client pools.
     pub fn new(engine: Arc<Engine>) -> Self {
         let token = engine
             .config()
@@ -77,7 +78,7 @@ impl DiscordBot {
             .as_str()
             .trim()
             .to_string();
-        let api = DiscordApi::new(&token, engine.runtime().http.trusted.clone());
+        let api = DiscordApi::new(&token, engine.runtime().http.clone());
         Self {
             engine,
             api,
@@ -125,6 +126,10 @@ impl DiscordBot {
     }
 
     pub(crate) fn spawn_message(self: &Arc<Self>, msg: DcMessage) {
+        let bot_id = self.identity.read().bot_user_id.clone();
+        let Some(cmd) = parse_message(&msg, &bot_id) else {
+            return;
+        };
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return;
         };
@@ -136,16 +141,20 @@ impl DiscordBot {
         );
         crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
+        let msg_id = msg.id;
         self.engine.tasks().spawn(
             async move {
                 let _permit = permit;
-                bot.process_message(msg).await;
+                bot.process_message(msg_id, cmd).await;
             }
             .instrument(span),
         );
     }
 
     pub(crate) fn spawn_interaction(self: &Arc<Self>, inter: DcInteraction) {
+        let Some(cmd) = parse_interaction(&inter) else {
+            return;
+        };
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return;
         };
@@ -157,10 +166,12 @@ impl DiscordBot {
         );
         crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
+        let inter_id = inter.id;
+        let inter_app_id = inter.application_id;
         self.engine.tasks().spawn(
             async move {
                 let _permit = permit;
-                bot.process_interaction(inter).await;
+                bot.process_interaction(inter_id, inter_app_id, cmd).await;
             }
             .instrument(span),
         );
@@ -178,12 +189,8 @@ impl DiscordBot {
         })
     }
 
-    async fn process_message(&self, msg: DcMessage) {
-        let bot_id = self.identity.read().bot_user_id.clone();
-        let Some(cmd) = parse_message(&msg, &bot_id) else {
-            return;
-        };
-        let Some(lease) = self.engine.guards().dedup.claim(&format!("dc:{}", msg.id)) else {
+    async fn process_message(&self, msg_id: String, cmd: DiscordCommand) {
+        let Some(lease) = self.engine.guards().dedup.claim(&format!("dc:{msg_id}")) else {
             self.engine.record_dedup_hit();
             return;
         };
@@ -206,11 +213,16 @@ impl DiscordBot {
                 mut req,
                 attachment,
             } => {
-                if let Some((att_url, hint_mime)) = attachment {
+                if let Some((att_url, hint_mime, att_size)) = attachment {
                     let loc = self.effective_locale(&req.qq, &req.group, &req.msg);
                     match self
                         .api
-                        .download_attachment(&att_url, hint_mime.as_deref(), MAX_DISCORD_FILE_BYTES)
+                        .download_attachment(
+                            &att_url,
+                            hint_mime.as_deref(),
+                            Some(att_size),
+                            MAX_DISCORD_FILE_BYTES,
+                        )
                         .await
                     {
                         Ok((bytes, mime)) => {
@@ -239,21 +251,17 @@ impl DiscordBot {
         lease.commit();
     }
 
-    async fn process_interaction(&self, inter: DcInteraction) {
-        let Some(cmd) = parse_interaction(&inter) else {
-            return;
-        };
+    async fn process_interaction(&self, inter_id: String, mut app_id: String, cmd: DiscordCommand) {
         let Some(lease) = self
             .engine
             .guards()
             .dedup
-            .claim(&format!("dc_int:{}", inter.id))
+            .claim(&format!("dc_int:{inter_id}"))
         else {
             self.engine.record_dedup_hit();
             return;
         };
 
-        let mut app_id = inter.application_id.clone();
         if app_id.is_empty() {
             app_id = self.identity.read().app_id.clone();
         }
@@ -351,28 +359,7 @@ impl DiscordBot {
         Ok(match output {
             CardRenderOutput::Image(bytes) => CardRenderResult::Image(bytes),
             CardRenderOutput::Suggestions(names) => {
-                let prefix = if is_chs { "c:zh:" } else { "c:en:" };
-                let mut rows = Vec::new();
-                let mut cur_row = Vec::new();
-                for name in &names {
-                    if prefix.len() + name.len() > 100 {
-                        continue;
-                    }
-                    cur_row.push(ActionButton {
-                        label: name.clone(),
-                        data: format!("{prefix}{name}"),
-                    });
-                    if cur_row.len() == 2 {
-                        rows.push(cur_row);
-                        cur_row = Vec::new();
-                    }
-                    if rows.len() == 3 {
-                        break;
-                    }
-                }
-                if !cur_row.is_empty() && rows.len() < 3 {
-                    rows.push(cur_row);
-                }
+                let rows = build_card_suggestion_rows(&names, is_chs, 100);
                 let mut prompt = render(TEXT.get(loc).card_choose, &[("query", query)]);
                 if rows.is_empty() {
                     prompt.push('\n');
@@ -460,26 +447,7 @@ impl DiscordBot {
         user_name: String,
         custom_id: &str,
     ) {
-        if let Some(card_spec) = custom_id
-            .strip_prefix("c:zh:")
-            .map(|q| (true, Locale::Zh, q))
-            .or_else(|| {
-                custom_id
-                    .strip_prefix("c:en:")
-                    .map(|q| (false, Locale::En, q))
-            })
-            .or_else(|| {
-                custom_id
-                    .strip_prefix("card:chs:")
-                    .map(|q| (true, Locale::Zh, q))
-            })
-            .or_else(|| {
-                custom_id
-                    .strip_prefix("card:en:")
-                    .map(|q| (false, Locale::En, q))
-            })
-        {
-            let (is_chs, loc, card_name) = card_spec;
+        if let Some((is_chs, loc, card_name)) = parse_card_callback(custom_id) {
             self.handle_interaction_card(app_id, token, is_chs, card_name, loc)
                 .await;
             return;

@@ -1,11 +1,11 @@
 //! Progressive in-place editing & fence-aware chunking for Discord channels and interactions.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt;
-use rb_core::media::truncate_chars;
 use rb_core::{ActionButton, Reply, TurnEvent};
 
+use crate::edge::common::{PreviewTracker, TypingHeartbeat, split_fenced_chunks};
 use crate::edge::discord::api::DiscordApi;
 use crate::engine::TurnStream;
 
@@ -18,25 +18,16 @@ const EDIT_THROTTLE: Duration = Duration::from_millis(1200);
 const TYPING_INTERVAL: Duration = Duration::from_secs(8);
 const STREAM_CURSOR: &str = " ▌";
 
-struct TypingHeartbeat(tokio::task::JoinHandle<()>);
-
-impl Drop for TypingHeartbeat {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn start_typing(api: &DiscordApi, channel_id: &str) -> TypingHeartbeat {
     let api = api.clone();
     let ch = channel_id.to_string();
-    let handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(TYPING_INTERVAL);
-        loop {
-            interval.tick().await;
+    TypingHeartbeat::spawn(TYPING_INTERVAL, move || {
+        let api = api.clone();
+        let ch = ch.clone();
+        async move {
             let _ = api.trigger_typing(&ch).await;
         }
-    });
-    TypingHeartbeat(handle)
+    })
 }
 
 /// Streams a [`TurnStream`] into a normal Discord channel message (typing + progressive edits).
@@ -48,40 +39,39 @@ pub async fn deliver_channel_stream(
 ) {
     let mut typing = Some(start_typing(api, channel_id));
     let mut sent_msg_id: Option<String> = None;
-    let mut buf = String::new();
-    let started = Instant::now();
-    let mut last_edit = Instant::now();
+    let mut tracker = PreviewTracker::new(
+        FIRST_PREVIEW_DELAY,
+        FIRST_PREVIEW_CHARS,
+        EDIT_THROTTLE,
+        PREVIEW_MAX_CHARS,
+    );
 
     while let Some(item) = stream.next().await {
         match item {
             Ok(TurnEvent::Delta(chunk)) => {
-                buf.push_str(&chunk);
-                let non_empty = !buf.trim().is_empty();
-                let should_send = sent_msg_id.is_none()
-                    && non_empty
-                    && (started.elapsed() >= FIRST_PREVIEW_DELAY
-                        || buf.chars().count() >= FIRST_PREVIEW_CHARS);
-                let should_edit = sent_msg_id.is_some() && last_edit.elapsed() >= EDIT_THROTTLE;
-
-                if should_send {
-                    let preview =
-                        format!("{}{STREAM_CURSOR}", truncate_chars(&buf, PREVIEW_MAX_CHARS));
-                    if let Ok(mid) = api
+                tracker.push_delta(&chunk);
+                if tracker.ready_to_flush()
+                    && let Some(preview) =
+                        tracker.next_preview_text(|raw| format!("{raw}{STREAM_CURSOR}"))
+                {
+                    if let Some(mid) = sent_msg_id.as_deref() {
+                        if api
+                            .edit_message(channel_id, mid, &preview, &[])
+                            .await
+                            .is_ok()
+                        {
+                            tracker.record_success(preview);
+                        } else {
+                            tracker.record_failure();
+                        }
+                    } else if let Ok(mid) = api
                         .send_message(channel_id, Some(reply_to_id), &preview, &[])
                         .await
                     {
                         sent_msg_id = Some(mid);
-                        last_edit = Instant::now();
-                    }
-                } else if should_edit && let Some(mid) = sent_msg_id.as_deref() {
-                    let preview =
-                        format!("{}{STREAM_CURSOR}", truncate_chars(&buf, PREVIEW_MAX_CHARS));
-                    if api
-                        .edit_message(channel_id, mid, &preview, &[])
-                        .await
-                        .is_ok()
-                    {
-                        last_edit = Instant::now();
+                        tracker.record_success(preview);
+                    } else {
+                        tracker.record_failure();
                     }
                 }
             }
@@ -119,6 +109,11 @@ pub async fn deliver_channel_stream(
                 return;
             }
         }
+    }
+
+    drop(typing.take());
+    if let Some(mid) = sent_msg_id.as_deref() {
+        let _ = api.delete_message(channel_id, mid).await;
     }
 }
 
@@ -168,6 +163,9 @@ async fn deliver_channel_text(
 ) {
     let chunks = split_discord_chunks(raw_text, SPLIT_BUDGET_CHARS);
     if chunks.is_empty() {
+        if let Some(mid) = sent_msg_id {
+            let _ = api.delete_message(channel_id, mid).await;
+        }
         return;
     }
     let last_idx = chunks.len().saturating_sub(1);
@@ -199,28 +197,29 @@ pub async fn deliver_interaction_stream(
     token: &str,
     mut stream: TurnStream,
 ) {
-    let mut buf = String::new();
-    let mut last_edit = Instant::now();
-    let mut edited_once = false;
+    let mut tracker = PreviewTracker::new(
+        FIRST_PREVIEW_DELAY,
+        FIRST_PREVIEW_CHARS,
+        EDIT_THROTTLE,
+        PREVIEW_MAX_CHARS,
+    );
 
     while let Some(item) = stream.next().await {
         match item {
             Ok(TurnEvent::Delta(chunk)) => {
-                buf.push_str(&chunk);
-                let non_empty = !buf.trim().is_empty();
-                let should_edit = non_empty
-                    && (!edited_once && buf.chars().count() >= FIRST_PREVIEW_CHARS
-                        || last_edit.elapsed() >= EDIT_THROTTLE);
-                if should_edit {
-                    let preview =
-                        format!("{}{STREAM_CURSOR}", truncate_chars(&buf, PREVIEW_MAX_CHARS));
+                tracker.push_delta(&chunk);
+                if tracker.ready_to_flush()
+                    && let Some(preview) =
+                        tracker.next_preview_text(|raw| format!("{raw}{STREAM_CURSOR}"))
+                {
                     if api
                         .edit_interaction_original(app_id, token, &preview, &[])
                         .await
                         .is_ok()
                     {
-                        edited_once = true;
-                        last_edit = Instant::now();
+                        tracker.record_success(preview);
+                    } else {
+                        tracker.record_failure();
                     }
                 }
             }
@@ -239,6 +238,8 @@ pub async fn deliver_interaction_stream(
             }
         }
     }
+
+    let _ = api.delete_interaction_original(app_id, token).await;
 }
 
 pub(crate) async fn deliver_interaction_reply(
@@ -283,6 +284,7 @@ async fn deliver_interaction_text(
 ) {
     let chunks = split_discord_chunks(raw_text, SPLIT_BUDGET_CHARS);
     if chunks.is_empty() {
+        let _ = api.delete_interaction_original(app_id, token).await;
         return;
     }
     let last_idx = chunks.len().saturating_sub(1);
@@ -303,104 +305,7 @@ async fn deliver_interaction_text(
 
 /// Splits Markdown across Discord's 2000-character limit while preserving fenced code blocks.
 pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if max_chars == 0 || text.trim().is_empty() {
-        return Vec::new();
-    }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.chars().count() <= max_chars {
-        return vec![normalized];
-    }
-
-    let mut chunks = Vec::new();
-    let mut rem = normalized.as_str();
-    let mut open_fence: Option<String> = None;
-
-    while !rem.trim().is_empty() {
-        let prefix = open_fence
-            .as_ref()
-            .map_or_else(String::new, |lang| format!("```{lang}\n"));
-        let prefix_chars = prefix.chars().count();
-        let footer_reserve = 5;
-        let budget = max_chars
-            .saturating_sub(prefix_chars + footer_reserve)
-            .max(1);
-
-        if rem.chars().count() <= max_chars.saturating_sub(prefix_chars) {
-            chunks.push(format!("{prefix}{rem}"));
-            rem = "";
-            break;
-        }
-
-        let (split_at, slice) = split_chunk_bounds(rem, budget);
-        let combined = format!("{prefix}{slice}");
-        let (still_open, lang) = fence_state_at_end(&combined);
-        if still_open {
-            chunks.push(format!("{combined}\n```"));
-            open_fence = Some(lang);
-        } else {
-            chunks.push(combined);
-            open_fence = None;
-        }
-        rem = rem[split_at..].trim_start();
-    }
-
-    if !rem.trim().is_empty() {
-        chunks.push(rem.to_string());
-    }
-    chunks
-}
-
-fn split_chunk_bounds(rem: &str, budget: usize) -> (usize, &str) {
-    let byte_cut = rem
-        .char_indices()
-        .nth(budget)
-        .map_or(rem.len(), |(idx, _)| idx);
-    let half_cut = rem
-        .char_indices()
-        .nth((budget / 2).max(1))
-        .map_or(rem.len(), |(idx, _)| idx);
-    let window = &rem[..byte_cut];
-
-    let mut split_at = byte_cut;
-    if let Some(idx) = window.rfind("\n\n")
-        && idx >= half_cut
-    {
-        split_at = idx + 2;
-    } else if let Some(idx) = window.rfind('\n')
-        && idx >= half_cut
-    {
-        split_at = idx + 1;
-    } else if let Some((idx, ch)) = window.char_indices().rfind(|&(_, c)| c.is_whitespace())
-        && idx >= half_cut
-    {
-        split_at = idx + ch.len_utf8();
-    }
-
-    (split_at, rem[..split_at].trim_end())
-}
-
-fn fence_state_at_end(s: &str) -> (bool, String) {
-    let mut in_fence = false;
-    let mut lang = String::new();
-    for line in s.split('\n') {
-        let trimmed = line.trim_start();
-        if !in_fence {
-            if let Some(rest) = trimmed.strip_prefix("```") {
-                let candidate = rest.trim();
-                if !candidate.contains('`') {
-                    in_fence = true;
-                    lang = candidate.to_string();
-                }
-            }
-        } else if trimmed
-            .strip_prefix("```")
-            .is_some_and(|rest| rest.bytes().all(|b| matches!(b, b'`' | b' ' | b'\t')))
-        {
-            in_fence = false;
-            lang.clear();
-        }
-    }
-    (in_fence, lang)
+    split_fenced_chunks(text, max_chars)
 }
 
 #[cfg(test)]

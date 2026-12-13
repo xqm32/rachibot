@@ -1,9 +1,11 @@
 //! Thin `reqwest`-based Telegram Bot HTTP API adapter reusing `Runtime::http::trusted`.
 
 use std::fmt;
+use std::time::Duration;
 
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
+use rb_core::media::truncate_chars;
 use rb_core::{ActionButton, DomainError, ErrorKind, Result};
 
 struct TelegramApiText {
@@ -38,6 +40,9 @@ use crate::edge::telegram::types::{
 use crate::infra::{read_bytes_limited, resolve_mime_type};
 
 const MAX_TG_RESP_BYTES: usize = 12 << 20;
+const TG_API_TIMEOUT: Duration = Duration::from_secs(20);
+const TG_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const TG_MAX_RATE_LIMIT_RETRIES: u8 = 2;
 
 /// Thin async client for `https://api.telegram.org/bot<token>`.
 #[derive(Clone)]
@@ -86,13 +91,14 @@ impl TelegramApi {
 
     /// Long-polls Telegram `getUpdates`.
     pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Update>> {
-        self.call_json(
+        self.call_json_with_timeout(
             "getUpdates",
             &serde_json::json!({
                 "offset": offset,
                 "timeout": timeout_secs,
                 "allowed_updates": ["message", "callback_query"],
             }),
+            Duration::from_secs(timeout_secs.saturating_add(15)),
         )
         .await
     }
@@ -243,20 +249,29 @@ impl TelegramApi {
         let resp = self
             .http
             .post(&url)
+            .timeout(TG_FILE_TIMEOUT)
             .multipart(form)
             .send()
             .await
             .map_err(|e| {
+                let clean = e.without_url();
                 DomainError::wrap(
                     ErrorKind::Unavailable,
-                    format!("telegram sendPhoto: {e}"),
-                    e,
+                    format!("telegram sendPhoto: {clean}"),
+                    clean,
                 )
             })?;
         let status = resp.status();
         let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
-        decode_tg_response::<serde_json::Value>(status.as_u16(), &bytes)?;
-        Ok(())
+        match decode_tg_response::<serde_json::Value>(status.as_u16(), None, &bytes) {
+            TgDecodeOutcome::Ok(_) => Ok(()),
+            TgDecodeOutcome::RateLimited(secs) => Err(DomainError::new(
+                ErrorKind::RateLimited,
+                format!("telegram sendPhoto rate limited (retry after {secs}s)"),
+            )
+            .with_http_status(429)),
+            TgDecodeOutcome::Err(err) => Err(err),
+        }
     }
 
     /// Sends an external photo URL via `sendPhoto`.
@@ -363,7 +378,7 @@ impl TelegramApi {
         if !text.is_empty() {
             body.insert(
                 "text".to_string(),
-                serde_json::Value::String(text.to_string()),
+                serde_json::Value::String(truncate_chars(text, 200).to_string()),
             );
         }
         let _: serde_json::Value = self
@@ -401,15 +416,22 @@ impl TelegramApi {
             self.file_base,
             info.file_path.trim_start_matches('/')
         );
-        let resp = self.http.get(&dl_url).send().await.map_err(|e| {
-            let err_str = e.to_string();
-            DomainError::i18n_wrap(
-                ErrorKind::Unavailable,
-                |loc| TEXT.get(loc).download_failed,
-                &[("err", &err_str)],
-                e,
-            )
-        })?;
+        let resp = self
+            .http
+            .get(&dl_url)
+            .timeout(TG_FILE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
+                let clean = e.without_url();
+                let err_str = clean.to_string();
+                DomainError::i18n_wrap(
+                    ErrorKind::Unavailable,
+                    |loc| TEXT.get(loc).download_failed,
+                    &[("err", &err_str)],
+                    clean,
+                )
+            })?;
         let status = resp.status();
         let data = read_bytes_limited(resp, max_bytes).await.map_err(|_| {
             DomainError::i18n_tpl(
@@ -439,48 +461,113 @@ impl TelegramApi {
         method: &str,
         payload: &P,
     ) -> Result<T> {
-        let url = format!("{}/{method}", self.api_base);
-        let resp = self
-            .http
-            .post(&url)
-            .json(payload)
-            .send()
+        self.call_json_with_timeout(method, payload, TG_API_TIMEOUT)
             .await
-            .map_err(|e| {
-                DomainError::wrap(ErrorKind::Unavailable, format!("telegram {method}: {e}"), e)
-            })?;
-        let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
-        decode_tg_response(status.as_u16(), &bytes)
+    }
+
+    async fn call_json_with_timeout<P: serde::Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: &P,
+        timeout: Duration,
+    ) -> Result<T> {
+        let url = format!("{}/{method}", self.api_base);
+        let mut attempt = 0u8;
+        loop {
+            let resp = self
+                .http
+                .post(&url)
+                .timeout(timeout)
+                .json(payload)
+                .send()
+                .await
+                .map_err(|e| {
+                    let clean = e.without_url();
+                    DomainError::wrap(
+                        ErrorKind::Unavailable,
+                        format!("telegram {method}: {clean}"),
+                        clean,
+                    )
+                })?;
+            let status = resp.status().as_u16();
+            let retry_header = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
+            match decode_tg_response(status, retry_header, &bytes) {
+                TgDecodeOutcome::Ok(v) => return Ok(v),
+                TgDecodeOutcome::RateLimited(wait_secs) if attempt < TG_MAX_RATE_LIMIT_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(wait_secs.clamp(1, 10))).await;
+                }
+                TgDecodeOutcome::RateLimited(_) => {
+                    return Err(DomainError::new(
+                        ErrorKind::RateLimited,
+                        format!("telegram {method} rate limited"),
+                    )
+                    .with_http_status(429));
+                }
+                TgDecodeOutcome::Err(err) => return Err(err),
+            }
+        }
     }
 }
 
-fn decode_tg_response<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result<T> {
-    let parsed: ApiResponse<T> = serde_json::from_slice(bytes).map_err(|e| {
-        DomainError::wrap(
-            ErrorKind::Unavailable,
-            format!("decode telegram response (status {status}): {e}"),
-            e,
-        )
-    })?;
+enum TgDecodeOutcome<T> {
+    Ok(T),
+    RateLimited(u64),
+    Err(DomainError),
+}
+
+fn decode_tg_response<T: DeserializeOwned>(
+    status: u16,
+    retry_header: Option<u64>,
+    bytes: &[u8],
+) -> TgDecodeOutcome<T> {
+    let parsed: ApiResponse<T> = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            if status == 429 {
+                return TgDecodeOutcome::RateLimited(retry_header.unwrap_or(1));
+            }
+            return TgDecodeOutcome::Err(DomainError::wrap(
+                ErrorKind::Unavailable,
+                format!("decode telegram response (status {status}): {e}"),
+                e,
+            ));
+        }
+    };
     if !parsed.ok || status >= 400 {
         let code = if parsed.error_code > 0 {
             u16::try_from(parsed.error_code).unwrap_or(status)
         } else {
             status
         };
+        if code == 429 {
+            let wait = parsed
+                .parameters
+                .and_then(|p| p.retry_after)
+                .or(retry_header)
+                .unwrap_or(1);
+            return TgDecodeOutcome::RateLimited(wait);
+        }
         let msg = if parsed.description.trim().is_empty() {
             format!("telegram api error ({code})")
         } else {
             parsed.description
         };
-        return Err(
+        return TgDecodeOutcome::Err(
             DomainError::new(ErrorKind::from_http_status(code).kind, msg).with_http_status(code),
         );
     }
-    parsed
-        .result
-        .ok_or_else(|| DomainError::unavailable("telegram response missing result field"))
+    match parsed.result {
+        Some(res) => TgDecodeOutcome::Ok(res),
+        None => TgDecodeOutcome::Err(DomainError::unavailable(
+            "telegram response missing result field",
+        )),
+    }
 }
 
 fn build_inline_keyboard(buttons: &[Vec<ActionButton>]) -> Option<InlineKeyboardMarkup> {
@@ -488,7 +575,7 @@ fn build_inline_keyboard(buttons: &[Vec<ActionButton>]) -> Option<InlineKeyboard
     for row in buttons {
         let btns: Vec<InlineButton> = row
             .iter()
-            .filter(|b| !b.label.is_empty() && !b.data.is_empty())
+            .filter(|b| !b.label.is_empty() && !b.data.is_empty() && b.data.len() <= 64)
             .map(|b| InlineButton {
                 text: b.label.clone(),
                 callback_data: b.data.clone(),
