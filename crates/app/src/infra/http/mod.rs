@@ -16,6 +16,7 @@ use rb_core::media::{decode_data_url, normalize_mime, strip_data_url_prefix};
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 /// Shared localized templates for HTTP transport, upstream errors, service checks, and media fetching.
@@ -100,6 +101,7 @@ pub(crate) fn missing_api_key(key: &str) -> DomainError {
 
 /// Default cumulative media byte limit (`25 MiB`).
 pub const DEFAULT_MAX_MEDIA_BYTES: usize = 25 << 20;
+const MAX_CONCURRENT_MEDIA: usize = 4;
 
 /// Pair of shared `reqwest` connection pools reused across the entire process.
 #[derive(Debug, Clone)]
@@ -108,20 +110,21 @@ pub struct HttpClients {
     pub trusted: Client,
     /// SSRF-hardened client for user-supplied URLs and untrusted public fetches.
     public: Client,
+    /// Limits concurrent large media downloads and S3 uploads to cap peak memory.
+    media_sem: Arc<Semaphore>,
 }
 
 impl HttpClients {
     /// Constructs the two shared HTTP client pools with minimal connection & memory overhead.
     pub fn new() -> Result<Self> {
         let trusted = Client::builder()
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            .tls_backend_preconfigured(shared_http_tls_config())
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(20))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
             .http2_adaptive_window(true)
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(90))
@@ -136,10 +139,10 @@ impl HttpClients {
             })?;
 
         let public = Client::builder()
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            .tls_backend_preconfigured(shared_http_tls_config())
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(20))
@@ -155,7 +158,20 @@ impl HttpClients {
                 )
             })?;
 
-        Ok(Self { trusted, public })
+        Ok(Self {
+            trusted,
+            public,
+            media_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA)),
+        })
+    }
+
+    /// Acquires a permit bounding concurrent large remote media downloads or S3 uploads.
+    pub async fn acquire_media_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.media_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| DomainError::unavailable("media semaphore closed"))
     }
 
     /// Validates an untrusted URL against SSRF rules and constructs a `GET` builder on [`Self::public`].
@@ -187,7 +203,7 @@ pub fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let cfg = match rustls::ClientConfig::builder_with_provider(provider)
+        let mut cfg = match rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
         {
             Ok(b) => b.with_root_certificates(roots).with_no_client_auth(),
@@ -195,8 +211,15 @@ pub fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         };
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
         Arc::new(cfg)
     })
+}
+
+fn shared_http_tls_config() -> rustls::ClientConfig {
+    let mut cfg = shared_tls_config().as_ref().clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg
 }
 
 /// Classifies a `reqwest` transport failure into a deferred-i18n [`DomainError`].
@@ -404,6 +427,7 @@ pub async fn fetch_media_limited(
         return Ok((Bytes::from(data), mime));
     }
 
+    let _media_permit = http.acquire_media_permit().await?;
     let resp = http.public_get(raw_url)?.send().await.map_err(|e| {
         if is_blocked_fetch_error(&e) {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {

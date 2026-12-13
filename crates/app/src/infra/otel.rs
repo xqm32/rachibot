@@ -15,7 +15,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::propagation::{Extractor, TextMapPropagator as _};
 use opentelemetry::trace::TraceContextExt as _;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _};
+use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig as _, WithHttpConfig as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
@@ -28,8 +28,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const OTEL_EXPORT_TIMEOUT: Duration = Duration::from_secs(4);
-const BATCH_QUEUE_SIZE: usize = 512;
-const BATCH_EXPORT_SIZE: usize = 128;
+const BATCH_QUEUE_SIZE: usize = 256;
+const BATCH_EXPORT_SIZE: usize = 64;
 
 static OTEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -99,13 +99,19 @@ fn build_resource() -> Resource {
         .build()
 }
 
-fn build_tracer_provider() -> Result<SdkTracerProvider, String> {
+fn build_tracer_provider(
+    http_client: Option<reqwest::Client>,
+) -> Result<SdkTracerProvider, String> {
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
 
-    let exporter = SpanExporter::builder()
+    let mut exp_builder = SpanExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
-        .with_timeout(OTEL_EXPORT_TIMEOUT)
+        .with_timeout(OTEL_EXPORT_TIMEOUT);
+    if let Some(client) = http_client {
+        exp_builder = exp_builder.with_http_client(client);
+    }
+    let exporter = exp_builder
         .build()
         .map_err(|e| format!("build otlp span exporter: {e}"))?;
 
@@ -127,7 +133,11 @@ fn build_tracer_provider() -> Result<SdkTracerProvider, String> {
 
 /// Initializes process-wide tracing (`tracing_subscriber`) and optional OpenTelemetry OTLP
 /// trace export. Must be called inside a Tokio runtime context when `enable_otel` is `true`.
-pub fn init_tracing(log_level: &str, enable_otel: bool) -> TelemetryGuard {
+pub fn init_tracing(
+    log_level: &str,
+    enable_otel: bool,
+    http_client: Option<reqwest::Client>,
+) -> TelemetryGuard {
     let targets = log_level
         .trim()
         .parse::<Targets>()
@@ -150,7 +160,7 @@ pub fn init_tracing(log_level: &str, enable_otel: bool) -> TelemetryGuard {
         return TelemetryGuard::default();
     }
 
-    match build_tracer_provider() {
+    match build_tracer_provider(http_client) {
         Ok(provider) => {
             let otel_targets = Targets::new()
                 .with_target("rachibot", tracing::Level::TRACE)

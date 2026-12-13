@@ -90,7 +90,7 @@ fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime>
 fn run(command: Command, mut cfg: Config) -> Result<()> {
     match command {
         Command::Migrate { db_path } => {
-            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false);
+            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
             let path = db_path.unwrap_or(cfg.db_path);
             let (_db, report) = Db::open_and_migrate(&path)?;
             tracing::info!(
@@ -110,7 +110,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             return Ok(());
         }
         Command::Doctor { db_path, json } => {
-            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false);
+            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
             let path = db_path.unwrap_or_else(|| cfg.db_path.clone());
             let (db, report) = Db::open_and_migrate(&path)?;
             db.ping()?;
@@ -180,7 +180,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             group,
             msg,
         } => {
-            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false);
+            let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
             if let Some(p) = db_path {
                 cfg.db_path = p;
             }
@@ -220,8 +220,12 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
     let worker_threads = cfg.server.tokio_worker_threads;
     let rt = build_tokio_runtime(worker_threads)?;
     rt.block_on(async move {
-        let otel =
-            rachibot::infra::otel::init_tracing(&cfg.server.log_level, cfg.server.otel_enabled);
+        let http = rachibot::infra::HttpClients::new()?;
+        let otel = rachibot::infra::otel::init_tracing(
+            &cfg.server.log_level,
+            cfg.server.otel_enabled,
+            Some(http.trusted.clone()),
+        );
         let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
         db.ping()?;
         let caps = cfg.capabilities();
@@ -247,7 +251,8 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             "runtime ready"
         );
 
-        let engine = Arc::new(Engine::from_config(cfg, db)?);
+        let runtime = rachibot::infra::Runtime::with_http(cfg, db, http);
+        let engine = Arc::new(Engine::new(runtime));
         let cancel = CancellationToken::new();
         edge::spawn_shutdown_listener(cancel.clone());
         engine.start_janitor(cancel.clone());
