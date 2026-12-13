@@ -32,7 +32,7 @@ jobs:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --profile ci --locked -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -49,13 +49,13 @@ jobs:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
-        run: cargo nextest run --workspace --all-features --locked --no-fail-fast
+        run: cargo nextest run --workspace --all-features --cargo-profile ci --locked --no-fail-fast
       - name: Run doctests
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
-        run: cargo test --doc --workspace --all-features --locked
+        run: cargo test --doc --workspace --all-features --profile ci --locked
 
   audit:
     runs-on: ubuntu-latest

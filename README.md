@@ -68,13 +68,13 @@ Commands use a single whitespace-free header followed by the message:
 ```text
 crates/
 ├── core/      (rb-core)         Zero-I/O domain core: ADTs, decentralized `LocaleTable<T>` & stateless `LocaleSelect` i18n (`i18n.rs`), deferred `DomainError`, LL(1) DSL, HTML5, calendar time, lean `ui` primitives (`usage`, `compact_count`, `bar`, `DIVIDER`), `TurnEvent`
-├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, single WAL connection, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
+├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, dual WAL read/write connections, incremental `auto_vacuum`, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
 └── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
     ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
     ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
     ├── skills/                  Compact single-line `registry.rs` (`define_skills!`), `dispatch.rs`, `context.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
     ├── engine/                  Modular prepare, spawn_blocking persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
-    ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Memos/Telegram webhooks + Telegram long polling & Discord Gateway/REST + callbacks
+    ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Telegram webhook + Telegram long polling & Discord Gateway/REST + callbacks
     └── testing.rs               In-memory TestApp & shared TLS/HTTP test fixture (#[cfg(test)])
 ```
 
@@ -99,7 +99,6 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | `OPENCODE_URL` / `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server base URL & Basic auth password | — |
 | `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` | — |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check | — |
-| `MEMOS_WEBHOOK_SECRET` | Optional Bearer / `X-Memos-Secret` check for `POST /memos` | — |
 | `RATE_LIMIT_PER_MIN` | Per-user GCRA requests/min (`0` = disabled) | `0` |
 | `BOT_TOKEN` | Telegram Bot token | — |
 | `DISCORD_BOT_TOKEN` | Discord Bot token (Gateway + REST) | — |
