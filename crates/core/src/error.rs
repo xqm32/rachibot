@@ -358,17 +358,29 @@ impl DomainError {
 /// Extracts a clean plain-text message from raw upstream error text,
 /// stripping embedded JSON containers while preserving ordinary plain-text errors.
 pub fn extract_error_message(raw: &str) -> String {
-    let s = raw.trim();
+    const MAX_SCAN_BYTES: usize = 64 * 1024;
+    const MAX_JSON_PROBES: usize = 16;
+
+    let mut s = raw.trim();
     if s.is_empty() {
         return String::new();
     }
+    if s.len() > MAX_SCAN_BYTES {
+        let mut end = MAX_SCAN_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s = &s[..end];
+    }
 
     let mut i = 0;
-    while i < s.len() {
+    let mut probes = 0usize;
+    while i < s.len() && probes < MAX_JSON_PROBES {
         let Some(rel) = s[i..].find(['{', '[']) else {
             break;
         };
         let idx = i + rel;
+        probes += 1;
         if let Some((parsed, trailing_non_empty)) = decode_json_container(&s[idx..]) {
             let msg = extract_from_json_value(&parsed, 0);
             if msg.is_empty() && parsed.is_array() && trailing_non_empty {
@@ -500,6 +512,9 @@ mod tests {
             extract_error_message("[warn] upstream timeout"),
             "[warn] upstream timeout"
         );
+        let pathological = "{".repeat(100_000);
+        let res = extract_error_message(&pathological);
+        assert!(res.len() <= 64 * 1024);
     }
 
     #[test]

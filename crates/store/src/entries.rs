@@ -159,7 +159,7 @@ impl<'a> EntriesRepo<'a> {
 
     /// Reads an entry value as a shared `Arc<str>` from SQLite.
     pub fn get_arc(&self, kind: EntryKind, name: &str) -> Result<Option<Arc<str>>> {
-        let val = self.db.with_conn(|conn| {
+        let val = self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
                 .map_err(sqlite_err("prepare get entry"))?;
@@ -172,7 +172,7 @@ impl<'a> EntriesRepo<'a> {
 
     /// Reads a single entry value from SQLite.
     pub fn get(&self, kind: EntryKind, name: &str) -> Result<Option<String>> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
                 .map_err(sqlite_err("prepare get entry"))?;
@@ -187,7 +187,7 @@ impl<'a> EntriesRepo<'a> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
                 .map_err(sqlite_err("prepare get_batch entries"))?;
@@ -209,7 +209,7 @@ impl<'a> EntriesRepo<'a> {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut out = Vec::new();
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Entry> {
                 Ok(Entry {
@@ -271,7 +271,7 @@ impl<'a> EntriesRepo<'a> {
 
     /// Returns entry counts grouped by [`EntryKind`] in a single aggregate scan.
     pub fn count_by_kind(&self) -> Result<EntryCounts> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT kind, COUNT(*) FROM entries GROUP BY kind")
                 .map_err(sqlite_err("prepare count entries by kind"))?;
@@ -303,7 +303,7 @@ impl<'a> EntriesRepo<'a> {
 
     /// Counts entries under `kind` matching optional name `prefix` using an index-backed range scan.
     pub fn count_prefix(&self, kind: EntryKind, prefix: &str) -> Result<usize> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let cnt: i64 = if prefix.is_empty() {
                 let mut stmt = conn
                     .prepare_cached("SELECT COUNT(*) FROM entries WHERE kind = ?1")
@@ -391,7 +391,7 @@ impl<'a> EntriesRepo<'a> {
 
     /// Returns all typed revisions in chronological order (oldest -> newest).
     pub fn revisions(&self, kind: EntryKind, name: &str) -> Result<Vec<EntryRevision>> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, value, updated_by, updated_at
@@ -420,7 +420,7 @@ impl<'a> EntriesRepo<'a> {
 
     /// Counts recorded revisions for `(kind, name)` using `idx_entry_revisions_lookup`.
     pub fn revision_count(&self, kind: EntryKind, name: &str) -> Result<usize> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT COUNT(*) FROM entry_revisions WHERE kind = ?1 AND name = ?2",
@@ -444,7 +444,7 @@ impl<'a> EntriesRepo<'a> {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, value, updated_by, updated_at
@@ -483,7 +483,7 @@ impl<'a> EntriesRepo<'a> {
             return Ok(None);
         }
         let offset = i64::try_from(version_1based - 1).unwrap_or(i64::MAX);
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, value, updated_by, updated_at
@@ -512,7 +512,7 @@ impl<'a> EntriesRepo<'a> {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, kind, name, value, updated_by, updated_at
@@ -568,52 +568,62 @@ impl<'a> EntriesRepo<'a> {
             .map_or_else(|| "default".to_string(), |s| normalize_alias_name(s));
         let mut seen: HashSet<String> = chain.iter().map(|s| normalize_alias_name(s)).collect();
 
-        while !name.contains('/') {
-            if chain.len() > max_hops {
-                return Err(DomainError::i18n_tpl(
-                    ErrorKind::InvalidInput,
-                    |loc| TEXT.get(loc).max_depth,
-                    &[("max", &max_hops.to_string())],
-                ));
+        self.db.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT value FROM entries WHERE kind = 'alias' AND name = ?1")
+                .map_err(sqlite_err("prepare resolve_alias"))?;
+
+            while !name.contains('/') {
+                if chain.len() > max_hops {
+                    return Err(DomainError::i18n_tpl(
+                        ErrorKind::InvalidInput,
+                        |loc| TEXT.get(loc).max_depth,
+                        &[("max", &max_hops.to_string())],
+                    ));
+                }
+                let raw_val = stmt
+                    .query_row(params![&name], |row| row.get::<_, String>(0))
+                    .optional()
+                    .map_err(sqlite_err("query resolve_alias"))?;
+                let Some(raw_val) = raw_val else {
+                    let last = chain.last().map_or("", String::as_str);
+                    let set_suffix = last.trim_start_matches('/');
+                    let display = if set_suffix.is_empty() { "/" } else { last };
+                    let chain_fmt = format_alias_chain(&chain);
+                    return Err(DomainError::i18n_tpl(
+                        ErrorKind::NotFound,
+                        |loc| TEXT.get(loc).not_found,
+                        &[
+                            ("display", display),
+                            ("chain", &chain_fmt),
+                            ("suffix", set_suffix),
+                        ],
+                    ));
+                };
+                let trimmed = raw_val.trim();
+                if trimmed.is_empty() {
+                    return Err(DomainError::i18n_tpl(
+                        ErrorKind::InvalidInput,
+                        |loc| TEXT.get(loc).empty,
+                        &[("name", &name)],
+                    ));
+                }
+                let next = normalize_alias_name(trimmed);
+                chain.push(next.clone());
+                if !seen.insert(next.clone()) {
+                    let chain_fmt = format_alias_chain(&chain);
+                    return Err(DomainError::i18n_tpl(
+                        ErrorKind::InvalidInput,
+                        |loc| TEXT.get(loc).cycle,
+                        &[("chain", &chain_fmt)],
+                    ));
+                }
+                name = next;
             }
-            let Some(raw_val) = self.get_arc(EntryKind::Alias, &name)? else {
-                let last = chain.last().map_or("", String::as_str);
-                let set_suffix = last.trim_start_matches('/');
-                let display = if set_suffix.is_empty() { "/" } else { last };
-                let chain_fmt = format_alias_chain(&chain);
-                return Err(DomainError::i18n_tpl(
-                    ErrorKind::NotFound,
-                    |loc| TEXT.get(loc).not_found,
-                    &[
-                        ("display", display),
-                        ("chain", &chain_fmt),
-                        ("suffix", set_suffix),
-                    ],
-                ));
-            };
-            let trimmed = raw_val.trim();
-            if trimmed.is_empty() {
-                return Err(DomainError::i18n_tpl(
-                    ErrorKind::InvalidInput,
-                    |loc| TEXT.get(loc).empty,
-                    &[("name", &name)],
-                ));
-            }
-            let next = normalize_alias_name(trimmed);
-            chain.push(next.clone());
-            if !seen.insert(next.clone()) {
-                let chain_fmt = format_alias_chain(&chain);
-                return Err(DomainError::i18n_tpl(
-                    ErrorKind::InvalidInput,
-                    |loc| TEXT.get(loc).cycle,
-                    &[("chain", &chain_fmt)],
-                ));
-            }
-            name = next;
-        }
-        Ok(ResolvedChain {
-            target_spec: name,
-            chain,
+            Ok(ResolvedChain {
+                target_spec: name,
+                chain,
+            })
         })
     }
 }

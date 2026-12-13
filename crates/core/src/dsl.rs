@@ -615,13 +615,40 @@ fn is_url_stop_char(c: char) -> bool {
 }
 
 fn trim_trailing_url_punct(mut raw: &str) -> &str {
+    let mut paren_open = 0usize;
+    let mut paren_close = 0usize;
+    let mut bracket_open = 0usize;
+    let mut bracket_close = 0usize;
+    let mut brace_open = 0usize;
+    let mut brace_close = 0usize;
+    for &b in raw.as_bytes() {
+        match b {
+            b'(' => paren_open += 1,
+            b')' => paren_close += 1,
+            b'[' => bracket_open += 1,
+            b']' => bracket_close += 1,
+            b'{' => brace_open += 1,
+            b'}' => brace_close += 1,
+            _ => {}
+        }
+    }
+
     while let Some(ch) = raw.chars().next_back() {
         let drop_last = match ch {
             '.' | ',' | ';' | ':' | '!' | '?' | '。' | '，' | '；' | '！' | '？' | '、' | '>'
             | '"' | '\'' => true,
-            ')' => raw.matches(')').count() > raw.matches('(').count(),
-            ']' => raw.matches(']').count() > raw.matches('[').count(),
-            '}' => raw.matches('}').count() > raw.matches('{').count(),
+            ')' if paren_close > paren_open => {
+                paren_close -= 1;
+                true
+            }
+            ']' if bracket_close > bracket_open => {
+                bracket_close -= 1;
+                true
+            }
+            '}' if brace_close > brace_open => {
+                brace_close -= 1;
+                true
+            }
             _ => false,
         };
         if drop_last {
@@ -728,6 +755,8 @@ mod tests {
                 "https://example.com/a"
             ]
         );
+        let huge = format!("https://example.com/(a){}", ")".repeat(20_000));
+        assert_eq!(trim_trailing_url_punct(&huge), "https://example.com/(a)");
     }
 
     proptest! {

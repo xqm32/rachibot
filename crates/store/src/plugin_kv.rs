@@ -37,7 +37,7 @@ impl<'a> RawNamespace<'a> {
 
     /// Reads a non-expired value for `(scope, key)`.
     pub fn get(&self, scope: &str, key: &str, now_unix: i64) -> Result<Option<String>> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT value FROM plugin_kv
@@ -118,7 +118,7 @@ impl<'a> RawNamespace<'a> {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut out = Vec::new();
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PluginEntry> {
                 Ok(PluginEntry {
@@ -180,6 +180,30 @@ impl<'a> RawNamespace<'a> {
                     out.push(r.map_err(sqlite_err("read plugin_kv row"))?);
                 }
             }
+            Ok(out)
+        })
+    }
+
+    /// Runs an atomic read/write closure over `scope` inside a single `BEGIN IMMEDIATE` transaction.
+    pub fn with_scope_tx<R>(
+        &self,
+        scope: &str,
+        now_unix: i64,
+        f: impl FnOnce(&ScopeTx<'_, '_>) -> Result<R>,
+    ) -> Result<R> {
+        self.db.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err("begin plugin_kv scope_tx"))?;
+            let scope_tx = ScopeTx {
+                tx: &tx,
+                ns: self.ns,
+                scope,
+                now_unix,
+            };
+            let out = f(&scope_tx)?;
+            tx.commit()
+                .map_err(sqlite_err("commit plugin_kv scope_tx"))?;
             Ok(out)
         })
     }
@@ -275,6 +299,88 @@ impl<'a> RawNamespace<'a> {
                 .map_err(sqlite_err("commit plugin_kv update_raw"))?;
             Ok(output)
         })
+    }
+}
+
+/// Active `BEGIN IMMEDIATE` transaction handle scoped to `(ns, scope)`.
+pub struct ScopeTx<'a, 'conn> {
+    tx: &'a rusqlite::Transaction<'conn>,
+    ns: &'static str,
+    scope: &'a str,
+    now_unix: i64,
+}
+
+impl ScopeTx<'_, '_> {
+    pub fn list_scope(&self) -> Result<Vec<PluginEntry>> {
+        let mut stmt = self
+            .tx
+            .prepare_cached(
+                "SELECT key, value, updated_at, expires_at
+                 FROM plugin_kv
+                 WHERE ns = ?1 AND scope = ?2
+                   AND (expires_at IS NULL OR expires_at > ?3)
+                 ORDER BY key ASC",
+            )
+            .map_err(sqlite_err("prepare scope_tx list_scope"))?;
+        let rows = stmt
+            .query_map(params![self.ns, self.scope, self.now_unix], |row| {
+                Ok(PluginEntry {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    expires_at: row.get(3)?,
+                })
+            })
+            .map_err(sqlite_err("query scope_tx list_scope"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(sqlite_err("read scope_tx row"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set(&self, key: &str, value: &str, expires_at: Option<i64>) -> Result<()> {
+        let mut stmt = self
+            .tx
+            .prepare_cached(
+                "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(ns, scope, key) DO UPDATE SET
+                   value      = excluded.value,
+                   updated_at = excluded.updated_at,
+                   expires_at = excluded.expires_at",
+            )
+            .map_err(sqlite_err("prepare scope_tx set"))?;
+        stmt.execute(params![
+            self.ns,
+            self.scope,
+            key,
+            value,
+            self.now_unix,
+            expires_at
+        ])
+        .map_err(sqlite_err("scope_tx set"))?;
+        Ok(())
+    }
+
+    pub fn delete(&self, key: &str) -> Result<bool> {
+        let mut stmt = self
+            .tx
+            .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2 AND key = ?3")
+            .map_err(sqlite_err("prepare scope_tx delete"))?;
+        let n = stmt
+            .execute(params![self.ns, self.scope, key])
+            .map_err(sqlite_err("scope_tx delete"))?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_scope(&self) -> Result<usize> {
+        let mut stmt = self
+            .tx
+            .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2")
+            .map_err(sqlite_err("prepare scope_tx delete_scope"))?;
+        stmt.execute(params![self.ns, self.scope])
+            .map_err(sqlite_err("scope_tx delete_scope"))
     }
 }
 

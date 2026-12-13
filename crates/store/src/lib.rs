@@ -26,14 +26,15 @@ pub use entries::{
 };
 use migrate::run_schema_migrations;
 pub use migrate::{LATEST_SCHEMA_VERSION, SchemaMigrationReport};
-pub use plugin_kv::{KvMutation, Namespace, PluginEntry, RawNamespace};
+pub use plugin_kv::{KvMutation, Namespace, PluginEntry, RawNamespace, ScopeTx};
 pub use prefs::{PrefsRepo, UserPref};
 pub use sessions::{SessionsRepo, UsageSummary};
 
-/// Embedded SQLite repository handle with WAL connection and typed sub-repos.
+/// Embedded SQLite repository handle with WAL writer + read-only connections and typed sub-repos.
 #[derive(Debug, Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    read_conn: Arc<Mutex<Connection>>,
 }
 
 /// Aggregate row counts and SQLite storage page metrics returned by [`Db::stats`].
@@ -61,7 +62,7 @@ pub struct MetaRepo<'a> {
 impl MetaRepo<'_> {
     /// Reads a metadata value from `meta`.
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM meta WHERE key = ?1")
                 .map_err(sqlite_err("prepare get meta"))?;
@@ -127,23 +128,45 @@ impl Db {
         let mut conn = Connection::open_with_flags(path, flags)
             .map_err(sqlite_err("open sqlite connection"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -2000;
              PRAGMA mmap_size = 0;
-             PRAGMA temp_store = FILE;
+             PRAGMA temp_store = MEMORY;
              PRAGMA journal_size_limit = 4194304;
-             PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(sqlite_err("apply sqlite pragmas"))?;
         let report = run_schema_migrations(&mut conn)?;
+        let auto_vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .map_err(sqlite_err("read sqlite auto_vacuum"))?;
+        if auto_vacuum != 2 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .map_err(sqlite_err("enable incremental auto_vacuum via vacuum"))?;
+        }
         conn.set_prepared_statement_cache_capacity(64);
+
+        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let read_conn = Connection::open_with_flags(path, read_flags)
+            .map_err(sqlite_err("open read-only sqlite connection"))?;
+        read_conn
+            .execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA query_only = ON;
+                 PRAGMA cache_size = -1000;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA temp_store = MEMORY;",
+            )
+            .map_err(sqlite_err("apply read-only sqlite pragmas"))?;
+        read_conn.set_prepared_statement_cache_capacity(64);
 
         Ok((
             Self {
                 conn: Arc::new(Mutex::new(conn)),
+                read_conn: Arc::new(Mutex::new(read_conn)),
             },
             report,
         ))
@@ -156,19 +179,29 @@ impl Db {
             "PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -2000;
              PRAGMA mmap_size = 0;
-             PRAGMA temp_store = FILE;
+             PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(sqlite_err("apply in-memory sqlite pragmas"))?;
         let _report = run_schema_migrations(&mut conn)?;
         conn.set_prepared_statement_cache_capacity(64);
+        let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::clone(&shared),
+            read_conn: shared,
         })
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock();
+        f(&mut guard)
+    }
+
+    pub(crate) fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.read_conn.lock();
         f(&mut guard)
     }
 
@@ -207,7 +240,7 @@ impl Db {
 
     /// Returns the current SQLite `PRAGMA user_version`.
     pub fn schema_version(&self) -> Result<u32> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .map_err(sqlite_err("read sqlite schema version"))
         })
@@ -215,7 +248,7 @@ impl Db {
 
     /// Checks database readiness.
     pub fn ping(&self) -> Result<()> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
                 .map_err(sqlite_err("sqlite ping"))?;
             Ok(())
@@ -224,7 +257,7 @@ impl Db {
 
     /// Returns table row counts and SQLite page/freelist metrics (useful for `rachibot doctor`).
     pub fn stats(&self) -> Result<DbStats> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let (entries, revisions, user_prefs, sessions, session_turns, session_usage, plugin_kv) = conn
                 .query_row(
                     "SELECT
@@ -279,7 +312,7 @@ impl Db {
     }
 
     /// Purges expired rows across TTL tables and runs incremental vacuum, `optimize`,
-    /// passive WAL checkpoint, and SQLite memory shrinking.
+    /// truncating WAL checkpoint, and SQLite memory shrinking.
     pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
         self.with_conn(|conn| {
             let tx = conn
@@ -300,7 +333,7 @@ impl Db {
             }
             tx.commit().map_err(sqlite_err("commit purge_expired"))?;
             let _ = conn.execute_batch(
-                "PRAGMA incremental_vacuum(64); PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;",
+                "PRAGMA incremental_vacuum(64); PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;",
             );
             Ok(deleted)
         })
@@ -312,11 +345,17 @@ pub(crate) fn sqlite_err(op: &'static str) -> impl FnOnce(rusqlite::Error) -> Do
 }
 
 pub(crate) fn next_prefix_bound(prefix: &str) -> Option<String> {
-    let mut bytes = prefix.as_bytes().to_vec();
-    while let Some(last) = bytes.pop() {
-        if last < u8::MAX {
-            bytes.push(last + 1);
-            return String::from_utf8(bytes).ok();
+    for (idx, ch) in prefix.char_indices().rev() {
+        let next_code = match u32::from(ch) {
+            0xD7FF => 0xE000,
+            c if c < u32::from(char::MAX) => c + 1,
+            _ => continue,
+        };
+        if let Some(next_ch) = char::from_u32(next_code) {
+            let mut out = String::with_capacity(idx + next_ch.len_utf8());
+            out.push_str(&prefix[..idx]);
+            out.push(next_ch);
+            return Some(out);
         }
     }
     None
@@ -347,7 +386,7 @@ mod tests {
         let r1 = run_schema_migrations(&mut conn).unwrap();
         assert_eq!(r1.from_version, 0);
         assert_eq!(r1.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(r1.applied, 1);
+        assert_eq!(r1.applied, LATEST_SCHEMA_VERSION as usize);
 
         let r2 = run_schema_migrations(&mut conn).unwrap();
         assert_eq!(r2.from_version, LATEST_SCHEMA_VERSION);
@@ -623,8 +662,15 @@ mod tests {
         let (db1, r1) = Db::open_and_migrate(&db_path).unwrap();
         assert_eq!(r1.from_version, 0);
         assert_eq!(r1.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(r1.applied, 1);
+        assert_eq!(r1.applied, LATEST_SCHEMA_VERSION as usize);
         assert_eq!(db1.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let auto_vacuum: i64 = db1
+            .with_conn(|conn| {
+                conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                    .map_err(sqlite_err("read auto_vacuum"))
+            })
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
 
         db1.entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 42)
@@ -654,5 +700,123 @@ mod tests {
         assert!(err.user_message().contains("999"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_database_auto_migrates_to_v2_and_enables_incremental_auto_vacuum() {
+        let dir = std::env::temp_dir().join(format!(
+            "rb-v1-upgrade-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy_v1.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            // Simulate legacy v1 startup order (WAL before auto_vacuum -> auto_vacuum stays 0).
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA auto_vacuum = INCREMENTAL;",
+            )
+            .unwrap();
+            conn.execute_batch(include_str!("schema.sql")).unwrap();
+            conn.execute(
+                "INSERT INTO entries (kind, name, value, updated_by, updated_at)
+                 VALUES ('alias', 'g', 'gemini/gemini-2.5-flash', 'u1', 100)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            let legacy_av: i64 = conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap();
+            assert_eq!(legacy_av, 0);
+        }
+
+        let (db, report) = Db::open_and_migrate(&db_path).unwrap();
+        assert_eq!(report.from_version, 1);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(report.applied, 1);
+        assert_eq!(
+            db.entries().get(EntryKind::Alias, "g").unwrap().as_deref(),
+            Some("gemini/gemini-2.5-flash")
+        );
+
+        let (av, jm, rev_sql, turn_sql): (i64, String, String, String) = db
+            .with_conn(|conn| {
+                let av: i64 = conn
+                    .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                    .map_err(sqlite_err("av"))?;
+                let jm: String = conn
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                    .map_err(sqlite_err("jm"))?;
+                let rev_sql: String = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_entry_revisions_lookup'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err("rev idx"))?;
+                let turn_sql: String = conn
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_session_turns_session'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(sqlite_err("turn idx"))?;
+                Ok((av, jm, rev_sql, turn_sql))
+            })
+            .unwrap();
+        assert_eq!(av, 2);
+        assert_eq!(jm.to_ascii_lowercase(), "wal");
+        assert!(rev_sql.contains("(kind, name)"));
+        assert!(!rev_sql.contains(", id)"));
+        assert!(turn_sql.contains("(session_id)"));
+        assert!(!turn_sql.contains(", id)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_prefix_bound_handles_utf8_and_cjk_prefixes() {
+        let db = Db::open_in_memory().unwrap();
+        for (name, val) in [
+            ("西游", "1"),
+            ("西瓜", "2"),
+            ("要事", "3"),
+            ("便签", "4"),
+            ("俗话说", "5"),
+            ("a\u{007f}1", "6"),
+            ("a\u{0080}", "7"),
+        ] {
+            db.entries()
+                .set(EntryKind::Kv, name, val, "u1", 10)
+                .unwrap();
+            db.raw_namespace("notes")
+                .set("s1", name, val, 10, None)
+                .unwrap();
+        }
+
+        let xi = db.entries().list(EntryKind::Kv, "西", 10).unwrap();
+        assert_eq!(xi.len(), 2);
+        assert!(xi.iter().all(|e| e.name.starts_with('西')));
+        assert_eq!(db.entries().count_prefix(EntryKind::Kv, "西").unwrap(), 2);
+
+        let bian = db.entries().list(EntryKind::Kv, "便", 10).unwrap();
+        assert_eq!(bian.len(), 1);
+        assert_eq!(bian[0].name, "便签");
+
+        let del_pref = db.entries().list(EntryKind::Kv, "a\u{007f}", 10).unwrap();
+        assert_eq!(del_pref.len(), 1);
+        assert_eq!(del_pref[0].name, "a\u{007f}1");
+
+        let pkv = db
+            .raw_namespace("notes")
+            .list_prefix("s1", "西", 10, 10)
+            .unwrap();
+        assert_eq!(pkv.len(), 2);
+        assert!(pkv.iter().all(|e| e.key.starts_with('西')));
     }
 }

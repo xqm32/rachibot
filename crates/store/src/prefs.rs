@@ -92,7 +92,7 @@ impl<'a> PrefsRepo<'a> {
     /// Reads raw preference overrides for `(user_id, scope)` from SQLite.
     pub fn get(&self, user_id: &str, scope: &str) -> Result<Option<UserPref>> {
         let scope = if scope.is_empty() { "global" } else { scope };
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT context_enabled, cheerio_enabled, context_len, lang, extra_json
@@ -105,16 +105,42 @@ impl<'a> PrefsRepo<'a> {
         })
     }
 
-    /// Loads effective preferences merging `session.group` override on top of `"global"`.
+    /// Loads effective preferences merging `session.group` override on top of `"global"` in one SQLite pass.
     pub fn effective(&self, session: SessionKey<'_>) -> Result<UserPref> {
-        let global = self.get(session.qq, "global")?.unwrap_or_default();
         if session.group.is_empty() || session.group == "global" {
-            return Ok(global);
+            return Ok(self.get(session.qq, "global")?.unwrap_or_default());
         }
-        let Some(scoped) = self.get(session.qq, session.group)? else {
-            return Ok(global);
-        };
-        Ok(scoped.merge_over(&global))
+        self.db.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT scope, context_enabled, cheerio_enabled, context_len, lang, extra_json
+                     FROM user_prefs WHERE user_id = ?1 AND scope IN ('global', ?2)",
+                )
+                .map_err(sqlite_err("prepare effective user_pref"))?;
+            let mut rows = stmt
+                .query(params![session.qq, session.group])
+                .map_err(sqlite_err("query effective user_pref"))?;
+            let mut global: Option<UserPref> = None;
+            let mut scoped: Option<UserPref> = None;
+            while let Some(row) = rows
+                .next()
+                .map_err(sqlite_err("read effective user_pref row"))?
+            {
+                let scope: String = row.get(0).map_err(sqlite_err("read user_pref scope"))?;
+                let pref = row_to_pref_offset(row, 1).map_err(sqlite_err("decode user_pref"))?;
+                if scope == "global" {
+                    global = Some(pref);
+                } else {
+                    scoped = Some(pref);
+                }
+            }
+            Ok(match (global, scoped) {
+                (Some(g), Some(s)) => s.merge_over(&g),
+                (None, Some(s)) => s,
+                (Some(g), None) => g,
+                (None, None) => UserPref::default(),
+            })
+        })
     }
 
     /// Atomically updates `(user_id, scope)` preferences under `BEGIN IMMEDIATE`.
@@ -189,11 +215,15 @@ impl<'a> PrefsRepo<'a> {
 }
 
 fn row_to_pref(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserPref> {
-    let ctx_int: Option<i64> = row.get(0)?;
-    let ch_int: Option<i64> = row.get(1)?;
-    let len_int: Option<i64> = row.get(2)?;
-    let lang_str: Option<String> = row.get(3)?;
-    let extra_raw: String = row.get(4)?;
+    row_to_pref_offset(row, 0)
+}
+
+fn row_to_pref_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<UserPref> {
+    let ctx_int: Option<i64> = row.get(offset)?;
+    let ch_int: Option<i64> = row.get(offset + 1)?;
+    let len_int: Option<i64> = row.get(offset + 2)?;
+    let lang_str: Option<String> = row.get(offset + 3)?;
+    let extra_raw: String = row.get(offset + 4)?;
     let extra = if extra_raw.trim() == "{}" || extra_raw.trim().is_empty() {
         None
     } else {
@@ -209,4 +239,24 @@ fn row_to_pref(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserPref> {
         lang: lang_str.as_deref().and_then(Locale::parse),
         extra,
     })
+}
+
+pub(crate) fn upsert_context_len_tx(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    scope: &str,
+    len: u8,
+) -> Result<()> {
+    let scope = if scope.is_empty() { "global" } else { scope };
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO user_prefs (user_id, scope, context_len, extra_json)
+             VALUES (?1, ?2, ?3, '{}')
+             ON CONFLICT(user_id, scope) DO UPDATE SET
+               context_len = excluded.context_len",
+        )
+        .map_err(sqlite_err("prepare upsert_context_len"))?;
+    stmt.execute(params![user_id, scope, i64::from(len)])
+        .map_err(sqlite_err("upsert_context_len"))?;
+    Ok(())
 }

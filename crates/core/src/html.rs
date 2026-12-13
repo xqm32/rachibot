@@ -35,68 +35,129 @@ fn push_compact_utf8_lossy(out: &mut String, bytes: &[u8]) {
     }
 }
 
-/// Streams HTML from `html` and concatenates all text node contents without materializing a DOM tree.
+fn is_non_visible_tag(tag: &[u8]) -> bool {
+    tag.eq_ignore_ascii_case(b"script")
+        || tag.eq_ignore_ascii_case(b"style")
+        || tag.eq_ignore_ascii_case(b"noscript")
+        || tag.eq_ignore_ascii_case(b"template")
+}
+
+#[derive(Default)]
+struct TextExtractState {
+    out: String,
+    cur_tag: TagName,
+    skip_tag: Option<TagName>,
+    skip_depth: usize,
+    compact: bool,
+}
+
+impl TextExtractState {
+    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
+        match event {
+            CallbackEvent::OpenStartTag { name } => {
+                self.cur_tag.clear();
+                self.cur_tag.extend_from_slice(name);
+            }
+            CallbackEvent::CloseStartTag { self_closing } => {
+                if !*self_closing {
+                    if let Some(active) = &self.skip_tag {
+                        if active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
+                            self.skip_depth += 1;
+                        }
+                    } else if is_non_visible_tag(&self.cur_tag) {
+                        self.skip_tag = Some(self.cur_tag.clone());
+                        self.skip_depth = 1;
+                    }
+                }
+                self.cur_tag.clear();
+            }
+            CallbackEvent::EndTag { name } => {
+                if let Some(active) = &self.skip_tag
+                    && active.as_slice().eq_ignore_ascii_case(name)
+                {
+                    self.skip_depth = self.skip_depth.saturating_sub(1);
+                    if self.skip_depth == 0 {
+                        self.skip_tag = None;
+                    }
+                }
+            }
+            CallbackEvent::String { value } if self.skip_tag.is_none() => {
+                if self.compact {
+                    push_compact_utf8_lossy(&mut self.out, value);
+                } else {
+                    push_utf8_lossy(&mut self.out, value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Streams HTML from `html` and concatenates all visible text node contents without materializing a DOM tree.
 pub fn extract_text(html: &str) -> String {
-    let mut out = String::with_capacity((html.len() / 4).min(64 * 1024));
+    let mut state = TextExtractState {
+        out: String::with_capacity((html.len() / 4).min(64 * 1024)),
+        compact: false,
+        ..Default::default()
+    };
     let mut emitter = CallbackEmitter::new(
         |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            if let CallbackEvent::String { value } = event {
-                push_utf8_lossy(&mut out, value);
-            }
+            state.handle_event(&event);
             None
         },
     );
     emitter.naively_switch_states(true);
     let _ = Tokenizer::new_with_emitter(html, emitter).finish();
-    out
+    state.out
 }
 
-/// Streams HTML from a [`Read`] source and concatenates all text node contents.
+/// Streams HTML from a [`Read`] source and concatenates all visible text node contents.
 pub fn extract_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
-    let mut out = String::new();
+    let mut state = TextExtractState::default();
     let mut emitter = CallbackEmitter::new(
         |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            if let CallbackEvent::String { value } = event {
-                push_utf8_lossy(&mut out, value);
-            }
+            state.handle_event(&event);
             None
         },
     );
     emitter.naively_switch_states(true);
     Tokenizer::new_with_emitter(IoReader::new(reader), emitter).finish()?;
-    Ok(out)
+    Ok(state.out)
 }
 
-/// Streams HTML from `html` and concatenates all non-whitespace characters directly during tokenization.
+/// Streams HTML from `html` and concatenates all visible non-whitespace characters directly during tokenization.
 pub fn extract_compact_text(html: &str) -> String {
-    let mut out = String::with_capacity((html.len() / 4).min(64 * 1024));
+    let mut state = TextExtractState {
+        out: String::with_capacity((html.len() / 4).min(64 * 1024)),
+        compact: true,
+        ..Default::default()
+    };
     let mut emitter = CallbackEmitter::new(
         |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            if let CallbackEvent::String { value } = event {
-                push_compact_utf8_lossy(&mut out, value);
-            }
+            state.handle_event(&event);
             None
         },
     );
     emitter.naively_switch_states(true);
     let _ = Tokenizer::new_with_emitter(html, emitter).finish();
-    out
+    state.out
 }
 
-/// Streams HTML from a [`Read`] source and concatenates all non-whitespace characters.
+/// Streams HTML from a [`Read`] source and concatenates all visible non-whitespace characters.
 pub fn extract_compact_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
-    let mut out = String::new();
+    let mut state = TextExtractState {
+        compact: true,
+        ..Default::default()
+    };
     let mut emitter = CallbackEmitter::new(
         |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            if let CallbackEvent::String { value } = event {
-                push_compact_utf8_lossy(&mut out, value);
-            }
+            state.handle_event(&event);
             None
         },
     );
     emitter.naively_switch_states(true);
     Tokenizer::new_with_emitter(IoReader::new(reader), emitter).finish()?;
-    Ok(out)
+    Ok(state.out)
 }
 
 #[derive(Default)]
@@ -436,5 +497,36 @@ mod tests {
 
         let after_head = r#"<html><head></head><body><meta property="og:image" content="https://bad.example/x.png"></body></html>"#;
         assert_eq!(extract_og_image(after_head), None);
+    }
+
+    #[test]
+    fn extract_text_skips_non_visible_tags_and_comments() {
+        let html = r#"
+            <html>
+                <head>
+                    <style>body { color: red; }</style>
+                    <script>window.__NEXT_DATA__ = {"secret": 1};</script>
+                </head>
+                <body>
+                    <!-- hidden comment -->
+                    <noscript>Enable JS</noscript>
+                    <template><template>nested</template>hidden</template>
+                    <h1>Title</h1>
+                    <p>Visible content</p>
+                    <script type="application/json">{"more": true}</script>
+                </body>
+            </html>
+        "#;
+        let text = extract_text(html);
+        assert!(text.contains("Title"));
+        assert!(text.contains("Visible content"));
+        assert!(!text.contains("__NEXT_DATA__"));
+        assert!(!text.contains("color: red"));
+        assert!(!text.contains("Enable JS"));
+        assert!(!text.contains("nested"));
+        assert!(!text.contains("hidden comment"));
+
+        let compact = extract_compact_text(html);
+        assert_eq!(compact, "TitleVisiblecontent");
     }
 }
