@@ -132,7 +132,7 @@ impl Db {
              PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -2000;
+             PRAGMA cache_size = -1024;
              PRAGMA mmap_size = 0;
              PRAGMA temp_store = MEMORY;
              PRAGMA journal_size_limit = 4194304;
@@ -144,10 +144,10 @@ impl Db {
             .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
             .map_err(sqlite_err("read sqlite auto_vacuum"))?;
         if auto_vacuum != 2 {
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM; PRAGMA shrink_memory;")
                 .map_err(sqlite_err("enable incremental auto_vacuum via vacuum"))?;
         }
-        conn.set_prepared_statement_cache_capacity(64);
+        conn.set_prepared_statement_cache_capacity(32);
 
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let read_conn = Connection::open_with_flags(path, read_flags)
@@ -156,12 +156,12 @@ impl Db {
             .execute_batch(
                 "PRAGMA busy_timeout = 5000;
                  PRAGMA query_only = ON;
-                 PRAGMA cache_size = -1000;
+                 PRAGMA cache_size = -512;
                  PRAGMA mmap_size = 0;
                  PRAGMA temp_store = MEMORY;",
             )
             .map_err(sqlite_err("apply read-only sqlite pragmas"))?;
-        read_conn.set_prepared_statement_cache_capacity(64);
+        read_conn.set_prepared_statement_cache_capacity(32);
 
         Ok((
             Self {
@@ -177,14 +177,14 @@ impl Db {
         let mut conn = Connection::open_in_memory().map_err(sqlite_err("open in-memory sqlite"))?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -2000;
+             PRAGMA cache_size = -1024;
              PRAGMA mmap_size = 0;
              PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(sqlite_err("apply in-memory sqlite pragmas"))?;
         let _report = run_schema_migrations(&mut conn)?;
-        conn.set_prepared_statement_cache_capacity(64);
+        conn.set_prepared_statement_cache_capacity(32);
         let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
             conn: Arc::clone(&shared),
@@ -314,7 +314,7 @@ impl Db {
     /// Purges expired rows across TTL tables and runs incremental vacuum, `optimize`,
     /// truncating WAL checkpoint, and SQLite memory shrinking.
     pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
-        self.with_conn(|conn| {
+        let deleted = self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin purge_expired"))?;
@@ -336,7 +336,12 @@ impl Db {
                 "PRAGMA incremental_vacuum(64); PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;",
             );
             Ok(deleted)
-        })
+        })?;
+        let _ = self.with_read_conn(|rconn| {
+            let _ = rconn.execute_batch("PRAGMA shrink_memory;");
+            Ok(())
+        });
+        Ok(deleted)
     }
 }
 

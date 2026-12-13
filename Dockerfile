@@ -24,7 +24,10 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=builder /out-rachibot /rachibot
 ENV DB_PATH=/data/rachibot.db \
     PORT=3000 \
-    TOKIO_WORKER_THREADS=0
+    TOKIO_WORKER_THREADS=0 \
+    MIMALLOC_PURGE_DELAY=0 \
+    MIMALLOC_ARENA_EAGER_COMMIT=0 \
+    MIMALLOC_ALLOW_LARGE_OS_PAGES=0
 EXPOSE 3000
 ENTRYPOINT ["/rachibot"]
 CMD ["serve"]
