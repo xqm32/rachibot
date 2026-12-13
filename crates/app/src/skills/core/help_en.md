@@ -16,7 +16,7 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 1.1 Routing & Multi-Model
 • /x <body> — Chat with default model (/), e.g. /x how is the weather?
 • /x/alias <body> — Use a saved alias, e.g. /x/c write a lock-free queue in Rust
-• /x/provider/model <body> — Call an upstream model directly, e.g. /x/gemini/gemini-2.5-pro explain this
+• /x/provider/model <body> — Call an upstream model directly, e.g. /x/gemini/gemini-2.5-pro or /x/deepseek/deepseek-flash explain this
 • /x<12> <body> — Load recent N turns (0–42, default 7), e.g. /x/g<15> continue
 • /x#tag <body> — Attach a saved prompt or tag route, e.g. /x/g#concise summarize below
 • /x#vs:model — Concurrent model showdown (add #judge:model for verdict), e.g. /x/g#vs:c#judge:o compare Rust and Go
@@ -39,7 +39,7 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 • /x del <key> — Delete a stored entry
 • /x memo <text> · /xm — Create a Memos note; reply to a Memos link with /x memo or /xm to inspect status/content
 • /x links [url] — Extract or preview fetched web links (#raw / #cheerio)
-• /x status / /x models / /x usage / /x credits / /x ly — Runtime & SQLite status, models (#gemini / #price / #raw), token stats, and balances
+• /x status / /x models / /x usage / /x credits / /x ly — Runtime & SQLite status, models (#gemini / #deepseek / #price / #raw), token stats, and balances (credits supports #deepseek)
 • /x logs <env> (#all / #when:<date>) · /x log <index> — Browse S3 match logs and generate presigned download links
 • /x ping / /x echo <text> / /x labels / /x tags / /x snapshot — Health check, echo, and request debug JSON
 

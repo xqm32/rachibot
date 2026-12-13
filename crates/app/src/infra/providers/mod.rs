@@ -1,4 +1,4 @@
-//! Thin typed AI provider adapters (`Gemini`, `OpenRouter`, `OpenCode`) with SSE streaming.
+//! Thin typed AI provider adapters (`Gemini`, `DeepSeek`, `OpenRouter`, `OpenCode`) with SSE streaming.
 //!
 //! ## Adding a new AI provider (DX checklist)
 //! 1. Add its variant + route parser arm to `rb_core::Target` (`crates/core/src/types.rs`).
@@ -6,6 +6,7 @@
 //! 3. Implement the adapter in `infra/providers/<name>.rs` using shared `infra::http` / `transport::SseFrameParser` and register it on `Providers`.
 //! 4. Handle its `Target` arm in `Providers::{generate, generate_stream}` and `engine::plan::{validate_target, extract_image_options}`.
 
+pub mod deepseek;
 pub mod gemini;
 pub mod opencode;
 pub mod openrouter;
@@ -16,6 +17,7 @@ use rb_core::{ImageFile, ImageOptions, Message, Result, Target, Usage};
 
 use crate::config::Config;
 use crate::infra::http::HttpClients;
+use crate::infra::providers::deepseek::{DeepSeekClient, DeepSeekRequest};
 use crate::infra::providers::gemini::{GeminiClient, GeminiRequest};
 use crate::infra::providers::opencode::{OpenCodeClient, OpenCodeRequest};
 use crate::infra::providers::openrouter::{OpenRouterClient, OpenRouterRequest};
@@ -38,10 +40,11 @@ pub struct GenerateRequest<'a> {
     pub user_id: &'a str,
 }
 
-/// Unified AI provider facade dispatching across `Gemini`, `OpenRouter`, and `OpenCode`.
+/// Unified AI provider facade dispatching across `Gemini`, `DeepSeek`, `OpenRouter`, and `OpenCode`.
 #[derive(Debug, Clone)]
 pub struct Providers {
     pub gemini: GeminiClient,
+    pub deepseek: DeepSeekClient,
     pub openrouter: OpenRouterClient,
     pub opencode: OpenCodeClient,
 }
@@ -53,6 +56,11 @@ impl Providers {
             gemini: GeminiClient::new(
                 cfg.providers.google_api_key.as_str(),
                 &cfg.providers.google_genai_api_version,
+                http.clone(),
+            ),
+            deepseek: DeepSeekClient::new(
+                cfg.providers.deepseek_api_key.as_str(),
+                &cfg.providers.deepseek_base_url,
                 http.clone(),
             ),
             openrouter: OpenRouterClient::new(
@@ -78,6 +86,16 @@ impl Providers {
                         instructions: req.instructions,
                         messages: req.messages,
                         image_opts: req.image_opts,
+                    })
+                    .await
+            }
+            Target::DeepSeek { model, variant, .. } => {
+                self.deepseek
+                    .generate(DeepSeekRequest {
+                        model,
+                        variant: variant.as_deref(),
+                        instructions: req.instructions,
+                        messages: req.messages,
                     })
                     .await
             }
@@ -140,6 +158,16 @@ impl Providers {
                         instructions: req.instructions,
                         messages: req.messages,
                         image_opts: req.image_opts,
+                    })
+                    .await
+            }
+            Target::DeepSeek { model, variant, .. } => {
+                self.deepseek
+                    .generate_stream(DeepSeekRequest {
+                        model,
+                        variant: variant.as_deref(),
+                        instructions: req.instructions,
+                        messages: req.messages,
                     })
                     .await
             }

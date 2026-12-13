@@ -144,7 +144,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                 println!("{out}");
             } else {
                 println!(
-                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
+                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} deepseek={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
                     path.display(),
                     report.from_version,
                     report.to_version,
@@ -160,6 +160,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                     caps.gemini,
                     caps.openrouter,
                     caps.opencode,
+                    caps.deepseek,
                     caps.s3,
                     caps.logs_s3,
                     caps.telegram,
@@ -238,6 +239,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             gemini = caps.gemini,
             openrouter = caps.openrouter,
             opencode = caps.opencode,
+            deepseek = caps.deepseek,
             s3 = caps.s3,
             logs_s3 = caps.logs_s3,
             telegram = caps.telegram,

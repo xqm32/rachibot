@@ -17,6 +17,7 @@ pub use http::{
     DEFAULT_MAX_MEDIA_BYTES, HttpClients, fetch_media_limited, read_bytes_limited,
     resolve_mime_type,
 };
+pub use providers::deepseek::{DeepSeekBalance, DeepSeekBalanceInfo, DeepSeekClient};
 pub use providers::gemini::GeminiClient;
 pub use providers::opencode::OpenCodeClient;
 pub use providers::openrouter::OpenRouterClient;

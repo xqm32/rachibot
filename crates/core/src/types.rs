@@ -17,6 +17,8 @@ struct TargetText {
     invalid_model_path: &'static str,
     empty_model_name: &'static str,
     gemini_model_empty: &'static str,
+    deepseek_model_empty: &'static str,
+    openrouter_model_empty: &'static str,
     opencode_model_format: &'static str,
     agent_model_empty: &'static str,
     jev_model_empty: &'static str,
@@ -28,6 +30,8 @@ static TEXT: LocaleTable<TargetText> = LocaleTable {
         invalid_model_path: "模型路径格式无效：{path}",
         empty_model_name: "模型名不能为空",
         gemini_model_empty: "Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro",
+        deepseek_model_empty: "DeepSeek 模型名不能为空\n示例：deepseek/deepseek-flash",
+        openrouter_model_empty: "OpenRouter 模型名不能为空\n示例：openrouter/deepseek/deepseek-r1",
         opencode_model_format: "OpenCode 模型格式需为 opencode/<provider>/<model>",
         agent_model_empty: "Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4",
         jev_model_empty: "Jev 决策模型名不能为空\n示例：jev/openai/gpt-5",
@@ -37,6 +41,8 @@ static TEXT: LocaleTable<TargetText> = LocaleTable {
         invalid_model_path: "Invalid model path format: {path}",
         empty_model_name: "Model name cannot be empty",
         gemini_model_empty: "Gemini model name cannot be empty\nExample: gemini/gemini-2.5-pro",
+        deepseek_model_empty: "DeepSeek model name cannot be empty\nExample: deepseek/deepseek-flash",
+        openrouter_model_empty: "OpenRouter model name cannot be empty\nExample: openrouter/deepseek/deepseek-r1",
         opencode_model_format: "OpenCode target must be opencode/<provider>/<model>",
         agent_model_empty: "Agent model name cannot be empty\nExample: agent/anthropic/claude-sonnet-4",
         jev_model_empty: "Jev decision model name cannot be empty\nExample: jev/openai/gpt-5",
@@ -459,6 +465,11 @@ pub enum Target {
         model: String,
         variant: Option<String>,
     },
+    DeepSeek {
+        raw: String,
+        model: String,
+        variant: Option<String>,
+    },
     OpenRouter {
         raw: String,
         model: String,
@@ -482,6 +493,7 @@ impl Target {
     pub const fn backend(&self) -> &'static str {
         match self {
             Self::Gemini { .. } => "gemini",
+            Self::DeepSeek { .. } => "deepseek",
             Self::OpenRouter {
                 agent_mode: true, ..
             } => "agent",
@@ -496,6 +508,7 @@ impl Target {
     pub fn model_id(&self) -> &str {
         match self {
             Self::Gemini { model, .. }
+            | Self::DeepSeek { model, .. }
             | Self::OpenRouter { model, .. }
             | Self::OpenCode { model, .. }
             | Self::Jev { model, .. } => model,
@@ -505,6 +518,7 @@ impl Target {
     pub fn raw_spec(&self) -> &str {
         match self {
             Self::Gemini { raw, .. }
+            | Self::DeepSeek { raw, .. }
             | Self::OpenRouter { raw, .. }
             | Self::OpenCode { raw, .. }
             | Self::Jev { raw, .. } => raw,
@@ -513,6 +527,8 @@ impl Target {
 
     /// Parses a model target specification (locale-independent; render errors at boundary):
     /// - `gemini/<model>[$variant]`
+    /// - `deepseek/<model>[$variant]` (`@provider` routes to `OpenRouter`)
+    /// - `openrouter/<model>[@provider][$variant]`
     /// - `opencode/<provider>/<model>[$variant]` (legacy `/<variant>` also supported)
     /// - `agent/<model>[@provider][$variant]`
     /// - `jev/<model>`
@@ -539,6 +555,43 @@ impl Target {
                 }));
             }
             return Ok(Self::Gemini {
+                raw: cleaned.to_string(),
+                model: m.to_string(),
+                variant,
+            });
+        }
+        if let Some(rest) = cleaned.strip_prefix("openrouter/") {
+            let (m, provider, variant) = split_model_provider_variant(rest);
+            if m.trim().is_empty() {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).openrouter_model_empty
+                }));
+            }
+            return Ok(Self::OpenRouter {
+                raw: cleaned.to_string(),
+                model: m.to_string(),
+                provider,
+                variant,
+                agent_mode: false,
+            });
+        }
+        if let Some(rest) = cleaned.strip_prefix("deepseek/") {
+            let (m, provider, variant) = split_model_provider_variant(rest);
+            if m.trim().is_empty() {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).deepseek_model_empty
+                }));
+            }
+            if provider.is_some() {
+                return Ok(Self::OpenRouter {
+                    raw: cleaned.to_string(),
+                    model: format!("deepseek/{m}"),
+                    provider,
+                    variant,
+                    agent_mode: false,
+                });
+            }
+            return Ok(Self::DeepSeek {
                 raw: cleaned.to_string(),
                 model: m.to_string(),
                 variant,
@@ -703,6 +756,54 @@ mod tests {
                 .backend(),
             "agent"
         );
+        assert_eq!(
+            Target::parse("deepseek/deepseek-flash").unwrap(),
+            Target::DeepSeek {
+                raw: "deepseek/deepseek-flash".to_string(),
+                model: "deepseek-flash".to_string(),
+                variant: None,
+            }
+        );
+        assert_eq!(
+            Target::parse("deepseek/deepseek-v4-pro$max").unwrap(),
+            Target::DeepSeek {
+                raw: "deepseek/deepseek-v4-pro$max".to_string(),
+                model: "deepseek-v4-pro".to_string(),
+                variant: Some("max".to_string()),
+            }
+        );
+        assert_eq!(
+            Target::parse("deepseek/deepseek-flash$none")
+                .unwrap()
+                .backend(),
+            "deepseek"
+        );
+        assert_eq!(
+            Target::parse("deepseek/deepseek-r1@together$high").unwrap(),
+            Target::OpenRouter {
+                raw: "deepseek/deepseek-r1@together$high".to_string(),
+                model: "deepseek/deepseek-r1".to_string(),
+                provider: Some("together".to_string()),
+                variant: Some("high".to_string()),
+                agent_mode: false,
+            }
+        );
+        assert_eq!(
+            Target::parse("openrouter/deepseek/deepseek-r1$high").unwrap(),
+            Target::OpenRouter {
+                raw: "openrouter/deepseek/deepseek-r1$high".to_string(),
+                model: "deepseek/deepseek-r1".to_string(),
+                provider: None,
+                variant: Some("high".to_string()),
+                agent_mode: false,
+            }
+        );
+        assert_eq!(
+            Target::parse("agent/deepseek/deepseek-r1")
+                .unwrap()
+                .backend(),
+            "agent"
+        );
         let err_path = Target::parse("gemini/").unwrap_err();
         assert!(
             err_path
@@ -715,6 +816,15 @@ mod tests {
                 .render(crate::i18n::Locale::En)
                 .contains("cannot be empty")
         );
+        assert!(Target::parse("deepseek/").is_err());
+        assert!(
+            Target::parse("deepseek/$high")
+                .unwrap_err()
+                .render(crate::i18n::Locale::En)
+                .contains("DeepSeek model name cannot be empty")
+        );
+        assert!(Target::parse("deepseek/@together").is_err());
+        assert!(Target::parse("openrouter/").is_err());
         assert!(Target::parse("opencode/onlyprov").is_err());
     }
 }

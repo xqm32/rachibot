@@ -56,6 +56,8 @@ Commands use a single whitespace-free header followed by the message:
 
 - `/x/<alias>` — Resolve route alias (up to 42 hops, cycle-guarded) to a model target:
   - `gemini/<model>[$variant]` — Google AI Studio (`GoogleSearch`, `URLContext`, `CodeExecution`, native image models)
+  - `deepseek/<model>[$variant]` — Official DeepSeek API (thinking mode via `$none`/`$low`/`$high`/`$max`, automatic web search & URL reading on `deepseek-flash`, vision & `/files` document uploads; adding `@provider` routes via OpenRouter)
+  - `openrouter/<model>[@provider][$variant]` — Explicit OpenRouter chat completions prefix
   - `agent/<model>[@provider][$variant]` — OpenRouter with server tools (`web_search`, `web_fetch`, `datetime`)
   - `jev/<model>` — OpenRouter Alpha Decisions (evaluates `#tag` YAML rules)
   - `<model>[@provider][$variant]` — OpenRouter chat completions
@@ -71,7 +73,7 @@ crates/
 ├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, dual WAL read/write connections, incremental `auto_vacuum`, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
 └── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
     ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
-    ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
+    ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `deepseek/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
     ├── skills/                  Compact single-line `registry.rs` (`define_skills!`), `dispatch.rs`, `context.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
     ├── engine/                  Modular prepare, spawn_blocking persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
     ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Telegram webhook + Telegram long polling & Discord Gateway/REST + callbacks
@@ -94,6 +96,8 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | `LOG_FORMAT` | Log format (`auto` = compact on TTY / JSON when piped, or force `pretty`/`json`) | `auto` |
 | `TOKIO_WORKER_THREADS` | `0` = single-threaded `current_thread` runtime; `>0` = multi-thread workers | `0` |
 | `OPENROUTER_API_KEY` | OpenRouter API key | — |
+| `DEEPSEEK_API_KEY` | Official DeepSeek API key | — |
+| `DEEPSEEK_BASE_URL` | Official DeepSeek API base URL override | `https://api.deepseek.com` |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Google AI Studio key (fallback `GEMINI_API_KEY` / `GOOGLE_API_KEY`) | — |
 | `GOOGLE_GENAI_API_VERSION` | Gemini API version | `v1beta` |
 | `OPENCODE_URL` / `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server base URL & Basic auth password | — |

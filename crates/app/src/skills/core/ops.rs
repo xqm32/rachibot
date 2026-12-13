@@ -33,6 +33,9 @@ struct OpsText {
     logs_index_out_of_range: &'static str,
     status_body: &'static str,
     status_no_caps: &'static str,
+    deepseek_balance_unavailable: &'static str,
+    deepseek_balance_empty: &'static str,
+    deepseek_balance_line: &'static str,
 }
 
 static TEXT: LocaleTable<OpsText> = LocaleTable {
@@ -57,6 +60,9 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
         logs_index_out_of_range: "日志序号 {idx} 超出范围（可选 1~{max}）",
         status_body: "🩺 rachibot 运行状态\n• 运行时长：{uptime}\n• 数据库：SQLite schema v{ver}（{kib} KiB）\n• 存储计数：entries {entries} / revisions {revs} / prefs {prefs} / sessions {sessions} / usage {usage} / plugin_kv {pkv}\n• 已启用能力：{caps}",
         status_no_caps: "无外部集成",
+        deepseek_balance_unavailable: "DeepSeek 账户状态：不可用 / 余额不足",
+        deepseek_balance_empty: "DeepSeek 暂无余额明细",
+        deepseek_balance_line: "{sym}{total} {currency}（充值 {topped} + 赠金 {granted}）",
     },
     en: &OpsText {
         usage_empty: "No usage recorded in this session yet (send a model prompt first)",
@@ -79,6 +85,9 @@ static TEXT: LocaleTable<OpsText> = LocaleTable {
         logs_index_out_of_range: "Log index {idx} out of range (1-{max})",
         status_body: "🩺 rachibot Runtime Status\n• Uptime: {uptime}\n• SQLite: schema v{ver} ({kib} KiB)\n• Rows: entries {entries} / revisions {revs} / prefs {prefs} / sessions {sessions} / usage {usage} / plugin_kv {pkv}\n• Active capabilities: {caps}",
         status_no_caps: "none",
+        deepseek_balance_unavailable: "DeepSeek account: unavailable / insufficient balance",
+        deepseek_balance_empty: "No DeepSeek balance entries returned",
+        deepseek_balance_line: "{sym}{total} {currency} (topped-up {topped} + granted {granted})",
     },
 };
 
@@ -124,6 +133,7 @@ pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         (caps.gemini, "gemini"),
         (caps.openrouter, "openrouter"),
         (caps.opencode, "opencode"),
+        (caps.deepseek, "deepseek"),
         (caps.s3, "s3"),
         (caps.logs_s3, "logs_s3"),
         (caps.telegram, "telegram"),
@@ -266,6 +276,23 @@ pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(format_model_lines(lines, show_all, txt));
     }
 
+    if ctx.has_tag("deepseek") {
+        let models = ctx.rt.providers.deepseek.list_models().await?;
+        if ctx.has_tag("raw") {
+            return ctx.reply_json(serde_json::Value::Array(
+                models.into_iter().map(serde_json::Value::String).collect(),
+            ));
+        }
+        let lines: Vec<String> = models
+            .into_iter()
+            .filter(|id| filter_lower.is_empty() || id.to_ascii_lowercase().contains(&filter_lower))
+            .collect();
+        if lines.is_empty() {
+            return ctx.reply(txt.models_empty);
+        }
+        return ctx.reply(format_model_lines(lines, show_all, txt));
+    }
+
     let catalog = ctx.rt.providers.openrouter.list_models().await?;
     if ctx.has_tag("raw") {
         let raw_json = serde_json::to_value(&catalog)
@@ -312,6 +339,44 @@ fn format_per_million(raw: &str) -> String {
 pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
+    }
+    if ctx.has_tag("deepseek") {
+        let bal = ctx.rt.providers.deepseek.get_balance().await?;
+        if ctx.has_tag("raw") {
+            let raw_json = serde_json::to_value(&bal)
+                .map_err(|e| DomainError::internal(format!("encode deepseek balance: {e}")))?;
+            return ctx.reply_json(raw_json);
+        }
+        let txt = ctx.text(&TEXT);
+        if bal.balance_infos.is_empty() {
+            return ctx.reply(if bal.is_available {
+                txt.deepseek_balance_empty
+            } else {
+                txt.deepseek_balance_unavailable
+            });
+        }
+        let mut lines = Vec::with_capacity(bal.balance_infos.len() + 1);
+        for info in &bal.balance_infos {
+            let sym = match info.currency.as_str() {
+                "CNY" => "¥",
+                "USD" => "$",
+                _ => "",
+            };
+            lines.push(ctx.render(
+                txt.deepseek_balance_line,
+                &[
+                    ("sym", sym),
+                    ("total", &info.total_balance),
+                    ("currency", &info.currency),
+                    ("topped", &info.topped_up_balance),
+                    ("granted", &info.granted_balance),
+                ],
+            ));
+        }
+        if !bal.is_available {
+            lines.push(txt.deepseek_balance_unavailable.to_string());
+        }
+        return ctx.reply(lines.join("\n"));
     }
     let (total_credits, total_usage) = ctx.rt.providers.openrouter.get_credits().await?;
     let remaining = total_credits - total_usage;

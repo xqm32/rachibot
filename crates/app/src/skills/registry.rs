@@ -296,9 +296,9 @@ define_skills! {
     Status   => "status",   Ops,     sync,  core::ops::run_status,   ["status"],
         "查看运行时长、SQLite 状态与已启用能力", "Show runtime uptime, SQLite stats, and capabilities";
     Models   => "models",   Ops,     async, core::ops::run_models,   ["models"],
-        "列出可用上游模型列表（支持 #gemini / #price / #raw）", "List available models (#gemini / #price / #raw)";
+        "列出可用上游模型列表（支持 #gemini / #deepseek / #price / #raw）", "List available models (#gemini / #deepseek / #price / #raw)";
     Credits  => "credits",  Ops,     async, core::ops::run_credits,  ["credits"],
-        "查看 OpenRouter 账户额度与消耗", "Check OpenRouter credit balance and usage";
+        "查看 OpenRouter 额度或 DeepSeek 余额（#deepseek / #raw）", "Check OpenRouter credits or DeepSeek balance (#deepseek / #raw)";
     Balance  => "balance",  Ops,     async, core::ops::run_balance,  ["balance", "ly", "yy", "💰💰"],
         "查询阿里云账户可用余额", "Query Aliyun account balance";
     Logs     => "logs",     Ops,     async, core::ops::run_logs,     ["logs"],

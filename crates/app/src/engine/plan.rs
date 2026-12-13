@@ -125,7 +125,10 @@ pub fn extract_image_options(
 /// Validates backend-specific requirements (e.g. `jev/<model>` must supply a YAML `#tag` rule).
 pub fn validate_target(target: &Target, instructions: &[String]) -> Result<Option<Arc<str>>> {
     match target {
-        Target::Gemini { .. } | Target::OpenRouter { .. } | Target::OpenCode { .. } => Ok(None),
+        Target::Gemini { .. }
+        | Target::DeepSeek { .. }
+        | Target::OpenRouter { .. }
+        | Target::OpenCode { .. } => Ok(None),
         Target::Jev { .. } => {
             let Some(first) = instructions.first().filter(|s| !s.trim().is_empty()) else {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {

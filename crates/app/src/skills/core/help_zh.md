@@ -16,7 +16,7 @@
 1. 模型路由与多模型
 • /x 正文内容 — 使用默认模型（/）对话，例如：/x 今天天气怎么样
 • /x/别名 正文 — 指定模型别名，例如：/x/c 用 Rust 写一个并发队列
-• /x/提供商/模型 正文 — 直连指定模型，例如：/x/gemini/gemini-2.5-pro 解释这段代码
+• /x/提供商/模型 正文 — 直连指定模型，例如：/x/gemini/gemini-2.5-pro 或 /x/deepseek/deepseek-flash 解释这段代码
 • /x<12> 正文 — 携带最近 N 轮记忆（0~42，默认 7），例如：/x/g<15> 接着讨论
 • /x#标签 正文 — 挂载预设提示词或标签路由，例如：/x/g#concise 总结下文
 • /x#vs:模型 — 多模型同题并发作答（加 #judge:模型 自动裁判），例如：/x/g#vs:c#judge:o 比较 Rust 和 Go
@@ -39,7 +39,7 @@
 • /x del <键名> — 删除指定键值配置
 • /x memo <内容> · /xm — 创建 Memos 笔记；回复 Memos 链接发 /x memo 或 /xm 查询内容与后台状态
 • /x links [链接] — 查看提取到的链接或抓取预览（支持 #raw / #cheerio）
-• /x status / /x models / /x usage / /x credits / /x ly — 运行时长与 SQLite 状态、可用模型（#gemini / #price / #raw）、用量与账户余额
+• /x status / /x models / /x usage / /x credits / /x ly — 运行时长与 SQLite 状态、可用模型（#gemini / #deepseek / #price / #raw）、用量与账户余额（credits 支持 #deepseek）
 • /x logs <环境>（#all / #when:<日期>）· /x log <序号> — 检索 S3 对局日志并生成预签名下载链接
 • /x ping / /x echo <文本> / /x labels / /x tags / /x snapshot — 连通性、回显与请求调试
 

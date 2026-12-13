@@ -491,4 +491,48 @@ mod tests {
         .await;
         assert!(res.is_err());
     }
+
+    #[tokio::test]
+    async fn deepseek_and_openrouter_routing_surfaces_expected_api_keys() {
+        let engine = test_engine();
+
+        for msg in [
+            "/deepseek/deepseek-flash#en hi",
+            "#deepseek#en models",
+            "#deepseek#en credits",
+        ] {
+            let err = engine
+                .execute(Request {
+                    qq: "u1".to_string(),
+                    msg: msg.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.user_message().contains("DEEPSEEK_API_KEY"),
+                "expected DEEPSEEK_API_KEY error for {msg}, got: {}",
+                err.user_message()
+            );
+        }
+
+        for msg in [
+            "/openrouter/deepseek/deepseek-r1#en hi",
+            "/deepseek/deepseek-r1@together#en hi",
+        ] {
+            let err = engine
+                .execute(Request {
+                    qq: "u1".to_string(),
+                    msg: msg.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.user_message().contains("OPENROUTER_API_KEY"),
+                "expected OPENROUTER_API_KEY error for {msg}, got: {}",
+                err.user_message()
+            );
+        }
+    }
 }

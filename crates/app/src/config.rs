@@ -85,6 +85,8 @@ pub struct ProvidersConfig {
     pub openrouter_api_key: Secret,
     pub opencode_url: String,
     pub opencode_server_password: Secret,
+    pub deepseek_api_key: Secret,
+    pub deepseek_base_url: String,
 }
 
 /// S3-compatible object storage configuration.
@@ -201,6 +203,7 @@ pub struct CapabilitySummary {
     pub gemini: bool,
     pub openrouter: bool,
     pub opencode: bool,
+    pub deepseek: bool,
     pub s3: bool,
     pub logs_s3: bool,
     pub telegram: bool,
@@ -257,6 +260,7 @@ impl Config {
             gemini: !self.providers.google_api_key.is_empty(),
             openrouter: !self.providers.openrouter_api_key.is_empty(),
             opencode: !self.providers.opencode_url.is_empty(),
+            deepseek: !self.providers.deepseek_api_key.is_empty(),
             s3: self.s3.configured(),
             logs_s3: self.logs_s3.configured(),
             telegram: self.telegram.configured(),
@@ -382,6 +386,11 @@ impl Config {
                 openrouter_api_key: Secret::new(get("OPENROUTER_API_KEY").trim()),
                 opencode_url: get("OPENCODE_URL").trim().trim_end_matches('/').to_string(),
                 opencode_server_password: Secret::new(get("OPENCODE_SERVER_PASSWORD").trim()),
+                deepseek_api_key: Secret::new(get("DEEPSEEK_API_KEY").trim()),
+                deepseek_base_url: get("DEEPSEEK_BASE_URL")
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string(),
             },
             telegram: TelegramConfig {
                 bot_token: Secret::new(get("BOT_TOKEN").trim()),
@@ -444,6 +453,7 @@ mod tests {
         let caps = cfg.capabilities();
         assert!(caps.gemini);
         assert!(!caps.openrouter);
+        assert!(!caps.deepseek);
         assert!(caps.api_auth);
         assert!(!caps.otel);
 
@@ -465,6 +475,16 @@ mod tests {
         assert!(dc_cfg.capabilities().discord);
         assert_eq!(dc_cfg.discord.bot_token.as_str(), "discord-secret-tok");
 
+        env_map.insert("DEEPSEEK_API_KEY", " ds-key ");
+        env_map.insert("DEEPSEEK_BASE_URL", " https://api.deepseek.com/v1/// ");
+        let deepseek_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(deepseek_cfg.capabilities().deepseek);
+        assert_eq!(deepseek_cfg.providers.deepseek_api_key.as_str(), "ds-key");
+        assert_eq!(
+            deepseek_cfg.providers.deepseek_base_url,
+            "https://api.deepseek.com/v1"
+        );
+
         env_map.insert("S3_ACCESS_KEY_ID", " ak ");
         env_map.insert("S3_SECRET_ACCESS_KEY", " sk\n");
         env_map.insert("S3_BUCKET", " my-bkt ");
@@ -483,6 +503,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.server.api_token = Secret::from("super-secret-api");
         cfg.providers.google_api_key = Secret::from("super-secret-gem");
+        cfg.providers.deepseek_api_key = Secret::from("super-secret-ds");
         cfg.s3.secret_access_key = Secret::from("super-secret-s3");
         cfg.telegram.bot_token = Secret::from("123:super-secret-bot");
         cfg.discord.bot_token = Secret::from("dc.super-secret-bot");
@@ -491,6 +512,7 @@ mod tests {
         assert!(rendered.contains("[REDACTED]"));
         assert!(!rendered.contains("super-secret-api"));
         assert!(!rendered.contains("super-secret-gem"));
+        assert!(!rendered.contains("super-secret-ds"));
         assert!(!rendered.contains("super-secret-s3"));
         assert!(!rendered.contains("super-secret-bot"));
     }
