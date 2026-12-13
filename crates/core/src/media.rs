@@ -55,36 +55,50 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
     for (idx, seg) in meta.split(';').enumerate() {
         let seg = seg.trim();
         if idx == 0 {
-            declared_mime = seg.to_string();
+            if seg.contains('/') {
+                declared_mime = seg.to_string();
+            }
         } else if seg.eq_ignore_ascii_case("base64") {
             is_base64 = true;
         }
     }
 
     let data = if is_base64 {
+        let has_ws = payload
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'));
         if max_bytes > 0 {
-            let mut non_ws = 0usize;
-            for b in payload.bytes() {
-                if !matches!(b, b'\r' | b'\n' | b' ' | b'\t') {
-                    non_ws += 1;
-                    // Conservative upper bound before allocating cleaned buffer.
-                    if (non_ws / 4) * 3 > max_bytes.saturating_add(4) {
-                        return Err(DomainError::bad_input(format!(
-                            "data url exceeds {max_bytes} bytes"
-                        )));
+            let max_allowed = max_bytes.saturating_add(4);
+            if !has_ws {
+                if (payload.len() / 4) * 3 > max_allowed {
+                    return Err(DomainError::bad_input(format!(
+                        "data url exceeds {max_bytes} bytes"
+                    )));
+                }
+            } else if (payload.len() / 4) * 3 > max_allowed {
+                let mut non_ws = 0usize;
+                for &b in payload.as_bytes() {
+                    if !matches!(b, b'\r' | b'\n' | b' ' | b'\t') {
+                        non_ws += 1;
+                        if (non_ws / 4) * 3 > max_allowed {
+                            return Err(DomainError::bad_input(format!(
+                                "data url exceeds {max_bytes} bytes"
+                            )));
+                        }
                     }
                 }
             }
         }
-        let cleaned: Cow<'_, str> = if payload.contains(['\r', '\n', ' ', '\t']) {
+        let cleaned: Cow<'_, [u8]> = if has_ws {
             Cow::Owned(
                 payload
-                    .chars()
-                    .filter(|c| !matches!(c, '\r' | '\n' | ' ' | '\t'))
+                    .bytes()
+                    .filter(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
                     .collect(),
             )
         } else {
-            Cow::Borrowed(payload)
+            Cow::Borrowed(payload.as_bytes())
         };
         if max_bytes > 0 && (cleaned.len() / 4) * 3 > max_bytes.saturating_add(4) {
             return Err(DomainError::bad_input(format!(
@@ -93,10 +107,10 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
         }
 
         STANDARD
-            .decode(cleaned.as_bytes())
-            .or_else(|_| STANDARD_NO_PAD.decode(cleaned.as_bytes()))
-            .or_else(|_| URL_SAFE.decode(cleaned.as_bytes()))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned.as_bytes()))
+            .decode(cleaned.as_ref())
+            .or_else(|_| STANDARD_NO_PAD.decode(cleaned.as_ref()))
+            .or_else(|_| URL_SAFE.decode(cleaned.as_ref()))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned.as_ref()))
             .map_err(|e| {
                 DomainError::wrap(
                     crate::error::ErrorKind::InvalidInput,
@@ -170,7 +184,7 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Strips ANSI CSI escape sequences (`ESC [ params cmd`), borrowing zero-copy when absent.
+/// Strips ANSI CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL/ST`) sequences, borrowing zero-copy when absent.
 pub fn strip_ansi(s: &str) -> Cow<'_, str> {
     let Some(first) = s.find('\x1b') else {
         return Cow::Borrowed(s);
@@ -180,22 +194,75 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
     let mut last_copy = 0;
     let mut i = first;
     while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                out.push_str(&s[last_copy..i]);
-                i = j + 1;
-                last_copy = i;
-                continue;
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'[' {
+                let mut j = i + 2;
+                while j < bytes.len() && (0x30..=0x3F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
+                    out.push_str(&s[last_copy..i]);
+                    i = j + 1;
+                    last_copy = i;
+                    continue;
+                }
+            } else if bytes[i + 1] == b']' {
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        out.push_str(&s[last_copy..i]);
+                        i = j + 1;
+                        last_copy = i;
+                        break;
+                    }
+                    if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        out.push_str(&s[last_copy..i]);
+                        i = j + 2;
+                        last_copy = i;
+                        break;
+                    }
+                    j += 1;
+                }
+                if last_copy == i {
+                    continue;
+                }
             }
         }
         i += 1;
     }
     out.push_str(&s[last_copy..]);
     Cow::Owned(out)
+}
+
+/// Counts UTF-16 code units in `s` (matching Telegram length limits).
+pub fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().map(char::len_utf16).sum()
+    }
+}
+
+/// Truncates `s` to at most `max_units` UTF-16 code units along a valid UTF-8 boundary.
+pub fn truncate_utf16(s: &str, max_units: usize) -> &str {
+    if max_units == 0 {
+        return "";
+    }
+    if s.is_ascii() {
+        return &s[..s.len().min(max_units)];
+    }
+    let mut units = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            return &s[..idx];
+        }
+        units = next;
+    }
+    s
 }
 
 /// Truncates `s` to at most `max_chars` Unicode scalar values without heap allocation.
@@ -295,6 +362,13 @@ mod tests {
     fn strip_ansi_zero_alloc_when_clean() {
         assert!(matches!(strip_ansi("hello"), Cow::Borrowed("hello")));
         assert_eq!(strip_ansi("\x1b[31;1merr\x1b[0m ok"), "err ok");
+        assert_eq!(
+            strip_ansi("\x1b[?25l\x1b[38:2:255:0:0mhi\x1b]0;title\x07!"),
+            "hi!"
+        );
+        assert_eq!(utf16_len("a🎉b"), 4);
+        assert_eq!(truncate_utf16("a🎉b", 2), "a");
+        assert_eq!(truncate_utf16("a🎉b", 3), "a🎉");
     }
 
     #[test]
@@ -306,6 +380,10 @@ mod tests {
         let (plain, mime2) = decode_data_url("data:text/plain,hello%20world", 1024).unwrap();
         assert_eq!(plain, b"hello world");
         assert_eq!(mime2, "text/plain");
+
+        let (param_only, mime3) = decode_data_url("data:charset=utf-8,hello", 1024).unwrap();
+        assert_eq!(param_only, b"hello");
+        assert_eq!(mime3, "");
 
         assert!(decode_data_url("data:image/png;base64,aGVsbG8=", 3).is_err());
         assert_eq!(strip_data_url_prefix("未找到图片"), None);

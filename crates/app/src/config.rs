@@ -82,7 +82,9 @@ impl Default for ServerConfig {
 pub struct ProvidersConfig {
     pub google_api_key: Secret,
     pub google_genai_api_version: String,
+    pub gemini_base_url: String,
     pub openrouter_api_key: Secret,
+    pub openrouter_base_url: String,
     pub opencode_url: String,
     pub opencode_server_password: Secret,
     pub deepseek_api_key: Secret,
@@ -383,7 +385,14 @@ impl Config {
                     "GOOGLE_API_KEY",
                 ])),
                 google_genai_api_version: get("GOOGLE_GENAI_API_VERSION").trim().to_string(),
+                gemini_base_url: first_non_empty(&["GEMINI_BASE_URL", "GOOGLE_GENAI_BASE_URL"])
+                    .trim_end_matches('/')
+                    .to_string(),
                 openrouter_api_key: Secret::new(get("OPENROUTER_API_KEY").trim()),
+                openrouter_base_url: get("OPENROUTER_BASE_URL")
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string(),
                 opencode_url: get("OPENCODE_URL").trim().trim_end_matches('/').to_string(),
                 opencode_server_password: Secret::new(get("OPENCODE_SERVER_PASSWORD").trim()),
                 deepseek_api_key: Secret::new(get("DEEPSEEK_API_KEY").trim()),
@@ -405,7 +414,15 @@ impl Config {
             },
             integrations: IntegrationsConfig {
                 fuzzy_match_url: get("FUZZY_MATCH_URL").trim().to_string(),
-                cer: get("CER").trim().to_string(),
+                cer: {
+                    let raw = get("CER");
+                    let t = raw.trim();
+                    if t.is_empty() || parse_opt_bool(t) == Some(false) {
+                        String::new()
+                    } else {
+                        t.to_string()
+                    }
+                },
                 github_token: Secret::new(get("GITHUB_TOKEN").trim()),
                 lol_api_token: Secret::new(get("LOL_API_TOKEN").trim()),
                 aliyun_access_key_id: first_non_empty(&[
@@ -496,6 +513,21 @@ mod tests {
         assert_eq!(s3_cfg.s3.bucket, "my-bkt");
         assert_eq!(s3_cfg.s3.endpoint, "https://t3.storageapi.dev");
         assert_eq!(s3_cfg.s3.force_path_style, Some(false));
+
+        env_map.insert("CER", "false");
+        let cer_false = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(!cer_false.capabilities().cer);
+        env_map.insert("CER", "0");
+        let cer_zero = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert!(!cer_zero.capabilities().cer);
+        env_map.insert("GEMINI_BASE_URL", "http://127.0.0.1:9000/");
+        env_map.insert("OPENROUTER_BASE_URL", "http://127.0.0.1:9001/");
+        let base_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(base_cfg.providers.gemini_base_url, "http://127.0.0.1:9000");
+        assert_eq!(
+            base_cfg.providers.openrouter_base_url,
+            "http://127.0.0.1:9001"
+        );
     }
 
     #[test]

@@ -372,11 +372,38 @@ impl DiscordApi {
         content: &str,
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
+        self.send_interaction_followup_inner(app_id, token, content, buttons, false)
+            .await
+    }
+
+    /// Sends an ephemeral interaction followup message visible only to the invoking user (`flags: 64`).
+    pub async fn send_interaction_ephemeral_followup(
+        &self,
+        app_id: &str,
+        token: &str,
+        content: &str,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        self.send_interaction_followup_inner(app_id, token, content, buttons, true)
+            .await
+    }
+
+    async fn send_interaction_followup_inner(
+        &self,
+        app_id: &str,
+        token: &str,
+        content: &str,
+        buttons: &[Vec<ActionButton>],
+        ephemeral: bool,
+    ) -> Result<()> {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".to_string(),
             serde_json::Value::String(content.to_string()),
         );
+        if ephemeral {
+            body.insert("flags".to_string(), serde_json::Value::from(64));
+        }
         let components = build_components(buttons);
         if !components.is_empty() {
             body.insert(
@@ -461,9 +488,6 @@ impl DiscordApi {
                 )
             })?;
         let status = resp.status();
-        let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
-            DomainError::i18n_tpl(err.kind(), |loc| TEXT.get(loc).file_too_big, &[("mb", &mb)])
-        })?;
         if !status.is_success() {
             let code = status.as_u16();
             let code_s = code.to_string();
@@ -474,6 +498,9 @@ impl DiscordApi {
             )
             .with_http_status(code));
         }
+        let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
+            DomainError::i18n_tpl(err.kind(), |loc| TEXT.get(loc).file_too_big, &[("mb", &mb)])
+        })?;
         let fallback = hint_mime.unwrap_or("application/octet-stream");
         let mime = resolve_mime_type("", fallback, &data);
         Ok((data, mime))

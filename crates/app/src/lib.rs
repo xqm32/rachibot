@@ -44,31 +44,76 @@ mod architecture_tests {
     }
 
     fn prod_lines(src: &str) -> Vec<&str> {
-        src.lines()
-            .take_while(|line| !line.trim_start().starts_with("#[cfg(test)]"))
-            .filter(|line| {
-                let t = line.trim_start();
-                !t.starts_with("//")
-            })
-            .collect()
+        let mut out = Vec::new();
+        let mut in_cfg_test = false;
+        let mut saw_open_brace = false;
+        let mut brace_depth = 0i32;
+
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            if in_cfg_test {
+                for b in line.bytes() {
+                    match b {
+                        b'{' => {
+                            saw_open_brace = true;
+                            brace_depth += 1;
+                        }
+                        b'}' => brace_depth -= 1,
+                        _ => {}
+                    }
+                }
+                if saw_open_brace && brace_depth <= 0 {
+                    in_cfg_test = false;
+                    saw_open_brace = false;
+                    brace_depth = 0;
+                }
+                continue;
+            }
+
+            if trimmed.starts_with("#[cfg(test)]") {
+                in_cfg_test = true;
+                for b in line.bytes() {
+                    match b {
+                        b'{' => {
+                            saw_open_brace = true;
+                            brace_depth += 1;
+                        }
+                        b'}' => brace_depth -= 1,
+                        _ => {}
+                    }
+                }
+                if line.contains(';') && !saw_open_brace {
+                    in_cfg_test = false;
+                } else if saw_open_brace && brace_depth <= 0 {
+                    in_cfg_test = false;
+                    saw_open_brace = false;
+                    brace_depth = 0;
+                }
+                continue;
+            }
+
+            if !trimmed.starts_with("//") {
+                out.push(line);
+            }
+        }
+        out
     }
 
     fn contains_token(line: &str, token: &str) -> bool {
-        let Some(pos) = line.find(token) else {
-            return false;
-        };
-        let end = pos + token.len();
-        let prev_ok = pos == 0
-            || !line[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        let next_ok = end == line.len()
-            || !line[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        prev_ok && next_ok
+        line.match_indices(token).any(|(pos, _)| {
+            let end = pos + token.len();
+            let prev_ok = pos == 0
+                || !line[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let next_ok = end == line.len()
+                || !line[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            prev_ok && next_ok
+        })
     }
 
     #[test]

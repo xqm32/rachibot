@@ -456,26 +456,16 @@ pub(crate) fn board_buttons(
     group_mode: bool,
 ) -> Vec<Vec<ActionButton>> {
     let prefix = if group_mode { "tg:" } else { "t:" };
-    let mut rows = Vec::new();
-    let mut cur = Vec::new();
-    for it in sorted_items(&board.items, true) {
-        if it.done {
-            continue;
-        }
-        cur.push(ActionButton {
+    let items: Vec<ActionButton> = sorted_items(&board.items, true)
+        .into_iter()
+        .filter(|it| !it.done)
+        .take(4)
+        .map(|it| ActionButton {
             label: format!("✅ #{} {}", it.id, truncate_chars(&it.title, 12)),
             data: format!("{prefix}d:{}", it.id),
-        });
-        if cur.len() == 2 {
-            rows.push(std::mem::take(&mut cur));
-            if rows.len() == 2 {
-                break;
-            }
-        }
-    }
-    if !cur.is_empty() && rows.len() < 2 {
-        rows.push(cur);
-    }
+        })
+        .collect();
+    let mut rows = rb_core::ui::pack_button_rows(items, 2);
     rows.push(vec![ActionButton {
         label: txt.refresh_btn.to_string(),
         data: format!("{prefix}ls"),

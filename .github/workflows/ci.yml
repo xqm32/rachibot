@@ -20,17 +20,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.10
+        with:
+          shared-key: ci
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
         env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
         run: cargo clippy --workspace --all-targets --all-features --profile ci --locked -- -D warnings
 
@@ -38,22 +37,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.10
+        with:
+          shared-key: ci
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - name: Run workspace tests
         env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
         run: cargo nextest run --workspace --all-features --cargo-profile ci --locked --no-fail-fast
       - name: Run doctests
         env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
         run: cargo test --doc --workspace --all-features --profile ci --locked
 
@@ -61,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-shear
@@ -74,12 +70,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.10
+        with:
+          shared-key: release
       - name: Build release binary
         env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
         run: cargo build --workspace --release --locked

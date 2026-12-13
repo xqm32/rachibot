@@ -2,7 +2,7 @@
 
 use rb_core::i18n::{Locale, LocaleTable};
 use rb_core::media::{collapse_whitespace, truncate_chars};
-use rb_core::{Part, Result};
+use rb_core::{ErrorKind, Part, Result};
 use serde::Deserialize;
 
 use crate::skills::net::{APP_UA, percent_encode_component};
@@ -90,7 +90,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         "https://{lang}.wikipedia.org/api/rest_v1/page/summary/{}",
         percent_encode_component(&slug)
     );
-    let summary: WikiSummary = ctx
+    let summary: WikiSummary = match ctx
         .get_json_with(
             &url,
             &[
@@ -99,7 +99,14 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 ("User-Agent", APP_UA),
             ],
         )
-        .await?;
+        .await
+    {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(ctx.not_found(txt.not_found, &[("query", query)]));
+        }
+        Err(e) => return Err(e),
+    };
 
     if summary.title.is_empty() && summary.extract.is_empty() {
         return Err(ctx.not_found(txt.not_found, &[("query", query)]));

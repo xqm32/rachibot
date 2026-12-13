@@ -15,6 +15,7 @@ pub(crate) struct ArxivText {
     syntax: &'static str,
     not_found: &'static str,
     not_found_id: &'static str,
+    default_prompt: &'static str,
 }
 
 static ARXIV_TEXT: LocaleTable<ArxivText> = LocaleTable {
@@ -22,11 +23,13 @@ static ARXIV_TEXT: LocaleTable<ArxivText> = LocaleTable {
         syntax: "/x arxiv <论文ID或链接> [提问]",
         not_found: "未找到该 arXiv 论文",
         not_found_id: "未找到 arXiv 论文：{id}",
+        default_prompt: "请结合以上 arXiv 论文元信息与摘要，简明总结核心问题、方法与主要贡献。",
     },
     en: &ArxivText {
         syntax: "/x arxiv <paper ID or URL> [question]",
         not_found: "arXiv paper not found",
         not_found_id: "arXiv paper not found: {id}",
+        default_prompt: "Summarize the core problem, method, and key contributions of this arXiv paper.",
     },
 };
 
@@ -125,6 +128,7 @@ struct AtomFeed {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AtomEntry {
+    id: String,
     published: String,
     title: String,
     summary: String,
@@ -173,7 +177,10 @@ pub(crate) fn decode_arxiv_atom(
         .next()
         .ok_or_else(|| DomainError::not_found(txt.not_found))?;
     let title = collapse_whitespace(&entry.title);
-    if title.is_empty() {
+    if title.is_empty()
+        || (title.eq_ignore_ascii_case("Error")
+            && (entry.id.contains("/api/errors") || entry.author.is_empty()))
+    {
         return Err(DomainError::not_found(i18n::render(
             txt.not_found_id,
             &[("id", fallback_id)],
@@ -277,10 +284,15 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             media_type: "application/pdf".to_string(),
         });
     }
+    let user_msg = if tail.trim().is_empty() {
+        txt.default_prompt.to_string()
+    } else {
+        tail.trim().to_string()
+    };
     ctx.prompt(PromptPatch {
         extra_parts: parts,
         consumed_tags: vec!["pdf".to_string(), "card".to_string()],
-        msg_override: Some(tail.to_string()),
+        msg_override: Some(user_msg),
         ..Default::default()
     })
 }
@@ -314,5 +326,17 @@ mod tests {
             decode_arxiv_atom(ARXIV_TEXT.get(rb_core::Locale::En), atom, "2401.00001").unwrap();
         assert_eq!(paper.title, "Attention Is All You Need");
         assert_eq!(paper.category, "cs.CL");
+
+        let err_atom = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>https://arxiv.org/api/errors#incorrect_id_format_for_9999.99999</id>
+            <title>Error</title>
+            <summary>incorrect id format</summary>
+          </entry>
+        </feed>"#;
+        let err = decode_arxiv_atom(ARXIV_TEXT.get(rb_core::Locale::En), err_atom, "9999.99999")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 }

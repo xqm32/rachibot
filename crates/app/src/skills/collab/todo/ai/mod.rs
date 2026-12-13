@@ -4,7 +4,7 @@ mod apply;
 
 use std::sync::Arc;
 
-use rb_core::i18n::LocaleTable;
+use rb_core::i18n::{Locale, LocaleTable};
 use rb_core::time::{SHANGHAI_OFFSET_SECS, unix_secs_to_utc_parts, weekday_from_days};
 use rb_core::{Part, Result};
 use rb_store::EntryKind;
@@ -12,7 +12,7 @@ use rb_store::EntryKind;
 #[allow(unused_imports)]
 pub(crate) use self::apply::{apply_todo_ai_response, extract_json_object};
 use super::{TodoBoard, load_board, sorted_items};
-use crate::skills::{PromptPatch, SkillContext, SkillOutcome};
+use crate::skills::{PromptPatch, SkillContext, SkillId, SkillOutcome};
 
 const TODO_CONSUMED_TAGS: &[&str] = &["group", "all", "done", "preview", "raw"];
 
@@ -163,19 +163,38 @@ pub(crate) fn run(
         combined
     };
 
-    let route_override = if ctx.inv.name.is_empty() {
-        let found = ["todo", "default"].into_iter().find_map(|cand| {
-            ctx.db()
+    let has_tag_route = if ctx.inv.name.is_empty() {
+        let bare: Vec<&str> = ctx
+            .inv
+            .tags
+            .bare_keys()
+            .filter(|k| {
+                !k.is_empty()
+                    && !TODO_CONSUMED_TAGS.iter().any(|t| t.eq_ignore_ascii_case(k))
+                    && Locale::from_tag(k).is_none()
+                    && SkillId::from_tag(k).is_none()
+                    && !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "vs" | "judge" | "context" | "memo" | "lang"
+                    )
+            })
+            .collect();
+        !bare.is_empty()
+            && ctx
+                .db()
                 .entries()
-                .get_arc(EntryKind::Alias, cand)
-                .transpose()
-                .and_then(|r| {
-                    r.ok()
-                        .filter(|v| !v.trim().is_empty())
-                        .map(|_| cand.to_string())
-                })
-        });
-        let Some(route) = found else {
+                .find_first_non_empty(EntryKind::Alias, &bare)?
+                .is_some()
+    } else {
+        false
+    };
+
+    let route_override = if ctx.inv.name.is_empty() && !has_tag_route {
+        let Some(route) = ctx
+            .db()
+            .entries()
+            .find_first_non_empty(EntryKind::Alias, &["todo", "default", ""])?
+        else {
             let mut ex = "/x/g todo".to_string();
             if !ctx.arg().trim().is_empty() {
                 ex.push(' ');
@@ -183,7 +202,11 @@ pub(crate) fn run(
             }
             return Err(ctx.bad_input(ai.no_model_configured, &[("example", &ex)]));
         };
-        Some(route)
+        if route.is_empty() {
+            None
+        } else {
+            Some(route.to_string())
+        }
     } else {
         None
     };
@@ -206,6 +229,7 @@ pub(crate) fn run(
             .collect(),
         route_override,
         msg_override: Some(user_prompt),
+        skip_context: true,
         post_process: Some(post_process),
         ..Default::default()
     })

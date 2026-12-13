@@ -40,8 +40,21 @@ pub(crate) fn run_ping(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) fn run_echo(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if ctx.has_tag("image") && !ctx.inv.image.is_empty() {
-        return ctx.reply(ctx.inv.image.clone());
+    if ctx.has_tag("image") {
+        if !ctx.inv.image.is_empty() {
+            return ctx.reply(ctx.inv.image.clone());
+        }
+        if let Some(att) = &ctx.inv.attachment {
+            match att {
+                rb_core::Part::File { url, .. } if !url.is_empty() => {
+                    return ctx.reply(url.clone());
+                }
+                rb_core::Part::InlineFile { media_type, data } => {
+                    return ctx.reply(format!("{media_type} ({} bytes)", data.len()));
+                }
+                _ => {}
+            }
+        }
     }
     if ctx.has_tag("ref") && !ctx.inv.ref_text.is_empty() {
         return ctx.reply(ctx.inv.ref_text.clone());
@@ -222,5 +235,22 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(snap, SkillOutcome::Reply(Reply::Json(v)) if v["ref"] == "quoted"));
+
+        let inv_img = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "#image echo".to_string(),
+            image_data: Some(bytes::Bytes::from_static(b"png!")),
+            image_mime: Some("image/png".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let echo_img = dispatch_message(&rt, &inv_img, &inv_img.msg, Locale::En, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            echo_img,
+            SkillOutcome::Reply(Reply::text("image/png (4 bytes)"))
+        );
     }
 }

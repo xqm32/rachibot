@@ -10,30 +10,30 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use rb_core::error::extract_error_message;
 use rb_core::i18n::LocaleTable;
 use rb_core::media::{normalize_mime, strip_data_url_prefix};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
 use reqwest::multipart::{Form, Part as MultipartPart};
 use serde::Deserialize;
-use serde_json::Value;
 use smallvec::SmallVec;
 use tokio::sync::mpsc;
 
-pub use self::wire::{DeepSeekBalance, DeepSeekBalanceInfo};
 use self::wire::{
-    DeepSeekCompletionResponse, DeepSeekContentOut, DeepSeekContentPartOut, DeepSeekImageUrlOut,
-    DeepSeekMessageOut, DeepSeekStreamChunk, DeepSeekUsage, MediaBytes, MediaPayloadOut,
+    CompletionUsage, DeepSeekCompletionResponse, DeepSeekContentOut, DeepSeekContentPartOut,
+    DeepSeekImageUrlOut, DeepSeekMessageOut, DeepSeekStreamChunk, MediaBytes, MediaPayloadOut,
     build_chat_request_payload, default_filename_for_mime, file_upload_purpose,
     filename_from_url_or_mime, has_image_extension, is_deepseek_image_mime,
 };
+pub use self::wire::{DeepSeekBalance, DeepSeekBalanceInfo};
 use crate::config::Secret;
 use crate::infra::http::{
     DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
-    SseFrameParser, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
+    SseFrameParser, encode_json_with_capacity, estimate_base64_json_bytes,
+    format_upstream_error_obj, map_decode_error, map_http_status_error, map_transport_error,
+    missing_api_key, read_error_body,
 };
 use crate::infra::providers::{GenerateOutput, ProviderEvent, ProviderStream};
 use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
@@ -55,6 +55,12 @@ static TEXT: LocaleTable<DeepSeekText> = LocaleTable {
     },
 };
 
+fn content_filtered_error() -> DomainError {
+    DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+        TEXT.get(loc).content_filtered
+    })
+}
+
 /// Generation request payload for [`DeepSeekClient`].
 #[derive(Debug, Clone)]
 pub struct DeepSeekRequest<'a> {
@@ -72,25 +78,6 @@ pub struct DeepSeekClient {
     http: HttpClients,
 }
 
-fn format_deepseek_error(err_obj: &Value) -> DomainError {
-    let msg = extract_error_message(&err_obj.to_string());
-    if msg.is_empty() {
-        DomainError::i18n_tpl(
-            ErrorKind::Unavailable,
-            |loc| HTTP_TEXT.get(loc).upstream_request_failed,
-            &[("service", "DeepSeek")],
-        )
-    } else {
-        DomainError::unavailable(msg)
-    }
-}
-
-fn content_filtered_error() -> DomainError {
-    DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-        TEXT.get(loc).content_filtered
-    })
-}
-
 async fn emit_deepseek_chunk(
     parsed: DeepSeekStreamChunk,
     tx: &mpsc::Sender<Result<ProviderEvent>>,
@@ -102,7 +89,9 @@ async fn emit_deepseek_chunk(
         *last_model = parsed.model;
     }
     if let Some(err_obj) = parsed.error {
-        let _ = tx.send(Err(format_deepseek_error(&err_obj))).await;
+        let _ = tx
+            .send(Err(format_upstream_error_obj("DeepSeek", &err_obj)))
+            .await;
         return ControlFlow::Break(());
     }
     if let Some(choice) = parsed.choices.into_iter().next() {
@@ -207,10 +196,15 @@ impl DeepSeekClient {
             .map_err(|e| map_transport_error("DeepSeek", &e))?;
 
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("DeepSeek", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error(
+                "DeepSeek",
+                status.as_u16(),
+                &err_bytes,
+            ));
         }
+        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
 
         let parsed: UploadedFileResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;
@@ -225,8 +219,11 @@ impl DeepSeekClient {
     async fn build_messages<'a>(
         &self,
         req: &'a DeepSeekRequest<'_>,
-    ) -> Result<Vec<DeepSeekMessageOut<'a>>> {
+    ) -> Result<(Vec<DeepSeekMessageOut<'a>>, usize)> {
         let mut out = Vec::with_capacity(1 + req.messages.len());
+        let mut text_est = 0usize;
+        let mut media_est = 0usize;
+
         let non_empty_inst: Vec<&str> = req
             .instructions
             .iter()
@@ -235,14 +232,21 @@ impl DeepSeekClient {
             .collect();
         match non_empty_inst.as_slice() {
             [] => {}
-            [single] => out.push(DeepSeekMessageOut {
-                role: "system",
-                content: DeepSeekContentOut::Text(Cow::Borrowed(single)),
-            }),
-            many => out.push(DeepSeekMessageOut {
-                role: "system",
-                content: DeepSeekContentOut::Text(Cow::Owned(many.join("\n\n"))),
-            }),
+            [single] => {
+                text_est = text_est.saturating_add(single.len());
+                out.push(DeepSeekMessageOut {
+                    role: "system",
+                    content: DeepSeekContentOut::Text(Cow::Borrowed(single)),
+                });
+            }
+            many => {
+                let joined = many.join("\n\n");
+                text_est = text_est.saturating_add(joined.len());
+                out.push(DeepSeekMessageOut {
+                    role: "system",
+                    content: DeepSeekContentOut::Text(Cow::Owned(joined)),
+                });
+            }
         }
 
         let mut remaining = DEFAULT_MAX_MEDIA_BYTES;
@@ -260,6 +264,7 @@ impl DeepSeekClient {
                     Cow::Owned(combined)
                 };
                 if !text.is_empty() {
+                    text_est = text_est.saturating_add(text.len());
                     out.push(DeepSeekMessageOut {
                         role: "assistant",
                         content: DeepSeekContentOut::Text(text),
@@ -291,6 +296,7 @@ impl DeepSeekClient {
                     Cow::Owned(combined)
                 };
                 if !text.is_empty() {
+                    text_est = text_est.saturating_add(text.len());
                     out.push(DeepSeekMessageOut {
                         role,
                         content: DeepSeekContentOut::Text(text),
@@ -303,18 +309,21 @@ impl DeepSeekClient {
             for part in &msg.parts {
                 match part {
                     Part::Text(t) if !t.is_empty() => {
+                        text_est = text_est.saturating_add(t.len());
                         items.push(DeepSeekContentPartOut::Text { text: t.as_ref() });
                     }
                     Part::File { url, media_type } if !url.is_empty() => {
                         let mt = normalize_mime(media_type);
                         let is_data_url = strip_data_url_prefix(url).is_some();
-                        let direct_image = (is_deepseek_image_mime(&mt)
-                            || ((mt.is_empty() || mt == "image") && has_image_extension(url)))
-                            && (is_data_url || url.len() <= 8192);
+                        let direct_image = !is_data_url
+                            && (is_deepseek_image_mime(&mt)
+                                || ((mt.is_empty() || mt == "image") && has_image_extension(url)))
+                            && url.len() <= 8192;
                         if direct_image {
+                            text_est = text_est.saturating_add(url.len());
                             items.push(DeepSeekContentPartOut::ImageUrl {
                                 image_url: DeepSeekImageUrlOut {
-                                    url: MediaPayloadOut::Url(url.as_str()),
+                                    url: MediaPayloadOut::Url(Cow::Borrowed(url.as_str())),
                                 },
                             });
                             continue;
@@ -330,6 +339,7 @@ impl DeepSeekClient {
                         remaining = remaining.saturating_sub(data.len());
                         let resolved_mime = resolve_mime_type(&fetched_mime, media_type, &data);
                         if is_deepseek_image_mime(&resolved_mime) {
+                            media_est = media_est.saturating_add(data.len());
                             items.push(DeepSeekContentPartOut::ImageUrl {
                                 image_url: DeepSeekImageUrlOut {
                                     url: MediaPayloadOut::InlineDataUrl {
@@ -355,6 +365,7 @@ impl DeepSeekClient {
                         remaining -= data.len();
                         let resolved_mime = resolve_mime_type("", media_type, data);
                         if is_deepseek_image_mime(&resolved_mime) {
+                            media_est = media_est.saturating_add(data.len());
                             items.push(DeepSeekContentPartOut::ImageUrl {
                                 image_url: DeepSeekImageUrlOut {
                                     url: MediaPayloadOut::InlineDataUrl {
@@ -382,17 +393,17 @@ impl DeepSeekClient {
                 });
             }
         }
-        Ok(out)
+        let extra_cap = text_est.saturating_add(estimate_base64_json_bytes(media_est));
+        Ok((out, extra_cap))
     }
 
     /// Buffered chat completion (`/chat/completions`).
     pub async fn generate(&self, req: DeepSeekRequest<'_>) -> Result<GenerateOutput> {
         self.require_ready()?;
         let req_bytes = {
-            let messages = self.build_messages(&req).await?;
+            let (messages, extra_cap) = self.build_messages(&req).await?;
             let body = build_chat_request_payload(req.model, req.variant, messages, false);
-            serde_json::to_vec(&body)
-                .map_err(|e| DomainError::internal(format!("encode DeepSeek request: {e}")))?
+            encode_json_with_capacity(&body, extra_cap, "DeepSeek")?
         };
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self
@@ -407,16 +418,21 @@ impl DeepSeekClient {
             .map_err(|e| map_transport_error("DeepSeek", &e))?;
 
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_DEEPSEEK_RESP_BYTES).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("DeepSeek", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error(
+                "DeepSeek",
+                status.as_u16(),
+                &err_bytes,
+            ));
         }
+        let bytes = read_bytes_limited(resp, MAX_DEEPSEEK_RESP_BYTES).await?;
 
         let parsed: DeepSeekCompletionResponse =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;
         drop(bytes);
         if let Some(err_obj) = parsed.error {
-            return Err(format_deepseek_error(&err_obj));
+            return Err(format_upstream_error_obj("DeepSeek", &err_obj));
         }
         let Some(choice) = parsed.choices.into_iter().next() else {
             return Err(DomainError::i18n_tpl(
@@ -442,7 +458,7 @@ impl DeepSeekClient {
             ));
         }
 
-        let usage = parsed.usage.map_or_default(DeepSeekUsage::into_domain);
+        let usage = parsed.usage.map_or_default(CompletionUsage::into_domain);
         let model_id = if parsed.model.is_empty() {
             req.model.to_string()
         } else {
@@ -460,10 +476,9 @@ impl DeepSeekClient {
     pub async fn generate_stream(&self, req: DeepSeekRequest<'_>) -> Result<ProviderStream> {
         self.require_ready()?;
         let req_bytes = {
-            let messages = self.build_messages(&req).await?;
+            let (messages, extra_cap) = self.build_messages(&req).await?;
             let body = build_chat_request_payload(req.model, req.variant, messages, true);
-            serde_json::to_vec(&body)
-                .map_err(|e| DomainError::internal(format!("encode DeepSeek request: {e}")))?
+            encode_json_with_capacity(&body, extra_cap, "DeepSeek")?
         };
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self
@@ -479,9 +494,7 @@ impl DeepSeekClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let err_bytes = read_bytes_limited(resp, 512 * 1024)
-                .await
-                .unwrap_or_default();
+            let err_bytes = read_error_body(resp).await;
             return Err(map_http_status_error(
                 "DeepSeek",
                 status.as_u16(),
@@ -557,8 +570,17 @@ impl DeepSeekClient {
                         return;
                     }
                 }
-                if !saw_text && saw_content_filter {
-                    let _ = tx.send(Err(content_filtered_error())).await;
+                if !saw_text {
+                    let err = if saw_content_filter {
+                        content_filtered_error()
+                    } else {
+                        DomainError::i18n_tpl(
+                            ErrorKind::Unavailable,
+                            |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
+                            &[("service", "DeepSeek")],
+                        )
+                    };
+                    let _ = tx.send(Err(err)).await;
                     return;
                 }
                 let _ = tx.send(Ok(ProviderEvent::ModelId(last_model))).await;
@@ -589,10 +611,15 @@ impl DeepSeekClient {
             .await
             .map_err(|e| map_transport_error("DeepSeek", &e))?;
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_DEEPSEEK_RESP_BYTES).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("DeepSeek", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error(
+                "DeepSeek",
+                status.as_u16(),
+                &err_bytes,
+            ));
         }
+        let bytes = read_bytes_limited(resp, MAX_DEEPSEEK_RESP_BYTES).await?;
         let parsed: ModelsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;
         Ok(parsed.data.into_iter().map(|m| m.id).collect())
@@ -611,10 +638,15 @@ impl DeepSeekClient {
             .await
             .map_err(|e| map_transport_error("DeepSeek", &e))?;
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("DeepSeek", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error(
+                "DeepSeek",
+                status.as_u16(),
+                &err_bytes,
+            ));
         }
+        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
         serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))
     }
 }

@@ -1,24 +1,69 @@
 //! Shared SSE framing and upstream error classification helpers for AI providers.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rb_core::{DomainError, Result};
-use serde::{Serialize, Serializer};
+use bytes::Bytes;
+use rb_core::error::extract_error_message_from_value;
+use rb_core::{DomainError, ErrorKind, Result, Usage};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 
 pub(crate) use crate::infra::http::{
-    map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
+    HTTP_TEXT, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
+    read_bytes_limited,
 };
+
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+pub(crate) async fn read_error_body(resp: reqwest::Response) -> Bytes {
+    read_bytes_limited(resp, MAX_ERROR_BODY_BYTES)
+        .await
+        .unwrap_or_default()
+}
+
+pub(crate) fn estimate_base64_json_bytes(raw_bytes: usize) -> usize {
+    if raw_bytes == 0 {
+        return 0;
+    }
+    (raw_bytes / 3)
+        .saturating_add(1)
+        .saturating_mul(4)
+        .saturating_add(64)
+}
+
+pub(crate) fn encode_json_with_capacity<T: Serialize>(
+    val: &T,
+    extra_capacity: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024usize.saturating_add(extra_capacity));
+    serde_json::to_writer(&mut buf, val)
+        .map_err(|e| DomainError::internal(format!("encode {label} request: {e}")))?;
+    Ok(buf)
+}
+
+pub(crate) fn format_upstream_error_obj(service: &'static str, err_obj: &Value) -> DomainError {
+    let msg = extract_error_message_from_value(err_obj);
+    if msg.is_empty() {
+        DomainError::i18n_tpl(
+            ErrorKind::Unavailable,
+            |loc| HTTP_TEXT.get(loc).upstream_request_failed,
+            &[("service", service)],
+        )
+    } else {
+        DomainError::unavailable(msg)
+    }
+}
 
 /// Incremental SIMD-accelerated SSE `data:` frame extractor operating over raw byte chunks.
 ///
-/// Uses a zero-copy fast path when `buf` is empty, scans buffered partial frames linearly via
-/// `scanned_up_to`, caps buffered incomplete frames at `32 MiB`, and shrinks transient spike
-/// buffers back down to `8 KiB` once a large inline-image frame finishes.
+/// Uses a zero-copy fast path when `buf` is empty, bounds any single SSE frame at `32 MiB`,
+/// and shrinks transient spike buffers back down to `8 KiB` once a large inline-image frame finishes.
 #[derive(Debug, Default)]
 pub(crate) struct SseFrameParser {
     buf: Vec<u8>,
-    scanned_up_to: usize,
 }
 
 const MAX_SSE_FRAME_BYTES: usize = 32 << 20;
@@ -45,93 +90,86 @@ fn emit_sse_line(mut line: &[u8], f: &mut impl FnMut(&str) -> Result<()>) -> Res
 }
 
 impl SseFrameParser {
+    fn reset_buf(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > MAX_RETAINED_SSE_BUF {
+            self.buf.shrink_to(SHRINK_TO_SSE_BUF);
+        }
+    }
+
+    fn process_zero_copy(
+        &mut self,
+        slice: &[u8],
+        mut f: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor = 0;
+        while let Some(rel) = memchr::memchr(b'\n', &slice[cursor..]) {
+            let line_end = cursor + rel;
+            let line = &slice[cursor..line_end];
+            cursor = line_end + 1;
+            if let Err(e) = emit_sse_line(line, &mut f) {
+                if cursor < slice.len() {
+                    let rem = slice.len() - cursor;
+                    if rem <= MAX_SSE_FRAME_BYTES {
+                        self.buf.extend_from_slice(&slice[cursor..]);
+                    }
+                }
+                return Err(e);
+            }
+        }
+        if cursor < slice.len() {
+            let tail = &slice[cursor..];
+            if tail.len() > MAX_SSE_FRAME_BYTES {
+                return Err(DomainError::bad_input(format!(
+                    "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
+                )));
+            }
+            self.buf.extend_from_slice(tail);
+        }
+        Ok(())
+    }
+
     pub(crate) fn for_each_data(
         &mut self,
         chunk: &[u8],
         mut f: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        // Zero-copy fast path when no partial frame is buffered across chunks.
         if self.buf.is_empty() {
-            let mut cursor = 0;
-            while let Some(rel) = memchr::memchr(b'\n', &chunk[cursor..]) {
-                let line_end = cursor + rel;
-                let line = &chunk[cursor..line_end];
-                cursor = line_end + 1;
-                if let Err(e) = emit_sse_line(line, &mut f) {
-                    if cursor < chunk.len() {
-                        let rem = chunk.len() - cursor;
-                        if rem <= MAX_SSE_FRAME_BYTES {
-                            self.buf.extend_from_slice(&chunk[cursor..]);
-                            self.scanned_up_to = 0;
-                        }
-                    }
-                    return Err(e);
-                }
-            }
-            if cursor < chunk.len() {
-                let tail = &chunk[cursor..];
-                if tail.len() > MAX_SSE_FRAME_BYTES {
-                    return Err(DomainError::bad_input(format!(
-                        "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
-                    )));
-                }
-                self.buf.extend_from_slice(tail);
-                self.scanned_up_to = self.buf.len();
-            }
-            return Ok(());
+            return self.process_zero_copy(chunk, f);
         }
 
-        let first_nl = memchr::memchr(b'\n', chunk);
-        if self
-            .buf
-            .len()
-            .saturating_add(first_nl.unwrap_or(chunk.len()))
-            > MAX_SSE_FRAME_BYTES
-        {
-            self.buf.clear();
-            self.scanned_up_to = 0;
+        let Some(nl) = memchr::memchr(b'\n', chunk) else {
+            if self.buf.len().saturating_add(chunk.len()) > MAX_SSE_FRAME_BYTES {
+                self.reset_buf();
+                return Err(DomainError::bad_input(format!(
+                    "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
+                )));
+            }
+            self.buf.extend_from_slice(chunk);
+            return Ok(());
+        };
+
+        if self.buf.len().saturating_add(nl) > MAX_SSE_FRAME_BYTES {
+            self.reset_buf();
             return Err(DomainError::bad_input(format!(
                 "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
             )));
         }
 
-        self.buf.extend_from_slice(chunk);
-        let mut cursor = 0;
-        let mut scan_from = self.scanned_up_to.min(self.buf.len());
-        let mut res = Ok(());
-        while scan_from < self.buf.len() {
-            let Some(rel) = memchr::memchr(b'\n', &self.buf[scan_from..]) else {
-                break;
-            };
-            let line_end = scan_from + rel;
-            let line = &self.buf[cursor..line_end];
-            cursor = line_end + 1;
-            scan_from = cursor;
-            if let Err(e) = emit_sse_line(line, &mut f) {
-                res = Err(e);
-                break;
+        self.buf.extend_from_slice(&chunk[..nl]);
+        let emit_res = emit_sse_line(&self.buf, &mut f);
+        self.reset_buf();
+        if let Err(err) = emit_res {
+            if nl + 1 < chunk.len() && (chunk.len() - (nl + 1)) <= MAX_SSE_FRAME_BYTES {
+                self.buf.extend_from_slice(&chunk[nl + 1..]);
             }
+            return Err(err);
         }
-        if cursor >= self.buf.len() {
-            self.buf.clear();
-            self.scanned_up_to = 0;
-            if self.buf.capacity() > MAX_RETAINED_SSE_BUF {
-                self.buf.shrink_to(SHRINK_TO_SSE_BUF);
-            }
-        } else {
-            if cursor > 0 {
-                self.buf.drain(..cursor);
-            }
-            self.scanned_up_to = if res.is_err() { 0 } else { self.buf.len() };
-            if self.buf.len() > MAX_SSE_FRAME_BYTES {
-                self.buf.clear();
-                self.scanned_up_to = 0;
-                return Err(DomainError::bad_input(format!(
-                    "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
-                )));
-            }
+
+        if nl + 1 < chunk.len() {
+            self.process_zero_copy(&chunk[nl + 1..], f)?;
         }
-        res
+        Ok(())
     }
 
     pub(crate) fn finish_with(self, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
@@ -185,6 +223,83 @@ impl fmt::Display for DataUrlBase64Json<'_> {
 impl Serialize for DataUrlBase64Json<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+pub(crate) enum MediaBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Bytes),
+}
+
+impl MediaBytes<'_> {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
+impl Serialize for MediaBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Base64Json(self.as_slice()).serialize(serializer)
+    }
+}
+
+pub(crate) enum MediaPayloadOut<'a> {
+    Url(Cow<'a, str>),
+    InlineDataUrl {
+        media_type: String,
+        data: MediaBytes<'a>,
+    },
+}
+
+impl Serialize for MediaPayloadOut<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Url(u) => serializer.serialize_str(u.as_ref()),
+            Self::InlineDataUrl { media_type, data } => DataUrlBase64Json {
+                media_type,
+                data: data.as_slice(),
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct StreamOptionsOut {
+    pub(crate) include_usage: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct CompletionUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    completion_tokens_details: Option<CompletionTokensDetails>,
+    cost: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CompletionTokensDetails {
+    reasoning_tokens: Option<u64>,
+}
+
+impl CompletionUsage {
+    pub(crate) fn into_domain(self) -> Usage {
+        Usage {
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0),
+            total_tokens: self.total_tokens,
+            cost: self.cost,
+        }
     }
 }
 
@@ -298,5 +413,28 @@ mod tests {
                 "mismatch for DataUrlBase64Json len={len}"
             );
         }
+    }
+
+    #[test]
+    fn sse_parser_rejects_oversized_trailing_chunk_after_newline() {
+        let mut p = SseFrameParser::default();
+        let mut events = Vec::new();
+        p.for_each_data(b"data: par", |s| {
+            events.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(events, Vec::<String>::new());
+
+        let mut chunk = b"tial\n\ndata: ".to_vec();
+        chunk.resize(chunk.len() + (32 << 20) + 16, b'x');
+        let err = p
+            .for_each_data(&chunk, |s| {
+                events.push(s.to_string());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(events, vec!["partial"]);
+        assert!(err.user_message().contains("exceeds"));
     }
 }

@@ -3,23 +3,18 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use bytes::Bytes;
-use rb_core::Usage;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::infra::providers::transport::DataUrlBase64Json;
+pub(super) use crate::infra::providers::transport::{
+    CompletionUsage, MediaBytes, MediaPayloadOut, StreamOptionsOut,
+};
 
 #[derive(Serialize)]
 pub(super) struct ThinkingOut {
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
-}
-
-#[derive(Serialize)]
-pub(super) struct StreamOptionsOut {
-    include_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -122,41 +117,6 @@ pub(super) struct DeepSeekImageUrlOut<'a> {
     pub(super) url: MediaPayloadOut<'a>,
 }
 
-pub(super) enum MediaBytes<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Bytes),
-}
-
-impl MediaBytes<'_> {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(b) => b,
-            Self::Owned(b) => b.as_ref(),
-        }
-    }
-}
-
-pub(super) enum MediaPayloadOut<'a> {
-    Url(&'a str),
-    InlineDataUrl {
-        media_type: String,
-        data: MediaBytes<'a>,
-    },
-}
-
-impl Serialize for MediaPayloadOut<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Url(u) => serializer.serialize_str(u),
-            Self::InlineDataUrl { media_type, data } => DataUrlBase64Json {
-                media_type,
-                data: data.as_slice(),
-            }
-            .serialize(serializer),
-        }
-    }
-}
-
 pub(super) fn is_deepseek_image_mime(mime: &str) -> bool {
     matches!(
         mime,
@@ -255,7 +215,7 @@ pub(super) fn filename_from_url_or_mime(raw_url: &str, mime: &str) -> String {
 pub(super) struct DeepSeekCompletionResponse {
     pub(super) model: String,
     pub(super) choices: Vec<DeepSeekChoice>,
-    pub(super) usage: Option<DeepSeekUsage>,
+    pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,
 }
 
@@ -278,7 +238,7 @@ pub(super) struct DeepSeekAssistantMessage {
 pub(super) struct DeepSeekStreamChunk {
     pub(super) model: String,
     pub(super) choices: Vec<DeepSeekStreamChoice>,
-    pub(super) usage: Option<DeepSeekUsage>,
+    pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,
 }
 
@@ -294,36 +254,6 @@ pub(super) struct DeepSeekStreamChoice {
 pub(super) struct DeepSeekStreamDelta {
     pub(super) content: Option<String>,
     pub(super) refusal: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(super) struct DeepSeekUsage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    total_tokens: u64,
-    completion_tokens_details: Option<DeepSeekCompletionTokensDetails>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct DeepSeekCompletionTokensDetails {
-    reasoning_tokens: Option<u64>,
-}
-
-impl DeepSeekUsage {
-    pub(super) fn into_domain(self) -> Usage {
-        Usage {
-            input_tokens: self.prompt_tokens,
-            output_tokens: self.completion_tokens,
-            reasoning_tokens: self
-                .completion_tokens_details
-                .and_then(|d| d.reasoning_tokens)
-                .unwrap_or(0),
-            total_tokens: self.total_tokens,
-            cost: None,
-        }
-    }
 }
 
 /// Account balance entry for a single currency returned by `DeepSeek` `/user/balance`.

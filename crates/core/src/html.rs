@@ -42,12 +42,47 @@ fn is_non_visible_tag(tag: &[u8]) -> bool {
         || tag.eq_ignore_ascii_case(b"template")
 }
 
+fn is_block_break_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_slice(),
+        b"br"
+            | b"hr"
+            | b"p"
+            | b"div"
+            | b"li"
+            | b"tr"
+            | b"td"
+            | b"th"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"section"
+            | b"article"
+            | b"blockquote"
+            | b"pre"
+            | b"header"
+            | b"footer"
+            | b"nav"
+            | b"main"
+            | b"aside"
+            | b"ul"
+            | b"ol"
+            | b"table"
+            | b"dd"
+            | b"dt"
+    )
+}
+
 #[derive(Default)]
 struct TextExtractState {
     out: String,
     cur_tag: TagName,
     skip_tag: Option<TagName>,
     skip_depth: usize,
+    pending_break: bool,
     compact: bool,
 }
 
@@ -59,32 +94,45 @@ impl TextExtractState {
                 self.cur_tag.extend_from_slice(name);
             }
             CallbackEvent::CloseStartTag { self_closing } => {
-                if !*self_closing {
-                    if let Some(active) = &self.skip_tag {
-                        if active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
-                            self.skip_depth += 1;
-                        }
-                    } else if is_non_visible_tag(&self.cur_tag) {
-                        self.skip_tag = Some(self.cur_tag.clone());
-                        self.skip_depth = 1;
+                // `html5gum` (`naive_next_state`) enters ScriptData/RawText even on `<script ... />`.
+                if let Some(active) = &self.skip_tag {
+                    if !*self_closing && active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
+                        self.skip_depth += 1;
                     }
+                } else if is_non_visible_tag(&self.cur_tag) {
+                    self.skip_tag = Some(self.cur_tag.clone());
+                    self.skip_depth = 1;
+                } else if !self.compact && is_block_break_tag(&self.cur_tag) {
+                    self.pending_break = true;
                 }
                 self.cur_tag.clear();
             }
             CallbackEvent::EndTag { name } => {
-                if let Some(active) = &self.skip_tag
-                    && active.as_slice().eq_ignore_ascii_case(name)
-                {
-                    self.skip_depth = self.skip_depth.saturating_sub(1);
-                    if self.skip_depth == 0 {
-                        self.skip_tag = None;
+                if let Some(active) = &self.skip_tag {
+                    if active.as_slice().eq_ignore_ascii_case(name) {
+                        self.skip_depth = self.skip_depth.saturating_sub(1);
+                        if self.skip_depth == 0 {
+                            self.skip_tag = None;
+                        }
                     }
+                } else if !self.compact && is_block_break_tag(name) {
+                    self.pending_break = true;
                 }
             }
             CallbackEvent::String { value } if self.skip_tag.is_none() => {
                 if self.compact {
                     push_compact_utf8_lossy(&mut self.out, value);
                 } else {
+                    if self.pending_break {
+                        self.pending_break = false;
+                        let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
+                        if !starts_ws
+                            && !self.out.is_empty()
+                            && !self.out.ends_with(char::is_whitespace)
+                        {
+                            self.out.push('\n');
+                        }
+                    }
                     push_utf8_lossy(&mut self.out, value);
                 }
             }
@@ -168,6 +216,8 @@ struct ByIdState<'a> {
     overflow: Vec<TagName>,
     overflow_depth: usize,
     cur_tag: TagName,
+    skip_tag: Option<TagName>,
+    skip_depth: usize,
     reading_start_tag: bool,
     attr_is_id: bool,
     matched_id: bool,
@@ -201,6 +251,17 @@ impl ByIdState<'_> {
             CallbackEvent::CloseStartTag { self_closing } => {
                 self.reading_start_tag = false;
                 self.attr_is_id = false;
+                if let Some(active) = &self.skip_tag {
+                    if !*self_closing && active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
+                        self.skip_depth += 1;
+                    }
+                    return;
+                }
+                if is_non_visible_tag(&self.cur_tag) {
+                    self.skip_tag = Some(self.cur_tag.clone());
+                    self.skip_depth = 1;
+                    return;
+                }
                 if self.stack.is_empty() {
                     if self.matched_id {
                         if *self_closing || is_void_html_tag(&self.cur_tag) {
@@ -242,6 +303,15 @@ impl ByIdState<'_> {
             }
             CallbackEvent::EndTag { name } => {
                 self.reading_start_tag = false;
+                if let Some(active) = &self.skip_tag {
+                    if active.as_slice().eq_ignore_ascii_case(name) {
+                        self.skip_depth = self.skip_depth.saturating_sub(1);
+                        if self.skip_depth == 0 {
+                            self.skip_tag = None;
+                        }
+                    }
+                    return;
+                }
                 if self.stack.is_empty() || is_void_html_tag(name) {
                     return;
                 }
@@ -261,7 +331,9 @@ impl ByIdState<'_> {
                     }
                 }
             }
-            CallbackEvent::String { value } if !self.stack.is_empty() => {
+            CallbackEvent::String { value }
+                if !self.stack.is_empty() && self.skip_tag.is_none() =>
+            {
                 push_utf8_lossy(&mut self.out, value);
             }
             _ => {}
@@ -528,5 +600,11 @@ mod tests {
 
         let compact = extract_compact_text(html);
         assert_eq!(compact, "TitleVisiblecontent");
+
+        let self_closed = r#"<script src="app.js" /><div>hidden</div></script><p>Shown</p>"#;
+        assert_eq!(extract_text(self_closed), "Shown");
+
+        let minified = r"<h1>Heading</h1><p>First.</p><br><p>Second.</p>";
+        assert_eq!(extract_text(minified), "Heading\nFirst.\nSecond.");
     }
 }

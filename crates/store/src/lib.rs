@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rb_core::{DomainError, ErrorKind, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -51,54 +51,6 @@ pub struct DbStats {
     pub page_size: u64,
     pub page_count: u64,
     pub freelist_count: u64,
-}
-
-/// Metadata repository view over `meta`.
-#[derive(Debug, Clone, Copy)]
-pub struct MetaRepo<'a> {
-    db: &'a Db,
-}
-
-impl MetaRepo<'_> {
-    /// Reads a metadata value from `meta`.
-    pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT value FROM meta WHERE key = ?1")
-                .map_err(sqlite_err("prepare get meta"))?;
-            stmt.query_row(params![key], |row| row.get(0))
-                .optional()
-                .map_err(sqlite_err("get meta"))
-        })
-    }
-
-    /// Upserts a metadata key-value pair in `meta`.
-    pub fn set(&self, key: &str, value: &str) -> Result<()> {
-        self.db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                )
-                .map_err(sqlite_err("prepare set meta"))?;
-            stmt.execute(params![key, value])
-                .map_err(sqlite_err("set meta"))?;
-            Ok(())
-        })
-    }
-
-    /// Deletes a metadata key from `meta`, returning `true` if it existed.
-    pub fn delete(&self, key: &str) -> Result<bool> {
-        self.db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached("DELETE FROM meta WHERE key = ?1")
-                .map_err(sqlite_err("prepare delete meta"))?;
-            let deleted = stmt
-                .execute(params![key])
-                .map_err(sqlite_err("delete meta"))?;
-            Ok(deleted > 0)
-        })
-    }
 }
 
 impl Db {
@@ -144,7 +96,7 @@ impl Db {
             .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
             .map_err(sqlite_err("read sqlite auto_vacuum"))?;
         if auto_vacuum != 2 {
-            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM; PRAGMA shrink_memory;")
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
                 .map_err(sqlite_err("enable incremental auto_vacuum via vacuum"))?;
         }
         conn.set_prepared_statement_cache_capacity(32);
@@ -203,11 +155,6 @@ impl Db {
     ) -> Result<T> {
         let mut guard = self.read_conn.lock();
         f(&mut guard)
-    }
-
-    /// Zero-cost repository for process/migration metadata (`meta`).
-    pub const fn meta(&self) -> MetaRepo<'_> {
-        MetaRepo { db: self }
     }
 
     /// Zero-cost repository for logical entries & revision trails (`entries`, `entry_revisions`).
@@ -311,10 +258,25 @@ impl Db {
         })
     }
 
-    /// Purges expired rows across TTL tables and runs incremental vacuum, `optimize`,
-    /// truncating WAL checkpoint, and SQLite memory shrinking.
+    /// Purges expired rows across TTL tables without taking a write lock when idle.
     pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
-        let deleted = self.with_conn(|conn| {
+        let has_expired = self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT
+                        EXISTS(SELECT 1 FROM sessions WHERE expires_at <= ?1)
+                        OR EXISTS(SELECT 1 FROM session_usage WHERE expires_at <= ?1)
+                        OR EXISTS(SELECT 1 FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1)",
+                )
+                .map_err(sqlite_err("prepare check expired rows"))?;
+            stmt.query_row(params![now_unix], |row| row.get::<_, bool>(0))
+                .map_err(sqlite_err("check expired rows"))
+        })?;
+        if !has_expired {
+            return Ok(0);
+        }
+
+        self.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin purge_expired"))?;
@@ -332,16 +294,13 @@ impl Db {
                     .map_err(sqlite_err("purge expired rows"))?;
             }
             tx.commit().map_err(sqlite_err("commit purge_expired"))?;
-            let _ = conn.execute_batch(
-                "PRAGMA incremental_vacuum(64); PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;",
-            );
+            if deleted > 0 {
+                let _ = conn.execute_batch(
+                    "PRAGMA incremental_vacuum(64); PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);",
+                );
+            }
             Ok(deleted)
-        })?;
-        let _ = self.with_read_conn(|rconn| {
-            let _ = rconn.execute_batch("PRAGMA shrink_memory;");
-            Ok(())
-        });
-        Ok(deleted)
+        })
     }
 }
 
@@ -589,6 +548,44 @@ mod tests {
         let st_reset = db.sessions().get_usage(sess, 2200).unwrap().unwrap();
         assert_eq!(st_reset.total_calls, 1);
         assert_eq!(st_reset.total_in, 10);
+
+        // NaN cost and huge token counts do not violate SQLite STRICT NOT NULL or i64 overflow.
+        let u_bad = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            reasoning_tokens: 0,
+            total_tokens: u64::MAX,
+            cost: Some(f64::NAN),
+        };
+        let turn = vec![Message {
+            role: Role::User,
+            parts: [Part::text("hi")].into_iter().collect(),
+        }];
+        db.sessions()
+            .persist_turn_state(sess, None, Some(&turn), 4000, "m", &u_bad, 4000, 2300)
+            .unwrap();
+        let st_after = db.sessions().get_usage(sess, 2400).unwrap().unwrap();
+        assert_eq!(st_after.total_calls, 2);
+        assert!(st_after.last_cost.is_none());
+
+        db.entries()
+            .set(EntryKind::Alias, "empty", "   ", "u1", 10)
+            .unwrap();
+        db.entries()
+            .set(EntryKind::Alias, "ok", "g", "u1", 10)
+            .unwrap();
+        assert_eq!(
+            db.entries()
+                .find_first_non_empty(EntryKind::Alias, &["empty", "missing", "ok"])
+                .unwrap(),
+            Some("ok")
+        );
+        assert!(db.entries().has_non_empty(EntryKind::Alias, "ok").unwrap());
+        assert!(
+            !db.entries()
+                .has_non_empty(EntryKind::Alias, "empty")
+                .unwrap()
+        );
     }
 
     #[test]

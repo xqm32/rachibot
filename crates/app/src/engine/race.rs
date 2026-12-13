@@ -6,19 +6,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rb_core::i18n::{LocaleTable, MEMO_PENDING};
-use rb_core::{DomainError, ErrorKind, Reply, Result};
+use rb_core::{DomainError, ErrorKind, Reply, Result, TurnEvent};
 
 static TIMEOUT_UNAVAILABLE: LocaleTable<&'static str> = LocaleTable {
     zh: &"请求处理超时，请稍后重试",
     en: &"Request timed out; please try again later",
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
-use crate::engine::evaluate_ai_plan;
 use crate::engine::plan::ResolvedAIPlan;
-use crate::infra::{MemosClient, Runtime};
+use crate::engine::{evaluate_ai_plan, stream_ai_plan};
+use crate::infra::{MemosClient, Runtime, STREAM_CHANNEL_CAPACITY};
 
 /// Default foreground wait ceiling before detaching generation to a Memos link.
 pub const DEFAULT_RACE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -38,6 +38,15 @@ impl Drop for AbortOnDrop {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
+    }
+}
+
+fn detached_memo_body(reply: &Reply) -> Cow<'_, str> {
+    let body = reply.plain_text();
+    if body.trim().is_empty() {
+        Cow::Borrowed("✅")
+    } else {
+        body
     }
 }
 
@@ -68,11 +77,8 @@ pub(crate) async fn execute_ai_with_race(
                     if let Err(Ok(reply)) = done_tx.send(Ok(reply))
                         && let Ok(Some(memo_name)) = memo_rx.await
                     {
-                        let memo_body = reply.plain_text();
-                        if !memo_body.is_empty() {
-                            let _ =
-                                patch_memo_with_retry(&rt_bg.memos, &memo_name, &memo_body).await;
-                        }
+                        let body = detached_memo_body(&reply);
+                        let _ = patch_memo_with_retry(&rt_bg.memos, &memo_name, &body).await;
                     }
                 }
                 Err(err) => {
@@ -126,6 +132,146 @@ pub(crate) async fn execute_ai_with_race(
                 DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
                     .with_locale(loc),
             )
+        }
+    }
+}
+
+/// Streams an AI plan under `race_timeout` with `#memo` archival, background Memos archival,
+/// and timeout detach onto a Memos link. Returns `true` if the turn completed or detached cleanly.
+pub(crate) async fn stream_ai_with_race(
+    rt: Arc<Runtime>,
+    tasks: TaskTracker,
+    plan: Box<ResolvedAIPlan>,
+    race_timeout: Duration,
+    tx: mpsc::Sender<Result<TurnEvent>>,
+) -> bool {
+    let loc = plan.locale;
+    let want_memo = plan.want_memo;
+    let (inner_tx, mut inner_rx) = mpsc::channel::<Result<TurnEvent>>(STREAM_CHANNEL_CAPACITY);
+
+    let rt_bg = Arc::clone(&rt);
+    let handle = tasks.spawn(
+        async move {
+            let _ = stream_ai_plan(rt_bg, *plan, inner_tx).await;
+        }
+        .in_current_span(),
+    );
+    let mut abort_guard = AbortOnDrop(Some(handle));
+    let deadline = tokio::time::sleep(race_timeout);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            item = inner_rx.recv() => {
+                match item {
+                    Some(Ok(TurnEvent::Done(reply))) => {
+                        abort_guard.disarm();
+                        match finalize_in_time(Arc::clone(&rt), tasks.clone(), want_memo, Ok(reply)).await {
+                            Ok(final_reply) => {
+                                let _ = tx.send(Ok(TurnEvent::Done(final_reply))).await;
+                                return true;
+                            }
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                return false;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        abort_guard.disarm();
+                        let _ = tx.send(Err(err)).await;
+                        return false;
+                    }
+                    Some(ev) => {
+                        if tx.send(ev).await.is_err() {
+                            drop(abort_guard);
+                            return false;
+                        }
+                    }
+                    None => {
+                        abort_guard.disarm();
+                        let _ = tx
+                            .send(Err(
+                                DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
+                                    .with_locale(loc),
+                            ))
+                            .await;
+                        return false;
+                    }
+                }
+            }
+            () = &mut deadline => {
+                while let Ok(ev) = inner_rx.try_recv() {
+                    match ev {
+                        Ok(TurnEvent::Done(reply)) => {
+                            abort_guard.disarm();
+                            match finalize_in_time(Arc::clone(&rt), tasks.clone(), want_memo, Ok(reply)).await {
+                                Ok(final_reply) => {
+                                    let _ = tx.send(Ok(TurnEvent::Done(final_reply))).await;
+                                    return true;
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(Err(err)).await;
+                                    return false;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            abort_guard.disarm();
+                            let _ = tx.send(Err(err)).await;
+                            return false;
+                        }
+                        other => {
+                            if tx.send(other).await.is_err() {
+                                drop(abort_guard);
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if rt.memos.configured() {
+                    let placeholder = *MEMO_PENDING.get(loc);
+                    if let Ok(Ok(memo_name)) = tokio::time::timeout(
+                        MEMO_DETACH_CREATE_TIMEOUT,
+                        rt.memos.create(placeholder),
+                    )
+                    .await
+                    {
+                        abort_guard.disarm();
+                        let memo_url = rt.memos.memo_url(&memo_name);
+                        let rt_drain = Arc::clone(&rt);
+                        tasks.spawn(
+                            async move {
+                                while let Some(ev) = inner_rx.recv().await {
+                                    match ev {
+                                        Ok(TurnEvent::Done(reply)) => {
+                                            let body = detached_memo_body(&reply);
+                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &body).await;
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            let err_msg = format!("❌ {}", err.render(loc));
+                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
+                                            break;
+                                        }
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
+                            .in_current_span(),
+                        );
+                        return tx.send(Ok(TurnEvent::Detached { memo_url })).await.is_ok();
+                    }
+                }
+                drop(abort_guard);
+                let _ = tx
+                    .send(Err(
+                        DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
+                            .with_locale(loc),
+                    ))
+                    .await;
+                return false;
+            }
         }
     }
 }

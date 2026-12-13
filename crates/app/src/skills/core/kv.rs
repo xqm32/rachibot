@@ -38,6 +38,18 @@ fn parse_version_arg(raw: &str) -> Option<usize> {
     cleaned.parse::<usize>().ok().filter(|&n| n >= 1)
 }
 
+fn parse_non_empty_key(raw: &str) -> Option<(EntryKind, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (kind, normalized_name) = parse_logical_key(trimmed);
+    if kind != EntryKind::Alias && normalized_name.is_empty() {
+        return None;
+    }
+    Some((kind, normalized_name))
+}
+
 fn is_rollback_subcommand(s: &str) -> bool {
     s.eq_ignore_ascii_case("rollback")
         || s.eq_ignore_ascii_case("restore")
@@ -147,7 +159,9 @@ pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Err(ctx.usage(ctx.text(&TEXT).set_usage, "/x set /g gemini/gemini-2.5-pro"));
     }
 
-    let (kind, normalized_name) = parse_logical_key(key);
+    let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
+        return Err(ctx.usage(ctx.text(&TEXT).set_usage, "/x set /g gemini/gemini-2.5-pro"));
+    };
     ctx.db().entries().set(
         kind,
         &normalized_name,
@@ -174,10 +188,9 @@ pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     } else {
         first
     };
-    if key.is_empty() {
+    let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
         return Err(ctx.usage(txt.get_usage, "/x get /g"));
-    }
-    let (kind, normalized_name) = parse_logical_key(key);
+    };
     let Some(val) = ctx.db().entries().get(kind, &normalized_name)? else {
         return Err(ctx.not_found(txt.key_not_found, &[("key", key)]));
     };
@@ -206,7 +219,9 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
     } else {
         first
     };
-    let (kind, normalized_name) = parse_logical_key(key);
+    let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
+        return Err(ctx.usage(txt.history_usage, "/x history /g"));
+    };
     let target = KeyTarget {
         raw: key,
         kind,
@@ -448,10 +463,9 @@ pub(crate) fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     } else {
         first
     };
-    if key.is_empty() {
+    let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
         return Err(ctx.usage(txt.del_usage, "/x del /test"));
-    }
-    let (kind, normalized_name) = parse_logical_key(key);
+    };
     if ctx.db().entries().delete(kind, &normalized_name)? {
         ctx.reply(ctx.render(txt.del_done, &[("key", key)]))
     } else {
@@ -497,7 +511,7 @@ pub(crate) fn run_ls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     } else if let Some(rest) = trimmed.strip_prefix('#') {
         (EntryKind::Prompt, rest)
     } else if let Some(rest) = trimmed.strip_prefix('$') {
-        (EntryKind::Cfg, rest.trim_start_matches('$'))
+        (EntryKind::Cfg, rest)
     } else if trimmed.eq_ignore_ascii_case("kv") {
         (EntryKind::Kv, "")
     } else {
@@ -847,6 +861,40 @@ mod tests {
         assert!(matches!(
             get_out,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text == "[REDACTED]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn bare_prompt_or_cfg_keys_rejected_and_root_alias_allowed() {
+        let rt = test_runtime();
+        for cmd in [
+            "set # foo",
+            "set $ bar",
+            "get #",
+            "get $",
+            "del #",
+            "history $",
+        ] {
+            assert!(
+                run_cmd(&rt, cmd, Locale::En).await.is_err(),
+                "expected usage error for {cmd}"
+            );
+        }
+        // Root alias `/` must still be accepted.
+        let set_root = run_cmd(&rt, "set / gemini/gemini-2.5-flash", Locale::En)
+            .await
+            .unwrap();
+        assert!(matches!(
+            set_root,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.starts_with("/: ")
+        ));
+        run_cmd(&rt, "set $api_secret top-secret", Locale::En)
+            .await
+            .unwrap();
+        let ls_double_dollar = run_cmd(&rt, "ls $$", Locale::En).await.unwrap();
+        assert!(matches!(
+            ls_double_dollar,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("No matching")
         ));
     }
 }

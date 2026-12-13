@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use smallvec::{SmallVec, smallvec};
 use url::Url;
@@ -126,6 +125,24 @@ impl TagSet {
                 .collect(),
         }
     }
+
+    /// Resolves the last explicit locale tag (`#zh`, `#en`, or `#lang:<val>`) in order.
+    pub fn locale(&self) -> Option<Locale> {
+        let mut found = None;
+        for entry in &self.entries {
+            if entry.has_bare
+                && let Some(loc) = Locale::from_tag(&entry.key)
+            {
+                found = Some(loc);
+            } else if entry.key.eq_ignore_ascii_case("lang")
+                && let Some(val) = entry.values.last()
+                && let Some(loc) = Locale::parse(val)
+            {
+                found = Some(loc);
+            }
+        }
+        found
+    }
 }
 
 /// Builder for constructing a [`TagSet`].
@@ -239,15 +256,6 @@ impl<'a> SessionKey<'a> {
             self.group
         }
     }
-
-    /// Returns `group` when non-empty, otherwise `qq` (shared board / vote scoping).
-    pub const fn board_scope(self) -> &'a str {
-        if self.group.is_empty() {
-            self.qq
-        } else {
-            self.group
-        }
-    }
 }
 
 impl Invocation {
@@ -314,7 +322,7 @@ pub fn peek_raw_header_locale(msg: &str) -> Option<Locale> {
 pub fn parse(req: Request) -> Result<Invocation> {
     let attachment = parse_attachment(
         &req.image,
-        req.image_data.clone(),
+        req.image_data,
         req.image_mime.as_deref().unwrap_or(""),
     );
     let raw_msg = req.msg;
@@ -573,13 +581,33 @@ fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
             continue;
         };
 
-        let mut end = i + scheme_len;
-        for (rel, ch) in src[end..].char_indices() {
-            if is_url_stop_char(ch) {
-                end = i + scheme_len + rel;
+        let auth_start = i + scheme_len;
+        let mut end = auth_start;
+        let mut bracket_open = 0usize;
+        for (rel, ch) in src[auth_start..].char_indices() {
+            if ch == '[' {
+                if rel == 0 {
+                    bracket_open += 1;
+                } else {
+                    end = auth_start + rel;
+                    break;
+                }
+            } else if ch == ']' {
+                if bracket_open > 0 {
+                    bracket_open -= 1;
+                } else {
+                    end = auth_start + rel;
+                    break;
+                }
+            } else if is_url_stop_char(ch)
+                || (ch == ','
+                    && (src[auth_start + rel + 1..].starts_with("http://")
+                        || src[auth_start + rel + 1..].starts_with("https://")))
+            {
+                end = auth_start + rel;
                 break;
             }
-            end = i + scheme_len + rel + ch.len_utf8();
+            end = auth_start + rel + ch.len_utf8();
         }
         let candidate = trim_trailing_url_punct(&src[i..end]);
         if candidate.len() > scheme_len {
@@ -658,18 +686,6 @@ fn trim_trailing_url_punct(mut raw: &str) -> &str {
         }
     }
     raw
-}
-
-// Re-export Part::text convenience under dsl tests.
-impl Invocation {
-    pub fn with_msg(mut self, msg: impl Into<String>) -> Self {
-        self.msg = msg.into();
-        self
-    }
-
-    pub fn text_part(s: impl Into<Arc<str>>) -> Part {
-        Part::Text(s.into())
-    }
 }
 
 #[cfg(test)]
@@ -757,6 +773,25 @@ mod tests {
         );
         let huge = format!("https://example.com/(a){}", ")".repeat(20_000));
         assert_eq!(trim_trailing_url_punct(&huge), "https://example.com/(a)");
+
+        assert_eq!(
+            extract_urls(
+                "[https://a.com](https://b.com) [url]https://c.com[/url]",
+                ""
+            ),
+            vec!["https://a.com", "https://b.com", "https://c.com"]
+        );
+        assert_eq!(
+            extract_urls("http://[::1]:8080/path?q=1,https://next.example/ok", ""),
+            vec!["http://[::1]:8080/path?q=1", "https://next.example/ok"]
+        );
+
+        let inv = parse(Request {
+            msg: "/g#zh#lang:en hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(inv.tags.locale(), Some(Locale::En));
     }
 
     proptest! {

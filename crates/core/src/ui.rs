@@ -58,7 +58,7 @@ pub fn bar(ratio: f64, width: usize) -> String {
 pub fn compact_count(loc: Locale, n: i64) -> String {
     #[allow(clippy::cast_precision_loss)]
     if TEXT.get(loc).use_cjk_units {
-        if n >= 100_000_000 {
+        if n >= 99_995_000 {
             return format!("{:.1}亿", n as f64 / 100_000_000.0);
         }
         if n >= 10_000 {
@@ -72,13 +72,30 @@ pub fn compact_count(loc: Locale, n: i64) -> String {
 /// Formats developer metrics (GitHub stars/forks) uniformly as `k`/`m`.
 pub fn compact_metric(n: i64) -> String {
     #[allow(clippy::cast_precision_loss)]
-    if n >= 1_000_000 {
+    if n >= 999_950 {
         format!("{:.1}m", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
     }
+}
+
+/// Packs flat items into rows of at most `max_per_row` elements (clamped to `>= 1`).
+pub fn pack_button_rows<T>(items: Vec<T>, max_per_row: usize) -> Vec<Vec<T>> {
+    let per_row = max_per_row.max(1);
+    let mut rows = Vec::with_capacity(items.len().div_ceil(per_row));
+    let mut row = Vec::with_capacity(per_row);
+    for item in items {
+        row.push(item);
+        if row.len() == per_row {
+            rows.push(std::mem::replace(&mut row, Vec::with_capacity(per_row)));
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 /// Renders an authoritative plain-text command usage guide localized to `loc`.
@@ -107,7 +124,13 @@ mod tests {
     fn formatting_primitives() {
         assert_eq!(bar(0.5, 4), "▰▰▱▱");
         assert_eq!(compact_count(Locale::Zh, 15_000), "1.5万");
+        assert_eq!(compact_count(Locale::Zh, 99_995_000), "1.0亿");
         assert_eq!(compact_count(Locale::En, 15_000), "15.0k");
+        assert_eq!(compact_metric(999_950), "1.0m");
+        assert_eq!(
+            pack_button_rows(vec![1, 2, 3, 4, 5], 2),
+            vec![vec![1, 2], vec![3, 4], vec![5]]
+        );
         assert_eq!(
             usage(Locale::Zh, "/x ping", "/x ping", &[]),
             "💡 用法：/x ping\n示例：/x ping"

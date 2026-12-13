@@ -171,15 +171,12 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
     }
 
-    let route_override = if ctx.inv.name.is_empty() {
-        ctx.db()
-            .entries()
-            .get_arc(EntryKind::Alias, "help")?
-            .filter(|s| !s.trim().is_empty())
-            .map(|_| "help".to_string())
-    } else {
-        None
-    };
+    let route_override =
+        if ctx.inv.name.is_empty() && ctx.db().entries().has_non_empty(EntryKind::Alias, "help")? {
+            Some("help".to_string())
+        } else {
+            None
+        };
 
     let instruction = ctx
         .db()

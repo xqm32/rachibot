@@ -61,7 +61,10 @@ impl S3Client {
     }
 
     fn region(&self) -> &str {
-        if self.cfg.region.is_empty() {
+        if self.cfg.endpoint.is_empty() && (self.cfg.region.is_empty() || self.cfg.region == "auto")
+        {
+            "us-east-1"
+        } else if self.cfg.region.is_empty() {
             "auto"
         } else {
             &self.cfg.region
@@ -97,15 +100,21 @@ impl S3Client {
 
     fn build_base_url(&self) -> Result<(Url, bool)> {
         if self.cfg.endpoint.is_empty() {
-            let base = format!(
-                "https://{}.s3.{}.amazonaws.com",
-                self.cfg.bucket,
-                self.region()
-            );
+            let region = self.region();
+            let use_path =
+                self.cfg.force_path_style == Some(true) || !is_dns_label_bucket(&self.cfg.bucket);
+            let (base, append_bucket) = if use_path {
+                (format!("https://s3.{region}.amazonaws.com"), true)
+            } else {
+                (
+                    format!("https://{}.s3.{region}.amazonaws.com", self.cfg.bucket),
+                    false,
+                )
+            };
             let url = Url::parse(&base).map_err(|e| {
                 DomainError::wrap(ErrorKind::InvalidInput, format!("invalid s3 url: {e}"), e)
             })?;
-            return Ok((url, false));
+            return Ok((url, append_bucket));
         }
 
         let trimmed = self.cfg.endpoint.trim().trim_end_matches('/');
@@ -238,10 +247,7 @@ impl S3Client {
         let signed_headers = signed_keys.join(";");
 
         let uri = canonical_uri(url);
-        let qs_owned: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
+        let qs_owned = raw_query_pairs(url);
         let qs_refs: Vec<(&str, &str)> = qs_owned
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -371,6 +377,16 @@ impl S3Client {
                 .await
                 .map_err(|e| map_transport_error("S3 GetObject", &e))?;
             let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_bytes_limited(resp, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                return Err(map_http_status_error(
+                    "S3 GetObject",
+                    status.as_u16(),
+                    &err_body,
+                ));
+            }
             let body = read_bytes_limited(resp, MAX_S3_JSON_BYTES)
                 .await
                 .map_err(|e| {
@@ -382,13 +398,6 @@ impl S3Client {
                         e
                     }
                 })?;
-            if !status.is_success() {
-                return Err(map_http_status_error(
-                    "S3 GetObject",
-                    status.as_u16(),
-                    &body,
-                ));
-            }
             serde_json::from_slice(&body).map_err(|e| map_decode_error("S3 GetObject", e))
         }
         .instrument(span)
@@ -463,10 +472,7 @@ impl S3Client {
         let credential = format!("{}/{scope}", self.cfg.access_key_id);
         let expires_str = expiry.as_secs().to_string();
 
-        let mut pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
+        let mut pairs = raw_query_pairs(url);
         pairs.extend([
             (
                 "X-Amz-Algorithm".to_string(),
@@ -501,6 +507,25 @@ impl S3Client {
         url.set_query(Some(&full_query));
         Ok(())
     }
+}
+
+fn raw_query_pairs(url: &Url) -> Vec<(String, String)> {
+    let Some(raw) = url.query() else {
+        return Vec::new();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split('&')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+            (
+                String::from_utf8_lossy(&percent_decode_path(k)).into_owned(),
+                String::from_utf8_lossy(&percent_decode_path(v)).into_owned(),
+            )
+        })
+        .collect()
 }
 
 fn is_dns_label_bucket(bucket: &str) -> bool {
@@ -893,6 +918,28 @@ mod tests {
         assert_eq!(
             client.object_url("img/a.png").unwrap().as_str(),
             "https://assets.r2.example.com/assets/img/a.png"
+        );
+
+        let aws_auto = S3Client::new(
+            S3Config {
+                access_key_id: "ak".to_string(),
+                secret_access_key: "sk".into(),
+                bucket: "my.dotted.bucket".to_string(),
+                endpoint: String::new(),
+                region: "auto".to_string(),
+                force_path_style: None,
+            },
+            Client::new(),
+        );
+        assert_eq!(aws_auto.region(), "us-east-1");
+        assert_eq!(
+            aws_auto.object_url("img/a+b.png").unwrap().as_str(),
+            "https://s3.us-east-1.amazonaws.com/my.dotted.bucket/img/a%2Bb.png"
+        );
+        let q_url = Url::parse("https://examplebucket.s3.amazonaws.com/obj?k=a+b").unwrap();
+        assert_eq!(
+            raw_query_pairs(&q_url),
+            vec![("k".to_string(), "a+b".to_string())]
         );
     }
 }

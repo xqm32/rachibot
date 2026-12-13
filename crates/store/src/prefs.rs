@@ -126,9 +126,14 @@ impl<'a> PrefsRepo<'a> {
                 .next()
                 .map_err(sqlite_err("read effective user_pref row"))?
             {
-                let scope: String = row.get(0).map_err(sqlite_err("read user_pref scope"))?;
+                let scope = row
+                    .get_ref(0)
+                    .map_err(sqlite_err("read user_pref scope ref"))?
+                    .as_str()
+                    .map_err(|e| sqlite_err("decode user_pref scope")(e.into()))?;
+                let is_global = scope == "global";
                 let pref = row_to_pref_offset(row, 1).map_err(sqlite_err("decode user_pref"))?;
-                if scope == "global" {
+                if is_global {
                     global = Some(pref);
                 } else {
                     scoped = Some(pref);
@@ -222,12 +227,16 @@ fn row_to_pref_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resul
     let ctx_int: Option<i64> = row.get(offset)?;
     let ch_int: Option<i64> = row.get(offset + 1)?;
     let len_int: Option<i64> = row.get(offset + 2)?;
-    let lang_str: Option<String> = row.get(offset + 3)?;
-    let extra_raw: String = row.get(offset + 4)?;
-    let extra = if extra_raw.trim() == "{}" || extra_raw.trim().is_empty() {
+    let lang = row
+        .get_ref(offset + 3)?
+        .as_str_or_null()?
+        .and_then(Locale::parse);
+    let extra_raw = row.get_ref(offset + 4)?.as_str()?;
+    let extra_trimmed = extra_raw.trim();
+    let extra = if extra_trimmed == "{}" || extra_trimmed.is_empty() {
         None
     } else {
-        serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&extra_raw)
+        serde_json::from_str::<BTreeMap<String, serde_json::Value>>(extra_trimmed)
             .ok()
             .filter(|m| !m.is_empty())
             .map(Arc::new)
@@ -236,7 +245,7 @@ fn row_to_pref_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resul
         context_enabled: ctx_int.map(|v| v != 0),
         cheerio_enabled: ch_int.map(|v| v != 0),
         context_len: len_int.and_then(|v| u8::try_from(v).ok()),
-        lang: lang_str.as_deref().and_then(Locale::parse),
+        lang,
         extra,
     })
 }

@@ -17,8 +17,7 @@ use rb_store::Db;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub(crate) use eval::evaluate_ai_plan;
-use eval::stream_ai_plan;
+pub(crate) use eval::{evaluate_ai_plan, stream_ai_plan};
 use prepare::{TurnPreparation, prepare_turn};
 
 use crate::config::Config;
@@ -124,6 +123,21 @@ impl Engine {
         self.metrics.dedup_hits.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Checks the per-sender rate limit outside the turn pipeline (e.g., `/7s` / `/card`),
+    /// recording any rate-limit rejection in engine metrics.
+    pub fn check_rate_limit(&self, qq: &str, loc: Locale) -> Result<()> {
+        if self.guards.limiter.allow(qq) {
+            return Ok(());
+        }
+        self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+        Err(
+            rb_core::DomainError::i18n(rb_core::ErrorKind::RateLimited, |l| {
+                prepare::PREPARE_TEXT.get(l).rate_limited
+            })
+            .with_locale(loc),
+        )
+    }
+
     /// Returns the shared [`TaskTracker`] managing background engine/edge tasks.
     pub const fn tasks(&self) -> &TaskTracker {
         &self.tasks
@@ -212,6 +226,8 @@ impl Engine {
         let rt = Arc::clone(&self.rt);
         let guards = Arc::clone(&self.guards);
         let metrics = Arc::clone(&self.metrics);
+        let tasks = self.tasks.clone();
+        let race_timeout = self.race_timeout;
         metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
         ChannelStream::spawn_channel(STREAM_CHANNEL_CAPACITY, move |tx| async move {
@@ -221,7 +237,7 @@ impl Engine {
                     let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
                 }
                 Ok(TurnPreparation::Ai(plan)) => {
-                    if stream_ai_plan(rt, *plan, tx).await {
+                    if race::stream_ai_with_race(rt, tasks, plan, race_timeout, tx).await {
                         metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                     } else {
                         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -473,7 +489,6 @@ mod tests {
                 parts: smallvec![Part::text("hi")],
             }]),
             turn_messages: Vec::new(),
-            enriched_text: String::new(),
             raw_msg: "hi".to_string(),
             raw_ref: String::new(),
             judge_question: String::new(),
@@ -490,6 +505,53 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn stateless_zero_context_and_versus_image_tag_consumption() {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(
+                EntryKind::Alias,
+                "img",
+                "gemini/gemini-2.5-flash-image",
+                "u1",
+                1,
+            )
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "vs", "openai/gpt-5", "u1", 1)
+            .unwrap();
+
+        let prep = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "/g#en#ratio:16:9#vs:img<0> draw cat".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let TurnPreparation::Ai(plan) = prep.unwrap() else {
+            panic!("expected Ai turn preparation");
+        };
+        assert!(plan.skip_context);
+        assert_eq!(plan.explicit_len, None);
+        // `#ratio` is consumed because `#vs:img` is a Gemini image contender, and `#vs:img`
+        // should not be routed as the `#vs` alias because `vs` is reserved/keyed.
+        assert_eq!(plan.target.raw_spec(), "gemini/gemini-2.5-flash");
+        assert!(plan.instructions.is_empty());
     }
 
     #[tokio::test]

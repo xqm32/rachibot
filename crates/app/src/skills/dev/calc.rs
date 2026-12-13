@@ -381,16 +381,47 @@ fn apply_bin_op(txt: &CalcText, op: &Tok, lhs: f64, rhs: f64) -> Result<f64> {
             lhs % rhs
         }
         Tok::Pow => lhs.powf(rhs),
-        Tok::BitAnd => ((lhs as i64) & (rhs as i64)) as f64,
-        Tok::BitOr => ((lhs as i64) | (rhs as i64)) as f64,
-        Tok::Shl => ((lhs as i64).wrapping_shl((rhs as u32) & 63)) as f64,
-        Tok::Shr => ((lhs as i64).wrapping_shr((rhs as u32) & 63)) as f64,
+        Tok::BitAnd | Tok::BitOr => {
+            let l = require_exact_i64(txt, lhs)?;
+            let r = require_exact_i64(txt, rhs)?;
+            #[allow(clippy::cast_precision_loss)]
+            let res = if *op == Tok::BitAnd { l & r } else { l | r } as f64;
+            res
+        }
+        Tok::Shl | Tok::Shr => {
+            let l = require_exact_i64(txt, lhs)?;
+            let r = require_exact_i64(txt, rhs)?;
+            let Ok(shift) = u32::try_from(r) else {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            };
+            if shift >= 64 {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let res = if *op == Tok::Shl {
+                l << shift
+            } else {
+                l >> shift
+            } as f64;
+            res
+        }
         _ => return Err(DomainError::bad_input(txt.bad_syntax)),
     };
     if !val.is_finite() {
         return Err(DomainError::bad_input(txt.out_of_range));
     }
     Ok(val)
+}
+
+fn require_exact_i64(txt: &CalcText, val: f64) -> Result<i64> {
+    if !val.is_finite()
+        || val.fract() != 0.0
+        || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&val)
+    {
+        return Err(DomainError::bad_input(txt.out_of_range));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(val as i64)
 }
 
 fn snap_trig_zero(arg: f64, res: f64) -> f64 {
@@ -511,5 +542,30 @@ mod tests {
             run_calc(ctx).unwrap(),
             SkillOutcome::Reply(rb_core::Reply::text("3117"))
         );
+
+        let eval = |expr: &str| {
+            let inv = parse(Request {
+                msg: format!("calc {expr}"),
+                ..Default::default()
+            })
+            .unwrap();
+            run_calc(SkillContext {
+                rt: &rt,
+                inv: &inv,
+                trigger: TriggerKind::Command {
+                    word: "calc",
+                    arg: expr,
+                },
+                locale: Locale::En,
+                now_unix: 1_796_947_200,
+            })
+        };
+        assert_eq!(
+            eval("1 << 4").unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("16"))
+        );
+        assert!(eval("1 << 64").is_err());
+        assert!(eval("1 << -1").is_err());
+        assert!(eval("3.5 & 1").is_err());
     }
 }

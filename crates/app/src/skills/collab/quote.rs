@@ -106,12 +106,15 @@ fn format_single_quote(q: &GroupQuote) -> String {
     }
 }
 
+const MAX_QUOTE_CHARS: usize = 1000;
+
 fn save_quote(
     ctx: SkillContext<'_>,
     txt: &QuoteText,
     scope: &str,
     quote_text: &str,
 ) -> Result<SkillOutcome> {
+    let cleaned = truncate_chars(quote_text.trim(), MAX_QUOTE_CHARS);
     let ns = ctx.ns::<GroupQuote>("quote");
     let seq = ns
         .raw()
@@ -124,14 +127,14 @@ fn save_quote(
         })?;
     let q = GroupQuote {
         id: seq,
-        text: quote_text.to_string(),
+        text: cleaned.to_string(),
         author: ctx.inv.ref_author.trim().to_string(),
         added_by: ctx.sender_label().to_string(),
         added_at: format_utc_iso8601(ctx.now_unix),
     };
     ns.set(scope, &format!("{seq:06}"), &q, ctx.now_unix)?;
 
-    let single_line = collapse_whitespace(quote_text);
+    let single_line = collapse_whitespace(cleaned);
     let preview = truncate_chars(&single_line, 80);
     let id_s = seq.to_string();
     ctx.reply(ctx.render(txt.saved, &[("id", &id_s), ("preview", preview)]))
@@ -176,15 +179,16 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         _ => {}
     }
 
+    if !matches!(
+        sub_lower.as_str(),
+        "" | "list" | "ls" | "random" | "rand" | "随机"
+    ) && ctx.arg().split_whitespace().count() > 2
+    {
+        return Ok(SkillOutcome::Pass);
+    }
+
     let quotes = load_group_quotes(ctx, &scope)?;
     if quotes.is_empty() {
-        if !matches!(
-            sub_lower.as_str(),
-            "" | "list" | "ls" | "random" | "rand" | "随机"
-        ) && ctx.arg().split_whitespace().count() > 2
-        {
-            return Ok(SkillOutcome::Pass);
-        }
         return Err(DomainError::not_found(txt.empty));
     }
 
@@ -208,10 +212,6 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if matches!(sub_lower.as_str(), "random" | "rand" | "随机") || ctx.arg().trim().is_empty() {
         let idx = random_usize(quotes.len());
         return ctx.reply(format_single_quote(&quotes[idx]));
-    }
-
-    if ctx.arg().split_whitespace().count() > 2 {
-        return Ok(SkillOutcome::Pass);
     }
 
     let kw = ctx.arg().trim();

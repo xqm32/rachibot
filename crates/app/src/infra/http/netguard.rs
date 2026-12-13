@@ -1,7 +1,8 @@
 //! SSRF guard: IPv4/IPv6 CIDR filtering, URL validation, redirect policy, and DNS resolver.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -13,7 +14,10 @@ const MAX_SAFE_REDIRECTS: usize = 10;
 const PUBLIC_DNS_CONCURRENCY: usize = 2;
 const PUBLIC_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
-static PUBLIC_DNS_SEM: Semaphore = Semaphore::const_new(PUBLIC_DNS_CONCURRENCY);
+fn public_dns_sem() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(PUBLIC_DNS_CONCURRENCY)))
+}
 
 /// Reports whether `ip` targets loopback, private, link-local, CGNAT, NAT64, multicast,
 /// unspecified, or documentation/reserved ranges that must never be reached by untrusted fetches.
@@ -156,26 +160,48 @@ pub fn safe_redirect_policy() -> Policy {
 
 /// Resolves `(host, port)` and rejects the entire lookup if no public addresses exist or any IP is blocked.
 pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    let _permit = PUBLIC_DNS_SEM.acquire().await.map_err(|e| {
+    let deadline = Instant::now() + PUBLIC_DNS_TIMEOUT;
+    let permit = tokio::time::timeout(
+        PUBLIC_DNS_TIMEOUT,
+        Arc::clone(public_dns_sem()).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        DomainError::unavailable(format!(
+            "dns lookup timed out after {}s",
+            PUBLIC_DNS_TIMEOUT.as_secs()
+        ))
+    })?
+    .map_err(|e| {
         DomainError::wrap(
             ErrorKind::Unavailable,
             format!("dns semaphore closed: {e}"),
             e,
         )
     })?;
-    let addrs: Vec<SocketAddr> =
-        tokio::time::timeout(PUBLIC_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| {
-                DomainError::unavailable(format!(
-                    "dns lookup timed out after {}s",
-                    PUBLIC_DNS_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| {
-                DomainError::wrap(ErrorKind::Unavailable, format!("dns lookup failed: {e}"), e)
-            })?
-            .collect();
+    let host_owned = host.to_string();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let join_res = tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(Vec::from_iter)
+        }),
+    )
+    .await
+    .map_err(|_| {
+        DomainError::unavailable(format!(
+            "dns lookup timed out after {}s",
+            PUBLIC_DNS_TIMEOUT.as_secs()
+        ))
+    })?;
+    let addrs = join_res
+        .map_err(|e| DomainError::wrap(ErrorKind::Unavailable, format!("dns task failed: {e}"), e))?
+        .map_err(|e| {
+            DomainError::wrap(ErrorKind::Unavailable, format!("dns lookup failed: {e}"), e)
+        })?;
 
     if addrs.is_empty() {
         return Err(DomainError::unavailable(format!(

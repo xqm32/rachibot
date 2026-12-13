@@ -99,10 +99,28 @@ struct GroupPoll {
     multi: bool,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     votes: HashMap<String, Vec<usize>>,
+    #[serde(
+        rename = "voterNames",
+        default,
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    voter_names: HashMap<String, String>,
     #[serde(rename = "createdBy")]
     created_by: String,
     #[serde(rename = "createdAt")]
     created_at: String,
+}
+
+impl GroupPoll {
+    fn display_voter<'a>(&'a self, voter_id: &'a str) -> &'a str {
+        if self.anon {
+            ""
+        } else {
+            self.voter_names
+                .get(voter_id)
+                .map_or(voter_id, String::as_str)
+        }
+    }
 }
 
 fn encode_poll_vote(poll_id: &str, choices: &[usize]) -> String {
@@ -147,6 +165,14 @@ fn poll_from_entries(entries: &[rb_store::PluginEntry]) -> Result<Option<GroupPo
         .map_err(|e| DomainError::unavailable(format!("decode poll meta: {e}")))?;
 
     for entry in entries {
+        if let Some(voter_id) = entry.key.strip_prefix("name:") {
+            let trimmed = entry.value.trim();
+            if !poll.anon && !trimmed.is_empty() {
+                poll.voter_names
+                    .insert(voter_id.to_string(), trimmed.to_string());
+            }
+            continue;
+        }
         let voter = entry
             .key
             .strip_prefix("ballot:")
@@ -157,6 +183,9 @@ fn poll_from_entries(entries: &[rb_store::PluginEntry]) -> Result<Option<GroupPo
                 poll.votes.insert(voter_id.to_string(), choices);
             }
         }
+    }
+    if poll.anon {
+        poll.voter_names.clear();
     }
     Ok(Some(poll))
 }
@@ -190,20 +219,16 @@ fn parse_poll_spec(raw: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn poll_buttons(txt: &VoteText, poll: &GroupPoll) -> Vec<Vec<ActionButton>> {
-    let mut rows = Vec::new();
-    let mut cur = Vec::new();
-    for (i, opt) in poll.options.iter().enumerate() {
-        cur.push(ActionButton {
+    let items: Vec<ActionButton> = poll
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, opt)| ActionButton {
             label: format!("{}. {}", i + 1, truncate_chars(opt, 14)),
             data: format!("v:{}", i + 1),
-        });
-        if cur.len() == 2 {
-            rows.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        rows.push(cur);
-    }
+        })
+        .collect();
+    let mut rows = rb_core::ui::pack_button_rows(items, 2);
     rows.push(vec![ActionButton {
         label: txt.refresh_btn.to_string(),
         data: "v:status".to_string(),
@@ -229,7 +254,7 @@ fn format_poll_result(
                 *slot += 1;
                 total += 1;
                 if show_detail && !poll.anon {
-                    voters_per_opt[idx].push(voter.as_str());
+                    voters_per_opt[idx].push(poll.display_voter(voter));
                 }
             }
         }
@@ -420,6 +445,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 anon,
                 multi,
                 votes: HashMap::new(),
+                voter_names: HashMap::new(),
                 created_by: ctx.owner().to_string(),
                 created_at: format_utc_iso8601(ctx.now_unix),
             };
@@ -436,6 +462,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     let ballot_key = format!("ballot:{}", ctx.owner());
+    let name_key = format!("name:{}", ctx.owner());
     if matches!(lower.as_str(), "0" | "cancel" | "unvote") {
         let updated = ns.raw().with_scope_tx(&scope, ctx.now_unix, |tx| {
             let entries = tx.list_scope()?;
@@ -443,7 +470,9 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 return Err(DomainError::not_found(txt.none_active_start));
             };
             let _ = tx.delete(&ballot_key)?;
+            let _ = tx.delete(&name_key)?;
             poll.votes.remove(ctx.owner());
+            poll.voter_names.remove(ctx.owner());
             Ok(poll)
         })?;
         return ctx.reply_buttons(
@@ -502,10 +531,20 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
         if next_choices.is_empty() {
             let _ = tx.delete(&ballot_key)?;
+            let _ = tx.delete(&name_key)?;
             poll.votes.remove(ctx.owner());
+            poll.voter_names.remove(ctx.owner());
         } else {
             tx.set(&ballot_key, &encode_poll_vote(&poll.id, &next_choices), exp)?;
             poll.votes.insert(ctx.owner().to_string(), next_choices);
+            if !poll.anon {
+                let label = ctx.sender_label().trim();
+                if !label.is_empty() {
+                    tx.set(&name_key, label, exp)?;
+                    poll.voter_names
+                        .insert(ctx.owner().to_string(), label.to_string());
+                }
+            }
         }
         Ok(poll)
     })?;
@@ -645,6 +684,59 @@ mod tests {
         assert!(matches!(
             forced,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("New?")
+        ));
+    }
+
+    #[tokio::test]
+    async fn vote_tracks_display_names_and_redacts_in_anon_polls() {
+        let rt = test_runtime();
+        run_vote(&rt, "u1", "vote Drink?\nCoffee\nTea")
+            .await
+            .unwrap();
+        let mut inv = parse(Request {
+            qq: "u2".to_string(),
+            user_name: "Alice".to_string(),
+            group: "g1".to_string(),
+            msg: "vote 1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_010)
+            .await
+            .unwrap();
+
+        let detail = run_vote(&rt, "u1", "#detail vote").await.unwrap();
+        assert!(matches!(
+            detail,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("Alice")
+        ));
+
+        inv.msg = "vote 0".to_string();
+        dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_020)
+            .await
+            .unwrap();
+        let detail_after = run_vote(&rt, "u1", "#detail vote").await.unwrap();
+        assert!(matches!(
+            detail_after,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if !text.contains("Alice")
+        ));
+
+        run_vote(&rt, "u1", "#anon#force vote Secret?\nYes\nNo")
+            .await
+            .unwrap();
+        inv.msg = "vote 1".to_string();
+        dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_030)
+            .await
+            .unwrap();
+        let anon_detail = run_vote(&rt, "u1", "#detail vote").await.unwrap();
+        assert!(matches!(
+            anon_detail,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if !text.contains("Alice")
+        ));
+        let anon_raw = run_vote(&rt, "u1", "#raw vote").await.unwrap();
+        assert!(matches!(
+            anon_raw,
+            SkillOutcome::Reply(Reply::Json(val)) if val.get("voterNames").is_none()
         ));
     }
 }

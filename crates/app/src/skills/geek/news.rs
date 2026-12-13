@@ -10,7 +10,7 @@ use rb_core::ui::compact_metric;
 use rb_core::{Part, Result};
 use serde::Deserialize;
 
-use crate::skills::net::{github_headers, percent_encode_component};
+use crate::skills::net::percent_encode_component;
 use crate::skills::{PromptPatch, SkillContext, SkillOutcome};
 
 const V2EX_HOT_URL: &str = "https://www.v2ex.com/api/topics/hot.json";
@@ -21,6 +21,7 @@ struct NewsText {
     v2ex_empty: &'static str,
     hn_empty: &'static str,
     gh_empty: &'static str,
+    default_prompt: &'static str,
     sys_prompt: &'static str,
 }
 
@@ -29,12 +30,14 @@ static NEWS_TEXT: LocaleTable<NewsText> = LocaleTable {
         v2ex_empty: "📭 暂无 V2EX 热门主题",
         hn_empty: "📭 暂无 Hacker News 热门内容",
         gh_empty: "📭 暂无 GitHub 热门新项目",
+        default_prompt: "请提炼今日热门科技资讯的核心看点与值得关注的项目。",
         sys_prompt: "你是精炼高效的科技资讯主编。请结合下方 <news> 中的实时热门列表与用户的关注点，用清晰、客观、分点精炼的中文提炼核心看点与关键链接；不要输出 Markdown 表格。",
     },
     en: &NewsText {
         v2ex_empty: "📭 No trending V2EX topics right now",
         hn_empty: "📭 No trending Hacker News stories right now",
         gh_empty: "📭 No trending GitHub repositories right now",
+        default_prompt: "Summarize the key takeaways and notable items from today's trending tech news.",
         sys_prompt: "You are a concise tech news editor. Synthesize key takeaways and notable links from the <news> feed below, tailored to the user's focus, using clean bullet points without Markdown tables.",
     },
 };
@@ -167,15 +170,30 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         "hn" => {
             let mut ids: Vec<i64> = ctx.get_json(HN_TOP_STORIES_URL).await?;
             ids.truncate(limit);
-            let mut stories: Vec<(usize, HnStory)> = stream::iter(ids.into_iter().enumerate())
-                .map(|(idx, id)| async move {
-                    let u = format!("https://hacker-news.firebaseio.com/v0/item/{id}.json");
-                    ctx.get_json::<HnStory>(&u).await.ok().map(|s| (idx, s))
-                })
-                .buffer_unordered(6)
-                .filter_map(|x| async move { x })
-                .collect()
-                .await;
+            let fetched: Vec<(usize, Result<HnStory>)> =
+                stream::iter(ids.iter().copied().enumerate())
+                    .map(|(idx, id)| async move {
+                        let u = format!("https://hacker-news.firebaseio.com/v0/item/{id}.json");
+                        (idx, ctx.get_json::<HnStory>(&u).await)
+                    })
+                    .buffer_unordered(6)
+                    .collect()
+                    .await;
+            let mut stories = Vec::new();
+            let mut first_err = None;
+            for (idx, res) in fetched {
+                match res {
+                    Ok(s) => stories.push((idx, s)),
+                    Err(e) if first_err.is_none() => first_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+            if !ids.is_empty()
+                && stories.is_empty()
+                && let Some(err) = first_err
+            {
+                return Err(err);
+            }
             stories.sort_by_key(|(idx, _)| *idx);
             let mut lines = Vec::new();
             for (_, s) in stories {
@@ -209,10 +227,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 "{GITHUB_SEARCH_URL}?q={}&sort=stars&order=desc&per_page={limit}",
                 percent_encode_component(&query)
             );
-            let owned_hdrs = github_headers(ctx.rt.cfg.integrations.github_token.as_str());
-            let hdrs: Vec<(&str, &str)> =
-                owned_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let payload: GhSearchResp = ctx.get_json_with(&url, &hdrs).await?;
+            let payload: GhSearchResp = ctx.get_github_json(&url).await?;
             if payload.items.is_empty() {
                 txt.gh_empty.to_string()
             } else {
@@ -247,8 +262,13 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(formatted);
     }
 
+    let user_msg = if prompt.trim().is_empty() {
+        txt.default_prompt.to_string()
+    } else {
+        prompt.trim().to_string()
+    };
     ctx.prompt(PromptPatch {
-        msg_override: Some(prompt.trim().to_string()),
+        msg_override: Some(user_msg),
         system_notes: vec![txt.sys_prompt.to_string()],
         extra_parts: vec![Part::text(format!(
             "<news source=\"{src}\">\n{formatted}\n</news>"

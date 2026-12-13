@@ -14,16 +14,19 @@ const BILIBILI_VIEW_URL: &str = "https://api.bilibili.com/x/web-interface/view";
 struct BvText {
     syntax: &'static str,
     api_err: &'static str,
+    default_prompt: &'static str,
 }
 
 static BV_TEXT: LocaleTable<BvText> = LocaleTable {
     zh: &BvText {
         syntax: "/x bv <BV号或视频链接> [提问]",
         api_err: "获取 B 站视频信息失败",
+        default_prompt: "请结合以上 B 站视频标题、UP 主、数据与简介，简明总结视频核心内容与看点。",
     },
     en: &BvText {
         syntax: "/x bv <BV ID or video URL> [question]",
         api_err: "Failed to fetch Bilibili video info",
+        default_prompt: "Summarize what this Bilibili video is about based on its title, creator, stats, and description.",
     },
 };
 
@@ -66,7 +69,8 @@ struct BiliStat {
 pub(crate) fn find_bvid_span(s: &str) -> Option<(String, usize, usize)> {
     let bytes = s.as_bytes();
     for i in 0..bytes.len().saturating_sub(11) {
-        if (bytes[i] == b'B' || bytes[i] == b'b')
+        if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && (bytes[i] == b'B' || bytes[i] == b'b')
             && (bytes[i + 1] == b'V' || bytes[i + 1] == b'v')
             && bytes[i + 2] == b'1'
             && bytes[i + 3..i + 12].iter().all(u8::is_ascii_alphanumeric)
@@ -79,12 +83,19 @@ pub(crate) fn find_bvid_span(s: &str) -> Option<(String, usize, usize)> {
 }
 
 fn strip_matched_bv_span(s: &str, bv_start: usize, bv_end: usize) -> String {
+    let bytes = s.as_bytes();
     let mut tok_start = bv_start;
-    while tok_start > 0 && !s.as_bytes()[tok_start - 1].is_ascii_whitespace() {
+    while tok_start > 0
+        && bytes[tok_start - 1].is_ascii()
+        && !bytes[tok_start - 1].is_ascii_whitespace()
+    {
         tok_start -= 1;
     }
     let mut tok_end = bv_end;
-    while tok_end < s.len() && !s.as_bytes()[tok_end].is_ascii_whitespace() {
+    while tok_end < bytes.len()
+        && bytes[tok_end].is_ascii()
+        && !bytes[tok_end].is_ascii_whitespace()
+    {
         tok_end += 1;
     }
     let tok = &s[tok_start..tok_end];
@@ -197,10 +208,15 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         compact_count(loc, v.stat.favorite),
         v.desc.trim()
     );
+    let user_prompt = if prompt.trim().is_empty() {
+        txt.default_prompt.to_string()
+    } else {
+        prompt
+    };
     ctx.prompt(PromptPatch {
         extra_parts: vec![Part::text(enrich_text)],
         consumed_tags: vec!["card".to_string()],
-        msg_override: Some(prompt),
+        msg_override: Some(user_prompt),
         ..Default::default()
     })
 }
@@ -216,5 +232,15 @@ mod tests {
         let (id, start, end) = find_bvid_span(s).unwrap();
         assert_eq!(id, "BV1xx411c7mD");
         assert_eq!(strip_matched_bv_span(s, start, end), "总结这个视频");
+    }
+
+    #[test]
+    fn enforces_left_boundary_and_preserves_spaceless_cjk_question() {
+        assert!(find_bvid_span("fooBV1xx411c7mD").is_none());
+
+        let joined = "https://www.bilibili.com/video/BV1xx411c7mD总结一下";
+        let (id, start, end) = find_bvid_span(joined).unwrap();
+        assert_eq!(id, "BV1xx411c7mD");
+        assert_eq!(strip_matched_bv_span(joined, start, end), "总结一下");
     }
 }

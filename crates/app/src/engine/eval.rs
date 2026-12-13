@@ -132,7 +132,6 @@ async fn stream_ai_plan_inner(
             messages: &plan.all_messages,
             image_opts: plan.image_opts.as_ref(),
             jev_rule_yaml: plan.jev_rule_yaml.as_deref(),
-            enriched_text: &plan.enriched_text,
             raw_msg: &plan.raw_msg,
             raw_ref: &plan.raw_ref,
             user_id: &plan.qq,
@@ -256,7 +255,6 @@ async fn evaluate_ai_plan_inner(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Re
             messages: &plan.all_messages,
             image_opts: plan.image_opts.as_ref(),
             jev_rule_yaml: plan.jev_rule_yaml.as_deref(),
-            enriched_text: &plan.enriched_text,
             raw_msg: &plan.raw_msg,
             raw_ref: &plan.raw_ref,
             user_id: &plan.qq,
@@ -303,7 +301,6 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: ResolvedAIPlan) -> Resu
                     messages: &plan_ref.all_messages,
                     image_opts: img_opts.as_ref(),
                     jev_rule_yaml: jev_rule.as_deref(),
-                    enriched_text: &plan_ref.enriched_text,
                     raw_msg: &plan_ref.raw_msg,
                     raw_ref: &plan_ref.raw_ref,
                     user_id: &plan_ref.qq,
@@ -362,7 +359,6 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: ResolvedAIPlan) -> Resu
                 messages: &judge_msgs,
                 image_opts: None,
                 jev_rule_yaml: None,
-                enriched_text: "",
                 raw_msg: &judge_prompt,
                 raw_ref: "",
                 user_id: &plan.qq,
@@ -457,18 +453,22 @@ async fn persist_turn_state(
     let group = plan.group.clone();
     let skip_context = plan.skip_context;
     let effective_len = (!skip_context).then_some(plan.explicit_len).flatten();
-    let turn_messages = if !skip_context && !assistant_text.trim().is_empty() {
-        Some({
-            let mut turn = plan.turn_messages.clone();
-            turn.push(Message {
-                role: Role::Assistant,
-                parts: smallvec![Part::text(rb_core::media::truncate_bytes_utf8(
-                    assistant_text,
-                    MAX_HISTORY_TEXT_BYTES,
-                ))],
-            });
-            turn
-        })
+    let serialized_turn = if !skip_context && !assistant_text.trim().is_empty() {
+        let mut turn = plan.turn_messages.clone();
+        turn.push(Message {
+            role: Role::Assistant,
+            parts: smallvec![Part::text(rb_core::media::truncate_bytes_utf8(
+                assistant_text,
+                MAX_HISTORY_TEXT_BYTES,
+            ))],
+        });
+        match rb_store::SessionsRepo::prepare_turn_json(&turn) {
+            Ok(json) => json,
+            Err(err) => {
+                tracing::warn!(%err, qq = %qq, "serialize turn state failed");
+                None
+            }
+        }
     } else {
         None
     };
@@ -481,10 +481,10 @@ async fn persist_turn_state(
             qq: &qq,
             group: &group,
         };
-        if let Err(err) = db.sessions().persist_turn_state(
+        if let Err(err) = db.sessions().persist_turn_state_json(
             sess,
             effective_len,
-            turn_messages.as_deref(),
+            serialized_turn.as_deref(),
             now + CONTEXT_TTL_SECS,
             &model_owned,
             &usage_owned,

@@ -17,6 +17,7 @@ const PATTERN_COMMAND_PREFIXES: &[&str] = &["fx"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackAction {
     Command(String),
+    FollowupCommand(String),
     TodoComplete { group_mode: bool, id: i64 },
 }
 
@@ -59,6 +60,9 @@ pub fn decode_callback_action(data: &str) -> Option<CallbackAction> {
             });
         }
         return (rest == "ls").then(|| CallbackAction::Command("todo group".to_string()));
+    }
+    if let Some(s) = data.strip_prefix("fcmd:") {
+        return Some(CallbackAction::FollowupCommand(s.to_string()));
     }
     data.strip_prefix("cmd:")
         .map(|s| CallbackAction::Command(s.to_string()))
@@ -104,7 +108,11 @@ async fn dispatch_pattern_skills(ctx: SkillContext<'_>, msg: &str) -> Result<Ski
         return market::fx::run_fx(ctx, &fx_q).await;
     }
     let trimmed = msg.trim();
-    if dev::registry::is_http_cat_code(trimmed) {
+    if !ctx.inv.context.enabled()
+        && ctx.inv.ref_text.trim().is_empty()
+        && ctx.inv.attachment.is_none()
+        && dev::registry::is_http_cat_code(trimmed)
+    {
         return ctx.reply(dev::registry::http_cat_url(trimmed));
     }
     Ok(SkillOutcome::Pass)
@@ -231,6 +239,10 @@ mod tests {
         assert_eq!(
             decode_callback_action("v:2"),
             Some(CallbackAction::Command("vote 2".to_string()))
+        );
+        assert_eq!(
+            decode_callback_action("fcmd:log 1"),
+            Some(CallbackAction::FollowupCommand("log 1".to_string()))
         );
     }
 }

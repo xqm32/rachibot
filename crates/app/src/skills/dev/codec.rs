@@ -122,7 +122,7 @@ pub(crate) fn run_jwt(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         format!("🔐 JWT ({})", meta.join(", "))
     }];
 
-    if let Some(exp) = payload.get("exp").and_then(serde_json::Value::as_i64) {
+    if let Some(exp) = payload.get("exp").and_then(json_unix_timestamp) {
         let rel = format_rel_time(
             txt.just_now,
             txt.rel_future,
@@ -148,12 +148,33 @@ pub(crate) fn run_jwt(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(lines.join("\n"))
 }
 
+fn json_unix_timestamp(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        let f = v.as_f64()?;
+        if f.is_finite()
+            && f.fract() == 0.0
+            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(f as i64)
+        } else {
+            None
+        }
+    })
+}
+
 fn decode_base64_any(raw: &str, txt: &CodecText) -> Result<Vec<u8>> {
+    let cleaned: std::borrow::Cow<'_, str> = if raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(raw.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let s = cleaned.as_ref();
     STANDARD
-        .decode(raw)
-        .or_else(|_| STANDARD_NO_PAD.decode(raw))
-        .or_else(|_| URL_SAFE.decode(raw))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
+        .decode(s)
+        .or_else(|_| STANDARD_NO_PAD.decode(s))
+        .or_else(|_| URL_SAFE.decode(s))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(s))
         .map_err(|_| DomainError::bad_input(txt.b64_invalid))
 }
 
@@ -370,5 +391,35 @@ mod tests {
             panic!();
         };
         assert!(text.contains("alg=HS256") && text.contains("Valid"));
+
+        let b64_ws = SkillContext {
+            trigger: TriggerKind::Command {
+                word: "b64",
+                arg: "d aGVs\n bG8=",
+            },
+            ..ctx
+        };
+        assert_eq!(
+            run_b64(b64_ws).unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("hello"))
+        );
+
+        let jwt_float_exp = format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#),
+            URL_SAFE_NO_PAD.encode(r#"{"sub":"42","exp":1800000000.0}"#)
+        );
+        let jctx_float = SkillContext {
+            trigger: TriggerKind::Command {
+                word: "jwt",
+                arg: &jwt_float_exp,
+            },
+            ..ctx
+        };
+        let SkillOutcome::Reply(rb_core::Reply::Text { text, .. }) = run_jwt(jctx_float).unwrap()
+        else {
+            panic!();
+        };
+        assert!(text.contains("Valid"));
     }
 }

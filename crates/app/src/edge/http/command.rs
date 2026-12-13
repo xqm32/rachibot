@@ -167,11 +167,14 @@ pub async fn handle_command(
             {
                 resp_headers.insert("X-Images", val);
             }
-            let body = if urls.is_empty() {
-                text
-            } else {
-                urls.join("\n")
-            };
+            let mut body = urls.join("\n");
+            let caption = text.trim();
+            if !caption.is_empty() {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(caption);
+            }
             Ok((StatusCode::OK, resp_headers, body).into_response())
         }
         Reply::Text { text, .. } => {
@@ -328,13 +331,19 @@ async fn decode_multipart(mp: &mut Multipart) -> std::result::Result<Request, Ht
         };
         let is_file = field.file_name().is_some_and(|f| !f.is_empty());
         let field_ct = field.content_type().map(str::to_string);
+        let is_binary_ct = field_ct.as_deref().is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            (media.len() >= 6 && media[..6].eq_ignore_ascii_case("image/"))
+                || media.eq_ignore_ascii_case("application/pdf")
+                || media.eq_ignore_ascii_case("application/octet-stream")
+        });
         let data = field
             .bytes()
             .await
             .map_err(|e| HttpError::new(e.status(), "read multipart field"))?;
 
         match name.as_str() {
-            "image" if is_file => {
+            "image" if is_file || is_binary_ct => {
                 if req.image_data.is_none() && !data.is_empty() {
                     let declared = field_ct.as_deref().unwrap_or("");
                     let mime = resolve_mime_type(declared, "application/octet-stream", &data);

@@ -394,7 +394,7 @@ define_skills! {
         "查看本周与即将上线的 Epic 免费游戏", "List current and upcoming Epic free games";
     Bgm          => "bgm",   Gaming, async, gaming::store::run_bgm,     ["bgm"],
         "搜索 Bangumi 番剧/游戏/书籍条目", "Search Bangumi anime/game/book entries";
-    EsportsMatch => "match", Gaming, async, gaming::esports::run_match, ["match"] prefixed: true,
+    EsportsMatch => "match", Gaming, async, gaming::esports::run_match, ["match"],
         "查询 LOL / CS / VALORANT 近期赛事赛程", "Query LOL / CS / VALORANT match schedules";
     Lol          => "lol",   Gaming, async, gaming::esports::run_lol,   ["lol"]   prefixed: true,
         "查询英雄联盟赛事数据或结合 AI 战报分析", "Inspect LOL esports data or AI match analysis";

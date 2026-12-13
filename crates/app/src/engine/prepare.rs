@@ -129,16 +129,6 @@ async fn prepare_turn_localized(
                 SkillOutcome::Pass => {}
             }
         }
-
-        // Best-effort inline `$TICKER` quote enrichment before AI generation.
-        let cur_msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
-        let inline_tickers = extract_market_tokens(cur_msg, MAX_ENRICH_TICKERS);
-        if !inline_tickers.is_empty()
-            && let Some(block) =
-                format_inline_market_context(&rt.http.trusted, loc, &inline_tickers).await
-        {
-            patch.extra_parts.push(Part::text(block));
-        }
     }
 
     let tag_route = if inv.name.is_empty() {
@@ -158,7 +148,6 @@ async fn prepare_turn_localized(
         }
     }
 
-    let eff_msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
     if !inv.escaped
         && tag_route.is_none()
         && inv.msg.is_empty()
@@ -185,15 +174,23 @@ async fn prepare_turn_localized(
     } else {
         inv.tags.merge(&patch.extra_tags)
     };
-    let (image_opts, img_consumed) = extract_image_options(&target, &effective_tags);
+    let (versus, judge) = parse_versus_targets(rt, &effective_tags)?;
+    if !versus.is_empty() && patch.post_process.is_some() {
+        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+            PREPARE_TEXT.get(loc).versus_no_postprocess
+        }));
+    }
 
-    let skip_context =
-        patch.skip_context && !inv.context.enabled() && !effective_tags.has("context");
-    let (history, explicit_len) = if skip_context {
-        (Vec::new(), None)
-    } else {
-        load_context_for_plan(rt, &inv, pref, now)?
-    };
+    let (image_opts, mut img_consumed) = extract_image_options(&target, &effective_tags);
+    if img_consumed.is_empty() {
+        for vt in &versus {
+            let (_, contender_consumed) = extract_image_options(vt, &effective_tags);
+            if !contender_consumed.is_empty() {
+                img_consumed = contender_consumed;
+                break;
+            }
+        }
+    }
 
     let mut consumed = patch.consumed_tags;
     consumed.extend(img_consumed.into_iter().map(str::to_string));
@@ -202,6 +199,11 @@ async fn prepare_turn_localized(
 
     let mut instructions = patch.system_notes;
     instructions.extend(load_tag_instructions(rt, &effective_tags, &consumed)?);
+
+    let jev_rule_yaml = validate_target(&target, &instructions)?;
+    for vt in &versus {
+        let _ = validate_target(vt, &instructions)?;
+    }
 
     let mut ref_text = inv.ref_text.clone();
     if !ref_text.is_empty()
@@ -212,27 +214,50 @@ async fn prepare_turn_localized(
         ref_text = stripped.trim().to_string();
     }
 
-    let user_parts = build_user_parts(&inv, patch.extra_parts, eff_msg, &ref_text);
-    if user_parts.is_empty() {
+    if inv.attachment.is_none()
+        && patch.extra_parts.is_empty()
+        && ref_text.trim().is_empty()
+        && patch
+            .msg_override
+            .as_deref()
+            .unwrap_or(&inv.msg)
+            .trim()
+            .is_empty()
+    {
         metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
         return Ok(TurnPreparation::Immediate(Reply::text(format_alias_chain(
             &resolved.chain,
         ))));
     }
+
+    let stateless_zero = inv.context.length() == Some(0);
+    let skip_context = stateless_zero
+        || (patch.skip_context && !inv.context.enabled() && !effective_tags.has("context"));
+    let (history, explicit_len) = if skip_context {
+        (Vec::new(), None)
+    } else {
+        load_context_for_plan(rt, &inv, pref, now)?
+    };
+
+    if !inv.escaped {
+        let inline_msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
+        let inline_tickers = extract_market_tokens(inline_msg, MAX_ENRICH_TICKERS);
+        if !inline_tickers.is_empty()
+            && let Some(block) =
+                format_inline_market_context(&rt.http.trusted, loc, &inline_tickers).await
+        {
+            patch.extra_parts.push(Part::text(block));
+        }
+    }
+
+    let eff_msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
+    let user_parts = build_user_parts(&inv, patch.extra_parts, eff_msg, &ref_text);
     let turn_messages = vec![Message {
         role: Role::User,
         parts: user_parts,
     }];
     let mut all_messages = history;
     all_messages.extend(turn_messages.iter().cloned());
-
-    let jev_rule_yaml = validate_target(&target, &instructions)?;
-    let (versus, judge) = resolve_versus(rt, &effective_tags, &instructions)?;
-    if !versus.is_empty() && patch.post_process.is_some() {
-        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-            PREPARE_TEXT.get(loc).versus_no_postprocess
-        }));
-    }
 
     let want_memo = effective_tags.has("memo");
     let judge_question = if ref_text.is_empty() {
@@ -257,7 +282,6 @@ async fn prepare_turn_localized(
         instructions: Arc::from(instructions),
         all_messages: Arc::from(all_messages),
         turn_messages,
-        enriched_text: patch.extra_text,
         raw_msg: eff_msg.to_string(),
         raw_ref: ref_text,
         judge_question,
@@ -288,36 +312,31 @@ async fn dispatch_stage1(
 }
 
 fn resolve_invocation_locale(inv: &Invocation, pref: &UserPref) -> Locale {
-    let mut found = None;
-    for entry in inv.tags.entries() {
-        if entry.has_bare
-            && let Some(loc) = Locale::from_tag(&entry.key)
-        {
-            found = Some(loc);
-        } else if entry.key.eq_ignore_ascii_case("lang")
-            && let Some(val) = entry.values.last()
-            && let Some(loc) = Locale::parse(val)
-        {
-            found = Some(loc);
-        }
-    }
-    found.or(pref.lang).unwrap_or_default()
+    inv.tags.locale().or(pref.lang).unwrap_or_default()
+}
+
+fn is_reserved_route_tag(tag: &str) -> bool {
+    Locale::from_tag(tag).is_some()
+        || SkillId::from_tag(tag).is_some()
+        || matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "vs" | "judge" | "context" | "memo" | "lang"
+        )
 }
 
 fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
-    let keys: SmallVec<[&str; 4]> = tags.keys().collect();
+    let keys: SmallVec<[&str; 4]> = tags
+        .bare_keys()
+        .filter(|k| !k.is_empty() && !is_reserved_route_tag(k))
+        .collect();
     if keys.is_empty() {
         return Ok(None);
     }
-    let vals = rt.db.entries().get_batch(EntryKind::Alias, &keys)?;
-    for (idx, val) in vals.into_iter().enumerate() {
-        if let Some(v) = val
-            && !v.trim().is_empty()
-        {
-            return Ok(Some(keys[idx].to_string()));
-        }
-    }
-    Ok(None)
+    Ok(rt
+        .db
+        .entries()
+        .find_first_non_empty(EntryKind::Alias, &keys)?
+        .map(str::to_string))
 }
 
 fn load_context_for_plan(
@@ -363,7 +382,6 @@ fn load_tag_instructions(rt: &Runtime, tags: &TagSet, consumed: &[String]) -> Re
         .into_iter()
         .flatten()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| s.as_ref().to_string())
         .collect())
 }
 
@@ -392,11 +410,7 @@ fn build_user_parts(
     parts
 }
 
-fn resolve_versus(
-    rt: &Runtime,
-    tags: &TagSet,
-    instructions: &[String],
-) -> Result<(Vec<Target>, Option<Target>)> {
+fn parse_versus_targets(rt: &Runtime, tags: &TagSet) -> Result<(Vec<Target>, Option<Target>)> {
     let vs_vals = tags.values("vs");
     if vs_vals.is_empty() {
         return Ok((Vec::new(), None));
@@ -415,9 +429,7 @@ fn resolve_versus(
             .db
             .entries()
             .resolve_alias(std::slice::from_ref(raw), usize::from(MAX_CONTEXT_LENGTH))?;
-        let t = Target::parse(&resolved.target_spec)?;
-        let _ = validate_target(&t, instructions)?;
-        versus.push(t);
+        versus.push(Target::parse(&resolved.target_spec)?);
     }
 
     let judge = if let Some(raw_judge) = tags.first("judge") {

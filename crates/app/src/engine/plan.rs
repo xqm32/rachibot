@@ -54,7 +54,6 @@ pub struct ResolvedAIPlan {
     pub instructions: Arc<[String]>,
     pub all_messages: Arc<[Message]>,
     pub turn_messages: Vec<Message>,
-    pub enriched_text: String,
     pub raw_msg: String,
     pub raw_ref: String,
     pub judge_question: String,

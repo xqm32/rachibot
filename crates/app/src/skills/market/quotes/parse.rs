@@ -287,16 +287,270 @@ pub(crate) fn resolve_quote_symbol(raw: &str) -> Option<QuoteQuery> {
     None
 }
 
-pub(crate) fn extract_market_tokens(msg: &str, limit: usize) -> Vec<QuoteQuery> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for raw_tok in msg.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| {
-            matches!(c, ',' | '，' | '。' | '；' | ';' | ')' | '(' | ']' | '[')
-        });
-        if !tok.starts_with('$') {
+fn strip_code_and_math(msg: &str) -> String {
+    let bytes = msg.as_bytes();
+    let mut out = String::with_capacity(msg.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if msg[i..].starts_with("\\$") {
+            out.push(' ');
+            i += 2;
             continue;
         }
+        if msg[i..].starts_with("\\[")
+            && let Some(rel) = msg[i + 2..].find("\\]")
+        {
+            out.push(' ');
+            i += 2 + rel + 2;
+            continue;
+        }
+        if msg[i..].starts_with("\\(")
+            && let Some(rel) = msg[i + 2..].find("\\)")
+        {
+            out.push(' ');
+            i += 2 + rel + 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let delim = &msg[i..i + tick_len];
+            if let Some(rel) = msg[i + tick_len..].find(delim) {
+                out.push(' ');
+                i += tick_len + rel + tick_len;
+                while tick_len >= 3 && i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                continue;
+            }
+            if tick_len >= 3 {
+                out.push(' ');
+                break;
+            }
+            out.push(' ');
+            i += tick_len;
+            continue;
+        }
+        if msg[i..].starts_with("$$") {
+            let mut j = i + 2;
+            let mut closed = None;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'\\' {
+                    let ch_len = msg[j + 1..].chars().next().map_or(0, char::len_utf8);
+                    j += 1 + ch_len;
+                    continue;
+                }
+                if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                    closed = Some(j + 2);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                out.push(' ');
+                i = end;
+            } else {
+                out.push(' ');
+                i += 2;
+            }
+            continue;
+        }
+        if bytes[i] == b'$'
+            && msg[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c != '$' && !c.is_whitespace())
+        {
+            let mut j = i + 1;
+            let mut closed = None;
+            while j < bytes.len() {
+                if bytes[j] >= 0x80 {
+                    let ch_len = msg[j..].chars().next().map_or(1, char::len_utf8);
+                    j += ch_len;
+                    continue;
+                }
+                if bytes[j] == b'`'
+                    || (bytes[j] == b'\n' && msg[j..].starts_with("\n\n"))
+                    || (bytes[j] == b'\r' && msg[j..].starts_with("\r\n\r\n"))
+                {
+                    break;
+                }
+                if bytes[j] == b'\\' {
+                    let ch_len = msg[j + 1..].chars().next().map_or(0, char::len_utf8);
+                    j += 1 + ch_len;
+                    continue;
+                }
+                if bytes[j] == b'$' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'$' {
+                        break;
+                    }
+                    let content = &msg[i + 1..j];
+                    let prev_ok = msg[..j]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_whitespace());
+                    let next_ok = match msg[j + 1..].chars().next() {
+                        None => true,
+                        Some(c) if !c.is_alphanumeric() => true,
+                        Some(c) if !c.is_ascii() => content.bytes().any(|b| {
+                            matches!(
+                                b,
+                                b'\\'
+                                    | b'^'
+                                    | b'_'
+                                    | b'='
+                                    | b'+'
+                                    | b'*'
+                                    | b'/'
+                                    | b'<'
+                                    | b'>'
+                                    | b'{'
+                                    | b'}'
+                            )
+                        }),
+                        Some(_) => false,
+                    };
+                    if prev_ok
+                        && next_ok
+                        && !content
+                            .chars()
+                            .any(|c| matches!(c, '。' | '！' | '？' | '；'))
+                    {
+                        closed = Some(j + 1);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                out.push(' ');
+                i = end;
+                continue;
+            }
+        }
+
+        let Some(ch) = msg[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_shell_env_var(body: &str) -> bool {
+    matches!(
+        body,
+        "HOME"
+            | "PATH"
+            | "USER"
+            | "SHELL"
+            | "PWD"
+            | "TERM"
+            | "LANG"
+            | "HOST"
+            | "PORT"
+            | "UID"
+            | "GID"
+            | "EUID"
+            | "PPID"
+            | "IFS"
+            | "ENV"
+            | "PS1"
+            | "PS2"
+            | "PS3"
+            | "PS4"
+            | "TMP"
+            | "TEMP"
+            | "SHLVL"
+            | "LINES"
+            | "COLS"
+            | "MAIL"
+            | "TTY"
+            | "PID"
+            | "XDG"
+            | "DIR"
+            | "FILE"
+            | "KEY"
+            | "TOKEN"
+            | "URL"
+            | "URI"
+            | "VAR"
+            | "ARGS"
+            | "ARGV"
+    )
+}
+
+const CJK_TICKER_ALIASES: &[&str] = &[
+    "恒生科技",
+    "上证指数",
+    "深证成指",
+    "创业板指",
+    "沪深300",
+    "标普500",
+    "创业板",
+    "大盘",
+    "上证",
+    "深证",
+    "纳指",
+    "标普",
+    "道指",
+    "恒指",
+    "恒科",
+    "黄金",
+    "白银",
+    "原油",
+];
+
+pub(crate) fn extract_market_tokens(msg: &str, limit: usize) -> Vec<QuoteQuery> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let scrubbed = strip_code_and_math(msg);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (idx, _) in scrubbed.match_indices('$') {
+        if idx > 0
+            && scrubbed[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '\\'))
+        {
+            continue;
+        }
+        let after = &scrubbed[idx + 1..];
+        let Some(&first) = after.as_bytes().first() else {
+            continue;
+        };
+        let body = if first.is_ascii() {
+            let ab = after.as_bytes();
+            let mut end = 0;
+            while end < ab.len()
+                && (ab[end].is_ascii_alphanumeric()
+                    || matches!(ab[end], b'.' | b'-' | b'^' | b'=' | b':' | b'_')
+                    || (ab[end] == b',' && ab.get(end + 1).is_some_and(u8::is_ascii_digit)))
+            {
+                end += 1;
+            }
+            let cand = after[..end].trim_end_matches(['.', '-', ':']);
+            if cand.is_empty()
+                || cand.contains(',')
+                || cand.bytes().any(|b| b.is_ascii_lowercase())
+                || is_shell_env_var(cand)
+            {
+                continue;
+            }
+            cand
+        } else {
+            let Some(&matched) = CJK_TICKER_ALIASES
+                .iter()
+                .find(|&&alias| after.starts_with(alias))
+            else {
+                continue;
+            };
+            matched
+        };
+        let tok = &scrubbed[idx..idx + 1 + body.len()];
         if let Some(q) = resolve_quote_symbol(tok)
             && seen.insert(q.symbol.clone())
         {
@@ -333,5 +587,31 @@ pub(crate) fn price_precision(p: f64) -> usize {
         3
     } else {
         2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_market_tokens;
+
+    #[test]
+    fn extract_market_tokens_ignores_code_latex_lowercase_and_env_vars() {
+        let msg = "Compare $NVDA and $AAPL ($100,000), skip $nvda $btc $HOME $PATH $USER $DB_PATH, \
+                   ignore `$TSLA` and ```\n$MSFT\n```, ignore $x + y$ and $$\\$AMD + E$$.";
+        let got: Vec<String> = extract_market_tokens(msg, 8)
+            .into_iter()
+            .map(|q| q.symbol)
+            .collect();
+        assert_eq!(got, vec!["NVDA", "AAPL"]);
+    }
+
+    #[test]
+    fn extract_market_tokens_keeps_hk_ashare_and_preserves_multi_ticker_lines() {
+        let msg = "看下 $00700 和 $600519！另外看下$黄金与 $BTC 如何？公式 \\(a + b = $X\\) 不算。";
+        let got: Vec<String> = extract_market_tokens(msg, 8)
+            .into_iter()
+            .map(|q| q.symbol)
+            .collect();
+        assert_eq!(got, vec!["0700.HK", "600519.SS", "GC=F", "BTC-USD"]);
     }
 }

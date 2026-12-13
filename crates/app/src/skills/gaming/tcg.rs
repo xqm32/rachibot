@@ -10,12 +10,12 @@ use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 use url::Url;
 
-use crate::skills::net::github_headers;
 use crate::skills::{SkillContext, SkillOutcome};
 
 const DECKS_API_URL: &str = "https://api-takumi.mihoyo.com/event/cardsquare/index";
 const GUYU_PULLS_URL: &str = "https://api.github.com/repos/genius-invokation/genius-invokation/pulls?state=all&sort=updated&direction=desc&per_page=1";
 const MAX_ROOM_BYTES: usize = 4 << 20;
+const MAX_ROOM_SERVERS: usize = 16;
 
 struct TcgText {
     rooms_not_configured: &'static str,
@@ -109,8 +109,9 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| DomainError::not_found(txt.rooms_not_configured))?;
 
-    let OrderedPairs(entries) = serde_saphyr::from_str::<OrderedPairs>(&raw_urls)
+    let OrderedPairs(mut entries) = serde_saphyr::from_str::<OrderedPairs>(&raw_urls)
         .map_err(|e| DomainError::bad_input(format!("invalid $urls YAML: {e}")))?;
+    entries.truncate(MAX_ROOM_SERVERS);
 
     let raw_mode = ctx.has_tag("raw");
     let mut results: Vec<RoomFetchResult> = stream::iter(entries.into_iter().enumerate())
@@ -280,9 +281,7 @@ pub(crate) async fn run_guyu(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Ok(SkillOutcome::Pass);
     }
     let txt = ctx.text(&TCG_TEXT);
-    let owned_hdrs = github_headers(ctx.rt.cfg.integrations.github_token.as_str());
-    let hdrs: Vec<(&str, &str)> = owned_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let pulls: Vec<PullReq> = ctx.get_json_with(GUYU_PULLS_URL, &hdrs).await?;
+    let pulls: Vec<PullReq> = ctx.get_github_json(GUYU_PULLS_URL).await?;
     let Some(first) = pulls.into_iter().next() else {
         return Err(DomainError::not_found(txt.guyu_empty));
     };

@@ -174,8 +174,13 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     let (sub, val_raw) = ctx.split_arg();
-    if !sub.is_empty() && !val_raw.trim().is_empty() {
-        return handle_pref_update(ctx, txt, scope, &sub.to_ascii_lowercase(), val_raw.trim());
+    if !sub.is_empty() {
+        let key_lower = sub.to_ascii_lowercase();
+        if !val_raw.trim().is_empty() {
+            return handle_pref_update(ctx, txt, scope, &key_lower, val_raw.trim());
+        }
+        let pref = ctx.db().prefs().effective(ctx.scope())?;
+        return inspect_single_pref(ctx, &pref, &key_lower);
     }
 
     let pref = ctx.db().prefs().effective(ctx.scope())?;
@@ -183,6 +188,55 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply_json(pref_to_json(&pref));
     }
     ctx.reply(format_effective_pref_lines(&pref).join("\n"))
+}
+
+fn inspect_single_pref(ctx: SkillContext<'_>, pref: &UserPref, key: &str) -> Result<SkillOutcome> {
+    let (canonical, line, raw_val) = match key {
+        "lang" => (
+            "lang",
+            format!(
+                "lang: {}{}",
+                pref.lang.unwrap_or_default().as_str(),
+                if pref.lang.is_none() {
+                    " (default)"
+                } else {
+                    ""
+                }
+            ),
+            serde_json::json!(pref.lang.unwrap_or_default().as_str()),
+        ),
+        "context" => {
+            let v = pref.context_enabled.unwrap_or(false);
+            ("context", format!("context: {v}"), serde_json::json!(v))
+        }
+        "cheerio" => {
+            let v = pref.cheerio_enabled.unwrap_or(false);
+            ("cheerio", format!("cheerio: {v}"), serde_json::json!(v))
+        }
+        "length" | "context_len" | "len" => (
+            "length",
+            format!(
+                "length: {}{}",
+                pref.context_len.unwrap_or(7),
+                if pref.context_len.is_none() {
+                    " (default)"
+                } else {
+                    ""
+                }
+            ),
+            serde_json::json!(pref.context_len.unwrap_or(7)),
+        ),
+        _ => {
+            return Err(ctx.usage(
+                "/x pref [context|cheerio|length|lang|reset] [value]",
+                "/x pref length 12",
+            ));
+        }
+    };
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({ canonical: raw_val }));
+    }
+    ctx.reply(line)
 }
 
 fn handle_pref_update(
@@ -446,5 +500,30 @@ mod tests {
             .unwrap();
         assert_eq!(eff.context_enabled, Some(false));
         assert_eq!(eff.context_len, Some(12));
+
+        let single_req = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "pref length".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let single_out = dispatch_message(&rt, &single_req, &single_req.msg, Locale::En, 1000)
+            .await
+            .unwrap();
+        assert_eq!(single_out, SkillOutcome::Reply(Reply::text("length: 12")));
+
+        let bad_req = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "pref unknown_key".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            dispatch_message(&rt, &bad_req, &bad_req.msg, Locale::En, 1000)
+                .await
+                .is_err()
+        );
     }
 }

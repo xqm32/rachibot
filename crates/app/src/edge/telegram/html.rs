@@ -50,7 +50,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
 
     for line in normalized.split('\n') {
         if !in_fence {
-            if let Some(lang) = parse_fence_open(line) {
+            if let Some(lang) = crate::edge::common::parse_fence_open(line) {
                 flush_blockquote(&mut out, &mut in_quote, &mut quote_buf);
                 in_fence = true;
                 fence_lang = lang.to_string();
@@ -79,7 +79,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
             continue;
         }
 
-        if is_fence_close(line) {
+        if crate::edge::common::is_fence_close(line) {
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -106,7 +106,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
 }
 
 fn parse_blockquote_line(line: &str) -> Option<&str> {
-    let trimmed = trim_up_to_3_spaces(line);
+    let trimmed = crate::edge::common::trim_up_to_3_spaces(line);
     let rest = trimmed.strip_prefix('>')?;
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
@@ -135,35 +135,8 @@ fn write_code_block(out: &mut String, lang: &str, code: &str) {
     out.push_str("</code></pre>");
 }
 
-fn trim_up_to_3_spaces(s: &str) -> &str {
-    let spaces = s.bytes().take(3).take_while(|&b| b == b' ').count();
-    &s[spaces..]
-}
-
-fn parse_fence_open(line: &str) -> Option<&str> {
-    let rest = trim_up_to_3_spaces(line).strip_prefix("```")?.trim();
-    if rest.contains('`') {
-        return None;
-    }
-    if rest
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
-    {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_fence_close(line: &str) -> bool {
-    let Some(rest) = trim_up_to_3_spaces(line).strip_prefix("```") else {
-        return false;
-    };
-    rest.bytes().all(|b| matches!(b, b'`' | b' ' | b'\t'))
-}
-
 fn parse_atx_heading(line: &str) -> Option<&str> {
-    let trimmed = trim_up_to_3_spaces(line);
+    let trimmed = crate::edge::common::trim_up_to_3_spaces(line);
     let hashes = trimmed.bytes().take(7).take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;
@@ -426,15 +399,90 @@ fn find_single_star_span(s: &str, start: usize) -> SpanScan<'_> {
     SpanScan::DeadUntil(s.len())
 }
 
-/// Splits `text` into Telegram-safe chunks of at most `max_chars` Unicode scalar values,
+/// Converts Telegram Bot API HTML subset back into readable plain text for plaintext fallbacks.
+pub fn telegram_html_to_plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &html[i..];
+            if rest.starts_with("&lt;") {
+                out.push('<');
+                i += 4;
+                continue;
+            }
+            if rest.starts_with("&gt;") {
+                out.push('>');
+                i += 4;
+                continue;
+            }
+            if rest.starts_with("&quot;") {
+                out.push('"');
+                i += 6;
+                continue;
+            }
+            if rest.starts_with("&amp;") {
+                out.push('&');
+                i += 5;
+                continue;
+            }
+        }
+        if bytes[i] == b'<' {
+            let rest = &html[i..];
+            if let Some(tag_len) = match_telegram_html_tag(rest) {
+                i += tag_len;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn match_telegram_html_tag(s: &str) -> Option<usize> {
+    const SIMPLE_TAGS: &[&str] = &[
+        "<b>",
+        "</b>",
+        "<i>",
+        "</i>",
+        "<s>",
+        "</s>",
+        "<u>",
+        "</u>",
+        "<blockquote>",
+        "</blockquote>",
+        "<pre>",
+        "</pre>",
+        "<code>",
+        "</code>",
+        "</a>",
+    ];
+    for &tag in SIMPLE_TAGS {
+        if s.starts_with(tag) {
+            return Some(tag.len());
+        }
+    }
+    if (s.starts_with("<code ") || s.starts_with("<a "))
+        && let Some(end) = s.find('>')
+        && !s[..end].contains('\n')
+    {
+        return Some(end + 1);
+    }
+    None
+}
+
+/// Splits `text` into Telegram-safe chunks of at most `max_utf16` UTF-16 code units,
 /// closing and re-opening fenced Markdown code blocks cleanly across chunk boundaries.
-pub fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    let limit = if max_chars == 0 {
+pub fn split_telegram_chunks(text: &str, max_utf16: usize) -> Vec<String> {
+    let limit = if max_utf16 == 0 {
         MAX_TELEGRAM_CHARS
     } else {
-        max_chars
+        max_utf16
     };
-    crate::edge::common::split_fenced_chunks(text, limit)
+    crate::edge::common::split_fenced_chunks_utf16(text, limit)
 }
 
 #[cfg(test)]
@@ -455,6 +503,11 @@ mod tests {
         assert!(html.contains("snake_case_var"));
         assert!(html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\">link</a>"));
         assert!(html.contains("<pre><code class=\"language-rust\">let x = a &lt; b;</code></pre>"));
+        assert_eq!(
+            telegram_html_to_plain(&html),
+            "Title\nQuoted boldnote\nsecond line\nLook at foo_bar and bold + italic + del + snake_case_var\nlink\nlet x = a < b;"
+                .replace("boldnote", "note")
+        );
     }
 
     #[test]
@@ -463,7 +516,14 @@ mod tests {
         let chunks = split_telegram_chunks(&body, MAX_TELEGRAM_CHARS);
         assert!(chunks.len() >= 2);
         for c in chunks {
-            assert!(c.chars().count() <= MAX_TELEGRAM_CHARS);
+            assert!(rb_core::media::utf16_len(&c) <= MAX_TELEGRAM_CHARS);
+        }
+
+        let emoji_body = "🤖".repeat(3000); // 6000 UTF-16 units (> 4096 Telegram cap)
+        let emoji_chunks = split_telegram_chunks(&emoji_body, MAX_TELEGRAM_CHARS);
+        assert_eq!(emoji_chunks.len(), 2);
+        for c in emoji_chunks {
+            assert!(rb_core::media::utf16_len(&c) <= MAX_TELEGRAM_CHARS);
         }
     }
 

@@ -130,6 +130,14 @@ pub fn format_sigv4_timestamps(unix_secs: i64) -> (String, String) {
     (amz_date, date_stamp)
 }
 
+fn parse_ascii_digits<T: std::str::FromStr>(s: &str) -> Option<T> {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
 /// Parses `"YYYY-MM-DD"` into validated `(year, month, day)`.
 pub fn parse_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
     let s = s.trim();
@@ -140,9 +148,9 @@ pub fn parse_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
     if bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let year: i64 = s[..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
+    let year: i64 = parse_ascii_digits(&s[..4])?;
+    let month: u32 = parse_ascii_digits(&s[5..7])?;
+    let day: u32 = parse_ascii_digits(&s[8..10])?;
     if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
@@ -172,8 +180,8 @@ pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> 
     if rest.len() < 5 || rest.as_bytes()[2] != b':' {
         return None;
     }
-    let hour: i64 = rest[..2].parse().ok()?;
-    let minute: i64 = rest[3..5].parse().ok()?;
+    let hour: i64 = parse_ascii_digits(&rest[..2])?;
+    let minute: i64 = parse_ascii_digits(&rest[3..5])?;
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
         return None;
     }
@@ -184,7 +192,7 @@ pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> 
         if pos + 3 > rest.len() {
             return None;
         }
-        second = rest[pos + 1..pos + 3].parse().ok()?;
+        second = parse_ascii_digits(&rest[pos + 1..pos + 3])?;
         if !(0..=59).contains(&second) {
             return None;
         }
@@ -232,8 +240,8 @@ fn parse_rfc3339_offset(tail: &str) -> Option<i64> {
         b'-' => -1_i64,
         _ => return None,
     };
-    let h: i64 = tail[1..3].parse().ok()?;
-    let m: i64 = tail[4..6].parse().ok()?;
+    let h: i64 = parse_ascii_digits(&tail[1..3])?;
+    let m: i64 = parse_ascii_digits(&tail[4..6])?;
     if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
         return None;
     }
@@ -413,7 +421,10 @@ mod tests {
             Some((10 * 3_600, "AEST"))
         );
         assert_eq!(parse_date_ymd("未找到日期测试"), None);
+        assert_eq!(parse_date_ymd("+202-+1-+2"), None);
         assert_eq!(parse_flexible_utc_secs("今天下午三点开会啦测试时间"), None);
         assert_eq!(parse_flexible_utc_secs("2026-01-01 中文:中文"), None);
+        assert_eq!(parse_flexible_utc_secs("2026-01-01 +8:+5:-0"), None);
+        assert_eq!(parse_flexible_utc_secs("2026-01-01T00:00:00++8:+0"), None);
     }
 }

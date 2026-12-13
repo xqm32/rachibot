@@ -67,11 +67,6 @@ impl Surface {
     pub const fn supports_buttons(self) -> bool {
         matches!(self, Self::Telegram | Self::Discord)
     }
-
-    /// Returns `true` when this surface renders rich Markdown/HTML formatting.
-    pub const fn supports_markdown(self) -> bool {
-        matches!(self, Self::Telegram | Self::Discord)
-    }
 }
 
 /// Incoming bot or HTTP command request.
@@ -172,14 +167,20 @@ pub enum Role {
 impl Role {
     /// Parses a wire role string, accepting legacy Gemini `"model"` as [`Role::Assistant`].
     pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "user" => Ok(Self::User),
-            "assistant" | "model" => Ok(Self::Assistant),
-            "system" => Ok(Self::System),
-            "tool" => Ok(Self::Tool),
-            other => Err(DomainError::bad_input(format!(
-                "unknown message role {other:?}"
-            ))),
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("user") {
+            Ok(Self::User)
+        } else if trimmed.eq_ignore_ascii_case("assistant") || trimmed.eq_ignore_ascii_case("model")
+        {
+            Ok(Self::Assistant)
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Ok(Self::System)
+        } else if trimmed.eq_ignore_ascii_case("tool") {
+            Ok(Self::Tool)
+        } else {
+            Err(DomainError::bad_input(format!(
+                "unknown message role {trimmed:?}"
+            )))
         }
     }
 
@@ -208,11 +209,11 @@ impl Part {
 }
 
 #[derive(Debug, Deserialize)]
-struct WirePartDe {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: String,
+struct WirePartDe<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Cow<'a, str>,
     #[serde(default)]
     url: String,
     #[serde(rename = "mediaType", default)]
@@ -229,7 +230,8 @@ impl Serialize for Part {
                 st.end()
             }
             Self::File { url, media_type } => {
-                let mut st = serializer.serialize_struct("Part", 3)?;
+                let fields = 2 + usize::from(!media_type.is_empty());
+                let mut st = serializer.serialize_struct("Part", fields)?;
                 st.serialize_field("type", "file")?;
                 st.serialize_field("url", url)?;
                 if !media_type.is_empty() {
@@ -241,7 +243,7 @@ impl Serialize for Part {
                 // Binary uploads are never persisted inline into history.
                 let mut st = serializer.serialize_struct("Part", 2)?;
                 st.serialize_field("type", "text")?;
-                st.serialize_field("text", "[image omitted from history]")?;
+                st.serialize_field("text", "[attachment omitted from history]")?;
                 st.end()
             }
         }
@@ -251,8 +253,8 @@ impl Serialize for Part {
 impl<'de> Deserialize<'de> for Part {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let wp = WirePartDe::deserialize(deserializer)?;
-        match wp.kind.as_str() {
-            "text" => Ok(Self::Text(Arc::from(wp.text))),
+        match wp.kind.as_ref() {
+            "text" => Ok(Self::Text(Arc::from(wp.text.as_ref()))),
             "file" => Ok(Self::File {
                 url: wp.url,
                 media_type: wp.media_type,
@@ -299,8 +301,9 @@ impl Message {
 }
 
 #[derive(Debug, Deserialize)]
-struct MessageWireDe {
-    role: String,
+struct MessageWireDe<'a> {
+    #[serde(borrow)]
+    role: Cow<'a, str>,
     #[serde(default)]
     parts: SmallVec<[Part; 2]>,
 }
@@ -354,81 +357,29 @@ impl Usage {
         if self.total_tokens > 0 {
             self.total_tokens
         } else {
-            self.input_tokens + self.output_tokens
+            self.input_tokens.saturating_add(self.output_tokens)
         }
     }
 
     pub fn add(&self, other: &Self) -> Self {
-        let cost = match (self.cost, other.cost) {
-            (Some(a), Some(b)) => Some(a + b),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
+        let a = self.cost.filter(|c| c.is_finite() && *c >= 0.0);
+        let b = other.cost.filter(|c| c.is_finite() && *c >= 0.0);
+        let cost = match (a, b) {
+            (Some(x), Some(y)) => Some(x + y).filter(|c| c.is_finite()),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
             (None, None) => None,
         };
         Self {
-            input_tokens: self.input_tokens + other.input_tokens,
-            output_tokens: self.output_tokens + other.output_tokens,
-            reasoning_tokens: self.reasoning_tokens + other.reasoning_tokens,
-            total_tokens: self.effective_total() + other.effective_total(),
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(other.reasoning_tokens),
+            total_tokens: self
+                .effective_total()
+                .saturating_add(other.effective_total()),
             cost,
         }
     }
-
-    /// Serializes usage directly into a JSON string without intermediate `serde_json::Map` nodes.
-    pub fn to_last_json_string(&self, model_id: &str) -> String {
-        let wire = self.to_last_wire(model_id);
-        serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
-    }
-
-    /// Serializes usage into a compact JSON payload for `#raw` / diagnostics output.
-    pub fn to_last_json(&self, model_id: &str) -> serde_json::Value {
-        serde_json::to_value(self.to_last_wire(model_id))
-            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
-    }
-
-    const fn to_last_wire<'a>(&self, model_id: &'a str) -> LastUsageWire<'a> {
-        let nonzero = !self.is_zero();
-        LastUsageWire {
-            model_id,
-            prompt_tokens: if nonzero {
-                Some(self.input_tokens)
-            } else {
-                None
-            },
-            completion_tokens: if nonzero {
-                Some(self.output_tokens)
-            } else {
-                None
-            },
-            total_tokens: if nonzero {
-                Some(self.effective_total())
-            } else {
-                None
-            },
-            reasoning_tokens: if nonzero && self.reasoning_tokens > 0 {
-                Some(self.reasoning_tokens)
-            } else {
-                None
-            },
-            cost: if nonzero { self.cost } else { None },
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct LastUsageWire<'a> {
-    #[serde(rename = "modelId")]
-    model_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    completion_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    total_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cost: Option<f64>,
 }
 
 /// Native image generation options (`#ratio:`, `#size:`, `#bg:`, `#task:`, `#search`).
@@ -549,7 +500,7 @@ impl Target {
         }
         if let Some(rest) = cleaned.strip_prefix("gemini/") {
             let (m, variant) = split_variant(rest);
-            if m.trim().is_empty() {
+            if !is_valid_segment(m) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).gemini_model_empty
                 }));
@@ -562,7 +513,7 @@ impl Target {
         }
         if let Some(rest) = cleaned.strip_prefix("openrouter/") {
             let (m, provider, variant) = split_model_provider_variant(rest);
-            if m.trim().is_empty() {
+            if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).openrouter_model_empty
                 }));
@@ -577,7 +528,7 @@ impl Target {
         }
         if let Some(rest) = cleaned.strip_prefix("deepseek/") {
             let (m, provider, variant) = split_model_provider_variant(rest);
-            if m.trim().is_empty() {
+            if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).deepseek_model_empty
                 }));
@@ -616,7 +567,7 @@ impl Target {
                     _ => (parts[0].to_string(), parts[1..].join("/")),
                 }
             };
-            if provider.trim().is_empty() || model.trim().is_empty() {
+            if !is_valid_segment(&provider) || !is_valid_segment(&model) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).opencode_model_format
                 }));
@@ -630,7 +581,7 @@ impl Target {
         }
         if let Some(rest) = cleaned.strip_prefix("agent/") {
             let (m, provider, variant) = split_model_provider_variant(rest);
-            if m.trim().is_empty() {
+            if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).agent_model_empty
                 }));
@@ -644,7 +595,7 @@ impl Target {
             });
         }
         if let Some(rest) = cleaned.strip_prefix("jev/") {
-            if rest.trim().is_empty() {
+            if !is_valid_segment(rest) || rest.starts_with('$') {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).jev_model_empty
                 }));
@@ -656,7 +607,7 @@ impl Target {
         }
 
         let (m, provider, variant) = split_model_provider_variant(cleaned);
-        if m.trim().is_empty() {
+        if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
             return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 TEXT.get(loc).empty_model_name
             }));
@@ -669,6 +620,11 @@ impl Target {
             agent_mode: false,
         })
     }
+}
+
+fn is_valid_segment(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && !trimmed.ends_with('/') && !trimmed.starts_with('$')
 }
 
 fn is_known_reasoning_variant(s: &str) -> bool {
@@ -824,7 +780,27 @@ mod tests {
                 .contains("DeepSeek model name cannot be empty")
         );
         assert!(Target::parse("deepseek/@together").is_err());
+        assert!(Target::parse("gemini/foo/$high").is_err());
+        assert!(Target::parse("openrouter/openai/@together").is_err());
+        assert!(Target::parse("opencode/openai/gpt-5/$high").is_err());
+        assert!(Target::parse("jev/$high").is_err());
         assert!(Target::parse("openrouter/").is_err());
         assert!(Target::parse("opencode/onlyprov").is_err());
+
+        let u_max = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 10,
+            reasoning_tokens: 5,
+            total_tokens: 0,
+            cost: Some(f64::NAN),
+        };
+        assert_eq!(u_max.effective_total(), u64::MAX);
+        let added = u_max.add(&Usage {
+            input_tokens: 5,
+            cost: Some(1.5),
+            ..Default::default()
+        });
+        assert_eq!(added.input_tokens, u64::MAX);
+        assert_eq!(added.cost, Some(1.5));
     }
 }

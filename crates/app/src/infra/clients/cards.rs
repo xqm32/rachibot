@@ -199,6 +199,7 @@ impl CardRenderer {
             }));
         }
 
+        let _permit = self.http.acquire_media_permit().await?;
         let img_bytes = send_bytes(
             "CardImage",
             self.http.public_get(img_url)?.timeout(CARD_REQ_TIMEOUT),
@@ -231,9 +232,18 @@ impl CardRenderer {
             MAX_CARD_RESP_BYTES,
         )
         .await?;
+        let trimmed = v.current_game_version.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
+                &[("service", "CardVersion")],
+            ));
+        }
+        let ver = trimmed.to_string();
         let mut guard = self.cached_version.lock().await;
-        *guard = Some((v.current_game_version.clone(), Instant::now()));
-        Ok(v.current_game_version)
+        *guard = Some((ver.clone(), Instant::now()));
+        Ok(ver)
     }
 }
 

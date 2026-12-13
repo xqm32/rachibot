@@ -81,7 +81,7 @@ fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime>
     };
     builder
         .enable_all()
-        .max_blocking_threads(4)
+        .max_blocking_threads(32)
         .thread_stack_size(512 * 1024)
         .build()
         .map_err(|e| DomainError::wrap(ErrorKind::Internal, format!("build tokio runtime: {e}"), e))
@@ -198,21 +198,22 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                         ..Default::default()
                     })
                     .await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), engine.shutdown()).await;
-                let reply = res?;
-                match reply {
-                    Reply::Text { text, .. } => println!("{text}"),
-                    Reply::Json(v) => println!("{v}"),
-                    Reply::Images { urls, text } => {
-                        for url in urls {
-                            println!("{url}");
-                        }
-                        if !text.is_empty() {
-                            println!("{text}");
+                if let Ok(ref reply) = res {
+                    match reply {
+                        Reply::Text { text, .. } => println!("{text}"),
+                        Reply::Json(v) => println!("{v}"),
+                        Reply::Images { urls, text } => {
+                            for url in urls {
+                                println!("{url}");
+                            }
+                            if !text.is_empty() {
+                                println!("{text}");
+                            }
                         }
                     }
                 }
-                Ok(())
+                let _ = tokio::time::timeout(Duration::from_secs(5), engine.shutdown()).await;
+                res.map(|_| ())
             });
         }
         Command::Serve | Command::Bot => {}
@@ -222,13 +223,13 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
     let rt = build_tokio_runtime(worker_threads)?;
     rt.block_on(async move {
         let http = rachibot::infra::HttpClients::new()?;
+        let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
+        db.ping()?;
         let otel = rachibot::infra::otel::init_tracing(
             &cfg.server.log_level,
             cfg.server.otel_enabled,
             Some(http.trusted.clone()),
         );
-        let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
-        db.ping()?;
         let caps = cfg.capabilities();
         tracing::info!(
             db_path = %cfg.db_path.display(),
@@ -272,9 +273,37 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
 }
 
 fn normalize_exec_msg(raw: &str) -> String {
-    raw.strip_prefix("/x")
-        .map_or(raw, str::trim_start)
-        .to_string()
+    let trimmed = raw.trim_start();
+    if let Some(after_slash) = trimmed.strip_prefix('/') {
+        let first_seg = after_slash
+            .split(|c: char| c.is_whitespace() || matches!(c, '#' | '>' | '<'))
+            .next()
+            .unwrap_or("");
+        if first_seg.starts_with(['x', 'X']) {
+            let after_x = &after_slash[1..];
+            if after_x.is_empty() {
+                return String::new();
+            }
+            if after_x.starts_with(char::is_whitespace)
+                || matches!(
+                    after_x.as_bytes()[0],
+                    b'/' | b'#' | b'>' | b'<' | b'$' | b'\\'
+                )
+            {
+                return after_x.trim_start().to_string();
+            }
+            if !first_seg.contains('/') && rachibot::skills::is_known_command(first_seg) {
+                return after_slash.to_string();
+            }
+            let after_x_word = &first_seg[1..];
+            if !after_x_word.contains('/') && rachibot::skills::is_known_command(after_x_word) {
+                return after_x.to_string();
+            }
+        } else if !first_seg.contains('/') && rachibot::skills::is_known_command(first_seg) {
+            return after_slash.to_string();
+        }
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]
@@ -285,8 +314,15 @@ mod tests {
     #[test]
     fn exec_strips_optional_slash_x_with_whitespace() {
         assert_eq!(normalize_exec_msg("/x ping"), "ping");
+        assert_eq!(normalize_exec_msg("/X ping"), "ping");
         assert_eq!(normalize_exec_msg("/x#en help"), "#en help");
         assert_eq!(normalize_exec_msg("/x   #en   help"), "#en   help");
+        assert_eq!(normalize_exec_msg("/x/g hi"), "/g hi");
+        assert_eq!(normalize_exec_msg("/x> hi"), "> hi");
+        assert_eq!(normalize_exec_msg("/xkcd"), "xkcd");
+        assert_eq!(normalize_exec_msg("/xm"), "m");
+        assert_eq!(normalize_exec_msg("/help"), "help");
+        assert_eq!(normalize_exec_msg("/g hi"), "/g hi");
         assert_eq!(normalize_exec_msg("ping"), "ping");
     }
 }

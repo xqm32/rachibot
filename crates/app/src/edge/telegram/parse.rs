@@ -16,6 +16,7 @@ pub enum BotCommand {
     },
     Card {
         target: ReplyTarget,
+        from_user_id: i64,
         is_chs: bool,
         query: String,
         locale: Locale,
@@ -98,11 +99,7 @@ pub fn parse_update(
                     return None;
                 }
             }
-            let mut forwarded = raw_cmd_owned[1..].to_string();
-            if !tail.is_empty() {
-                forwarded.push(' ');
-                forwarded.push_str(tail);
-            }
+            let forwarded = crate::edge::common::lower_x_slash_command(&raw_cmd_owned, tail)?;
             return Some(build_x_command(msg, target, forwarded));
         }
 
@@ -130,6 +127,7 @@ pub fn parse_update(
             let locale = peek_raw_header_locale(query).unwrap_or(default_loc);
             return Some(BotCommand::Card {
                 target,
+                from_user_id: msg.from.as_ref().map_or(msg.chat.id, |u| u.id),
                 is_chs: cmd == "7s",
                 query: query.to_string(),
                 locale,
@@ -150,23 +148,8 @@ pub fn parse_update(
             }
             return Some(build_x_command(msg, target, forwarded));
         }
-        if cmd.eq_ignore_ascii_case("x") {
-            return Some(build_x_command(msg, target, tail.to_string()));
-        }
-        if cmd.len() > 1 && matches!(cmd.as_bytes()[0], b'x' | b'X') {
-            let sub = &cmd[1..];
-            if crate::skills::is_known_command(sub) {
-                let mut forwarded = sub.to_ascii_lowercase();
-                if !tail.is_empty() {
-                    forwarded.push(' ');
-                    forwarded.push_str(tail);
-                }
-                return Some(build_x_command(msg, target, forwarded));
-            }
-            if msg.chat.kind == "private" {
-                return Some(build_x_command(msg, target, raw_text.to_string()));
-            }
-            return None;
+        if let Some(forwarded) = crate::edge::common::lower_x_slash_command(cmd, tail) {
+            return Some(build_x_command(msg, target, forwarded));
         }
         if msg.chat.kind == "private" {
             return Some(build_x_command(msg, target, raw_text.to_string()));

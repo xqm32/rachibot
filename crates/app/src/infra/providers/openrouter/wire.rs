@@ -3,15 +3,17 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use rb_core::media::normalize_mime;
-use rb_core::{Message, Part, Role, Usage};
-use serde::{Deserialize, Serialize, Serializer};
+use rb_core::media::{decode_data_url, normalize_mime, strip_data_url_prefix};
+use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
 use super::OpenRouterRequest;
-use crate::infra::http::sniff_magic_mime;
-use crate::infra::providers::transport::DataUrlBase64Json;
+use crate::infra::http::{DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, sniff_magic_mime};
+use crate::infra::providers::transport::{
+    CompletionUsage, MediaBytes, MediaPayloadOut, StreamOptionsOut, estimate_base64_json_bytes,
+};
 
 #[derive(Serialize)]
 pub(super) struct ChatRequestPayload<'a> {
@@ -27,11 +29,6 @@ pub(super) struct ChatRequestPayload<'a> {
     reasoning: Option<ReasoningOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<[OpenRouterToolOut; 3]>,
-}
-
-#[derive(Serialize)]
-struct StreamOptionsOut {
-    include_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -86,22 +83,6 @@ enum ChatContentPartOut<'a> {
     File { file: FileDataOut<'a> },
 }
 
-enum MediaPayloadOut<'a> {
-    Url(&'a str),
-    InlineDataUrl { media_type: String, data: &'a [u8] },
-}
-
-impl Serialize for MediaPayloadOut<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match self {
-            Self::Url(u) => serializer.serialize_str(u),
-            Self::InlineDataUrl { media_type, data } => {
-                DataUrlBase64Json { media_type, data }.serialize(serializer)
-            }
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct ImageUrlOut<'a> {
     url: MediaPayloadOut<'a>,
@@ -116,10 +97,15 @@ struct FileDataOut<'a> {
 pub(super) fn build_chat_request<'a>(
     req: &'a OpenRouterRequest<'a>,
     stream: bool,
-) -> ChatRequestPayload<'a> {
+) -> Result<(ChatRequestPayload<'a>, usize)> {
     let mut messages = Vec::with_capacity(req.instructions.len() + req.messages.len());
+    let mut text_est = 0usize;
+    let mut media_est = 0usize;
+    let mut remaining_media = DEFAULT_MAX_MEDIA_BYTES;
+
     for inst in req.instructions {
         if !inst.is_empty() {
+            text_est = text_est.saturating_add(inst.len());
             messages.push(ChatMessageOut {
                 role: "system",
                 content: ChatMessageContentOut::Text(Cow::Borrowed(inst.as_str())),
@@ -127,27 +113,34 @@ pub(super) fn build_chat_request<'a>(
         }
     }
     for m in req.messages {
-        messages.push(to_chat_message(m));
+        if let Some(msg) = to_chat_message(m, &mut remaining_media, &mut text_est, &mut media_est)?
+        {
+            messages.push(msg);
+        }
     }
 
-    ChatRequestPayload {
-        model: req.model,
-        messages,
-        stream: stream.then_some(true),
-        stream_options: stream.then_some(StreamOptionsOut {
-            include_usage: true,
-        }),
-        provider: req
-            .provider
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|p| ProviderOnlyOut { only: [p] }),
-        reasoning: req
-            .variant
-            .and_then(parse_reasoning_effort)
-            .map(|effort| ReasoningOut { effort }),
-        tools: req.agent_mode.then_some(AGENT_TOOLS),
-    }
+    let extra_cap = text_est.saturating_add(estimate_base64_json_bytes(media_est));
+    Ok((
+        ChatRequestPayload {
+            model: req.model,
+            messages,
+            stream: stream.then_some(true),
+            stream_options: stream.then_some(StreamOptionsOut {
+                include_usage: true,
+            }),
+            provider: req
+                .provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| ProviderOnlyOut { only: [p] }),
+            reasoning: req
+                .variant
+                .and_then(parse_reasoning_effort)
+                .map(|effort| ReasoningOut { effort }),
+            tools: req.agent_mode.then_some(AGENT_TOOLS),
+        },
+        extra_cap,
+    ))
 }
 
 fn parse_reasoning_effort(variant: &str) -> Option<&'static str> {
@@ -162,49 +155,101 @@ fn parse_reasoning_effort(variant: &str) -> Option<&'static str> {
     }
 }
 
-fn to_chat_message(m: &Message) -> ChatMessageOut<'_> {
+fn combine_text_parts(parts: &[Part]) -> Cow<'_, str> {
+    if let [Part::Text(single)] = parts {
+        return Cow::Borrowed(single.as_ref());
+    }
+    let mut combined = String::new();
+    for p in parts {
+        if let Part::Text(t) = p {
+            combined.push_str(t);
+        }
+    }
+    Cow::Owned(combined)
+}
+
+fn to_chat_message<'a>(
+    m: &'a Message,
+    remaining_media: &mut usize,
+    text_est: &mut usize,
+    media_est: &mut usize,
+) -> Result<Option<ChatMessageOut<'a>>> {
     if m.role == Role::Assistant {
-        let text = if let [Part::Text(single)] = m.parts.as_slice() {
-            Cow::Borrowed(single.as_ref())
-        } else {
-            let mut combined = String::new();
-            for p in &m.parts {
-                if let Part::Text(t) = p {
-                    combined.push_str(t);
-                }
-            }
-            Cow::Owned(combined)
-        };
-        return ChatMessageOut {
+        let text = combine_text_parts(&m.parts);
+        *text_est = text_est.saturating_add(text.len());
+        return Ok(Some(ChatMessageOut {
             role: "assistant",
             content: ChatMessageContentOut::Text(text),
-        };
+        }));
+    }
+
+    let has_media = m.parts.iter().any(|p| match p {
+        Part::File { url, .. } => !url.is_empty(),
+        Part::InlineFile { data, .. } => !data.is_empty(),
+        Part::Text(_) => false,
+    });
+    if !has_media {
+        let text = combine_text_parts(&m.parts);
+        if text.is_empty() {
+            return Ok(None);
+        }
+        *text_est = text_est.saturating_add(text.len());
+        return Ok(Some(ChatMessageOut {
+            role: m.role.as_str(),
+            content: ChatMessageContentOut::Text(text),
+        }));
     }
 
     let mut items = Vec::with_capacity(m.parts.len());
     for part in &m.parts {
         match part {
             Part::Text(t) if !t.is_empty() => {
+                *text_est = text_est.saturating_add(t.len());
                 items.push(ChatContentPartOut::Text { text: t.as_ref() });
             }
             Part::File { url, media_type } if !url.is_empty() => {
+                if strip_data_url_prefix(url).is_some() {
+                    if *remaining_media == 0 {
+                        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                            HTTP_TEXT.get(loc).media_total_too_large
+                        }));
+                    }
+                    let (decoded, _) = decode_data_url(url, *remaining_media).map_err(|e| {
+                        if e.user_message().contains("exceeds") {
+                            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                                HTTP_TEXT.get(loc).media_total_too_large
+                            })
+                        } else {
+                            e
+                        }
+                    })?;
+                    *remaining_media = remaining_media.saturating_sub(decoded.len());
+                }
+                *text_est = text_est.saturating_add(url.len());
                 if normalize_mime(media_type) == "application/pdf" {
                     let fname = filename_from_url(url, "document.pdf");
                     items.push(ChatContentPartOut::File {
                         file: FileDataOut {
-                            file_data: MediaPayloadOut::Url(url.as_str()),
+                            file_data: MediaPayloadOut::Url(Cow::Borrowed(url.as_str())),
                             filename: Cow::Owned(fname),
                         },
                     });
                 } else {
                     items.push(ChatContentPartOut::ImageUrl {
                         image_url: ImageUrlOut {
-                            url: MediaPayloadOut::Url(url.as_str()),
+                            url: MediaPayloadOut::Url(Cow::Borrowed(url.as_str())),
                         },
                     });
                 }
             }
             Part::InlineFile { data, media_type } if !data.is_empty() => {
+                if data.len() > *remaining_media {
+                    return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                        HTTP_TEXT.get(loc).media_total_too_large
+                    }));
+                }
+                *remaining_media -= data.len();
+                *media_est = media_est.saturating_add(data.len());
                 let mut mt = normalize_mime(media_type);
                 if mt.is_empty() {
                     mt = sniff_magic_mime(data).to_string();
@@ -212,7 +257,7 @@ fn to_chat_message(m: &Message) -> ChatMessageOut<'_> {
                 let is_pdf = mt == "application/pdf";
                 let payload = MediaPayloadOut::InlineDataUrl {
                     media_type: mt,
-                    data: data.as_ref(),
+                    data: MediaBytes::Borrowed(data.as_ref()),
                 };
                 if is_pdf {
                     items.push(ChatContentPartOut::File {
@@ -230,10 +275,13 @@ fn to_chat_message(m: &Message) -> ChatMessageOut<'_> {
             _ => {}
         }
     }
-    ChatMessageOut {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ChatMessageOut {
         role: m.role.as_str(),
         content: ChatMessageContentOut::Parts(items),
-    }
+    }))
 }
 
 fn filename_from_url(raw_url: &str, fallback: &str) -> String {
@@ -257,7 +305,8 @@ pub(super) struct ChatCompletionResponse<'a> {
     pub(super) model: String,
     #[serde(borrow)]
     pub(super) choices: Vec<ChatChoice<'a>>,
-    pub(super) usage: Option<ChatUsage>,
+    pub(super) usage: Option<CompletionUsage>,
+    pub(super) error: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -265,6 +314,7 @@ pub(super) struct ChatCompletionResponse<'a> {
 pub(super) struct ChatChoice<'a> {
     #[serde(borrow)]
     pub(super) message: ChatAssistantMessage<'a>,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -292,42 +342,11 @@ pub(super) struct ChatImageUrl<'a> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatUsage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    total_tokens: u64,
-    completion_tokens_details: Option<CompletionTokensDetails>,
-    cost: Option<f64>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct CompletionTokensDetails {
-    reasoning_tokens: Option<u64>,
-}
-
-impl ChatUsage {
-    pub(super) fn into_domain(self) -> Usage {
-        Usage {
-            input_tokens: self.prompt_tokens,
-            output_tokens: self.completion_tokens,
-            reasoning_tokens: self
-                .completion_tokens_details
-                .and_then(|d| d.reasoning_tokens)
-                .unwrap_or(0),
-            total_tokens: self.total_tokens,
-            cost: self.cost,
-        }
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
 pub(super) struct ChatStreamChunk<'a> {
     pub(super) model: String,
     #[serde(borrow)]
     pub(super) choices: Vec<ChatStreamChoice<'a>>,
-    pub(super) usage: Option<ChatUsage>,
+    pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,
 }
 
@@ -336,6 +355,7 @@ pub(super) struct ChatStreamChunk<'a> {
 pub(super) struct ChatStreamChoice<'a> {
     #[serde(borrow)]
     pub(super) delta: ChatStreamDelta<'a>,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -392,7 +412,8 @@ mod tests {
             instructions: &inst,
             messages: &msgs,
         };
-        let payload = serde_json::to_value(build_chat_request(&req, true)).unwrap();
+        let (built, _) = build_chat_request(&req, true).unwrap();
+        let payload = serde_json::to_value(built).unwrap();
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["provider"]["only"][0], "anthropic");
         assert_eq!(payload["reasoning"]["effort"], "high");
@@ -404,23 +425,29 @@ mod tests {
     }
 
     #[test]
-    fn inline_file_serializes_streaming_data_urls() {
+    fn inline_file_serializes_streaming_data_urls_and_enforces_budget() {
         let inst: Vec<String> = Vec::new();
         let pdf_bytes = b"%PDF-1.7\n";
         let png_bytes = b"\x89PNG\r\n\x1a\nfake";
-        let msgs = vec![Message {
-            role: Role::User,
-            parts: smallvec::smallvec![
-                Part::InlineFile {
-                    data: bytes::Bytes::from_static(pdf_bytes),
-                    media_type: "application/pdf".to_string(),
-                },
-                Part::InlineFile {
-                    data: bytes::Bytes::from_static(png_bytes),
-                    media_type: String::new(),
-                },
-            ],
-        }];
+        let msgs = vec![
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::text("plain text")],
+            },
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![
+                    Part::InlineFile {
+                        data: bytes::Bytes::from_static(pdf_bytes),
+                        media_type: "application/pdf".to_string(),
+                    },
+                    Part::InlineFile {
+                        data: bytes::Bytes::from_static(png_bytes),
+                        media_type: String::new(),
+                    },
+                ],
+            },
+        ];
         let req = OpenRouterRequest {
             model: "google/gemini-2.5-pro",
             provider: None,
@@ -429,11 +456,13 @@ mod tests {
             instructions: &inst,
             messages: &msgs,
         };
-        let payload = serde_json::to_value(build_chat_request(&req, false)).unwrap();
-        let file_url = payload["messages"][0]["content"][0]["file"]["file_data"]
+        let (built, _) = build_chat_request(&req, false).unwrap();
+        let payload = serde_json::to_value(built).unwrap();
+        assert_eq!(payload["messages"][0]["content"], "plain text");
+        let file_url = payload["messages"][1]["content"][0]["file"]["file_data"]
             .as_str()
             .unwrap();
-        let img_url = payload["messages"][0]["content"][1]["image_url"]["url"]
+        let img_url = payload["messages"][1]["content"][1]["image_url"]["url"]
             .as_str()
             .unwrap();
         assert!(file_url.starts_with("data:application/pdf;base64,"));
@@ -446,5 +475,23 @@ mod tests {
             rb_core::media::decode_data_url(img_url, 1024).unwrap().0,
             png_bytes
         );
+
+        let oversized_data_url = format!("data:image/png;base64,{}", "AAAA".repeat(9_000_000));
+        let bad_msgs = vec![Message {
+            role: Role::User,
+            parts: smallvec::smallvec![Part::File {
+                url: oversized_data_url,
+                media_type: "image/png".to_string(),
+            }],
+        }];
+        let bad_req = OpenRouterRequest {
+            model: "google/gemini-2.5-pro",
+            provider: None,
+            variant: None,
+            agent_mode: false,
+            instructions: &inst,
+            messages: &bad_msgs,
+        };
+        assert!(build_chat_request(&bad_req, false).is_err());
     }
 }

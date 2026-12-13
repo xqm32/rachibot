@@ -208,41 +208,6 @@ impl<'a> RawNamespace<'a> {
         })
     }
 
-    /// Atomically clears all existing keys under `scope` and inserts `(key, value)` inside one transaction.
-    pub fn replace_scope_entry(
-        &self,
-        scope: &str,
-        key: &str,
-        value: &str,
-        now_unix: i64,
-        expires_at: Option<i64>,
-    ) -> Result<()> {
-        self.db.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err("begin plugin_kv replace_scope_entry"))?;
-            {
-                let mut del_stmt = tx
-                    .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2")
-                    .map_err(sqlite_err("prepare delete replace_scope_entry"))?;
-                del_stmt
-                    .execute(params![self.ns, scope])
-                    .map_err(sqlite_err("delete replace_scope_entry"))?;
-                let mut ins_stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )
-                    .map_err(sqlite_err("prepare insert replace_scope_entry"))?;
-                ins_stmt
-                    .execute(params![self.ns, scope, key, value, now_unix, expires_at])
-                    .map_err(sqlite_err("insert replace_scope_entry"))?;
-            }
-            tx.commit()
-                .map_err(sqlite_err("commit plugin_kv replace_scope_entry"))
-        })
-    }
-
     /// Atomically reads, mutates, and writes/deletes `(scope, key)` inside `BEGIN IMMEDIATE`.
     pub fn update_raw<R>(
         &self,
@@ -429,7 +394,7 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
         };
         serde_json::from_str(&raw)
             .map(Some)
-            .map_err(|e| decode_err(self.raw.ns, &e))
+            .map_err(|e| decode_err(self.raw.ns, e))
     }
 
     /// Persists `value` without expiration.
@@ -446,7 +411,7 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
         now_unix: i64,
         expires_at: Option<i64>,
     ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(|e| encode_err(self.raw.ns, &e))?;
+        let json = serde_json::to_string(value).map_err(|e| encode_err(self.raw.ns, e))?;
         self.raw.set(scope, key, &json, now_unix, expires_at)
     }
 
@@ -463,14 +428,14 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
         self.raw
             .update_raw(scope, key, now_unix, expires_at, |raw| {
                 let val: Option<T> = match raw {
-                    Some(s) => Some(serde_json::from_str(s).map_err(|e| decode_err(ns, &e))?),
+                    Some(s) => Some(serde_json::from_str(s).map_err(|e| decode_err(ns, e))?),
                     None => None,
                 };
                 let (action, out) = f(val)?;
                 let encoded = match action {
                     KvMutation::Unchanged => None,
                     KvMutation::Set(next) => Some(Some(
-                        serde_json::to_string(&next).map_err(|e| encode_err(ns, &e))?,
+                        serde_json::to_string(&next).map_err(|e| encode_err(ns, e))?,
                     )),
                     KvMutation::Delete => Some(None),
                 };
@@ -491,13 +456,13 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
         self.raw
             .update_raw(scope, key, now_unix, expires_at, |raw| {
                 let mut val: Option<T> = match raw {
-                    Some(s) => Some(serde_json::from_str(s).map_err(|e| decode_err(ns, &e))?),
+                    Some(s) => Some(serde_json::from_str(s).map_err(|e| decode_err(ns, e))?),
                     None => None,
                 };
                 let out = f(&mut val)?;
                 let serialized = match val {
                     Some(ref inner) => {
-                        Some(serde_json::to_string(inner).map_err(|e| encode_err(ns, &e))?)
+                        Some(serde_json::to_string(inner).map_err(|e| encode_err(ns, e))?)
                     }
                     None => None,
                 };
@@ -515,43 +480,40 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
         self.raw.delete_scope(scope)
     }
 
-    /// Atomically clears `scope` and writes `(key, value)` encoded as JSON.
-    pub fn replace_scope_entry(
-        &self,
-        scope: &str,
-        key: &str,
-        value: &T,
-        now_unix: i64,
-        expires_at: Option<i64>,
-    ) -> Result<()> {
-        let json = serde_json::to_string(value).map_err(|e| encode_err(self.raw.ns, &e))?;
-        self.raw
-            .replace_scope_entry(scope, key, &json, now_unix, expires_at)
-    }
-
     /// Lists and JSON-decodes all non-expired `(key, value)` pairs under `scope`.
     pub fn list_scope(&self, scope: &str, now_unix: i64) -> Result<Vec<(String, T)>> {
         let rows = self.raw.list_scope(scope, now_unix)?;
         let mut out = Vec::with_capacity(rows.len());
         for entry in rows {
-            let parsed =
-                serde_json::from_str(&entry.value).map_err(|e| decode_err(self.raw.ns, &e))?;
-            out.push((entry.key, parsed));
+            match serde_json::from_str(&entry.value) {
+                Ok(parsed) => out.push((entry.key, parsed)),
+                Err(err) => {
+                    tracing::warn!(
+                        ns = self.raw.ns,
+                        scope,
+                        key = entry.key,
+                        %err,
+                        "skipping corrupt plugin_kv entry"
+                    );
+                }
+            }
         }
         Ok(out)
     }
 }
 
-fn encode_err(ns: &str, err: &serde_json::Error) -> DomainError {
-    DomainError::new(
+fn encode_err(ns: &str, err: serde_json::Error) -> DomainError {
+    DomainError::wrap(
         ErrorKind::Internal,
         format!("encode plugin_kv namespace {ns:?}: {err}"),
+        err,
     )
 }
 
-fn decode_err(ns: &str, err: &serde_json::Error) -> DomainError {
-    DomainError::new(
+fn decode_err(ns: &str, err: serde_json::Error) -> DomainError {
+    DomainError::wrap(
         ErrorKind::Unavailable,
         format!("decode plugin_kv namespace {ns:?}: {err}"),
+        err,
     )
 }

@@ -60,12 +60,11 @@ pub(crate) fn parse_fx_query(msg: &str) -> Option<FxQuery> {
     if trimmed.is_empty() {
         return None;
     }
-    let (explicit_fx, body) = if let Some(rest) = trimmed
-        .strip_prefix("fx")
-        .or_else(|| trimmed.strip_prefix("FX"))
-        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    let (explicit_fx, body) = if trimmed.len() >= 2
+        && trimmed[..2].eq_ignore_ascii_case("fx")
+        && (trimmed.len() == 2 || trimmed[2..].starts_with(char::is_whitespace))
     {
-        (true, rest.trim_start())
+        (true, trimmed[2..].trim_start())
     } else {
         (false, trimmed)
     };
@@ -143,10 +142,17 @@ pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOu
     let payload: ErApiResp = ctx
         .get_json_with(&url, &[("Accept", "application/json")])
         .await?;
-    let Some(&rate) = payload.rates.get(&q.to).filter(|&&r| r > 0.0) else {
+    let Some(&rate) = payload
+        .rates
+        .get(&q.to)
+        .filter(|&&r| r.is_finite() && r > 0.0)
+    else {
         return Err(ctx.not_found(txt.rate_not_found, &[("to", &q.to)]));
     };
     let converted = q.amount * rate;
+    if !converted.is_finite() {
+        return Err(ctx.not_found(txt.rate_not_found, &[("to", &q.to)]));
+    }
     if ctx.has_tag("raw") {
         return ctx.reply_json(serde_json::json!({
             "amount": q.amount,

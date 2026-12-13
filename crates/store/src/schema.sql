@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS entry_revisions (
     updated_by TEXT    NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_entry_revisions_lookup ON entry_revisions (kind, name, id);
+CREATE INDEX IF NOT EXISTS idx_entry_revisions_lookup ON entry_revisions (kind, name);
 
 CREATE TABLE IF NOT EXISTS user_prefs (
     user_id         TEXT NOT NULL,
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS session_turns (
     messages_json TEXT    NOT NULL,
     created_at    INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_session_turns_session ON session_turns (session_id, id);
+CREATE INDEX IF NOT EXISTS idx_session_turns_session ON session_turns (session_id);
 
 CREATE TABLE IF NOT EXISTS session_usage (
     user_id        TEXT    NOT NULL,

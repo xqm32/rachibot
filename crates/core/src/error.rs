@@ -75,7 +75,7 @@ impl ErrorKind {
                 kind: Self::Internal,
                 http_status: 500,
                 is_client: false,
-                retryable: true,
+                retryable: false,
             },
         }
     }
@@ -311,7 +311,9 @@ impl DomainError {
     /// Returns the transport [`ErrorSpec`] for this error.
     pub fn spec(&self) -> ErrorSpec {
         if let Some(status) = self.0.http_status {
-            return ErrorKind::from_http_status(status);
+            let mut spec = ErrorKind::from_http_status(status);
+            spec.kind = self.0.kind;
+            return spec;
         }
         self.0.kind.spec()
     }
@@ -329,19 +331,17 @@ impl DomainError {
             }
             ErrorMessage::Raw(raw) => {
                 if !raw.is_empty() {
-                    let extracted = extract_error_message(raw);
-                    if !extracted.is_empty() {
-                        return if extracted == raw.as_ref() {
-                            Cow::Borrowed(raw.as_ref())
-                        } else {
-                            Cow::Owned(extracted)
-                        };
+                    match extract_error_message(raw) {
+                        Cow::Borrowed(s) if !s.is_empty() => return Cow::Borrowed(s),
+                        Cow::Owned(s) if !s.is_empty() => return Cow::Owned(s),
+                        _ => {}
                     }
                 }
                 if let Some(src) = &self.0.source {
-                    let extracted = extract_error_message(&src.to_string());
+                    let src_str = src.to_string();
+                    let extracted = extract_error_message(&src_str);
                     if !extracted.is_empty() {
-                        return Cow::Owned(extracted);
+                        return Cow::Owned(extracted.into_owned());
                     }
                 }
                 Cow::Borrowed(self.0.kind.label())
@@ -355,22 +355,23 @@ impl DomainError {
     }
 }
 
+/// Extracts a concise plain-text message from a decoded upstream JSON error value.
+pub fn extract_error_message_from_value(v: &Value) -> String {
+    extract_from_json_value(v, 0)
+}
+
 /// Extracts a clean plain-text message from raw upstream error text,
 /// stripping embedded JSON containers while preserving ordinary plain-text errors.
-pub fn extract_error_message(raw: &str) -> String {
+pub fn extract_error_message(raw: &str) -> Cow<'_, str> {
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_JSON_PROBES: usize = 16;
 
     let mut s = raw.trim();
     if s.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     if s.len() > MAX_SCAN_BYTES {
-        let mut end = MAX_SCAN_BYTES;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s = &s[..end];
+        s = &s[..s.floor_char_boundary(MAX_SCAN_BYTES)];
     }
 
     let mut i = 0;
@@ -383,7 +384,7 @@ pub fn extract_error_message(raw: &str) -> String {
         probes += 1;
         if let Some((parsed, trailing_non_empty)) = decode_json_container(&s[idx..]) {
             let msg = extract_from_json_value(&parsed, 0);
-            if msg.is_empty() && parsed.is_array() && trailing_non_empty {
+            if msg.is_empty() && (parsed.is_array() || trailing_non_empty) {
                 i = idx + 1;
                 continue;
             }
@@ -392,20 +393,24 @@ pub fn extract_error_message(raw: &str) -> String {
                 .trim();
             if !msg.is_empty() {
                 if !prefix.is_empty() && !prefix.starts_with("API error occurred") {
-                    return format!("{prefix}: {msg}");
+                    return Cow::Owned(format!("{prefix}: {msg}"));
                 }
-                return msg;
+                return Cow::Owned(msg);
             }
             if !prefix.is_empty() {
-                return prefix.to_string();
+                if prefix.starts_with("API error occurred") {
+                    return Cow::Borrowed("upstream request failed");
+                }
+                i = idx + 1;
+                continue;
             }
-            return "upstream request failed".to_string();
+            return Cow::Borrowed(s);
         }
         // Advance to next UTF-8 boundary past `{` or `[` (both are 1 ASCII byte).
         i = idx + 1;
     }
 
-    s.to_string()
+    Cow::Borrowed(s)
 }
 
 fn decode_json_container(s: &str) -> Option<(Value, bool)> {
@@ -425,6 +430,9 @@ fn extract_from_json_value(v: &Value, depth: u8) -> String {
     }
     match v {
         Value::String(text) => {
+            if depth == 0 {
+                return String::new();
+            }
             let s = text.trim();
             if s.is_empty() {
                 return String::new();
@@ -477,6 +485,10 @@ fn extract_from_json_value(v: &Value, depth: u8) -> String {
         }
         Value::Array(items) => {
             for item in items {
+                // Avoid extracting scalar strings from plain-text bracket lists such as `["foo"]`.
+                if depth == 0 && !matches!(item, Value::Object(_) | Value::Array(_)) {
+                    continue;
+                }
                 let msg = extract_from_json_value(item, depth + 1);
                 if !msg.is_empty() {
                     return msg;
@@ -512,6 +524,17 @@ mod tests {
             extract_error_message("[warn] upstream timeout"),
             "[warn] upstream timeout"
         );
+        assert_eq!(
+            extract_error_message("expected items, got []"),
+            "expected items, got []"
+        );
+        assert_eq!(extract_error_message("got {}"), "got {}");
+        assert_eq!(extract_error_message("{}"), "{}");
+        assert_eq!(
+            extract_error_message(r#"invalid tag ["foo"] in field x"#),
+            r#"invalid tag ["foo"] in field x"#
+        );
+        assert!(!ErrorKind::Internal.spec().retryable);
         let pathological = "{".repeat(100_000);
         let res = extract_error_message(&pathological);
         assert!(res.len() <= 64 * 1024);

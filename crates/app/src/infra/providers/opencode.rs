@@ -13,7 +13,7 @@ use crate::config::Secret;
 use crate::infra::http::{HTTP_TEXT, read_bytes_limited, service_not_configured};
 use crate::infra::providers::GenerateOutput;
 use crate::infra::providers::transport::{
-    map_decode_error, map_http_status_error, map_transport_error,
+    map_decode_error, map_http_status_error, map_transport_error, read_error_body,
 };
 
 fn encode_path_segment(s: &str) -> String {
@@ -288,10 +288,15 @@ impl OpenCodeClient {
             .await
             .map_err(|e| map_transport_error("OpenCode", &e))?;
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_OPENCODE_RESP_BYTES).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("OpenCode", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error(
+                "OpenCode",
+                status.as_u16(),
+                &err_bytes,
+            ));
         }
+        let bytes = read_bytes_limited(resp, MAX_OPENCODE_RESP_BYTES).await?;
         if bytes.is_empty() {
             return Ok(T::default());
         }

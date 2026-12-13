@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
-use rb_core::media::truncate_chars;
+use rb_core::media::{truncate_utf16, utf16_len};
 use rb_core::time::now_unix_secs;
 use rb_core::{Request, Result, SessionKey, Surface};
 use tracing::Instrument as _;
@@ -31,7 +31,7 @@ static TEXT: LocaleTable<TelegramText> = LocaleTable {
         card_choose: "🔍 Multiple cards matched \"{query}\"; tap to choose:",
     },
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::edge::common::{build_card_suggestion_rows, parse_card_callback};
@@ -53,18 +53,20 @@ pub struct TelegramBot {
     api: TelegramApi,
     semaphore: Arc<Semaphore>,
     bot_username: Arc<RwLock<Option<String>>>,
+    get_me_lock: Arc<AsyncMutex<()>>,
 }
 
 impl TelegramBot {
     /// Builds a [`TelegramBot`] sharing `engine`'s runtime HTTP client pool.
     pub fn new(engine: Arc<Engine>) -> Self {
         let token = engine.config().telegram.bot_token.as_str();
-        let api = TelegramApi::new(token, engine.runtime().http.trusted.clone());
+        let api = TelegramApi::new(token, engine.runtime().http.clone());
         Self {
             engine,
             api,
             semaphore: Arc::new(Semaphore::new(MAX_BOT_CONCURRENT_JOBS)),
             bot_username: Arc::new(RwLock::new(None)),
+            get_me_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
@@ -186,6 +188,10 @@ impl TelegramBot {
         if !self.api.configured() {
             return String::new();
         }
+        let _guard = self.get_me_lock.lock().await;
+        if let Some(cached) = self.bot_username.read().as_ref() {
+            return cached.clone();
+        }
         match self.api.get_me().await {
             Ok(username) if !username.is_empty() => {
                 *self.bot_username.write() = Some(username.clone());
@@ -200,12 +206,6 @@ impl TelegramBot {
     }
 
     async fn process_update(&self, upd: Update) {
-        let username = self.resolve_bot_username(&upd).await;
-        let strict_mention = self.api.configured() && username.is_empty();
-        let Some(cmd) = parse_update(&upd, &username, strict_mention) else {
-            return;
-        };
-
         let lease = if upd.update_id > 0 {
             let Some(lease) = self
                 .engine
@@ -219,6 +219,15 @@ impl TelegramBot {
             Some(lease)
         } else {
             None
+        };
+
+        let username = self.resolve_bot_username(&upd).await;
+        let strict_mention = self.api.configured() && username.is_empty();
+        let Some(cmd) = parse_update(&upd, &username, strict_mention) else {
+            if let Some(l) = lease {
+                l.commit();
+            }
+            return;
         };
 
         match cmd {
@@ -250,12 +259,14 @@ impl TelegramBot {
             }
             BotCommand::Card {
                 target,
+                from_user_id,
                 is_chs,
                 query,
                 locale,
             } => {
+                let qq = from_user_id.to_string();
                 let _ = self.api.send_chat_action(target, "typing").await;
-                if let Err(err) = self.handle_card(target, is_chs, &query, locale).await {
+                if let Err(err) = self.handle_card(&qq, target, is_chs, &query, locale).await {
                     let msg = err.render(locale);
                     let _ = self.api.send_message(target, &msg, false, &[]).await;
                 }
@@ -325,11 +336,13 @@ impl TelegramBot {
 
     async fn handle_card(
         &self,
+        qq: &str,
         target: ReplyTarget,
         is_chs: bool,
         query: &str,
         loc: Locale,
     ) -> Result<()> {
+        self.engine.check_rate_limit(qq, loc)?;
         if query.trim().is_empty() {
             let cmd = if is_chs { "/7s" } else { "/card" };
             return Err(rb_core::DomainError::bad_input(rb_core::ui::usage(
@@ -375,16 +388,16 @@ impl TelegramBot {
         from_user_name: String,
         data: String,
     ) {
+        let qq = from_user_id.to_string();
         if let Some((is_chs, loc, card_name)) = parse_card_callback(&data) {
             let _ = self.api.answer_callback_query(&query_id, "").await;
-            if let Err(err) = self.handle_card(target, is_chs, card_name, loc).await {
+            if let Err(err) = self.handle_card(&qq, target, is_chs, card_name, loc).await {
                 let msg = err.render(loc);
                 let _ = self.api.send_message(target, &msg, false, &[]).await;
             }
             return;
         }
 
-        let qq = from_user_id.to_string();
         let group = chat_group(&TgChat {
             id: target.chat_id,
             kind: chat_type,
@@ -396,7 +409,11 @@ impl TelegramBot {
             return;
         };
 
-        let is_command = matches!(action, CallbackAction::Command(_));
+        let is_followup = matches!(action, CallbackAction::FollowupCommand(_));
+        let is_command = matches!(
+            action,
+            CallbackAction::Command(_) | CallbackAction::FollowupCommand(_)
+        );
         if is_command {
             let _ = self.api.answer_callback_query(&query_id, "").await;
         }
@@ -424,7 +441,7 @@ impl TelegramBot {
                     now_unix_secs(),
                 )
             }
-            CallbackAction::Command(cmd_text) => {
+            CallbackAction::Command(cmd_text) | CallbackAction::FollowupCommand(cmd_text) => {
                 self.engine
                     .execute(Request {
                         qq,
@@ -439,6 +456,9 @@ impl TelegramBot {
         };
 
         match res {
+            Ok(reply) if is_followup => {
+                stream::deliver_final_reply(&self.api, target.without_reply(), None, reply).await;
+            }
             Ok(reply) => {
                 let (text, buttons) = match reply {
                     rb_core::Reply::Text { text, buttons } => (text, buttons),
@@ -448,10 +468,10 @@ impl TelegramBot {
                     ),
                 };
                 let html = markdown_to_telegram_html(&text);
-                let (body, is_html) = if html.chars().count() <= MAX_TELEGRAM_CHARS {
+                let (body, is_html) = if utf16_len(&html) <= MAX_TELEGRAM_CHARS {
                     (html.as_str(), true)
                 } else {
-                    (truncate_chars(text.as_ref(), MAX_TELEGRAM_CHARS), false)
+                    (truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS), false)
                 };
                 let _ = self
                     .api
@@ -464,7 +484,7 @@ impl TelegramBot {
             Err(err) => {
                 if is_command {
                     let raw = err.user_message();
-                    let msg = truncate_chars(raw.as_ref(), MAX_TELEGRAM_CHARS);
+                    let msg = truncate_utf16(raw.as_ref(), MAX_TELEGRAM_CHARS);
                     let _ = self
                         .api
                         .send_message(target.without_reply(), msg, false, &[])

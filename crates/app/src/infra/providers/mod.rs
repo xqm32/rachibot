@@ -34,7 +34,6 @@ pub struct GenerateRequest<'a> {
     pub messages: &'a [Message],
     pub image_opts: Option<&'a ImageOptions>,
     pub jev_rule_yaml: Option<&'a str>,
-    pub enriched_text: &'a str,
     pub raw_msg: &'a str,
     pub raw_ref: &'a str,
     pub user_id: &'a str,
@@ -52,21 +51,27 @@ pub struct Providers {
 impl Providers {
     /// Builds all upstream provider clients from [`Config`] and shared [`HttpClients`].
     pub fn from_config(cfg: &Config, http: &HttpClients) -> Self {
+        let mut gemini = GeminiClient::new(
+            cfg.providers.google_api_key.as_str(),
+            &cfg.providers.google_genai_api_version,
+            http.clone(),
+        );
+        if !cfg.providers.gemini_base_url.is_empty() {
+            gemini = gemini.with_base_url(&cfg.providers.gemini_base_url);
+        }
+        let mut openrouter =
+            OpenRouterClient::new(cfg.providers.openrouter_api_key.as_str(), http.clone());
+        if !cfg.providers.openrouter_base_url.is_empty() {
+            openrouter = openrouter.with_base_url(&cfg.providers.openrouter_base_url);
+        }
         Self {
-            gemini: GeminiClient::new(
-                cfg.providers.google_api_key.as_str(),
-                &cfg.providers.google_genai_api_version,
-                http.clone(),
-            ),
+            gemini,
             deepseek: DeepSeekClient::new(
                 cfg.providers.deepseek_api_key.as_str(),
                 &cfg.providers.deepseek_base_url,
                 http.clone(),
             ),
-            openrouter: OpenRouterClient::new(
-                cfg.providers.openrouter_api_key.as_str(),
-                http.clone(),
-            ),
+            openrouter,
             opencode: OpenCodeClient::new(
                 &cfg.providers.opencode_url,
                 cfg.providers.opencode_server_password.as_str(),
@@ -134,10 +139,31 @@ impl Providers {
                     .await
             }
             Target::Jev { model, .. } => {
-                let state = if req.enriched_text.is_empty() {
+                let mut joined = String::new();
+                for inst in req.instructions {
+                    if !inst.trim().is_empty() {
+                        if !joined.is_empty() {
+                            joined.push_str("\n\n");
+                        }
+                        joined.push_str(inst.trim());
+                    }
+                }
+                for msg in req.messages {
+                    for part in &msg.parts {
+                        if let rb_core::Part::Text(t) = part
+                            && !t.trim().is_empty()
+                        {
+                            if !joined.is_empty() {
+                                joined.push_str("\n\n");
+                            }
+                            joined.push_str(t.trim());
+                        }
+                    }
+                }
+                let state = if joined.is_empty() {
                     req.raw_msg
                 } else {
-                    req.enriched_text
+                    joined.as_str()
                 };
                 self.openrouter
                     .decide(model, state, req.jev_rule_yaml.unwrap_or(""), req.user_id)

@@ -518,21 +518,13 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.surface().supports_buttons() {
         body.push_str(txt.logs_footer);
     }
-    let btn_count = count.min(10);
-    let mut buttons = Vec::new();
-    let mut cur = Vec::new();
-    for i in 1..=btn_count {
-        cur.push(ActionButton {
+    let btn_items: Vec<ActionButton> = (1..=count.min(10))
+        .map(|i| ActionButton {
             label: format!("📥 #{i}"),
-            data: format!("cmd:log {i}"),
-        });
-        if cur.len() == 5 {
-            buttons.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        buttons.push(cur);
-    }
+            data: format!("fcmd:log {i}"),
+        })
+        .collect();
+    let buttons = rb_core::ui::pack_button_rows(btn_items, 5);
     ctx.reply_buttons(body, buttons)
 }
 

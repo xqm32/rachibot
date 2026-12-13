@@ -9,10 +9,10 @@ use serde::Deserialize;
 use smallvec::SmallVec;
 
 use self::wire::{
-    GeminiBytes, GeminiContentOut, GeminiGenerateRequest, GeminiGenerationConfig,
-    GeminiInlineDataOut, GeminiPartOut, GeminiResponse, GeminiSystemInstruction,
-    GeminiThinkingConfig, SseChunkState, build_image_config, classify_finish_reason,
-    parse_full_response, parse_sse_chunk, parse_thinking_level, supports_image_search_grounding,
+    GeminiContentOut, GeminiGenerateRequest, GeminiGenerationConfig, GeminiInlineDataOut,
+    GeminiPartOut, GeminiResponse, GeminiSystemInstruction, GeminiThinkingConfig, SseChunkState,
+    build_image_config, classify_finish_reason, empty_stream_error, parse_full_response,
+    parse_sse_chunk, parse_thinking_level, supports_image_search_grounding,
 };
 use crate::config::Secret;
 use crate::infra::http::{
@@ -20,7 +20,8 @@ use crate::infra::http::{
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
-    SseFrameParser, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
+    MediaBytes, SseFrameParser, encode_json_with_capacity, estimate_base64_json_bytes,
+    map_decode_error, map_http_status_error, map_transport_error, missing_api_key, read_error_body,
 };
 use crate::infra::providers::{GenerateOutput, ProviderEvent, ProviderStream};
 use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
@@ -48,12 +49,13 @@ pub struct GeminiClient {
 }
 
 fn validate_model_name(model: &str) -> Result<&str> {
-    if model.is_empty()
-        || model.contains("..")
-        || model.starts_with('/')
-        || model.ends_with('/')
-        || model.contains("//")
-        || !model
+    let normalized = model.strip_prefix("models/").unwrap_or(model);
+    if normalized.is_empty()
+        || normalized.contains("..")
+        || normalized.starts_with('/')
+        || normalized.ends_with('/')
+        || normalized.contains("//")
+        || !normalized
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
     {
@@ -61,7 +63,7 @@ fn validate_model_name(model: &str) -> Result<&str> {
             "invalid Gemini model name: {model:?}"
         )));
     }
-    Ok(model)
+    Ok(normalized)
 }
 
 impl GeminiClient {
@@ -85,7 +87,10 @@ impl GeminiClient {
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            self.base_url = trimmed;
+        }
         self
     }
 
@@ -101,9 +106,8 @@ impl GeminiClient {
     }
 
     async fn serialize_request_body(&self, req: &GeminiRequest<'_>) -> Result<Vec<u8>> {
-        let body = self.build_request_body(req).await?;
-        serde_json::to_vec(&body)
-            .map_err(|e| DomainError::internal(format!("encode Gemini request: {e}")))
+        let (body, extra_cap) = self.build_request_body(req).await?;
+        encode_json_with_capacity(&body, extra_cap, "Gemini")
     }
 
     /// Executes a non-streaming `generateContent` request (ideal for native image models & `#vs`).
@@ -127,10 +131,11 @@ impl GeminiClient {
             .map_err(|e| map_transport_error("Gemini", &e))?;
 
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_GEMINI_RESP_BYTES).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("Gemini", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error("Gemini", status.as_u16(), &err_bytes));
         }
+        let bytes = read_bytes_limited(resp, MAX_GEMINI_RESP_BYTES).await?;
 
         let parsed: GeminiResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
@@ -161,20 +166,17 @@ impl GeminiClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let err_bytes = read_bytes_limited(resp, 512 * 1024)
-                .await
-                .unwrap_or_default();
+            let err_bytes = read_error_body(resp).await;
             return Err(map_http_status_error("Gemini", status.as_u16(), &err_bytes));
         }
 
         let model_fallback = model.to_string();
-        let is_image = is_gemini_image_model(model);
         Ok(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
                 let mut byte_stream = resp.bytes_stream();
                 let mut sse = SseFrameParser::default();
-                let mut st = SseChunkState::new(model_fallback, is_image);
+                let mut st = SseChunkState::new(model_fallback);
 
                 while let Some(chunk_res) = byte_stream.next().await {
                     let chunk = match chunk_res {
@@ -214,11 +216,14 @@ impl GeminiClient {
                         return;
                     }
                 }
-                if !st.saw_output
-                    && let Some(reason) = st.last_finish_reason.as_deref()
-                    && reason != "STOP"
-                {
-                    let _ = tx.send(Err(classify_finish_reason(reason))).await;
+                if !st.saw_output {
+                    if let Some(reason) = st.last_finish_reason.as_deref()
+                        && reason != "STOP"
+                    {
+                        let _ = tx.send(Err(classify_finish_reason(reason))).await;
+                        return;
+                    }
+                    let _ = tx.send(Err(empty_stream_error(&st))).await;
                     return;
                 }
                 if let Some(usage) = st.last_usage
@@ -253,10 +258,11 @@ impl GeminiClient {
             .await
             .map_err(|e| map_transport_error("Gemini", &e))?;
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, 4 << 20).await?;
         if !status.is_success() {
-            return Err(map_http_status_error("Gemini", status.as_u16(), &bytes));
+            let err_bytes = read_error_body(resp).await;
+            return Err(map_http_status_error("Gemini", status.as_u16(), &err_bytes));
         }
+        let bytes = read_bytes_limited(resp, 4 << 20).await?;
         let parsed: ModelsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
         Ok(parsed
@@ -274,9 +280,11 @@ impl GeminiClient {
     async fn build_request_body<'a>(
         &self,
         req: &'a GeminiRequest<'_>,
-    ) -> Result<GeminiGenerateRequest<'a>> {
+    ) -> Result<(GeminiGenerateRequest<'a>, usize)> {
         let mut contents = Vec::with_capacity(req.messages.len());
         let mut remaining = DEFAULT_MAX_MEDIA_BYTES;
+        let mut text_est = 0usize;
+        let mut media_est = 0usize;
 
         for msg in req.messages {
             let role = if msg.role == Role::Assistant {
@@ -289,6 +297,7 @@ impl GeminiClient {
                 match part {
                     Part::Text(text) => {
                         if !text.is_empty() {
+                            text_est = text_est.saturating_add(text.len());
                             parts.push(GeminiPartOut::Text { text });
                         }
                     }
@@ -304,10 +313,11 @@ impl GeminiClient {
                         let (data, resolved_mime) =
                             fetch_media_limited(&self.http, url, media_type, remaining).await?;
                         remaining = remaining.saturating_sub(data.len());
+                        media_est = media_est.saturating_add(data.len());
                         parts.push(GeminiPartOut::InlineData {
                             inline_data: GeminiInlineDataOut {
                                 mime_type: resolved_mime,
-                                data: GeminiBytes::Owned(data),
+                                data: MediaBytes::Owned(data),
                             },
                         });
                     }
@@ -321,11 +331,12 @@ impl GeminiClient {
                             }));
                         }
                         remaining -= data.len();
+                        media_est = media_est.saturating_add(data.len());
                         let resolved_mime = resolve_mime_type("", media_type, data);
                         parts.push(GeminiPartOut::InlineData {
                             inline_data: GeminiInlineDataOut {
                                 mime_type: resolved_mime,
-                                data: GeminiBytes::Borrowed(data.as_ref()),
+                                data: MediaBytes::Borrowed(data.as_ref()),
                             },
                         });
                     }
@@ -341,7 +352,10 @@ impl GeminiClient {
                 .instructions
                 .iter()
                 .filter(|s| !s.is_empty())
-                .map(|s| GeminiPartOut::Text { text: s })
+                .map(|s| {
+                    text_est = text_est.saturating_add(s.len());
+                    GeminiPartOut::Text { text: s }
+                })
                 .collect();
             (!inst_parts.is_empty()).then_some(GeminiSystemInstruction { parts: inst_parts })
         };
@@ -374,12 +388,16 @@ impl GeminiClient {
             });
         }
 
-        Ok(GeminiGenerateRequest {
-            contents,
-            system_instruction,
-            tools: (!tools.is_empty()).then_some(tools),
-            generation_config: (!gen_cfg.is_empty()).then_some(gen_cfg),
-        })
+        let extra_cap = text_est.saturating_add(estimate_base64_json_bytes(media_est));
+        Ok((
+            GeminiGenerateRequest {
+                contents,
+                system_instruction,
+                tools: (!tools.is_empty()).then_some(tools),
+                generation_config: (!gen_cfg.is_empty()).then_some(gen_cfg),
+            },
+            extra_cap,
+        ))
     }
 }
 
@@ -475,6 +493,82 @@ mod tests {
             }
         }
         assert_eq!(got_err.unwrap().kind(), ErrorKind::InvalidInput);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_stream_preserves_text_and_inline_image_and_errors_on_empty_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = if idx == 0 {
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Chart ready\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]},\"finishReason\":\"STOP\"}]}\n\n"
+                } else {
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = GeminiClient::new("test-key", "v1beta", HttpClients::new().unwrap())
+            .with_base_url(format!("http://{addr}"));
+        let msgs = vec![Message {
+            role: Role::User,
+            parts: std::iter::once(Part::Text(std::sync::Arc::from("chart"))).collect(),
+        }];
+
+        let mut stream1 = client
+            .generate_stream(GeminiRequest {
+                model: "gemini-2.5-flash",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        let mut saw_text = false;
+        let mut saw_image = false;
+        while let Some(item) = stream1.next().await {
+            match item.unwrap() {
+                ProviderEvent::Delta(t) if t == "Chart ready" => saw_text = true,
+                ProviderEvent::Image(img)
+                    if img.media_type == "image/png" && img.data.as_ref() == b"\0\0\0" =>
+                {
+                    saw_image = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_text, "expected text delta alongside inline chart");
+        assert!(saw_image, "expected inline chart image");
+
+        let mut stream2 = client
+            .generate_stream(GeminiRequest {
+                model: "gemini-2.5-flash",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        let mut got_err = None;
+        while let Some(item) = stream2.next().await {
+            if let Err(e) = item {
+                got_err = Some(e);
+            }
+        }
+        assert_eq!(got_err.unwrap().kind(), ErrorKind::Unavailable);
         srv.await.unwrap();
     }
 }

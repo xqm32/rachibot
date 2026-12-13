@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Db, sqlite_err};
 
-const MAX_CONTEXT_TURNS: i64 = 42;
+const MAX_CONTEXT_TURNS: i64 = rb_core::dsl::MAX_CONTEXT_LENGTH as i64;
+const MAX_SINGLE_TURN_TOKENS: u64 = 1_000_000_000_000_000;
 
 /// Structured usage summary stored per `(user_id, group_id)` in `session_usage`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -75,7 +76,7 @@ impl<'a> SessionsRepo<'a> {
             Ok(collected)
         })?;
 
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(raws.len() * 2);
         for raw in raws.into_iter().rev() {
             match serde_json::from_str::<Vec<Message>>(&raw) {
                 Ok(turn) => out.extend(turn),
@@ -140,6 +141,42 @@ impl<'a> SessionsRepo<'a> {
         })
     }
 
+    /// Serializes `turn` after stripping large binary attachments so callers can drop media buffers
+    /// before moving persistence work into `spawn_blocking`.
+    pub fn prepare_turn_json(turn: &[Message]) -> Result<Option<String>> {
+        serialize_turn(turn)
+    }
+
+    /// Atomically persists optional explicit context length, pre-serialized turn JSON, and usage stats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_turn_state_json(
+        &self,
+        session: SessionKey<'_>,
+        explicit_len: Option<u8>,
+        serialized_turn: Option<&str>,
+        context_expires_at: i64,
+        model_id: &str,
+        usage: &Usage,
+        usage_expires_at: i64,
+        now_unix: i64,
+    ) -> Result<()> {
+        self.db.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err("begin persist_turn_state"))?;
+            if let Some(len) = explicit_len {
+                crate::prefs::upsert_context_len_tx(&tx, session.qq, session.pref_scope(), len)?;
+            }
+            if let Some(messages_json) = serialized_turn {
+                append_turn_tx(&tx, session, messages_json, context_expires_at, now_unix)?;
+            }
+            record_usage_conn(&tx, session, model_id, usage, usage_expires_at, now_unix)?;
+            tx.commit()
+                .map_err(sqlite_err("commit persist_turn_state"))?;
+            Ok(())
+        })
+    }
+
     /// Atomically persists optional explicit context length, conversation turn, and usage stats
     /// in a single `BEGIN IMMEDIATE` transaction (pre-serializing JSON before locking SQLite).
     #[allow(clippy::too_many_arguments)]
@@ -158,21 +195,16 @@ impl<'a> SessionsRepo<'a> {
             Some(msgs) => serialize_turn(msgs)?,
             None => None,
         };
-        self.db.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err("begin persist_turn_state"))?;
-            if let Some(len) = explicit_len {
-                crate::prefs::upsert_context_len_tx(&tx, session.qq, session.pref_scope(), len)?;
-            }
-            if let Some(ref messages_json) = serialized_turn {
-                append_turn_tx(&tx, session, messages_json, context_expires_at, now_unix)?;
-            }
-            record_usage_conn(&tx, session, model_id, usage, usage_expires_at, now_unix)?;
-            tx.commit()
-                .map_err(sqlite_err("commit persist_turn_state"))?;
-            Ok(())
-        })
+        self.persist_turn_state_json(
+            session,
+            explicit_len,
+            serialized_turn.as_deref(),
+            context_expires_at,
+            model_id,
+            usage,
+            usage_expires_at,
+            now_unix,
+        )
     }
 
     /// Reads non-expired typed usage stats for `session`.
@@ -193,14 +225,14 @@ impl<'a> SessionsRepo<'a> {
             stmt.query_row(params![session.qq, session.group, now_unix], |row| {
                 Ok(UsageSummary {
                     last_model: row.get(0)?,
-                    last_in: to_u64_clamped(row.get(1)?),
-                    last_out: to_u64_clamped(row.get(2)?),
-                    last_reasoning: to_u64_clamped(row.get(3)?),
-                    last_total: to_u64_clamped(row.get(4)?),
+                    last_in: crate::to_u64(row.get(1)?),
+                    last_out: crate::to_u64(row.get(2)?),
+                    last_reasoning: crate::to_u64(row.get(3)?),
+                    last_total: crate::to_u64(row.get(4)?),
                     last_cost: row.get(5)?,
-                    total_calls: to_u64_clamped(row.get(6)?),
-                    total_in: to_u64_clamped(row.get(7)?),
-                    total_out: to_u64_clamped(row.get(8)?),
+                    total_calls: crate::to_u64(row.get(6)?),
+                    total_in: crate::to_u64(row.get(7)?),
+                    total_out: crate::to_u64(row.get(8)?),
                     total_cost: row.get(9)?,
                     updated_at: row.get(10)?,
                 })
@@ -303,7 +335,7 @@ fn record_usage_conn(
     let last_out = to_i64_saturating(usage.output_tokens);
     let last_reasoning = to_i64_saturating(usage.reasoning_tokens);
     let last_total = to_i64_saturating(usage.effective_total());
-    let last_cost = usage.cost;
+    let last_cost = usage.cost.filter(|c| c.is_finite() && *c >= 0.0);
     let cost_delta = last_cost.unwrap_or(0.0);
 
     let mut stmt = conn
@@ -326,11 +358,11 @@ fn record_usage_conn(
                  END,
                  total_in       = CASE
                      WHEN session_usage.expires_at <= excluded.updated_at THEN excluded.total_in
-                     ELSE session_usage.total_in + excluded.total_in
+                     ELSE min(9223372036854775807 - excluded.total_in, session_usage.total_in) + excluded.total_in
                  END,
                  total_out      = CASE
                      WHEN session_usage.expires_at <= excluded.updated_at THEN excluded.total_out
-                     ELSE session_usage.total_out + excluded.total_out
+                     ELSE min(9223372036854775807 - excluded.total_out, session_usage.total_out) + excluded.total_out
                  END,
                  total_cost     = CASE
                      WHEN session_usage.expires_at <= excluded.updated_at THEN excluded.total_cost
@@ -358,9 +390,5 @@ fn record_usage_conn(
 }
 
 fn to_i64_saturating(v: u64) -> i64 {
-    i64::try_from(v).unwrap_or(i64::MAX)
-}
-
-fn to_u64_clamped(v: i64) -> u64 {
-    u64::try_from(v).unwrap_or(0)
+    i64::try_from(v.min(MAX_SINGLE_TURN_TOKENS)).unwrap_or(i64::MAX)
 }

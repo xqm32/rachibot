@@ -7,15 +7,15 @@ run = "cargo fmt --all -- --check"
 
 [tasks.check]
 description = "Format check and strict pedantic clippy lints"
-run = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings"
+run = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
 
 [tasks.test]
 description = "Run workspace unit tests and doctests"
-run = "cargo test --workspace --all-features && cargo test --doc --workspace --all-features"
+run = "cargo test --workspace --all-features --locked && cargo test --doc --workspace --all-features --locked"
 
 [tasks.audit]
-description = "Check dependency advisories, vulnerabilities, licenses, and bans"
-run = "mise x cargo-deny@0.22.3 -- cargo-deny check && mise x cargo-audit@0.23.0 -- cargo-audit audit"
+description = "Check dependency advisories, licenses, bans, and unused deps"
+run = "cargo deny check && cargo shear"
 
 [tasks.ci]
 description = "Run full local CI quality gate (fmt, clippy, tests, audit)"
@@ -23,4 +23,4 @@ depends = ["check", "test", "audit"]
 
 [tasks.release]
 description = "Build LTO-optimized stripped release binary"
-run = "cargo build --workspace --release"
+run = "cargo build --workspace --release --locked"

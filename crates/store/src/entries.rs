@@ -1,9 +1,6 @@
 //! Logical configuration entries (`entries`), typed revision history (`entry_revisions`),
 //! index-backed prefix listing, and cycle-guarded model alias chain resolution.
 
-use std::collections::HashSet;
-use std::sync::Arc;
-
 use rb_core::i18n::LocaleTable;
 use rb_core::{DomainError, ErrorKind, Result};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -94,7 +91,7 @@ pub fn parse_logical_key(raw: &str) -> (EntryKind, String) {
     } else if let Some(rest) = raw.strip_prefix('#') {
         (EntryKind::Prompt, rest.to_string())
     } else if let Some(rest) = raw.strip_prefix('$') {
-        (EntryKind::Cfg, rest.trim_start_matches('$').to_string())
+        (EntryKind::Cfg, rest.to_string())
     } else {
         (EntryKind::Kv, raw.to_string())
     }
@@ -157,19 +154,6 @@ impl<'a> EntriesRepo<'a> {
         Self { db }
     }
 
-    /// Reads an entry value as a shared `Arc<str>` from SQLite.
-    pub fn get_arc(&self, kind: EntryKind, name: &str) -> Result<Option<Arc<str>>> {
-        let val = self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
-                .map_err(sqlite_err("prepare get entry"))?;
-            stmt.query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(sqlite_err("get entry"))
-        })?;
-        Ok(val.map(Arc::from))
-    }
-
     /// Reads a single entry value from SQLite.
     pub fn get(&self, kind: EntryKind, name: &str) -> Result<Option<String>> {
         self.db.with_read_conn(|conn| {
@@ -182,8 +166,53 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
+    /// Checks whether a non-empty entry exists at `(kind, name)` without cloning the value.
+    pub fn has_non_empty(&self, kind: EntryKind, name: &str) -> Result<bool> {
+        self.db.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
+                .map_err(sqlite_err("prepare has_non_empty entry"))?;
+            stmt.query_row(params![kind.as_str(), name], |row| {
+                let s = row.get_ref(0)?.as_str()?;
+                Ok(!s.trim().is_empty())
+            })
+            .optional()
+            .map_err(sqlite_err("has_non_empty entry"))
+            .map(|opt| opt.unwrap_or(false))
+        })
+    }
+
+    /// Returns the first name in `names` whose entry exists and is non-whitespace, without copying values.
+    pub fn find_first_non_empty<'n>(
+        &self,
+        kind: EntryKind,
+        names: &[&'n str],
+    ) -> Result<Option<&'n str>> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        self.db.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT value FROM entries WHERE kind = ?1 AND name = ?2")
+                .map_err(sqlite_err("prepare find_first_non_empty entry"))?;
+            for &name in names {
+                let found = stmt
+                    .query_row(params![kind.as_str(), name], |row| {
+                        let s = row.get_ref(0)?.as_str()?;
+                        Ok(!s.trim().is_empty())
+                    })
+                    .optional()
+                    .map_err(sqlite_err("query find_first_non_empty entry"))?;
+                if found == Some(true) {
+                    return Ok(Some(name));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Reads multiple entries of `kind` in order using one locked SQLite pass.
-    pub fn get_batch(&self, kind: EntryKind, names: &[&str]) -> Result<Vec<Option<Arc<str>>>> {
+    pub fn get_batch(&self, kind: EntryKind, names: &[&str]) -> Result<Vec<Option<String>>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -197,7 +226,7 @@ impl<'a> EntriesRepo<'a> {
                     .query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
                     .optional()
                     .map_err(sqlite_err("query get_batch entries"))?;
-                out.push(val.map(Arc::from));
+                out.push(val);
             }
             Ok(out)
         })
@@ -283,13 +312,18 @@ impl<'a> EntriesRepo<'a> {
                 .next()
                 .map_err(sqlite_err("read count entries by kind"))?
             {
-                let kind_raw: String = row.get(0).map_err(sqlite_err("read entry kind"))?;
+                let kind_raw = row
+                    .get_ref(0)
+                    .map_err(sqlite_err("read entry kind ref"))?
+                    .as_str()
+                    .map_err(|e| sqlite_err("decode entry kind")(e.into()))?;
+                let kind = EntryKind::parse(kind_raw);
                 let n = usize::try_from(to_u64(
                     row.get::<_, i64>(1)
                         .map_err(sqlite_err("read entry count"))?,
                 ))
                 .unwrap_or(usize::MAX);
-                match EntryKind::parse(&kind_raw) {
+                match kind {
                     Some(EntryKind::Alias) => counts.alias = n,
                     Some(EntryKind::Prompt) => counts.prompt = n,
                     Some(EntryKind::Cfg) => counts.cfg = n,
@@ -521,33 +555,37 @@ impl<'a> EntriesRepo<'a> {
                      LIMIT ?1",
                 )
                 .map_err(sqlite_err("prepare recent_revisions"))?;
-            let rows = stmt
-                .query_map(params![capped], |row| {
-                    let kind_raw: String = row.get(1)?;
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        kind_raw,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                    ))
-                })
+            let mut rows = stmt
+                .query(params![capped])
                 .map_err(sqlite_err("query recent_revisions"))?;
             let mut out = Vec::new();
-            for item in rows {
-                let (id, kind_raw, name, value, updated_by, updated_at) =
-                    item.map_err(sqlite_err("read recent_revision row"))?;
-                let Some(kind) = EntryKind::parse(&kind_raw) else {
+            while let Some(row) = rows
+                .next()
+                .map_err(sqlite_err("read recent_revision row"))?
+            {
+                let kind_raw = row
+                    .get_ref(1)
+                    .map_err(sqlite_err("read recent_revision kind ref"))?
+                    .as_str()
+                    .map_err(|e| sqlite_err("decode recent_revision kind")(e.into()))?;
+                let Some(kind) = EntryKind::parse(kind_raw) else {
                     continue;
                 };
                 out.push(RecentRevision {
-                    id,
+                    id: row.get(0).map_err(sqlite_err("read recent_revision id"))?,
                     kind,
-                    name,
-                    value,
-                    updated_by,
-                    updated_at,
+                    name: row
+                        .get(2)
+                        .map_err(sqlite_err("read recent_revision name"))?,
+                    value: row
+                        .get(3)
+                        .map_err(sqlite_err("read recent_revision value"))?,
+                    updated_by: row
+                        .get(4)
+                        .map_err(sqlite_err("read recent_revision updated_by"))?,
+                    updated_at: row
+                        .get(5)
+                        .map_err(sqlite_err("read recent_revision updated_at"))?,
                 });
             }
             Ok(out)
@@ -566,7 +604,6 @@ impl<'a> EntriesRepo<'a> {
         let mut name = chain
             .last()
             .map_or_else(|| "default".to_string(), |s| normalize_alias_name(s));
-        let mut seen: HashSet<String> = chain.iter().map(|s| normalize_alias_name(s)).collect();
 
         self.db.with_read_conn(|conn| {
             let mut stmt = conn
@@ -588,7 +625,13 @@ impl<'a> EntriesRepo<'a> {
                 let Some(raw_val) = raw_val else {
                     let last = chain.last().map_or("", String::as_str);
                     let set_suffix = last.trim_start_matches('/');
-                    let display = if set_suffix.is_empty() { "/" } else { last };
+                    let display_buf;
+                    let display = if set_suffix.is_empty() {
+                        "/"
+                    } else {
+                        display_buf = format!("/{set_suffix}");
+                        display_buf.as_str()
+                    };
                     let chain_fmt = format_alias_chain(&chain);
                     return Err(DomainError::i18n_tpl(
                         ErrorKind::NotFound,
@@ -609,8 +652,9 @@ impl<'a> EntriesRepo<'a> {
                     ));
                 }
                 let next = normalize_alias_name(trimmed);
+                let cycle = chain.iter().any(|c| normalize_alias_name(c) == next);
                 chain.push(next.clone());
-                if !seen.insert(next.clone()) {
+                if cycle {
                     let chain_fmt = format_alias_chain(&chain);
                     return Err(DomainError::i18n_tpl(
                         ErrorKind::InvalidInput,

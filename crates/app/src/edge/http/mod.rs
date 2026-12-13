@@ -71,12 +71,49 @@ impl AppState {
     }
 }
 
+fn percent_decode_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn redacted_http_uri(uri: &axum::http::Uri, bot_token: &str) -> String {
     let path = uri.path();
     if bot_token.is_empty() {
         return path.to_string();
     }
-    path.replace(bot_token, "<telegram-webhook>")
+    if path.contains(bot_token) {
+        return path.replace(bot_token, "<telegram-webhook>");
+    }
+    if path.contains('%') {
+        let decoded = percent_decode_path(path);
+        if decoded.contains(bot_token) {
+            return decoded.replace(bot_token, "<telegram-webhook>");
+        }
+    }
+    path.to_string()
 }
 
 /// Builds the full Axum [`Router`] with `12 MiB` body limit, structured tracing (with secret token
@@ -88,13 +125,10 @@ pub fn build_router(state: AppState) -> Router {
         .telegram
         .bot_token
         .as_str()
+        .trim()
         .to_string();
     let has_bot_route = state.bot.is_some() && is_valid_bot_webhook_token(&bot_token);
-    let trace_token_mw: Arc<str> = Arc::from(if has_bot_route {
-        bot_token.as_str()
-    } else {
-        ""
-    });
+    let trace_token_mw: Arc<str> = Arc::from(bot_token.as_str());
     let trace_token = Arc::clone(&trace_token_mw);
 
     let mut router = Router::new()
@@ -486,5 +520,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wh_removed.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn redacted_http_uri_masks_raw_and_percent_encoded_bot_token() {
+        let token = "123456:ABC_secret-99";
+        let raw_uri: axum::http::Uri = "/123456:ABC_secret-99?foo=bar".parse().unwrap();
+        assert_eq!(redacted_http_uri(&raw_uri, token), "/<telegram-webhook>");
+
+        let encoded_uri: axum::http::Uri = "/123456%3AABC_secret-99".parse().unwrap();
+        assert_eq!(
+            redacted_http_uri(&encoded_uri, token),
+            "/<telegram-webhook>"
+        );
     }
 }

@@ -165,16 +165,16 @@ impl GcraInner {
     }
 
     fn prune(&mut self, now: Instant) {
-        while let Some(tail_idx) = self.tail {
-            let expired = self
-                .nodes
-                .get(tail_idx)
-                .and_then(Option::as_ref)
-                .is_some_and(|n| n.tat <= now);
-            if !expired {
-                break;
+        let mut cur = self.tail;
+        while let Some(idx) = cur {
+            let (prev, expired) = match self.nodes.get(idx).and_then(Option::as_ref) {
+                Some(n) => (n.prev, n.tat <= now),
+                None => break,
+            };
+            if expired {
+                self.evict_slot(idx);
             }
-            self.evict_slot(tail_idx);
+            cur = prev;
         }
         if self.index.is_empty() {
             self.nodes.clear();
@@ -297,7 +297,7 @@ impl DedupInner {
         }
     }
 
-    fn claim(&mut self, key: &str, now: Instant) -> Option<u64> {
+    fn claim(&mut self, key: &str, now: Instant) -> Option<(Arc<str>, u64)> {
         self.purge_expired(now);
         if self.queue.len() > self.max_entries.saturating_mul(2) {
             self.queue.retain(|node| {
@@ -333,11 +333,11 @@ impl DedupInner {
             },
         );
         self.queue.push_back(DedupNode {
-            key: arc_key,
+            key: Arc::clone(&arc_key),
             expires,
             generation,
         });
-        Some(generation)
+        Some((arc_key, generation))
     }
 
     fn release(&mut self, key: &str, generation: u64) {
@@ -358,7 +358,7 @@ impl DedupInner {
 #[derive(Debug)]
 pub struct ClaimLease {
     inner: Option<Arc<Mutex<DedupInner>>>,
-    key: String,
+    key: Option<Arc<str>>,
     generation: u64,
 }
 
@@ -366,16 +366,17 @@ impl ClaimLease {
     /// Marks the deduplicated work as completed so the key remains claimed through its TTL.
     pub fn commit(mut self) {
         self.inner = None;
+        self.key = None;
     }
 }
 
 impl Drop for ClaimLease {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take()
-            && !self.key.is_empty()
+            && let Some(key) = self.key.take()
             && self.generation != 0
         {
-            inner.lock().release(&self.key, self.generation);
+            inner.lock().release(&key, self.generation);
         }
     }
 }
@@ -415,14 +416,14 @@ impl RequestDedup {
         if key.is_empty() {
             return Some(ClaimLease {
                 inner: None,
-                key: String::new(),
+                key: None,
                 generation: 0,
             });
         }
-        let generation = self.inner.lock().claim(key, Instant::now())?;
+        let (arc_key, generation) = self.inner.lock().claim(key, Instant::now())?;
         Some(ClaimLease {
             inner: Some(Arc::clone(&self.inner)),
-            key: key.to_string(),
+            key: Some(arc_key),
             generation,
         })
     }
@@ -557,5 +558,21 @@ mod tests {
         assert!(dedup.queue.is_empty());
         assert!(dedup.entries.capacity() <= SHRINK_MIN_CAPACITY);
         assert!(dedup.queue.capacity() <= SHRINK_MIN_CAPACITY);
+    }
+
+    #[test]
+    fn gcra_prune_evicts_expired_nodes_behind_active_tail() {
+        let mut gcra = GcraInner::new(60, 16);
+        let t0 = Instant::now();
+        // Give `heavy` a longer TAT via burst requests so it remains active longer than `light`.
+        for _ in 0..10 {
+            assert!(gcra.allow_at("heavy", t0));
+        }
+        assert!(gcra.allow_at("light", t0));
+        // Touch `heavy` earlier? Actually after `allow_at("light", t0)`, `heavy` is at tail and
+        // `light` is at head (`light.tat = t0 + 1s`, `heavy.tat = t0 + 10s`).
+        gcra.prune(t0 + Duration::from_secs(2));
+        assert!(gcra.index.contains_key("heavy"));
+        assert!(!gcra.index.contains_key("light"));
     }
 }

@@ -26,6 +26,7 @@ struct EsportsText {
     empty_matches: &'static str,
     lol_no_active_games: &'static str,
     lol_no_matches_day: &'static str,
+    lol_no_news: &'static str,
     lol_match_not_found: &'static str,
     lol_missing_token: &'static str,
     lol_analyst_prompt: &'static str,
@@ -39,6 +40,7 @@ static ESPORTS_TEXT: LocaleTable<EsportsText> = LocaleTable {
         empty_matches: "📭 当日暂无该赛事赛程",
         lol_no_active_games: "📭 当前暂无进行中的 LOL 赛事",
         lol_no_matches_day: "📭 当日暂无 LOL 赛程",
+        lol_no_news: "📭 该场次暂无关联赛事战报",
         lol_match_not_found: "未找到匹配的 LOL 赛程：{q}",
         lol_missing_token: "未配置 LOL 数据接口授权（LOL_API_TOKEN 或 $lol）",
         lol_analyst_prompt: "你是专业的英雄联盟赛事数据分析师。请结合下方对战明细数据，从阵容节奏、对线优劣、关键团战节点与选手表现做简洁专业的中文复盘，使用清晰分点列表，不要输出 Markdown 表格。",
@@ -50,6 +52,7 @@ static ESPORTS_TEXT: LocaleTable<EsportsText> = LocaleTable {
         empty_matches: "📭 No matches scheduled for that date",
         lol_no_active_games: "📭 No active LOL tournaments right now",
         lol_no_matches_day: "📭 No LOL matches scheduled for that date",
+        lol_no_news: "📭 No news articles found for that match",
         lol_match_not_found: "No matching LOL match found: {q}",
         lol_missing_token: "LOL match API token is not configured (LOL_API_TOKEN or $lol)",
         lol_analyst_prompt: "You are a professional League of Legends esports analyst. Provide a concise English post-match breakdown of draft tempo, laning phase, decisive teamfights, and player performance using clean bullet points without Markdown tables.",
@@ -75,9 +78,57 @@ fn current_shanghai_ymd(now_unix: i64) -> String {
     format_shanghai_date(now_unix)
 }
 
+fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
+    if matches!(
+        first_lower,
+        "a" | "an"
+            | "the"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "all"
+            | "any"
+            | "each"
+            | "every"
+            | "it"
+            | "my"
+            | "our"
+            | "your"
+            | "to"
+            | "for"
+            | "with"
+            | "in"
+            | "on"
+            | "at"
+            | "from"
+            | "regex"
+            | "pattern"
+    ) {
+        return true;
+    }
+    let tail_words = tail.split_whitespace().count();
+    tail_words > 1 && !tail.to_ascii_lowercase().starts_with("vs ")
+}
+
 pub(crate) async fn run_match(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let (first, tail) = split_first_word(ctx.arg());
     let first_lower = first.to_ascii_lowercase();
+    let explicit_game = matches!(first_lower.as_str(), "lol" | "cs" | "val");
+    let has_esports_tag = ctx.has_tag("grade")
+        || ctx.has_tag("gaming")
+        || ctx.has_tag("last")
+        || ctx.has_tag("news")
+        || ctx.has_tag("detail");
+    if !explicit_game
+        && !has_esports_tag
+        && !first.is_empty()
+        && parse_date_ymd(first).is_none()
+        && is_non_esports_match_prose(&first_lower, tail)
+    {
+        return Ok(SkillOutcome::Pass);
+    }
+
     let (game, game_rest) = match first_lower.as_str() {
         "lol" => ("lol", tail),
         "cs" => ("cs", tail),
@@ -532,13 +583,20 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
             .trim_end_matches(';');
         let detail_obj: LolNewsDetail = serde_json::from_str(trimmed)
             .map_err(|e| DomainError::unavailable(format!("decode lol news wrapper: {e}")))?;
-        let titles = if let Some(ext) = detail_obj.s_ext4 {
+        let titles: Vec<String> = if let Some(ext) = detail_obj.s_ext4 {
             let items: Vec<LolNewsTitle> = serde_json::from_str(&ext)
                 .map_err(|e| DomainError::unavailable(format!("decode lol news titles: {e}")))?;
-            items.into_iter().map(|it| it.title).collect::<Vec<_>>()
+            items
+                .into_iter()
+                .map(|it| it.title.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
         } else {
             Vec::new()
         };
+        if titles.is_empty() {
+            return ctx.reply(txt.lol_no_news);
+        }
         return ctx.reply(titles.join("\n"));
     }
 

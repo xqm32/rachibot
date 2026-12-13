@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
-use rb_core::media::truncate_chars;
 use rb_core::{ActionButton, DomainError, ErrorKind, Result};
 
 struct TelegramApiText {
@@ -29,15 +28,15 @@ static TEXT: LocaleTable<TelegramApiText> = LocaleTable {
         download_status_failed: "Failed to download Telegram file (status {status})",
     },
 };
-use reqwest::Client;
 use reqwest::multipart::{Form, Part as MultipartPart};
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::edge::telegram::html::{MAX_TELEGRAM_CHARS, telegram_html_to_plain};
 use crate::edge::telegram::types::{
     ApiResponse, BotMe, FileInfo, InlineButton, InlineKeyboardMarkup, ReplyTarget, SentMessage,
     Update,
 };
-use crate::infra::{read_bytes_limited, resolve_mime_type};
+use crate::infra::{HttpClients, read_bytes_limited, resolve_mime_type};
 
 const MAX_TG_RESP_BYTES: usize = 12 << 20;
 const TG_API_TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,7 +49,7 @@ pub struct TelegramApi {
     token: String,
     api_base: String,
     file_base: String,
-    http: Client,
+    http: HttpClients,
 }
 
 impl fmt::Debug for TelegramApi {
@@ -62,8 +61,8 @@ impl fmt::Debug for TelegramApi {
 }
 
 impl TelegramApi {
-    /// Creates a new Telegram Bot API client reusing an existing pooled [`Client`].
-    pub fn new(token: impl Into<String>, http: Client) -> Self {
+    /// Creates a new Telegram Bot API client reusing an existing pooled [`HttpClients`].
+    pub fn new(token: impl Into<String>, http: HttpClients) -> Self {
         let token = token.into();
         let api_base = format!("https://api.telegram.org/bot{token}");
         let file_base = format!("https://api.telegram.org/file/bot{token}");
@@ -118,7 +117,9 @@ impl TelegramApi {
         {
             Ok(id) => Ok(id),
             Err(err) if parse_html && is_html_parse_error(&err) => {
-                self.send_message_once(target, text, false, buttons).await
+                let plain = telegram_html_to_plain(text);
+                let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
+                self.send_message_once(target, capped, false, buttons).await
             }
             Err(err) => Err(err),
         }
@@ -176,8 +177,10 @@ impl TelegramApi {
             Ok(()) => Ok(()),
             Err(err) if is_not_modified_error(&err) => Ok(()),
             Err(err) if parse_html && is_html_parse_error(&err) => {
+                let plain = telegram_html_to_plain(text);
+                let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
                 match self
-                    .edit_message_once(chat_id, message_id, text, false, buttons)
+                    .edit_message_once(chat_id, message_id, capped, false, buttons)
                     .await
                 {
                     Ok(()) => Ok(()),
@@ -249,6 +252,7 @@ impl TelegramApi {
         let url = format!("{}/sendPhoto", self.api_base);
         let resp = self
             .http
+            .trusted
             .post(&url)
             .timeout(TG_FILE_TIMEOUT)
             .multipart(form)
@@ -379,7 +383,7 @@ impl TelegramApi {
         if !text.is_empty() {
             body.insert(
                 "text".to_string(),
-                serde_json::Value::String(truncate_chars(text, 200).to_string()),
+                serde_json::Value::String(rb_core::media::truncate_utf16(text, 200).to_string()),
             );
         }
         let _: serde_json::Value = self
@@ -412,6 +416,7 @@ impl TelegramApi {
             }));
         }
 
+        let _media_permit = self.http.acquire_media_permit().await?;
         let dl_url = format!(
             "{}/{}",
             self.file_base,
@@ -419,6 +424,7 @@ impl TelegramApi {
         );
         let resp = self
             .http
+            .trusted
             .get(&dl_url)
             .timeout(TG_FILE_TIMEOUT)
             .send()
@@ -434,13 +440,6 @@ impl TelegramApi {
                 )
             })?;
         let status = resp.status();
-        let data = read_bytes_limited(resp, max_bytes).await.map_err(|_| {
-            DomainError::i18n_tpl(
-                ErrorKind::InvalidInput,
-                |loc| TEXT.get(loc).file_too_big,
-                &[("mb", &mb)],
-            )
-        })?;
         if !status.is_success() {
             let code = status.as_u16();
             let code_str = code.to_string();
@@ -451,6 +450,13 @@ impl TelegramApi {
             )
             .with_http_status(code));
         }
+        let data = read_bytes_limited(resp, max_bytes).await.map_err(|_| {
+            DomainError::i18n_tpl(
+                ErrorKind::InvalidInput,
+                |loc| TEXT.get(loc).file_too_big,
+                &[("mb", &mb)],
+            )
+        })?;
 
         let fallback = hint_mime.unwrap_or("application/octet-stream");
         let mime = resolve_mime_type("", fallback, &data);
@@ -477,6 +483,7 @@ impl TelegramApi {
         loop {
             let resp = self
                 .http
+                .trusted
                 .post(&url)
                 .timeout(timeout)
                 .json(payload)

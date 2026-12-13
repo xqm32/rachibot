@@ -6,17 +6,80 @@ use std::time::{Duration, Instant};
 
 use rb_core::ActionButton;
 use rb_core::i18n::Locale;
-use rb_core::media::truncate_chars;
+use rb_core::media::{truncate_chars, truncate_utf16, utf16_len};
 use tokio_util::sync::CancellationToken;
 
 const MAX_FENCE_LANG_CHARS: usize = 32;
 const FENCE_CLOSING: &str = "\n```";
 const MAX_BACKOFF_SHIFT: u32 = 4;
 
+/// Strips up to 3 leading ASCII spaces per `CommonMark` block/fence indentation rules.
+pub(crate) fn trim_up_to_3_spaces(s: &str) -> &str {
+    let spaces = s.bytes().take(3).take_while(|&b| b == b' ').count();
+    &s[spaces..]
+}
+
+/// Parses an opening backtick fence line, returning the info string language token (if valid).
+pub(crate) fn parse_fence_open(line: &str) -> Option<&str> {
+    let rest = trim_up_to_3_spaces(line.trim_end_matches('\r'))
+        .strip_prefix("```")?
+        .trim();
+    if rest.contains('`') {
+        return None;
+    }
+    if rest
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Reports whether `line` is a closing `CommonMark` backtick fence.
+pub(crate) fn is_fence_close(line: &str) -> bool {
+    let Some(rest) = trim_up_to_3_spaces(line.trim_end_matches('\r')).strip_prefix("```") else {
+        return false;
+    };
+    rest.bytes().all(|b| matches!(b, b'`' | b' ' | b'\t'))
+}
+
+fn measure_units(s: &str, utf16: bool) -> usize {
+    if utf16 {
+        utf16_len(s)
+    } else {
+        s.chars().count()
+    }
+}
+
+fn byte_offset_for_units(s: &str, max_units: usize, utf16: bool) -> usize {
+    if max_units == 0 {
+        return 0;
+    }
+    if utf16 {
+        truncate_utf16(s, max_units).len()
+    } else {
+        s.char_indices()
+            .nth(max_units)
+            .map_or(s.len(), |(idx, _)| idx)
+    }
+}
+
 /// Splits `text` into chunks each at most `max_chars` Unicode scalar values,
 /// preserving fenced code blocks across splits and keeping leading indentation.
 pub(crate) fn split_fenced_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if max_chars == 0 || text.trim().is_empty() {
+    split_fenced_chunks_inner(text, max_chars, false)
+}
+
+/// Splits `text` into chunks each at most `max_utf16` UTF-16 code units,
+/// preserving fenced code blocks across splits and keeping leading indentation.
+pub(crate) fn split_fenced_chunks_utf16(text: &str, max_utf16: usize) -> Vec<String> {
+    split_fenced_chunks_inner(text, max_utf16, true)
+}
+
+fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<String> {
+    if max_units == 0 || text.trim().is_empty() {
         return Vec::new();
     }
     let normalized: Cow<'_, str> = if text.contains('\r') {
@@ -24,11 +87,11 @@ pub(crate) fn split_fenced_chunks(text: &str, max_chars: usize) -> Vec<String> {
     } else {
         Cow::Borrowed(text)
     };
-    if normalized.chars().count() <= max_chars {
+    if measure_units(&normalized, utf16) <= max_units {
         return vec![normalized.into_owned()];
     }
 
-    let closing_chars = FENCE_CLOSING.chars().count();
+    let closing_units = measure_units(FENCE_CLOSING, utf16);
     let mut chunks = Vec::new();
     let mut open_fence: Option<String> = None;
     let mut rem = normalized.as_ref();
@@ -36,11 +99,11 @@ pub(crate) fn split_fenced_chunks(text: &str, max_chars: usize) -> Vec<String> {
     while !rem.is_empty() {
         let prefix = open_fence
             .as_deref()
-            .filter(|fence| fence.chars().count() + 1 + closing_chars < max_chars)
+            .filter(|fence| measure_units(fence, utf16) + 1 + closing_units < max_units)
             .map_or_else(String::new, |fence| format!("{fence}\n"));
-        let prefix_chars = prefix.chars().count();
+        let prefix_units = measure_units(&prefix, utf16);
 
-        if prefix_chars + rem.chars().count() <= max_chars {
+        if prefix_units + measure_units(rem, utf16) <= max_units {
             let chunk = if prefix.is_empty() {
                 rem.to_string()
             } else {
@@ -53,13 +116,17 @@ pub(crate) fn split_fenced_chunks(text: &str, max_chars: usize) -> Vec<String> {
         }
 
         // Reserve space for the closing fence in case a block stays open at chunk end.
-        let budget = max_chars
-            .saturating_sub(prefix_chars)
-            .saturating_sub(closing_chars)
+        let budget = max_units
+            .saturating_sub(prefix_units)
+            .saturating_sub(closing_units)
             .max(1)
-            .min(max_chars.saturating_sub(prefix_chars).max(1));
+            .min(max_units.saturating_sub(prefix_units).max(1));
 
-        let max_byte = byte_offset_for_chars(rem, budget);
+        let mut max_byte = byte_offset_for_units(rem, budget, utf16);
+        if max_byte == 0 {
+            // Single non-BMP scalar exceeds budget=1 UTF-16 unit; emit at least one char to advance.
+            max_byte = rem.chars().next().map_or(rem.len(), char::len_utf8);
+        }
         let slice = &rem[..max_byte];
 
         let (head, raw_next_rem, split_on_nl) = if let Some(nl) = slice.rfind('\n') {
@@ -93,9 +160,9 @@ pub(crate) fn split_fenced_chunks(text: &str, max_chars: usize) -> Vec<String> {
         }
 
         let append_closing = next_fence.is_some()
-            && prefix_chars + head.chars().count() + closing_chars <= max_chars;
+            && prefix_units + measure_units(head, utf16) + closing_units <= max_units;
         if let Some(ref fence) = next_fence
-            && (!append_closing || fence.chars().count() + 1 + closing_chars >= max_chars)
+            && (!append_closing || measure_units(fence, utf16) + 1 + closing_units >= max_units)
         {
             next_fence = None;
         }
@@ -129,27 +196,15 @@ pub(crate) fn split_fenced_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn byte_offset_for_chars(s: &str, max_chars: usize) -> usize {
-    if max_chars == 0 {
-        return 0;
-    }
-    s.char_indices()
-        .nth(max_chars)
-        .map_or(s.len(), |(idx, _)| idx)
-}
-
 fn update_fence_state(line: &str, open_fence: &mut Option<String>) {
-    let trimmed = line.trim_end_matches('\r').trim_start();
-    let Some(rest) = trimmed.strip_prefix("```") else {
-        return;
-    };
     if open_fence.is_some() {
-        if rest.trim().is_empty() {
+        if is_fence_close(line) {
             *open_fence = None;
         }
-    } else if !rest.contains('`') {
-        let info = rest.trim();
-        let token = info.split_whitespace().next().unwrap_or("");
+        return;
+    }
+    if let Some(lang) = parse_fence_open(line) {
+        let token = lang.split_whitespace().next().unwrap_or("");
         let capped: String = token.chars().take(MAX_FENCE_LANG_CHARS).collect();
         let fence = if capped.is_empty() {
             "```".to_string()
@@ -158,6 +213,39 @@ fn update_fence_state(line: &str, open_fence: &mut Option<String>) {
         };
         *open_fence = Some(fence);
     }
+}
+
+/// Lowers `/x ...`, `/x/model ...`, `/x#tag ...`, and `/x<cmd> ...` into engine DSL input.
+pub(crate) fn lower_x_slash_command(cmd: &str, tail: &str) -> Option<String> {
+    if cmd.is_empty() {
+        return None;
+    }
+    if cmd.eq_ignore_ascii_case("x") {
+        return Some(tail.to_string());
+    }
+    if cmd.len() >= 2
+        && matches!(cmd.as_bytes()[0], b'x' | b'X')
+        && matches!(cmd.as_bytes()[1], b'/' | b'#' | b'>' | b'<' | b'$' | b'\\')
+    {
+        let mut forwarded = cmd[1..].to_string();
+        if !tail.is_empty() {
+            forwarded.push(' ');
+            forwarded.push_str(tail);
+        }
+        return Some(forwarded);
+    }
+    if cmd.len() > 1 && matches!(cmd.as_bytes()[0], b'x' | b'X') {
+        let sub = &cmd[1..];
+        if crate::skills::is_known_command(sub) {
+            let mut forwarded = sub.to_ascii_lowercase();
+            if !tail.is_empty() {
+                forwarded.push(' ');
+                forwarded.push_str(tail);
+            }
+            return Some(forwarded);
+        }
+    }
+    None
 }
 
 /// Cancels the background typing indicator task when dropped.
@@ -197,9 +285,11 @@ impl Drop for TypingHeartbeat {
     }
 }
 
-/// Coordinates rate-limited streaming preview edits with duplicate suppression and failure backoff.
+/// Coordinates rate-limited streaming preview edits with duplicate suppression, saturation
+/// short-circuiting, and failure backoff.
 pub(crate) struct PreviewTracker {
     buf: String,
+    buf_units: usize,
     started: Instant,
     last_edit: Option<Instant>,
     last_sent: String,
@@ -208,6 +298,8 @@ pub(crate) struct PreviewTracker {
     first_chars: usize,
     edit_throttle: Duration,
     max_chars: usize,
+    utf16: bool,
+    saturated_sent: bool,
 }
 
 impl PreviewTracker {
@@ -220,6 +312,7 @@ impl PreviewTracker {
     ) -> Self {
         Self {
             buf: String::new(),
+            buf_units: 0,
             started: Instant::now(),
             last_edit: None,
             last_sent: String::new(),
@@ -228,23 +321,46 @@ impl PreviewTracker {
             first_chars,
             edit_throttle,
             max_chars,
+            utf16: false,
+            saturated_sent: false,
         }
     }
 
-    /// Appends a streamed text delta.
+    /// Configures this tracker to measure buffer budget in UTF-16 code units rather than Unicode scalars.
+    pub(crate) const fn with_utf16(mut self, utf16: bool) -> Self {
+        self.utf16 = utf16;
+        self
+    }
+
+    /// Appends a streamed text delta up to `max_chars` display units.
     pub(crate) fn push_delta(&mut self, delta: &str) {
-        self.buf.push_str(delta);
+        if delta.is_empty() || self.buf_units >= self.max_chars {
+            return;
+        }
+        let rem = self.max_chars - self.buf_units;
+        let slice = if self.utf16 {
+            truncate_utf16(delta, rem)
+        } else {
+            truncate_chars(delta, rem)
+        };
+        if slice.is_empty() {
+            // Next character alone exceeds remaining 1-unit UTF-16 slot -> mark buffer saturated.
+            self.buf_units = self.max_chars;
+            return;
+        }
+        self.buf.push_str(slice);
+        self.buf_units += measure_units(slice, self.utf16);
     }
 
     /// Returns true when timing, buffer length, and failure backoff allow sending a preview update.
     pub(crate) fn ready_to_flush(&self) -> bool {
-        if self.buf.trim().is_empty() {
+        if self.saturated_sent || self.buf.trim().is_empty() {
             return false;
         }
         if let Some(last) = self.last_edit {
             return last.elapsed() >= self.effective_throttle();
         }
-        self.started.elapsed() >= self.first_delay || self.buf.chars().count() >= self.first_chars
+        self.started.elapsed() >= self.first_delay || self.buf_units >= self.first_chars
     }
 
     /// Returns a preview candidate truncated to `max_chars` if it changed since the last send.
@@ -252,8 +368,7 @@ impl PreviewTracker {
     where
         F: FnOnce(&str) -> String,
     {
-        let preview_src = truncate_chars(&self.buf, self.max_chars);
-        let formatted = format_fn(preview_src);
+        let formatted = format_fn(&self.buf);
         if formatted.is_empty() || formatted == self.last_sent {
             return None;
         }
@@ -265,6 +380,9 @@ impl PreviewTracker {
         self.last_edit = Some(Instant::now());
         self.last_sent = formatted;
         self.consecutive_failures = 0;
+        if self.buf_units >= self.max_chars {
+            self.saturated_sent = true;
+        }
     }
 
     /// Records a failed post or edit and widens the backoff window.
@@ -281,19 +399,7 @@ impl PreviewTracker {
 
 /// Packs button items into fixed-width rows for platform inline keyboards/action rows.
 pub(crate) fn pack_button_rows<T>(items: Vec<T>, max_per_row: usize) -> Vec<Vec<T>> {
-    let per_row = max_per_row.max(1);
-    let mut rows = Vec::new();
-    let mut current = Vec::with_capacity(per_row);
-    for item in items {
-        current.push(item);
-        if current.len() == per_row {
-            rows.push(std::mem::replace(&mut current, Vec::with_capacity(per_row)));
-        }
-    }
-    if !current.is_empty() {
-        rows.push(current);
-    }
-    rows
+    rb_core::ui::pack_button_rows(items, max_per_row)
 }
 
 /// Parses card suggestion callback data (`c:zh:`, `c:en:`, `card:chs:`, `card:en:`).
@@ -369,5 +475,22 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[0][0].data, "c:en:Card_0");
+    }
+
+    #[test]
+    fn preview_tracker_short_circuits_after_utf16_saturation() {
+        let mut tracker =
+            PreviewTracker::new(Duration::ZERO, 2, Duration::ZERO, 4).with_utf16(true);
+        tracker.push_delta("🤖🤖");
+        assert!(tracker.ready_to_flush());
+        let Some(first) = tracker.next_preview_text(|raw| format!("{raw}▌")) else {
+            panic!("expected initial preview text");
+        };
+        assert_eq!(first, "🤖🤖▌");
+        tracker.record_success(first);
+
+        tracker.push_delta("extra text that should not grow buffer");
+        assert!(!tracker.ready_to_flush());
+        assert_eq!(tracker.buf, "🤖🤖");
     }
 }

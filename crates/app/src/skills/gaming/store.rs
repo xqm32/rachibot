@@ -18,7 +18,8 @@ const STEAM_DETAILS_URL: &str = "https://store.steampowered.com/api/appdetails";
 const STEAM_REVIEWS_URL: &str = "https://store.steampowered.com/appreviews";
 const STEAM_PLAYERS_URL: &str =
     "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/";
-const EPIC_FREE_URL: &str = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?country=US&allowCountries=US";
+const EPIC_FREE_BASE_URL: &str =
+    "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions";
 const BANGUMI_SEARCH_URL: &str = "https://api.bgm.tv/v0/search/subjects?limit=4";
 
 struct StoreText {
@@ -33,6 +34,7 @@ struct StoreText {
     steam_reviews: &'static str,
     steam_online: &'static str,
     epic_locale: &'static str,
+    epic_country: &'static str,
     epic_current_hdr: &'static str,
     epic_until_item: &'static str,
     epic_upcoming_hdr: &'static str,
@@ -60,6 +62,7 @@ static STORE_TEXT: LocaleTable<StoreText> = LocaleTable {
         steam_reviews: "👍 {desc} ({pct}% · {count} 评)",
         steam_online: "👥 在线 {count}",
         epic_locale: "zh-CN",
+        epic_country: "CN",
         epic_current_hdr: "🎁 本周 Epic 喜加一：",
         epic_until_item: "• {title} (截至 {end})\n  {url}",
         epic_upcoming_hdr: "🔜 下期即将免费：",
@@ -92,6 +95,7 @@ static STORE_TEXT: LocaleTable<StoreText> = LocaleTable {
         steam_reviews: "👍 {desc} ({pct}% · {count} reviews)",
         steam_online: "👥 {count} online",
         epic_locale: "en-US",
+        epic_country: "US",
         epic_current_hdr: "🎁 Free Now on Epic:",
         epic_until_item: "• {title} (until {end})\n  {url}",
         epic_upcoming_hdr: "🔜 Coming Soon:",
@@ -119,16 +123,22 @@ fn parse_steam_query(arg: &str) -> Option<(Option<i64>, &str)> {
     if s.is_empty() {
         return None;
     }
-    if s.contains("store.steampowered.com/app/")
-        && let Ok(u) = Url::parse(s)
-    {
-        let parts: Vec<&str> = u.path().trim_matches('/').split('/').collect();
-        for w in parts.windows(2) {
-            if w[0] == "app"
-                && let Ok(id) = w[1].parse::<i64>()
-                && id > 0
-            {
-                return Some((Some(id), ""));
+    if s.contains("store.steampowered.com/app/") {
+        let normalized = if s.starts_with("http://") || s.starts_with("https://") {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            let trimmed = s.trim_start_matches('/');
+            std::borrow::Cow::Owned(format!("https://{trimmed}"))
+        };
+        if let Ok(u) = Url::parse(normalized.as_ref()) {
+            let parts: Vec<&str> = u.path().trim_matches('/').split('/').collect();
+            for w in parts.windows(2) {
+                if w[0] == "app"
+                    && let Ok(id) = w[1].parse::<i64>()
+                    && id > 0
+                {
+                    return Some((Some(id), ""));
+                }
             }
         }
     }
@@ -419,21 +429,32 @@ struct EpicDiscount {
     discount_percentage: i64,
 }
 
-fn find_free_window(groups: &[EpicOfferGroup]) -> Option<(i64, i64)> {
-    for g in groups {
-        for o in &g.promotional_offers {
-            if o.discount_setting.discount_percentage != 0 {
-                continue;
-            }
-            if let (Some(st), Some(ed)) = (
-                parse_flexible_utc_secs(&o.start_date),
-                parse_flexible_utc_secs(&o.end_date),
-            ) {
-                return Some((st, ed));
-            }
-        }
-    }
-    None
+fn find_active_free_end(groups: &[EpicOfferGroup], now_unix: i64) -> Option<i64> {
+    groups
+        .iter()
+        .flat_map(|g| g.promotional_offers.iter())
+        .filter(|o| o.discount_setting.discount_percentage == 0)
+        .filter_map(|o| {
+            let st = parse_flexible_utc_secs(&o.start_date)?;
+            let ed = parse_flexible_utc_secs(&o.end_date)?;
+            (st <= now_unix && ed > now_unix).then_some(ed)
+        })
+        .min()
+}
+
+fn find_upcoming_free_window(promos: &EpicPromotions, now_unix: i64) -> Option<(i64, i64)> {
+    promos
+        .upcoming_promotional_offers
+        .iter()
+        .chain(promos.promotional_offers.iter())
+        .flat_map(|g| g.promotional_offers.iter())
+        .filter(|o| o.discount_setting.discount_percentage == 0)
+        .filter_map(|o| {
+            let st = parse_flexible_utc_secs(&o.start_date)?;
+            let ed = parse_flexible_utc_secs(&o.end_date)?;
+            (st > now_unix && ed > st).then_some((st, ed))
+        })
+        .min_by_key(|(st, _)| *st)
 }
 
 pub(crate) fn format_epic_free_games(loc: Locale, payload: EpicPayload, now_unix: i64) -> String {
@@ -465,14 +486,11 @@ pub(crate) fn format_epic_free_games(loc: Locale, payload: EpicPayload, now_unix
             format!("https://store.epicgames.com/p/{clean_slug}")
         };
 
-        if let Some((st, ed)) = find_free_window(&promos.promotional_offers)
-            && st <= now_unix
-            && ed > now_unix
-        {
+        if let Some(ed) = find_active_free_end(&promos.promotional_offers, now_unix) {
             current.push((el.title, ed, game_url));
             continue;
         }
-        if let Some((st, ed)) = find_free_window(&promos.upcoming_promotional_offers) {
+        if let Some((st, ed)) = find_upcoming_free_window(&promos, now_unix) {
             upcoming.push((el.title, st, ed));
         }
     }
@@ -511,7 +529,10 @@ pub(crate) async fn run_free(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Ok(SkillOutcome::Pass);
     }
     let txt = ctx.text(&STORE_TEXT);
-    let url = format!("{EPIC_FREE_URL}&locale={}", txt.epic_locale);
+    let url = format!(
+        "{EPIC_FREE_BASE_URL}?locale={}&country={}&allowCountries={}",
+        txt.epic_locale, txt.epic_country, txt.epic_country
+    );
     let payload: EpicPayload = ctx
         .get_json_with(
             &url,
@@ -660,4 +681,68 @@ pub(crate) async fn run_bgm(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         lines.push(format!("{}\n{}", txt.bgm_related, related.join("\n")));
     }
     ctx.reply(lines.join("\n"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steam_query_parses_full_and_bare_urls_ids_and_keywords() {
+        assert_eq!(
+            parse_steam_query("https://store.steampowered.com/app/1245620/ELDEN_RING/"),
+            Some((Some(1_245_620), ""))
+        );
+        assert_eq!(
+            parse_steam_query("store.steampowered.com/app/1245620/ELDEN_RING/"),
+            Some((Some(1_245_620), ""))
+        );
+        assert_eq!(parse_steam_query("1245620"), Some((Some(1_245_620), "")));
+        assert_eq!(parse_steam_query("Elden Ring"), Some((None, "Elden Ring")));
+    }
+
+    #[test]
+    fn epic_free_games_scans_past_expired_windows_for_active_offer() {
+        let json = r#"{
+            "data": {
+                "Catalog": {
+                    "searchStore": {
+                        "elements": [
+                            {
+                                "title": "Expired Then Active Game",
+                                "productSlug": "expired-then-active",
+                                "promotions": {
+                                    "promotionalOffers": [
+                                        {
+                                            "promotionalOffers": [
+                                                {
+                                                    "startDate": "2026-12-01T16:00:00.000Z",
+                                                    "endDate": "2026-12-08T16:00:00.000Z",
+                                                    "discountSetting": {"discountPercentage": 0}
+                                                },
+                                                {
+                                                    "startDate": "2026-12-10T16:00:00.000Z",
+                                                    "endDate": "2026-12-17T16:00:00.000Z",
+                                                    "discountSetting": {"discountPercentage": 0}
+                                                }
+                                            ]
+                                        }
+                                    ],
+                                    "upcomingPromotionalOffers": []
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let payload: EpicPayload = serde_json::from_str(json).unwrap();
+        // 2026-12-13T12:00:00Z = 1797163200
+        let now = 1_797_163_200;
+        let out = format_epic_free_games(Locale::En, payload, now);
+        assert!(out.contains("Free Now on Epic"));
+        assert!(out.contains("Expired Then Active Game"));
+        assert!(out.contains("https://store.epicgames.com/p/expired-then-active"));
+    }
 }

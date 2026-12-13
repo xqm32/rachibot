@@ -248,6 +248,25 @@ pub(crate) async fn deliver_interaction_reply(
     token: &str,
     reply: Reply,
 ) {
+    deliver_interaction_reply_mode(api, app_id, token, reply, true).await;
+}
+
+pub(crate) async fn deliver_interaction_followup_reply(
+    api: &DiscordApi,
+    app_id: &str,
+    token: &str,
+    reply: Reply,
+) {
+    deliver_interaction_reply_mode(api, app_id, token, reply, false).await;
+}
+
+async fn deliver_interaction_reply_mode(
+    api: &DiscordApi,
+    app_id: &str,
+    token: &str,
+    reply: Reply,
+    edit_first: bool,
+) {
     match reply {
         Reply::Images { urls, text } => {
             let mut combined = urls.join("\n");
@@ -259,18 +278,20 @@ pub(crate) async fn deliver_interaction_reply(
                 combined.push_str(txt);
             }
             if combined.is_empty() {
-                let _ = api.delete_interaction_original(app_id, token).await;
+                if edit_first {
+                    let _ = api.delete_interaction_original(app_id, token).await;
+                }
                 return;
             }
-            deliver_interaction_text(api, app_id, token, &combined, &[]).await;
+            deliver_interaction_text_mode(api, app_id, token, &combined, &[], edit_first).await;
         }
         Reply::Text { text, buttons } => {
-            deliver_interaction_text(api, app_id, token, &text, &buttons).await;
+            deliver_interaction_text_mode(api, app_id, token, &text, &buttons, edit_first).await;
         }
         Reply::Json(val) => {
             let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
             let md = format!("```json\n{pretty}\n```");
-            deliver_interaction_text(api, app_id, token, &md, &[]).await;
+            deliver_interaction_text_mode(api, app_id, token, &md, &[], edit_first).await;
         }
     }
 }
@@ -282,15 +303,28 @@ async fn deliver_interaction_text(
     raw_text: &str,
     buttons: &[Vec<ActionButton>],
 ) {
+    deliver_interaction_text_mode(api, app_id, token, raw_text, buttons, true).await;
+}
+
+async fn deliver_interaction_text_mode(
+    api: &DiscordApi,
+    app_id: &str,
+    token: &str,
+    raw_text: &str,
+    buttons: &[Vec<ActionButton>],
+    edit_first: bool,
+) {
     let chunks = split_discord_chunks(raw_text, SPLIT_BUDGET_CHARS);
     if chunks.is_empty() {
-        let _ = api.delete_interaction_original(app_id, token).await;
+        if edit_first {
+            let _ = api.delete_interaction_original(app_id, token).await;
+        }
         return;
     }
     let last_idx = chunks.len().saturating_sub(1);
     for (idx, body) in chunks.into_iter().enumerate() {
         let row_buttons: &[Vec<ActionButton>] = if idx == last_idx { buttons } else { &[] };
-        let res = if idx == 0 {
+        let res = if edit_first && idx == 0 {
             api.edit_interaction_original(app_id, token, &body, row_buttons)
                 .await
         } else {

@@ -121,6 +121,12 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
         if let Some(close) = after_open.find('}') {
+            if let Some(reopen) = after_open[..close].rfind('{') {
+                out.push('{');
+                out.push_str(&after_open[..reopen]);
+                rest = &after_open[reopen..];
+                continue;
+            }
             let key = &after_open[..close];
             if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
                 out.push_str(val);
@@ -167,6 +173,10 @@ mod tests {
                 &[("count", "3"), ("name", "Alice")]
             ),
             "Hi Alice, 3 left ({unknown})!"
+        );
+        assert_eq!(
+            render("syntax `{` in {name}", &[("name", "Alice")]),
+            "syntax `{` in Alice"
         );
     }
 

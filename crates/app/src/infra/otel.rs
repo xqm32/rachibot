@@ -153,10 +153,10 @@ pub fn init_tracing(
 
     if !enable_otel {
         OTEL_ACTIVE.store(false, Ordering::Release);
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(fmt_layer(use_json))
             .with(targets)
-            .init();
+            .try_init();
         return TelemetryGuard::default();
     }
 
@@ -170,11 +170,11 @@ pub fn init_tracing(
                 .with_tracer(provider.tracer("rachibot"))
                 .with_filter(otel_targets);
             OTEL_ACTIVE.store(true, Ordering::Release);
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(fmt_layer(use_json))
                 .with(otel_layer)
                 .with(targets)
-                .init();
+                .try_init();
             TelemetryGuard {
                 provider: Some(provider),
             }
@@ -184,10 +184,10 @@ pub fn init_tracing(
             eprintln!(
                 "WARN: OpenTelemetry traces init failed; falling back to fmt-only logs: {err}"
             );
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(fmt_layer(use_json))
                 .with(targets)
-                .init();
+                .try_init();
             TelemetryGuard::default()
         }
     }

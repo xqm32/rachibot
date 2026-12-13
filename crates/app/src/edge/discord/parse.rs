@@ -18,6 +18,7 @@ pub enum DiscordCommand {
     MessageCard {
         channel_id: String,
         message_id: String,
+        qq: String,
         is_chs: bool,
         query: String,
         locale: Locale,
@@ -30,6 +31,7 @@ pub enum DiscordCommand {
     SlashCard {
         interaction_id: String,
         token: String,
+        qq: String,
         is_chs: bool,
         query: String,
         locale: Locale,
@@ -136,35 +138,7 @@ fn parse_slash_command_text(raw: &str) -> Option<String> {
         Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
         None => (rest, ""),
     };
-    if cmd.is_empty() {
-        return None;
-    }
-    if cmd.eq_ignore_ascii_case("x") {
-        return Some(tail.to_string());
-    }
-    if cmd.len() >= 2
-        && matches!(cmd.as_bytes()[0], b'x' | b'X')
-        && matches!(cmd.as_bytes()[1], b'/' | b'#' | b'>' | b'<' | b'$' | b'\\')
-    {
-        let mut forwarded = cmd[1..].to_string();
-        if !tail.is_empty() {
-            forwarded.push(' ');
-            forwarded.push_str(tail);
-        }
-        return Some(forwarded);
-    }
-    if cmd.len() > 1 && matches!(cmd.as_bytes()[0], b'x' | b'X') {
-        let sub = &cmd[1..];
-        if crate::skills::is_known_command(sub) {
-            let mut forwarded = sub.to_ascii_lowercase();
-            if !tail.is_empty() {
-                forwarded.push(' ');
-                forwarded.push_str(tail);
-            }
-            return Some(forwarded);
-        }
-    }
-    None
+    crate::edge::common::lower_x_slash_command(cmd, tail)
 }
 
 fn build_msg_x(msg: &DcMessage, forwarded: String) -> DiscordCommand {
@@ -212,6 +186,7 @@ pub fn parse_message(msg: &DcMessage, bot_user_id: &str) -> Option<DiscordComman
             return Some(DiscordCommand::MessageCard {
                 channel_id: msg.channel_id.clone(),
                 message_id: msg.id.clone(),
+                qq: user_qq(&msg.author.id),
                 is_chs: cmd == "7s",
                 query: query.to_string(),
                 locale,
@@ -274,6 +249,7 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
                 return Some(DiscordCommand::SlashCard {
                     interaction_id: inter.id.clone(),
                     token: inter.token.clone(),
+                    qq: user_qq(&actor.id),
                     is_chs: cmd == "7s",
                     query,
                     locale,

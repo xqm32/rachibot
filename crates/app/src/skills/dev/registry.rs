@@ -8,7 +8,7 @@ use rb_core::{ErrorKind, Result};
 use serde::Deserialize;
 use url::Url;
 
-use crate::skills::net::{APP_UA, github_headers, is_safe_slug, percent_encode_component};
+use crate::skills::net::{APP_UA, is_safe_slug, percent_encode_component};
 use crate::skills::{SkillContext, SkillOutcome};
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -107,9 +107,6 @@ pub(crate) async fn run_gh(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Err(ctx.usage(txt.gh_syntax, "/x gh rust-lang/rust"));
     };
 
-    let owned_hdrs = github_headers(ctx.rt.cfg.integrations.github_token.as_str());
-    let hdrs: Vec<(&str, &str)> = owned_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-
     let base = format!(
         "{GITHUB_API_BASE}/repos/{}/{}",
         percent_encode_component(&owner),
@@ -117,8 +114,8 @@ pub(crate) async fn run_gh(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     );
     let rel_url = format!("{base}/releases/latest");
     let (repo_res, rel_res) = tokio::join!(
-        ctx.get_json_with::<GhRepoResp>(&base, &hdrs),
-        ctx.get_json_with::<GhReleaseResp>(&rel_url, &hdrs),
+        ctx.get_github_json::<GhRepoResp>(&base),
+        ctx.get_github_json::<GhReleaseResp>(&rel_url),
     );
     let info = repo_res?;
     let latest_tag = rel_res.map_or(String::new(), |r| r.tag_name);
@@ -317,6 +314,26 @@ fn go_module_escape(m: &str) -> String {
     out
 }
 
+fn npm_latest_url(name: &str) -> String {
+    if let Some((scope, pkg)) = name.split_once('/')
+        && scope.starts_with('@')
+        && !pkg.is_empty()
+        && !pkg.contains('/')
+    {
+        let scope_body = scope.trim_start_matches('@');
+        format!(
+            "{NPM_REGISTRY_BASE}/@{}/{}/latest",
+            percent_encode_component(scope_body),
+            percent_encode_component(pkg)
+        )
+    } else {
+        format!(
+            "{NPM_REGISTRY_BASE}/{}/latest",
+            percent_encode_component(name)
+        )
+    }
+}
+
 pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&REGISTRY_TEXT);
     let Some((eco, name)) = parse_pkg_query(ctx.arg_or_ref()) else {
@@ -326,10 +343,7 @@ pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let card = match eco {
         Eco::Npm => {
-            let url = format!(
-                "{NPM_REGISTRY_BASE}/{}/latest",
-                percent_encode_component(&name)
-            );
+            let url = npm_latest_url(&name);
             let res: NpmLatestResp = ctx.get_json_with(&url, &hdrs).await?;
             let pkg_name = if res.name.is_empty() { name } else { res.name };
             let homepage = if res.homepage.is_empty() {
@@ -462,16 +476,22 @@ fn parse_tldr_cmd(raw: &str) -> Option<(Option<&'static str>, String)> {
     }
     if let Some((p, c)) = s.split_once('/') {
         let matched = PLATFORMS.into_iter().find(|&pl| pl == p)?;
-        return is_safe_slug(c).then(|| (Some(matched), c.to_string()));
+        let cmd = c.split_whitespace().collect::<Vec<_>>().join("-");
+        return is_safe_slug(&cmd).then_some((Some(matched), cmd));
     }
-    let mut parts = s.split_whitespace();
-    let first = parts.next()?;
-    if let Some(second) = parts.next()
-        && let Some(plat) = PLATFORMS.into_iter().find(|&pl| pl == first)
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let (plat, rest) = if parts.len() >= 2
+        && let Some(p) = PLATFORMS.into_iter().find(|&pl| pl == parts[0])
     {
-        return is_safe_slug(second).then(|| (Some(plat), second.to_string()));
-    }
-    is_safe_slug(first).then(|| (None, first.to_string()))
+        (Some(p), &parts[1..])
+    } else {
+        (None, &parts[..])
+    };
+    let cmd = rest.join("-");
+    is_safe_slug(&cmd).then_some((plat, cmd))
 }
 
 pub(crate) async fn run_tldr(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -514,9 +534,85 @@ pub(crate) async fn run_tldr(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 // ---------- HTTP Cat Fallback ----------
 
 pub(crate) fn is_http_cat_code(msg: &str) -> bool {
-    msg.len() == 3 && msg.bytes().all(|b| b.is_ascii_digit())
+    if msg.len() != 3 || !msg.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(
+        msg.parse::<u16>(),
+        Ok(
+            100..=103
+            | 200..=208
+            | 214
+            | 226
+            | 300..=305
+            | 307
+            | 308
+            | 400..=418
+            | 420..=426
+            | 428
+            | 429
+            | 431
+            | 444
+            | 450
+            | 451
+            | 497..=499
+            | 500..=511
+            | 521..=523
+            | 525
+            | 530
+            | 599,
+        )
+    )
 }
 
 pub(crate) fn http_cat_url(code: &str) -> String {
     format!("https://http.cat/{code}.jpg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_http_cat_code, npm_latest_url, parse_pkg_query, parse_tldr_cmd};
+
+    #[test]
+    fn http_cat_code_matches_valid_http_codes_only() {
+        assert!(is_http_cat_code("200"));
+        assert!(is_http_cat_code("404"));
+        assert!(is_http_cat_code("418"));
+        assert!(is_http_cat_code("503"));
+        assert!(!is_http_cat_code("123"));
+        assert!(!is_http_cat_code("666"));
+        assert!(!is_http_cat_code("888"));
+        assert!(!is_http_cat_code("999"));
+        assert!(!is_http_cat_code("000"));
+    }
+
+    #[test]
+    fn npm_scoped_package_url_keeps_slash_and_at() {
+        assert_eq!(
+            npm_latest_url("@types/node"),
+            "https://registry.npmjs.org/@types/node/latest"
+        );
+        assert_eq!(
+            npm_latest_url("react"),
+            "https://registry.npmjs.org/react/latest"
+        );
+        assert!(parse_pkg_query("npm @types/node").is_some());
+    }
+
+    #[test]
+    fn tldr_parses_multi_word_subcommands_and_platforms() {
+        assert_eq!(
+            parse_tldr_cmd("git commit"),
+            Some((None, "git-commit".to_string()))
+        );
+        assert_eq!(
+            parse_tldr_cmd("linux git commit"),
+            Some((Some("linux"), "git-commit".to_string()))
+        );
+        assert_eq!(
+            parse_tldr_cmd("osx/pbcopy"),
+            Some((Some("osx"), "pbcopy".to_string()))
+        );
+        assert_eq!(parse_tldr_cmd("../etc"), None);
+    }
 }

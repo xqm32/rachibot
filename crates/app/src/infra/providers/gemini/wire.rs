@@ -8,9 +8,9 @@ use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
 use rb_core::types::ImageOptions;
 use rb_core::{DomainError, ErrorKind, ImageFile, Result, Usage};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-use crate::infra::providers::transport::{Base64Json, map_decode_error};
+use crate::infra::providers::transport::{MediaBytes, map_decode_error};
 use crate::infra::providers::{GenerateOutput, ProviderEvent};
 
 struct GeminiText {
@@ -121,26 +121,11 @@ pub(super) enum GeminiPartOut<'a> {
     },
 }
 
-pub(super) enum GeminiBytes<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Bytes),
-}
-
-impl Serialize for GeminiBytes<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let raw = match self {
-            Self::Borrowed(bytes) => *bytes,
-            Self::Owned(bytes) => bytes.as_ref(),
-        };
-        Base64Json(raw).serialize(serializer)
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GeminiInlineDataOut<'a> {
     pub(super) mime_type: String,
-    pub(super) data: GeminiBytes<'a>,
+    pub(super) data: MediaBytes<'a>,
 }
 
 #[derive(Serialize, Default)]
@@ -300,19 +285,27 @@ pub(super) struct SseChunkState {
     pub(super) saw_output: bool,
     pub(super) last_usage: Option<Usage>,
     pub(super) last_finish_reason: Option<String>,
-    pub(super) is_image_model: bool,
 }
 
 impl SseChunkState {
-    pub(super) fn new(model: String, is_image_model: bool) -> Self {
+    pub(super) fn new(model: String) -> Self {
         Self {
             model,
             saw_candidate: false,
             saw_output: false,
             last_usage: None,
             last_finish_reason: None,
-            is_image_model,
         }
+    }
+}
+
+pub(super) fn empty_stream_error(st: &SseChunkState) -> DomainError {
+    if st.saw_candidate {
+        DomainError::i18n(ErrorKind::Unavailable, |loc| {
+            TEXT.get(loc).no_text_or_images
+        })
+    } else {
+        DomainError::i18n(ErrorKind::Unavailable, |loc| TEXT.get(loc).no_candidates)
     }
 }
 
@@ -336,7 +329,6 @@ pub(super) fn parse_full_response(
         }));
     }
 
-    let is_image_model = rb_core::types::is_gemini_image_model(req_model);
     let cand = &resp.candidates[0];
     let mut text = String::new();
     let mut images = Vec::new();
@@ -348,24 +340,17 @@ pub(super) fn parse_full_response(
             if !part.text.is_empty() {
                 text.push_str(&part.text);
             }
-        }
-        if is_image_model || text.trim().is_empty() {
-            for part in &content.parts {
-                if part.thought {
-                    continue;
-                }
-                if let Some(inline) = &part.inline_data
-                    && !inline.data.is_empty()
+            if let Some(inline) = &part.inline_data
+                && !inline.data.is_empty()
+            {
+                let ct = rb_core::media::normalize_mime(&inline.mime_type);
+                if ct.starts_with("image/")
+                    && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
                 {
-                    let ct = rb_core::media::normalize_mime(&inline.mime_type);
-                    if ct.starts_with("image/")
-                        && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
-                    {
-                        images.push(ImageFile {
-                            media_type: ct,
-                            data: Bytes::from(decoded),
-                        });
-                    }
+                    images.push(ImageFile {
+                        media_type: ct,
+                        data: Bytes::from(decoded),
+                    });
                 }
             }
         }
@@ -423,8 +408,7 @@ pub(super) fn parse_sse_chunk(
                     st.saw_output = true;
                     events.push(ProviderEvent::Delta(part.text.into_owned()));
                 }
-                if st.is_image_model
-                    && let Some(inline) = part.inline_data
+                if let Some(inline) = part.inline_data
                     && !inline.data.is_empty()
                 {
                     let ct = rb_core::media::normalize_mime(&inline.mime_type);
@@ -489,7 +473,7 @@ mod tests {
         assert!(supports_image_search_grounding("gemini-nano-banana-3"));
         assert!(!supports_image_search_grounding("gemini-2.5-flash-image"));
 
-        let mut st = SseChunkState::new("gemini-2.5-pro".to_string(), false);
+        let mut st = SseChunkState::new("gemini-2.5-pro".to_string());
         let evs = parse_sse_chunk(
             r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"hello!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},"modelVersion":"gemini-2.5-pro-001"}"#,
             &mut st,

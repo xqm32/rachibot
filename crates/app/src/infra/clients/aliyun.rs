@@ -136,12 +136,15 @@ pub async fn query_account_balance(
     let parsed_resp: AliyunBalanceResponse =
         send_json("Alibaba Cloud", req, MAX_ALIYUN_RESP_BYTES).await?;
 
-    if parsed_resp.success == Some(false) {
+    let code = parsed_resp.code.trim();
+    if parsed_resp.success == Some(false)
+        || (!code.is_empty() && !matches!(code, "200" | "Success" | "OK"))
+    {
         if !parsed_resp.message.trim().is_empty() {
             return Err(DomainError::unavailable(parsed_resp.message.trim()));
         }
-        if !parsed_resp.code.trim().is_empty() {
-            return Err(DomainError::unavailable(parsed_resp.code.trim()));
+        if !code.is_empty() {
+            return Err(DomainError::unavailable(code));
         }
         return Err(DomainError::i18n_tpl(
             ErrorKind::Unavailable,

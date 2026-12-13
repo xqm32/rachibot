@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::infra::Runtime;
 use crate::skills::net::{
     MAX_SKILL_RESP_BYTES, fetch_bytes, fetch_json, fetch_public_json, fetch_public_json_limited,
-    post_json,
+    github_headers, post_json,
 };
 
 /// Optional response post-processor attached by a skill.
@@ -47,7 +47,6 @@ impl<'a> TriggerKind<'a> {
 /// Immutable prompt enrichments emitted by a skill before AI generation.
 #[derive(Clone, Default)]
 pub struct PromptPatch {
-    pub extra_text: String,
     pub extra_parts: Vec<Part>,
     pub system_notes: Vec<String>,
     pub extra_tags: TagSet,
@@ -61,7 +60,6 @@ pub struct PromptPatch {
 impl std::fmt::Debug for PromptPatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PromptPatch")
-            .field("extra_text", &self.extra_text)
             .field("extra_parts", &self.extra_parts)
             .field("system_notes", &self.system_notes)
             .field("extra_tags", &self.extra_tags)
@@ -77,12 +75,6 @@ impl std::fmt::Debug for PromptPatch {
 impl PromptPatch {
     /// Merges `other` into `self` associatively for composing multi-stage enrichers.
     pub fn merge(&mut self, other: Self) {
-        if !other.extra_text.is_empty() {
-            if !self.extra_text.is_empty() {
-                self.extra_text.push('\n');
-            }
-            self.extra_text.push_str(&other.extra_text);
-        }
         self.extra_parts.extend(other.extra_parts);
         self.system_notes.extend(other.system_notes);
         if !other.extra_tags.is_empty() {
@@ -273,6 +265,15 @@ impl<'a> SkillContext<'a> {
         Ok(SkillOutcome::Reply(Reply::Json(val)))
     }
 
+    /// Short-circuits with one or more image URLs and an optional text caption.
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn reply_images(self, urls: Vec<String>, text: impl Into<String>) -> Result<SkillOutcome> {
+        Ok(SkillOutcome::Reply(Reply::Images {
+            urls,
+            text: text.into(),
+        }))
+    }
+
     /// Emits a Stage-2 prompt enrichment patch.
     #[allow(clippy::unnecessary_wraps)]
     pub fn prompt(self, patch: PromptPatch) -> Result<SkillOutcome> {
@@ -333,6 +334,13 @@ impl<'a> SkillContext<'a> {
         headers: &[(&str, &str)],
     ) -> Result<T> {
         fetch_json(&self.rt.http.trusted, url, headers).await
+    }
+
+    /// Bounded GET against the GitHub REST API with shared headers and optional `GITHUB_TOKEN`.
+    pub async fn get_github_json<T: DeserializeOwned>(self, url: &str) -> Result<T> {
+        let owned_hdrs = github_headers(self.rt.cfg.integrations.github_token.as_str());
+        let hdrs: Vec<(&str, &str)> = owned_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.get_json_with(url, &hdrs).await
     }
 
     /// Bounded POST (with optional JSON body) + JSON decode using the shared trusted HTTP client.

@@ -232,19 +232,20 @@ pub fn map_transport_error(service: &str, err: &reqwest::Error) -> DomainError {
             std::io::Error::other(err.to_string()),
         );
     }
-    let detail = extract_error_message(&err.to_string());
+    let raw_err = err.to_string();
+    let detail = extract_error_message(&raw_err);
     if detail.is_empty() {
         DomainError::i18n_wrap(
             ErrorKind::Unavailable,
             |loc| HTTP_TEXT.get(loc).upstream_request_failed,
             &[("service", service)],
-            std::io::Error::other(err.to_string()),
+            std::io::Error::other(raw_err),
         )
     } else {
         DomainError::i18n_wrap(
             ErrorKind::Unavailable,
             |loc| HTTP_TEXT.get(loc).upstream_transport,
-            &[("service", service), ("err", &detail)],
+            &[("service", service), ("err", detail.as_ref())],
             std::io::Error::other(err.to_string()),
         )
     }
@@ -441,7 +442,7 @@ pub async fn fetch_media_limited(
     })?;
 
     let status = resp.status();
-    if status.is_client_error() || status.is_server_error() {
+    if !status.is_success() {
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
             return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 HTTP_TEXT.get(loc).media_url_expired
@@ -478,6 +479,11 @@ pub async fn fetch_media_limited(
             })
         }
     })?;
+    if data.is_empty() {
+        return Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
+            HTTP_TEXT.get(loc).media_fetch_failed
+        }));
+    }
 
     let mime = resolve_mime_type(&header_ct, fallback_mime, &data);
     Ok((data, mime))

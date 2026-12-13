@@ -46,7 +46,8 @@ pub async fn deliver_streaming_reply(
         FIRST_PREVIEW_CHARS,
         EDIT_THROTTLE,
         PREVIEW_MAX_CHARS,
-    );
+    )
+    .with_utf16(true);
 
     while let Some(item) = stream.next().await {
         match item {
@@ -122,7 +123,7 @@ async fn deliver_plain_error(
     }
 }
 
-async fn deliver_final_reply(
+pub(crate) async fn deliver_final_reply(
     api: &TelegramApi,
     target: ReplyTarget,
     sent_msg_id: Option<i64>,
@@ -187,7 +188,7 @@ async fn deliver_text_chunks(
     let mut html_chunks = Vec::with_capacity(md_chunks.len());
     for md in md_chunks {
         let html = markdown_to_telegram_html(&md);
-        if html.chars().count() <= MAX_TELEGRAM_CHARS {
+        if rb_core::media::utf16_len(&html) <= MAX_TELEGRAM_CHARS {
             html_chunks.push((html, true));
         } else {
             for plain in split_telegram_chunks(&md, MAX_TELEGRAM_CHARS) {

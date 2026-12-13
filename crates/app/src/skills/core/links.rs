@@ -2,9 +2,9 @@
 
 use futures_util::stream::{self, StreamExt};
 use rb_core::dsl::extract_urls;
-use rb_core::html::extract_text;
+use rb_core::html::{extract_element_text_by_id, extract_text};
 use rb_core::i18n::LocaleTable;
-use rb_core::media::truncate_chars;
+use rb_core::media::{collapse_whitespace, truncate_chars};
 use rb_core::{DomainError, ErrorKind, Part, Result};
 use rb_store::EntryKind;
 use reqwest::header::USER_AGENT;
@@ -17,12 +17,14 @@ const MAX_ENRICH_RESP_BYTES: usize = 4 << 20; // 4 MiB
 const MAX_RAW_LINK_BYTES: usize = 2 << 20; // 2 MiB
 const MAX_ENRICH_URLS: usize = 6;
 const LINK_CONCURRENCY: usize = 4;
+const MAX_EXTRACTED_LINK_CHARS: usize = 65_536;
 
 struct LinksText {
     none_found: &'static str,
     fetch_failed: &'static str,
     fetch_status: &'static str,
     too_large: &'static str,
+    default_prompt: &'static str,
 }
 
 static TEXT: LocaleTable<LinksText> = LocaleTable {
@@ -31,14 +33,24 @@ static TEXT: LocaleTable<LinksText> = LocaleTable {
         fetch_failed: "抓取链接失败 ({url}): {err}",
         fetch_status: "抓取链接失败（状态码 {status}）: {url}",
         too_large: "链接响应体超过大小上限 ({url})",
+        default_prompt: "请总结并提炼以上链接内容的核心要点。",
     },
     en: &LinksText {
         none_found: "📭 No http(s) links found in message or reply",
         fetch_failed: "Failed to fetch URL ({url}): {err}",
         fetch_status: "Failed to fetch URL (status {status}): {url}",
         too_large: "URL response exceeded size limit ({url})",
+        default_prompt: "Summarize the key points of the linked content above.",
     },
 };
+
+fn strip_fetched_urls(raw: &str, urls: &[String]) -> String {
+    let mut cleaned = raw.to_string();
+    for url in urls {
+        cleaned = cleaned.replace(url, " ");
+    }
+    collapse_whitespace(&cleaned)
+}
 
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
@@ -75,10 +87,22 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     if is_tag || !ctx.inv.name.is_empty() {
         let extra_parts = parts.into_iter().map(|(_, p)| p).collect();
+        let msg_override = if is_tag {
+            let cleaned = strip_fetched_urls(&ctx.inv.msg, &urls);
+            (cleaned.is_empty() && ctx.inv.ref_text.trim().is_empty())
+                .then(|| txt.default_prompt.to_string())
+        } else {
+            let cleaned = strip_fetched_urls(arg, &urls);
+            Some(if cleaned.is_empty() {
+                txt.default_prompt.to_string()
+            } else {
+                cleaned
+            })
+        };
         return ctx.prompt(PromptPatch {
             extra_parts,
             consumed_tags: vec!["cheerio".to_string()],
-            msg_override: (!is_tag && !arg.is_empty()).then(|| arg.to_string()),
+            msg_override,
             ..Default::default()
         });
     }
@@ -176,8 +200,10 @@ async fn fetch_single_link(
         let content = rt.memos.get_content(memo_name).await?;
         return Ok(Some(Part::text(content)));
     }
+    let is_wechat = host.eq_ignore_ascii_case("mp.weixin.qq.com");
 
     let mut req = rt.http.public_get_url(parsed)?;
+    let _permit = rt.http.acquire_media_permit().await?;
     if let Some(ua) = custom_ua {
         req = req.header(USER_AGENT, ua);
     }
@@ -192,6 +218,17 @@ async fn fetch_single_link(
         )
     })?;
     let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let code_str = code.to_string();
+        return Err(DomainError::i18n_tpl(
+            ErrorKind::from_http_status(code).kind,
+            |loc| TEXT.get(loc).fetch_status,
+            &[("status", &code_str), ("url", raw_url)],
+        )
+        .with_http_status(code));
+    }
+
     let max_bytes = if use_cheerio {
         MAX_ENRICH_RESP_BYTES
     } else {
@@ -221,17 +258,6 @@ async fn fetch_single_link(
         }
     })?;
 
-    if !status.is_success() {
-        let code = status.as_u16();
-        let code_str = code.to_string();
-        return Err(DomainError::i18n_tpl(
-            ErrorKind::from_http_status(code).kind,
-            |loc| TEXT.get(loc).fetch_status,
-            &[("status", &code_str), ("url", raw_url)],
-        )
-        .with_http_status(code));
-    }
-
     if content_type.starts_with("application/pdf") {
         return Ok(Some(Part::InlineFile {
             data: body,
@@ -241,7 +267,14 @@ async fn fetch_single_link(
 
     let raw_text = String::from_utf8_lossy(&body);
     let extracted = if use_cheerio || content_type.contains("html") {
-        let cleaned = extract_text(&raw_text);
+        let mut cleaned = if is_wechat {
+            extract_element_text_by_id(&raw_text, "js_content")
+        } else {
+            String::new()
+        };
+        if cleaned.trim().is_empty() {
+            cleaned = extract_text(&raw_text);
+        }
         if cleaned.trim().is_empty() {
             raw_text.into_owned()
         } else {
@@ -251,8 +284,8 @@ async fn fetch_single_link(
         raw_text.into_owned()
     };
 
+    let capped = truncate_chars(extracted.trim(), MAX_EXTRACTED_LINK_CHARS);
     Ok(Some(Part::text(format!(
-        "<link url=\"{raw_url}\">\n{}\n</link>",
-        extracted.trim()
+        "<link url=\"{raw_url}\">\n{capped}\n</link>",
     ))))
 }

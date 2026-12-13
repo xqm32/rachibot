@@ -199,12 +199,13 @@ impl DiscordBot {
             DiscordCommand::MessageCard {
                 channel_id,
                 message_id,
+                qq,
                 is_chs,
                 query,
                 locale,
             } => {
                 let _ = self.api.trigger_typing(&channel_id).await;
-                self.handle_channel_card(&channel_id, &message_id, is_chs, &query, locale)
+                self.handle_channel_card(&qq, &channel_id, &message_id, is_chs, &query, locale)
                     .await;
             }
             DiscordCommand::MessageX {
@@ -289,6 +290,7 @@ impl DiscordBot {
             DiscordCommand::SlashCard {
                 interaction_id,
                 token,
+                qq,
                 is_chs,
                 query,
                 locale,
@@ -299,7 +301,7 @@ impl DiscordBot {
                     .await
                     .is_ok()
                 {
-                    self.handle_interaction_card(&app_id, &token, is_chs, &query, locale)
+                    self.handle_interaction_card(&qq, &app_id, &token, is_chs, &query, locale)
                         .await;
                 }
             }
@@ -313,20 +315,23 @@ impl DiscordBot {
                 custom_id,
             } => {
                 let is_card = custom_id.starts_with("c:") || custom_id.starts_with("card:");
-                let _ = self
+                if self
                     .api
                     .defer_interaction(&interaction_id, &token, !is_card)
+                    .await
+                    .is_ok()
+                {
+                    self.handle_button(
+                        &app_id,
+                        &token,
+                        &channel_id,
+                        guild_id.as_deref(),
+                        &user_id,
+                        user_name,
+                        &custom_id,
+                    )
                     .await;
-                self.handle_button(
-                    &app_id,
-                    &token,
-                    &channel_id,
-                    guild_id.as_deref(),
-                    &user_id,
-                    user_name,
-                    &custom_id,
-                )
-                .await;
+                }
             }
             DiscordCommand::MessageX { .. } | DiscordCommand::MessageCard { .. } => {}
         }
@@ -336,10 +341,12 @@ impl DiscordBot {
 
     async fn render_card_or_suggestions(
         &self,
+        qq: &str,
         is_chs: bool,
         query: &str,
         loc: Locale,
     ) -> Result<CardRenderResult> {
+        self.engine.check_rate_limit(qq, loc)?;
         if query.trim().is_empty() {
             let cmd = if is_chs { "/7s" } else { "/card" };
             return Err(DomainError::bad_input(rb_core::ui::usage(
@@ -370,15 +377,20 @@ impl DiscordBot {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_channel_card(
         &self,
+        qq: &str,
         channel_id: &str,
         reply_to: &str,
         is_chs: bool,
         query: &str,
         loc: Locale,
     ) {
-        match self.render_card_or_suggestions(is_chs, query, loc).await {
+        match self
+            .render_card_or_suggestions(qq, is_chs, query, loc)
+            .await
+        {
             Ok(CardRenderResult::Image(bytes)) => {
                 let _ = self
                     .api
@@ -403,13 +415,17 @@ impl DiscordBot {
 
     async fn handle_interaction_card(
         &self,
+        qq: &str,
         app_id: &str,
         token: &str,
         is_chs: bool,
         query: &str,
         loc: Locale,
     ) {
-        match self.render_card_or_suggestions(is_chs, query, loc).await {
+        match self
+            .render_card_or_suggestions(qq, is_chs, query, loc)
+            .await
+        {
             Ok(CardRenderResult::Image(bytes)) => {
                 if self
                     .api
@@ -447,8 +463,9 @@ impl DiscordBot {
         user_name: String,
         custom_id: &str,
     ) {
+        let qq = user_qq(user_id);
         if let Some((is_chs, loc, card_name)) = parse_card_callback(custom_id) {
-            self.handle_interaction_card(app_id, token, is_chs, card_name, loc)
+            self.handle_interaction_card(&qq, app_id, token, is_chs, card_name, loc)
                 .await;
             return;
         }
@@ -456,7 +473,7 @@ impl DiscordBot {
         let Some(action) = decode_callback_action(custom_id) else {
             return;
         };
-        let qq = user_qq(user_id);
+        let is_followup = matches!(action, CallbackAction::FollowupCommand(_));
         let group = channel_group(guild_id, channel_id);
         let res = match action {
             CallbackAction::TodoComplete { group_mode, id } => {
@@ -471,7 +488,7 @@ impl DiscordBot {
                     now_unix_secs(),
                 )
             }
-            CallbackAction::Command(cmd_text) => {
+            CallbackAction::Command(cmd_text) | CallbackAction::FollowupCommand(cmd_text) => {
                 self.engine
                     .execute(Request {
                         qq,
@@ -486,13 +503,16 @@ impl DiscordBot {
         };
 
         match res {
+            Ok(reply) if is_followup => {
+                stream::deliver_interaction_followup_reply(&self.api, app_id, token, reply).await;
+            }
             Ok(reply) => {
                 stream::deliver_interaction_reply(&self.api, app_id, token, reply).await;
             }
             Err(err) => {
                 let _ = self
                     .api
-                    .send_interaction_followup(app_id, token, &err.user_message(), &[])
+                    .send_interaction_ephemeral_followup(app_id, token, &err.user_message(), &[])
                     .await;
             }
         }

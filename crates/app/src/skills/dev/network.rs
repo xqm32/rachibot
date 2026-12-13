@@ -1,20 +1,21 @@
 //! SSRF-safe network diagnostic skills: `ip` (`#z`), `resolve` (`#raw`), and `tls`/`cert`.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rb_core::i18n::{self, LocaleTable};
 use rb_core::time::{days_from_civil, format_shanghai_date};
 use rb_core::{DomainError, ErrorKind, Result};
-use rustls::pki_types::ServerName;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::infra::http::netguard::{is_blocked_ip, resolve_public_socket_addrs};
-use crate::infra::http::shared_tls_config;
 use crate::skills::net::percent_encode_component;
 use crate::skills::{SkillContext, SkillOutcome};
 
@@ -32,6 +33,7 @@ struct NetText {
     tls_ssrf_blocked: &'static str,
     tls_handshake_failed: &'static str,
     tls_no_certs: &'static str,
+    tls_untrusted: &'static str,
     tls_expired: &'static str,
     tls_expired_days: &'static str,
     tls_warn_days: &'static str,
@@ -50,6 +52,7 @@ static NET_TEXT: LocaleTable<NetText> = LocaleTable {
         tls_ssrf_blocked: "出于安全限制，禁止连接内网或保留地址进行 TLS 检测",
         tls_handshake_failed: "TLS 握手失败：{err}",
         tls_no_certs: "服务端未返回证书",
+        tls_untrusted: "⚠️ 证书链验证未通过：{err}",
         tls_expired: "❌ 已过期",
         tls_expired_days: "❌ 已过期 {days} 天",
         tls_warn_days: "⚠️ 仅剩 {days} 天",
@@ -66,6 +69,7 @@ static NET_TEXT: LocaleTable<NetText> = LocaleTable {
         tls_ssrf_blocked: "Refusing TLS inspection against private or reserved addresses",
         tls_handshake_failed: "TLS handshake failed: {err}",
         tls_no_certs: "No peer certificates returned by server",
+        tls_untrusted: "⚠️ Certificate trust check failed: {err}",
         tls_expired: "❌ Expired",
         tls_expired_days: "❌ Expired {days} days ago",
         tls_warn_days: "⚠️ Only {days} days left",
@@ -294,6 +298,58 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
     (!s.is_empty() && !s.contains(char::is_whitespace)).then_some((s.to_string(), 443))
 }
 
+#[derive(Debug)]
+struct InspectCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    trust_error: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for InspectCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if let Err(err) = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) && let Ok(mut slot) = self.trust_error.lock()
+            && slot.is_none()
+        {
+            *slot = Some(err.to_string());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&NET_TEXT);
     let raw = ctx.arg_or_ref();
@@ -313,7 +369,26 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             &[("err", "invalid server name")],
         ))
     })?;
-    let connector = TlsConnector::from(Arc::clone(shared_tls_config()));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let webpki =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|e| DomainError::internal(format!("tls verifier init: {e}")))?;
+    let trust_error = Arc::new(Mutex::new(None));
+    let verifier = Arc::new(InspectCertVerifier {
+        inner: webpki,
+        trust_error: Arc::clone(&trust_error),
+    });
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DomainError::internal(format!("tls protocol versions: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls_cfg.resumption = rustls::client::Resumption::disabled();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
     let host_for_io = host.clone();
     let io_future = async move {
         let safe_addrs: Vec<SocketAddr> = if let Ok(ip) = host_for_io.parse::<IpAddr>() {
@@ -359,6 +434,7 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             ))
         })??;
 
+    let recorded_trust_err = trust_error.lock().ok().and_then(|mut g| g.take());
     let (_, conn) = tls_stream.get_ref();
     let ver = conn
         .protocol_version()
@@ -427,23 +503,24 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         &info.issuer
     };
 
-    ctx.reply(
-        [
-            format!("🔒 {host} ({ver}{suite})"),
-            format!("📜 Subject: {subject}"),
-            format!("🏛️ Issuer: {issuer}"),
-            format!("🌐 SANs: {sans}"),
-            i18n::render(
-                txt.tls_valid_fmt,
-                &[
-                    ("nb", &not_before_s),
-                    ("na", &not_after_s),
-                    ("status", &status),
-                ],
-            ),
-        ]
-        .join("\n"),
-    )
+    let mut lines = vec![
+        format!("🔒 {host} ({ver}{suite})"),
+        format!("📜 Subject: {subject}"),
+        format!("🏛️ Issuer: {issuer}"),
+        format!("🌐 SANs: {sans}"),
+        i18n::render(
+            txt.tls_valid_fmt,
+            &[
+                ("nb", &not_before_s),
+                ("na", &not_after_s),
+                ("status", &status),
+            ],
+        ),
+    ];
+    if let Some(err) = recorded_trust_err {
+        lines.push(i18n::render(txt.tls_untrusted, &[("err", &err)]));
+    }
+    ctx.reply(lines.join("\n"))
 }
 
 #[derive(Default)]

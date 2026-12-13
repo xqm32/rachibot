@@ -54,42 +54,17 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
         search = after_end;
     }
 
-    let mut brace_starts = Vec::new();
-    let mut candidates = Vec::new();
-    let (mut in_string, mut escaped) = (false, false);
-    for (i, &ch) in trimmed.as_bytes().iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == b'\\' {
-                escaped = true;
-            } else if ch == b'"' {
-                in_string = false;
+    for (start, _) in trimmed.match_indices('{') {
+        let mut stream = serde_json::Deserializer::from_str(&trimmed[start..])
+            .into_iter::<serde::de::IgnoredAny>();
+        if let Some(Ok(_)) = stream.next() {
+            let end = start + stream.byte_offset();
+            if end > start {
+                return Some(&trimmed[start..end]);
             }
-            continue;
-        }
-        match ch {
-            b'"' if !brace_starts.is_empty() => in_string = true,
-            b'{' => brace_starts.push(i),
-            b'}' => {
-                if let Some(start) = brace_starts.pop() {
-                    let cand = &trimmed[start..=i];
-                    if brace_starts.is_empty()
-                        && serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok()
-                    {
-                        return Some(cand);
-                    }
-                    candidates.push((start, i));
-                }
-            }
-            _ => {}
         }
     }
-    candidates
-        .into_iter()
-        .rev()
-        .map(|(s, e)| &trimmed[s..=e])
-        .find(|cand| serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok())
+    None
 }
 
 pub(crate) fn apply_todo_ai_response(
@@ -283,4 +258,28 @@ fn apply_actions(
         }
     }
     (logs, warnings, changed)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::extract_json_object;
+
+    #[test]
+    fn extract_json_object_handles_prose_trailing_braces_and_fences() {
+        let fenced =
+            "Here is the update:\n```json\n{\"reply\": \"done\", \"actions\": []}\n```\nNote: {ok}";
+        assert_eq!(
+            extract_json_object(fenced),
+            Some("{\"reply\": \"done\", \"actions\": []}")
+        );
+
+        let prose_then_json = "Prefix {broken prose {\"reply\": \"ok\", \"actions\": [{\"op\": \"add\", \"title\": \"hi\"}]} trailing } \"ignored\"";
+        assert_eq!(
+            extract_json_object(prose_then_json),
+            Some("{\"reply\": \"ok\", \"actions\": [{\"op\": \"add\", \"title\": \"hi\"}]}")
+        );
+
+        assert_eq!(extract_json_object("no json here {nope}"), None);
+    }
 }
