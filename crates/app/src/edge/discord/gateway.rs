@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use rb_core::{DomainError, Result};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use tokio_util::sync::CancellationToken;
 
@@ -100,10 +101,16 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
         };
         let ws_url = gateway_ws_url(target_base);
         let connector = Connector::Rustls(Arc::clone(shared_tls_config()));
+        let ws_cfg = WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(8 * 1024)
+            .max_write_buffer_size(64 * 1024)
+            .max_frame_size(Some(2 << 20))
+            .max_message_size(Some(4 << 20));
 
         let connect_res = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            connect_async_tls_with_config(ws_url, None, false, Some(connector)),
+            connect_async_tls_with_config(ws_url, Some(ws_cfg), false, Some(connector)),
         )
         .await;
         let ws_stream = match connect_res {

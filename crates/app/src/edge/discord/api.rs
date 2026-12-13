@@ -444,6 +444,7 @@ impl DiscordApi {
             return Err(DomainError::bad_input("disallowed attachment host"));
         }
 
+        let _media_permit = self.http.acquire_media_permit().await?;
         let resp = self
             .http
             .public_get(url)?
@@ -488,9 +489,10 @@ impl DiscordApi {
         webhook: bool,
     ) -> Result<()> {
         let payload_str = serde_json::to_string(payload_json).unwrap_or_else(|_| "{}".to_string());
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let form = Form::new().text("payload_json", payload_str).part(
             "files[0]",
-            MultipartPart::bytes(bytes.to_vec()).file_name(filename.to_string()),
+            MultipartPart::stream_with_length(bytes, len).file_name(filename.to_string()),
         );
         let url = format!("{DISCORD_API_BASE}{path}");
         let mut req = self

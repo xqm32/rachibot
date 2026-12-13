@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-const DEFAULT_MAX_ENTRIES: usize = 4096;
+const DEFAULT_MAX_ENTRIES: usize = 1024;
+const SHRINK_MIN_CAPACITY: usize = 64;
 const DEFAULT_DEDUP_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
@@ -175,6 +176,26 @@ impl GcraInner {
             }
             self.evict_slot(tail_idx);
         }
+        if self.index.is_empty() {
+            self.nodes.clear();
+            self.free.clear();
+            self.head = None;
+            self.tail = None;
+            if self.index.capacity() > SHRINK_MIN_CAPACITY {
+                self.index.shrink_to(0);
+            }
+            if self.nodes.capacity() > SHRINK_MIN_CAPACITY {
+                self.nodes.shrink_to(0);
+            }
+            if self.free.capacity() > SHRINK_MIN_CAPACITY {
+                self.free.shrink_to(0);
+            }
+        } else {
+            let target = self.index.len().saturating_mul(2).max(SHRINK_MIN_CAPACITY);
+            if self.index.capacity() > target.saturating_mul(2) {
+                self.index.shrink_to(target);
+            }
+        }
     }
 }
 
@@ -252,6 +273,27 @@ impl DedupInner {
             }
             self.entries.remove(&front.key);
             self.queue.pop_front();
+        }
+        if self.entries.is_empty() && self.queue.is_empty() {
+            if self.entries.capacity() > SHRINK_MIN_CAPACITY {
+                self.entries.shrink_to(0);
+            }
+            if self.queue.capacity() > SHRINK_MIN_CAPACITY {
+                self.queue.shrink_to(0);
+            }
+        } else {
+            let entry_target = self
+                .entries
+                .len()
+                .saturating_mul(2)
+                .max(SHRINK_MIN_CAPACITY);
+            if self.entries.capacity() > entry_target.saturating_mul(2) {
+                self.entries.shrink_to(entry_target);
+            }
+            let queue_target = self.queue.len().saturating_mul(2).max(SHRINK_MIN_CAPACITY);
+            if self.queue.capacity() > queue_target.saturating_mul(2) {
+                self.queue.shrink_to(queue_target);
+            }
         }
     }
 
@@ -477,5 +519,43 @@ mod tests {
         }
         anchor.commit();
         assert!(dedup.inner.lock().queue.len() <= 8);
+    }
+
+    #[test]
+    fn guards_shrink_capacity_after_burst_expiry() {
+        let mut gcra = GcraInner::new(60, 1024);
+        let t0 = Instant::now();
+        for i in 0..256 {
+            let key = format!("user-{i}");
+            assert!(gcra.allow_at(&key, t0));
+        }
+        assert!(gcra.index.capacity() >= 256);
+        assert!(gcra.nodes.capacity() >= 256);
+
+        gcra.prune(t0 + Duration::from_secs(120));
+        assert!(gcra.index.is_empty());
+        assert!(gcra.index.capacity() <= SHRINK_MIN_CAPACITY);
+        assert!(gcra.nodes.capacity() <= SHRINK_MIN_CAPACITY);
+        assert!(gcra.free.capacity() <= SHRINK_MIN_CAPACITY);
+
+        let mut dedup = DedupInner {
+            ttl: Duration::from_secs(60),
+            max_entries: 1024,
+            next_gen: 0,
+            entries: HashMap::new(),
+            queue: VecDeque::new(),
+        };
+        for i in 0..256 {
+            let key = format!("msg-{i}");
+            assert!(dedup.claim(&key, t0).is_some());
+        }
+        assert!(dedup.entries.capacity() >= 256);
+        assert!(dedup.queue.capacity() >= 256);
+
+        dedup.purge_expired(t0 + Duration::from_secs(120));
+        assert!(dedup.entries.is_empty());
+        assert!(dedup.queue.is_empty());
+        assert!(dedup.entries.capacity() <= SHRINK_MIN_CAPACITY);
+        assert!(dedup.queue.capacity() <= SHRINK_MIN_CAPACITY);
     }
 }

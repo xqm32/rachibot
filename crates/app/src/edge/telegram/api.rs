@@ -227,11 +227,12 @@ impl TelegramApi {
         filename: &str,
         caption: &str,
     ) -> Result<()> {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let mut form = Form::new()
             .text("chat_id", target.chat_id.to_string())
             .part(
                 "photo",
-                MultipartPart::bytes(bytes.to_vec()).file_name(filename.to_string()),
+                MultipartPart::stream_with_length(bytes, len).file_name(filename.to_string()),
             );
         if target.thread_id > 0 {
             form = form.text("message_thread_id", target.thread_id.to_string());

@@ -2,7 +2,7 @@
 
 Ultra-low-memory, streaming-first multi-provider AI & utility bot written in Rust (`edition = "2024"`).
 
-Designed for single-container cloud deployment with embedded SQLite (WAL, 2 MiB cache cap, zero Redis sidecar), exposing a unified engine across:
+Designed for single-container cloud deployment with embedded SQLite (WAL, 1.5 MiB total WAL cache cap, zero Redis sidecar), exposing a unified engine across:
 - **QQ Bot / Fixed HTTP (`POST /`)** — `text/plain`, `application/json`, `X-Images`, and 90s Memos async fallback
 - **`curl` / Streaming HTTP (`POST /` with `Accept: text/event-stream`)** — real-time Server-Sent Events (`delta`, `images`, `done`, `error`)
 - **Telegram Bot (Webhook & Long Polling)** — progressive in-place message editing, Markdown→HTML formatting, inline keyboards, PDF/image attachments, and `/7s` / `/card` rendering
