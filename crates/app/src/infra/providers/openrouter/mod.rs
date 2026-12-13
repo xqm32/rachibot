@@ -4,8 +4,10 @@ mod wire;
 
 use std::ops::ControlFlow;
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use rb_core::error::extract_error_message;
+use rb_core::media::{decode_data_url, strip_data_url_prefix};
 use rb_core::{CatalogEntry, DomainError, ErrorKind, ImageFile, Message, Result, Usage};
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,11 +15,13 @@ use smallvec::SmallVec;
 use tokio::sync::mpsc;
 
 use self::wire::{
-    ChatCompletionResponse, ChatStreamChunk, ChatUsage, build_chat_request, extract_assistant_text,
+    ChatCompletionResponse, ChatImageItem, ChatStreamChunk, ChatUsage, build_chat_request,
+    extract_assistant_text,
 };
 use crate::config::Secret;
 use crate::infra::http::{
     DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
+    resolve_mime_type,
 };
 use crate::infra::providers::transport::{
     SseFrameParser, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
@@ -47,8 +51,74 @@ pub struct OpenRouterClient {
     http: HttpClients,
 }
 
+enum StreamImagePayload {
+    Decoded(ImageFile),
+    RemoteUrl(String),
+}
+
+struct DecodedStreamChunk {
+    model: String,
+    error: Option<Value>,
+    content: Option<String>,
+    refusal: Option<String>,
+    images: Vec<StreamImagePayload>,
+    usage: Option<ChatUsage>,
+}
+
+fn resolve_image_items(
+    images: Vec<ChatImageItem<'_>>,
+    remaining_img_bytes: &mut usize,
+) -> Result<Vec<StreamImagePayload>> {
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        if strip_data_url_prefix(&img.image_url.url).is_some() {
+            if *remaining_img_bytes == 0 {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    HTTP_TEXT.get(loc).media_total_too_large
+                }));
+            }
+            let (raw, declared_mime) = decode_data_url(&img.image_url.url, *remaining_img_bytes)?;
+            *remaining_img_bytes = remaining_img_bytes.saturating_sub(raw.len());
+            let media_type = resolve_mime_type(&declared_mime, "image", &raw);
+            out.push(StreamImagePayload::Decoded(ImageFile {
+                media_type,
+                data: Bytes::from(raw),
+            }));
+        } else {
+            out.push(StreamImagePayload::RemoteUrl(
+                img.image_url.url.into_owned(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn decode_openrouter_chunk(
+    raw_json: &str,
+    remaining_img_bytes: &mut usize,
+) -> Result<DecodedStreamChunk> {
+    let parsed: ChatStreamChunk<'_> =
+        serde_json::from_str(raw_json).map_err(|e| map_decode_error("OpenRouter", e))?;
+    let mut content = None;
+    let mut refusal = None;
+    let mut images = Vec::new();
+    if let Some(choice) = parsed.choices.into_iter().next() {
+        content = choice.delta.content;
+        refusal = choice.delta.refusal;
+        images = resolve_image_items(choice.delta.images, remaining_img_bytes)?;
+    }
+    Ok(DecodedStreamChunk {
+        model: parsed.model,
+        error: parsed.error,
+        content,
+        refusal,
+        images,
+        usage: parsed.usage,
+    })
+}
+
 async fn emit_openrouter_chunk(
-    parsed: ChatStreamChunk,
+    parsed: DecodedStreamChunk,
     tx: &mpsc::Sender<Result<ProviderEvent>>,
     http: &HttpClients,
     last_model: &mut String,
@@ -71,46 +141,44 @@ async fn emit_openrouter_chunk(
         let _ = tx.send(Err(err)).await;
         return ControlFlow::Break(());
     }
-    if let Some(choice) = parsed.choices.into_iter().next() {
-        if let Some(content) = choice.delta.content
-            && !content.is_empty()
-            && tx.send(Ok(ProviderEvent::Delta(content))).await.is_err()
-        {
-            return ControlFlow::Break(());
-        }
-        if let Some(refusal) = choice.delta.refusal
-            && !refusal.is_empty()
-            && tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err()
-        {
-            return ControlFlow::Break(());
-        }
-        for img in choice.delta.images {
-            if *remaining_img_bytes == 0 {
-                let _ = tx
-                    .send(Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                        HTTP_TEXT.get(loc).media_total_too_large
-                    })))
-                    .await;
-                return ControlFlow::Break(());
+    if let Some(content) = parsed.content
+        && !content.is_empty()
+        && tx.send(Ok(ProviderEvent::Delta(content))).await.is_err()
+    {
+        return ControlFlow::Break(());
+    }
+    if let Some(refusal) = parsed.refusal
+        && !refusal.is_empty()
+        && tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err()
+    {
+        return ControlFlow::Break(());
+    }
+    for img in parsed.images {
+        let item = match img {
+            StreamImagePayload::Decoded(item) => item,
+            StreamImagePayload::RemoteUrl(url) => {
+                if *remaining_img_bytes == 0 {
+                    let _ = tx
+                        .send(Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                            HTTP_TEXT.get(loc).media_total_too_large
+                        })))
+                        .await;
+                    return ControlFlow::Break(());
+                }
+                let (data, media_type) =
+                    match fetch_media_limited(http, &url, "image", *remaining_img_bytes).await {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return ControlFlow::Break(());
+                        }
+                    };
+                *remaining_img_bytes = remaining_img_bytes.saturating_sub(data.len());
+                ImageFile { media_type, data }
             }
-            let (data, media_type) =
-                match fetch_media_limited(http, &img.image_url.url, "image", *remaining_img_bytes)
-                    .await
-                {
-                    Ok(ok) => ok,
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return ControlFlow::Break(());
-                    }
-                };
-            *remaining_img_bytes = remaining_img_bytes.saturating_sub(data.len());
-            if tx
-                .send(Ok(ProviderEvent::Image(ImageFile { media_type, data })))
-                .await
-                .is_err()
-            {
-                return ControlFlow::Break(());
-            }
+        };
+        if tx.send(Ok(ProviderEvent::Image(item))).await.is_err() {
+            return ControlFlow::Break(());
         }
     }
     if let Some(u) = parsed.usage
@@ -175,7 +243,7 @@ impl OpenRouterClient {
             return Err(map_http_status_error("OpenRouter", status.as_u16(), &bytes));
         }
 
-        let parsed: ChatCompletionResponse =
+        let parsed: ChatCompletionResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
         let Some(choice) = parsed.choices.into_iter().next() else {
             return Err(DomainError::i18n_tpl(
@@ -191,18 +259,32 @@ impl OpenRouterClient {
             text = refusal;
         }
 
-        let mut images = Vec::new();
         let mut remaining = DEFAULT_MAX_MEDIA_BYTES;
-        for img in choice.message.images {
-            if remaining == 0 {
-                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                    HTTP_TEXT.get(loc).media_total_too_large
-                }));
+        let pending_images = resolve_image_items(choice.message.images, &mut remaining)?;
+        let usage = parsed.usage.map_or_default(ChatUsage::into_domain);
+        let model_id = if parsed.model.is_empty() {
+            req.model.to_string()
+        } else {
+            parsed.model
+        };
+        drop(bytes);
+
+        let mut images = Vec::with_capacity(pending_images.len());
+        for img in pending_images {
+            match img {
+                StreamImagePayload::Decoded(item) => images.push(item),
+                StreamImagePayload::RemoteUrl(url) => {
+                    if remaining == 0 {
+                        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                            HTTP_TEXT.get(loc).media_total_too_large
+                        }));
+                    }
+                    let (data, media_type) =
+                        fetch_media_limited(&self.http, &url, "image", remaining).await?;
+                    remaining = remaining.saturating_sub(data.len());
+                    images.push(ImageFile { media_type, data });
+                }
             }
-            let (data, media_type) =
-                fetch_media_limited(&self.http, &img.image_url.url, "image", remaining).await?;
-            remaining = remaining.saturating_sub(data.len());
-            images.push(ImageFile { media_type, data });
         }
 
         if text.is_empty() && images.is_empty() {
@@ -212,13 +294,6 @@ impl OpenRouterClient {
                 &[("service", "OpenRouter")],
             ));
         }
-
-        let usage = parsed.usage.map_or_default(ChatUsage::into_domain);
-        let model_id = if parsed.model.is_empty() {
-            req.model.to_string()
-        } else {
-            parsed.model
-        };
         Ok(GenerateOutput {
             text,
             images,
@@ -277,11 +352,10 @@ impl OpenRouterClient {
                             return;
                         }
                     };
-                    let mut parsed_batch: SmallVec<[ChatStreamChunk; 4]> = SmallVec::new();
+                    let mut parsed_batch: SmallVec<[DecodedStreamChunk; 4]> = SmallVec::new();
                     let parse_res = sse.for_each_data(&chunk, |raw_json| {
-                        let parsed: ChatStreamChunk = serde_json::from_str(raw_json)
-                            .map_err(|e| map_decode_error("OpenRouter", e))?;
-                        parsed_batch.push(parsed);
+                        parsed_batch
+                            .push(decode_openrouter_chunk(raw_json, &mut remaining_img_bytes)?);
                         Ok(())
                     });
                     if let Err(err) = parse_res {
@@ -303,11 +377,9 @@ impl OpenRouterClient {
                         }
                     }
                 }
-                let mut tail_batch: SmallVec<[ChatStreamChunk; 2]> = SmallVec::new();
+                let mut tail_batch: SmallVec<[DecodedStreamChunk; 2]> = SmallVec::new();
                 if let Err(err) = sse.finish_with(|tail| {
-                    let parsed: ChatStreamChunk = serde_json::from_str(tail)
-                        .map_err(|e| map_decode_error("OpenRouter", e))?;
-                    tail_batch.push(parsed);
+                    tail_batch.push(decode_openrouter_chunk(tail, &mut remaining_img_bytes)?);
                     Ok(())
                 }) {
                     let _ = tx.send(Err(err)).await;

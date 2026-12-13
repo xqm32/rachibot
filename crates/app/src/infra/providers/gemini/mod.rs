@@ -2,8 +2,6 @@
 
 mod wire;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
 use rb_core::types::{ImageOptions, is_gemini_image_model};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
@@ -11,10 +9,10 @@ use serde::Deserialize;
 use smallvec::SmallVec;
 
 use self::wire::{
-    GeminiContentOut, GeminiGenerateRequest, GeminiGenerationConfig, GeminiInlineDataOut,
-    GeminiPartOut, GeminiResponse, GeminiSystemInstruction, GeminiThinkingConfig, SseChunkState,
-    build_image_config, classify_finish_reason, parse_full_response, parse_sse_chunk,
-    parse_thinking_level, supports_image_search_grounding,
+    GeminiBytes, GeminiContentOut, GeminiGenerateRequest, GeminiGenerationConfig,
+    GeminiInlineDataOut, GeminiPartOut, GeminiResponse, GeminiSystemInstruction,
+    GeminiThinkingConfig, SseChunkState, build_image_config, classify_finish_reason,
+    parse_full_response, parse_sse_chunk, parse_thinking_level, supports_image_search_grounding,
 };
 use crate::config::Secret;
 use crate::infra::http::{
@@ -134,9 +132,11 @@ impl GeminiClient {
             return Err(map_http_status_error("Gemini", status.as_u16(), &bytes));
         }
 
-        let parsed: GeminiResponse =
+        let parsed: GeminiResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
-        parse_full_response(model, parsed)
+        let out = parse_full_response(model, parsed)?;
+        drop(bytes);
+        Ok(out)
     }
 
     /// Executes a streaming `streamGenerateContent?alt=sse` request.
@@ -271,7 +271,10 @@ impl GeminiClient {
             .collect())
     }
 
-    async fn build_request_body(&self, req: &GeminiRequest<'_>) -> Result<GeminiGenerateRequest> {
+    async fn build_request_body<'a>(
+        &self,
+        req: &'a GeminiRequest<'_>,
+    ) -> Result<GeminiGenerateRequest<'a>> {
         let mut contents = Vec::with_capacity(req.messages.len());
         let mut remaining = DEFAULT_MAX_MEDIA_BYTES;
 
@@ -286,9 +289,7 @@ impl GeminiClient {
                 match part {
                     Part::Text(text) => {
                         if !text.is_empty() {
-                            parts.push(GeminiPartOut::Text {
-                                text: text.to_string(),
-                            });
+                            parts.push(GeminiPartOut::Text { text });
                         }
                     }
                     Part::File { url, media_type } => {
@@ -306,7 +307,7 @@ impl GeminiClient {
                         parts.push(GeminiPartOut::InlineData {
                             inline_data: GeminiInlineDataOut {
                                 mime_type: resolved_mime,
-                                data: STANDARD.encode(&data),
+                                data: GeminiBytes::Owned(data),
                             },
                         });
                     }
@@ -324,26 +325,23 @@ impl GeminiClient {
                         parts.push(GeminiPartOut::InlineData {
                             inline_data: GeminiInlineDataOut {
                                 mime_type: resolved_mime,
-                                data: STANDARD.encode(data),
+                                data: GeminiBytes::Borrowed(data.as_ref()),
                             },
                         });
                     }
                 }
             }
             if !parts.is_empty() {
-                contents.push(GeminiContentOut {
-                    role: role.to_string(),
-                    parts,
-                });
+                contents.push(GeminiContentOut { role, parts });
             }
         }
 
         let system_instruction = {
-            let inst_parts: Vec<GeminiPartOut> = req
+            let inst_parts: Vec<GeminiPartOut<'a>> = req
                 .instructions
                 .iter()
                 .filter(|s| !s.is_empty())
-                .map(|s| GeminiPartOut::Text { text: s.clone() })
+                .map(|s| GeminiPartOut::Text { text: s })
                 .collect();
             (!inst_parts.is_empty()).then_some(GeminiSystemInstruction { parts: inst_parts })
         };

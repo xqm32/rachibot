@@ -3,16 +3,15 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use rb_core::media::normalize_mime;
 use rb_core::{Message, Part, Role, Usage};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
 
 use super::OpenRouterRequest;
 use crate::infra::http::sniff_magic_mime;
+use crate::infra::providers::transport::DataUrlBase64Json;
 
 #[derive(Serialize)]
 pub(super) struct ChatRequestPayload<'a> {
@@ -87,14 +86,30 @@ enum ChatContentPartOut<'a> {
     File { file: FileDataOut<'a> },
 }
 
+enum MediaPayloadOut<'a> {
+    Url(&'a str),
+    InlineDataUrl { media_type: String, data: &'a [u8] },
+}
+
+impl Serialize for MediaPayloadOut<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Url(u) => serializer.serialize_str(u),
+            Self::InlineDataUrl { media_type, data } => {
+                DataUrlBase64Json { media_type, data }.serialize(serializer)
+            }
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ImageUrlOut<'a> {
-    url: Cow<'a, str>,
+    url: MediaPayloadOut<'a>,
 }
 
 #[derive(Serialize)]
 struct FileDataOut<'a> {
-    file_data: Cow<'a, str>,
+    file_data: MediaPayloadOut<'a>,
     filename: Cow<'a, str>,
 }
 
@@ -177,14 +192,14 @@ fn to_chat_message(m: &Message) -> ChatMessageOut<'_> {
                     let fname = filename_from_url(url, "document.pdf");
                     items.push(ChatContentPartOut::File {
                         file: FileDataOut {
-                            file_data: Cow::Borrowed(url.as_str()),
+                            file_data: MediaPayloadOut::Url(url.as_str()),
                             filename: Cow::Owned(fname),
                         },
                     });
                 } else {
                     items.push(ChatContentPartOut::ImageUrl {
                         image_url: ImageUrlOut {
-                            url: Cow::Borrowed(url.as_str()),
+                            url: MediaPayloadOut::Url(url.as_str()),
                         },
                     });
                 }
@@ -194,19 +209,21 @@ fn to_chat_message(m: &Message) -> ChatMessageOut<'_> {
                 if mt.is_empty() {
                     mt = sniff_magic_mime(data).to_string();
                 }
-                let data_url = format!("data:{mt};base64,{}", STANDARD.encode(data));
-                if mt == "application/pdf" {
+                let is_pdf = mt == "application/pdf";
+                let payload = MediaPayloadOut::InlineDataUrl {
+                    media_type: mt,
+                    data: data.as_ref(),
+                };
+                if is_pdf {
                     items.push(ChatContentPartOut::File {
                         file: FileDataOut {
-                            file_data: Cow::Owned(data_url),
+                            file_data: payload,
                             filename: Cow::Borrowed("document.pdf"),
                         },
                     });
                 } else {
                     items.push(ChatContentPartOut::ImageUrl {
-                        image_url: ImageUrlOut {
-                            url: Cow::Owned(data_url),
-                        },
+                        image_url: ImageUrlOut { url: payload },
                     });
                 }
             }
@@ -236,36 +253,41 @@ fn filename_from_url(raw_url: &str, fallback: &str) -> String {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatCompletionResponse {
+pub(super) struct ChatCompletionResponse<'a> {
     pub(super) model: String,
-    pub(super) choices: Vec<ChatChoice>,
+    #[serde(borrow)]
+    pub(super) choices: Vec<ChatChoice<'a>>,
     pub(super) usage: Option<ChatUsage>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatChoice {
-    pub(super) message: ChatAssistantMessage,
+pub(super) struct ChatChoice<'a> {
+    #[serde(borrow)]
+    pub(super) message: ChatAssistantMessage<'a>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatAssistantMessage {
+pub(super) struct ChatAssistantMessage<'a> {
     pub(super) content: Option<Value>,
     pub(super) refusal: Option<String>,
-    pub(super) images: Vec<ChatImageItem>,
+    #[serde(borrow)]
+    pub(super) images: Vec<ChatImageItem<'a>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatImageItem {
-    pub(super) image_url: ChatImageUrl,
+pub(super) struct ChatImageItem<'a> {
+    #[serde(borrow)]
+    pub(super) image_url: ChatImageUrl<'a>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatImageUrl {
-    pub(super) url: String,
+pub(super) struct ChatImageUrl<'a> {
+    #[serde(borrow)]
+    pub(super) url: Cow<'a, str>,
 }
 
 #[derive(Deserialize, Default)]
@@ -301,25 +323,28 @@ impl ChatUsage {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatStreamChunk {
+pub(super) struct ChatStreamChunk<'a> {
     pub(super) model: String,
-    pub(super) choices: Vec<ChatStreamChoice>,
+    #[serde(borrow)]
+    pub(super) choices: Vec<ChatStreamChoice<'a>>,
     pub(super) usage: Option<ChatUsage>,
     pub(super) error: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatStreamChoice {
-    pub(super) delta: ChatStreamDelta,
+pub(super) struct ChatStreamChoice<'a> {
+    #[serde(borrow)]
+    pub(super) delta: ChatStreamDelta<'a>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatStreamDelta {
+pub(super) struct ChatStreamDelta<'a> {
     pub(super) content: Option<String>,
     pub(super) refusal: Option<String>,
-    pub(super) images: Vec<ChatImageItem>,
+    #[serde(borrow)]
+    pub(super) images: Vec<ChatImageItem<'a>>,
 }
 
 pub(super) fn extract_assistant_text(content: Option<&Value>) -> String {
@@ -375,6 +400,51 @@ mod tests {
         assert_eq!(
             payload["messages"][1]["content"][1]["file"]["filename"],
             "2401.00001.pdf"
+        );
+    }
+
+    #[test]
+    fn inline_file_serializes_streaming_data_urls() {
+        let inst: Vec<String> = Vec::new();
+        let pdf_bytes = b"%PDF-1.7\n";
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let msgs = vec![Message {
+            role: Role::User,
+            parts: smallvec::smallvec![
+                Part::InlineFile {
+                    data: bytes::Bytes::from_static(pdf_bytes),
+                    media_type: "application/pdf".to_string(),
+                },
+                Part::InlineFile {
+                    data: bytes::Bytes::from_static(png_bytes),
+                    media_type: String::new(),
+                },
+            ],
+        }];
+        let req = OpenRouterRequest {
+            model: "google/gemini-2.5-pro",
+            provider: None,
+            variant: None,
+            agent_mode: false,
+            instructions: &inst,
+            messages: &msgs,
+        };
+        let payload = serde_json::to_value(build_chat_request(&req, false)).unwrap();
+        let file_url = payload["messages"][0]["content"][0]["file"]["file_data"]
+            .as_str()
+            .unwrap();
+        let img_url = payload["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert!(file_url.starts_with("data:application/pdf;base64,"));
+        assert!(img_url.starts_with("data:image/png;base64,"));
+        assert_eq!(
+            rb_core::media::decode_data_url(file_url, 1024).unwrap().0,
+            pdf_bytes
+        );
+        assert_eq!(
+            rb_core::media::decode_data_url(img_url, 1024).unwrap().0,
+            png_bytes
         );
     }
 }

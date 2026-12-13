@@ -1,14 +1,16 @@
 //! Wire-format request structs, response decoders, and SSE chunk parser for Google AI Studio (`Gemini`).
 
+use std::borrow::Cow;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
 use rb_core::types::ImageOptions;
 use rb_core::{DomainError, ErrorKind, ImageFile, Result, Usage};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
-use crate::infra::providers::transport::map_decode_error;
+use crate::infra::providers::transport::{Base64Json, map_decode_error};
 use crate::infra::providers::{GenerateOutput, ProviderEvent};
 
 struct GeminiText {
@@ -86,10 +88,10 @@ pub(super) fn build_image_config(opts: Option<&ImageOptions>) -> Option<GeminiIm
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct GeminiGenerateRequest {
-    pub(super) contents: Vec<GeminiContentOut>,
+pub(super) struct GeminiGenerateRequest<'a> {
+    pub(super) contents: Vec<GeminiContentOut<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) system_instruction: Option<GeminiSystemInstruction>,
+    pub(super) system_instruction: Option<GeminiSystemInstruction<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tools: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,33 +99,48 @@ pub(super) struct GeminiGenerateRequest {
 }
 
 #[derive(Serialize)]
-pub(super) struct GeminiSystemInstruction {
-    pub(super) parts: Vec<GeminiPartOut>,
+pub(super) struct GeminiSystemInstruction<'a> {
+    pub(super) parts: Vec<GeminiPartOut<'a>>,
 }
 
 #[derive(Serialize)]
-pub(super) struct GeminiContentOut {
-    pub(super) role: String,
-    pub(super) parts: Vec<GeminiPartOut>,
+pub(super) struct GeminiContentOut<'a> {
+    pub(super) role: &'a str,
+    pub(super) parts: Vec<GeminiPartOut<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(super) enum GeminiPartOut {
+pub(super) enum GeminiPartOut<'a> {
     Text {
-        text: String,
+        text: &'a str,
     },
     #[serde(rename_all = "camelCase")]
     InlineData {
-        inline_data: GeminiInlineDataOut,
+        inline_data: GeminiInlineDataOut<'a>,
     },
+}
+
+pub(super) enum GeminiBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Bytes),
+}
+
+impl Serialize for GeminiBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let raw = match self {
+            Self::Borrowed(bytes) => *bytes,
+            Self::Owned(bytes) => bytes.as_ref(),
+        };
+        Base64Json(raw).serialize(serializer)
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct GeminiInlineDataOut {
+pub(super) struct GeminiInlineDataOut<'a> {
     pub(super) mime_type: String,
-    pub(super) data: String,
+    pub(super) data: GeminiBytes<'a>,
 }
 
 #[derive(Serialize, Default)]
@@ -175,8 +192,9 @@ pub(super) struct GeminiThinkingConfig {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-pub(super) struct GeminiResponse {
-    candidates: Vec<GeminiCandidate>,
+pub(super) struct GeminiResponse<'a> {
+    #[serde(borrow)]
+    candidates: Vec<GeminiCandidate<'a>>,
     prompt_feedback: Option<GeminiPromptFeedback>,
     usage_metadata: Option<GeminiUsageMetadata>,
     model_version: String,
@@ -198,30 +216,35 @@ struct GeminiPromptFeedback {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct GeminiCandidate {
-    content: Option<GeminiContentIn>,
+struct GeminiCandidate<'a> {
+    #[serde(borrow)]
+    content: Option<GeminiContentIn<'a>>,
     finish_reason: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct GeminiContentIn {
-    parts: Vec<GeminiPartIn>,
+struct GeminiContentIn<'a> {
+    #[serde(borrow)]
+    parts: Vec<GeminiPartIn<'a>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct GeminiPartIn {
+struct GeminiPartIn<'a> {
     thought: bool,
-    text: String,
-    inline_data: Option<GeminiInlineDataIn>,
+    #[serde(borrow)]
+    text: Cow<'a, str>,
+    #[serde(borrow)]
+    inline_data: Option<GeminiInlineDataIn<'a>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct GeminiInlineDataIn {
+struct GeminiInlineDataIn<'a> {
     mime_type: String,
-    data: String,
+    #[serde(borrow)]
+    data: Cow<'a, str>,
 }
 
 #[derive(Deserialize, Default)]
@@ -293,7 +316,10 @@ impl SseChunkState {
     }
 }
 
-pub(super) fn parse_full_response(req_model: &str, resp: GeminiResponse) -> Result<GenerateOutput> {
+pub(super) fn parse_full_response(
+    req_model: &str,
+    resp: GeminiResponse<'_>,
+) -> Result<GenerateOutput> {
     check_gemini_error(resp.error.as_ref())?;
     if resp.candidates.is_empty() {
         if let Some(fb) = resp.prompt_feedback
@@ -376,7 +402,7 @@ pub(super) fn parse_sse_chunk(
     raw_json: &str,
     st: &mut SseChunkState,
 ) -> Result<Vec<ProviderEvent>> {
-    let chunk: GeminiResponse =
+    let chunk: GeminiResponse<'_> =
         serde_json::from_str(raw_json).map_err(|e| map_decode_error("Gemini", e))?;
     check_gemini_error(chunk.error.as_ref())?;
     if !chunk.model_version.is_empty() {
@@ -395,7 +421,7 @@ pub(super) fn parse_sse_chunk(
                 }
                 if !part.text.is_empty() {
                     st.saw_output = true;
-                    events.push(ProviderEvent::Delta(part.text));
+                    events.push(ProviderEvent::Delta(part.text.into_owned()));
                 }
                 if st.is_image_model
                     && let Some(inline) = part.inline_data

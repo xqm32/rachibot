@@ -1,6 +1,10 @@
 //! Shared SSE framing and upstream error classification helpers for AI providers.
 
+use std::fmt;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rb_core::{DomainError, Result};
+use serde::{Serialize, Serializer};
 
 pub(crate) use crate::infra::http::{
     map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
@@ -135,6 +139,55 @@ impl SseFrameParser {
     }
 }
 
+fn write_base64(f: &mut fmt::Formatter<'_>, data: &[u8]) -> fmt::Result {
+    // 3072 is divisible by 3, so full chunks encode without '=' padding into 4096 bytes.
+    let mut out = [0_u8; 4096];
+    for chunk in data.chunks(3072) {
+        let written = STANDARD
+            .encode_slice(chunk, &mut out)
+            .map_err(|_| fmt::Error)?;
+        let encoded = std::str::from_utf8(&out[..written]).map_err(|_| fmt::Error)?;
+        f.write_str(encoded)?;
+    }
+    Ok(())
+}
+
+/// Streams raw bytes as a single standard-Base64 JSON string without intermediate `String` allocation.
+#[derive(Clone, Copy)]
+pub(crate) struct Base64Json<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Display for Base64Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_base64(f, self.0)
+    }
+}
+
+impl Serialize for Base64Json<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// Streams raw bytes as a `data:<mime>;base64,<data>` JSON string without intermediate `String`s.
+#[derive(Clone, Copy)]
+pub(crate) struct DataUrlBase64Json<'a> {
+    pub(crate) media_type: &'a str,
+    pub(crate) data: &'a [u8],
+}
+
+impl fmt::Display for DataUrlBase64Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "data:{};base64,", self.media_type)?;
+        write_base64(f, self.data)
+    }
+}
+
+impl Serialize for DataUrlBase64Json<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -220,5 +273,30 @@ mod tests {
         p.for_each_data(&chunk, |_| Ok(())).unwrap();
         let err = p.for_each_data(b"overflow", |_| Ok(())).unwrap_err();
         assert!(err.user_message().contains("exceeds"));
+    }
+
+    #[test]
+    fn streaming_base64_json_matches_standard_encoder() {
+        for len in [0, 1, 2, 3, 3071, 3072, 3073, 10_000] {
+            let input: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            let expected = serde_json::to_string(&STANDARD.encode(&input)).unwrap();
+            let actual = serde_json::to_string(&Base64Json(&input)).unwrap();
+            assert_eq!(actual, expected, "mismatch for Base64Json len={len}");
+
+            let expected_data_url = serde_json::to_string(&format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(&input)
+            ))
+            .unwrap();
+            let actual_data_url = serde_json::to_string(&DataUrlBase64Json {
+                media_type: "image/png",
+                data: &input,
+            })
+            .unwrap();
+            assert_eq!(
+                actual_data_url, expected_data_url,
+                "mismatch for DataUrlBase64Json len={len}"
+            );
+        }
     }
 }

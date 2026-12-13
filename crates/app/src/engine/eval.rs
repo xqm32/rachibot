@@ -1,5 +1,6 @@
 //! AI evaluation (streaming, buffered, `#vs` multi-model race), S3 upload, and state persistence.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,34 @@ use rb_core::time::now_unix_secs;
 
 const CONTEXT_TTL_SECS: i64 = 2 * 3600;
 const USAGE_TTL_SECS: i64 = 30 * 86400;
+
+struct AbortHandlesOnDrop<T>(VecDeque<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortHandlesOnDrop<T> {
+    const fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    fn push(&mut self, handle: tokio::task::JoinHandle<T>) {
+        self.0.push_back(handle);
+    }
+
+    fn pop_front(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.pop_front()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<T> Drop for AbortHandlesOnDrop<T> {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
 
 pub(crate) async fn stream_ai_plan(
     rt: Arc<Runtime>,
@@ -118,7 +147,7 @@ async fn stream_ai_plan_inner(
     };
 
     let mut text = String::new();
-    let mut images = Vec::new();
+    let mut upload_handles = AbortHandlesOnDrop::new();
     let mut usage = Usage::default();
     let mut model_id = plan.target.raw_spec().to_string();
 
@@ -133,7 +162,7 @@ async fn stream_ai_plan_inner(
                 }
             }
             Ok(ProviderEvent::Image(img)) => {
-                images.push(img);
+                upload_handles.push(tokio::spawn(upload_single_image(Arc::clone(&rt), img)));
             }
             Ok(ProviderEvent::Usage(u)) => {
                 usage.input_tokens = usage.input_tokens.max(u.input_tokens);
@@ -162,14 +191,24 @@ async fn stream_ai_plan_inner(
         }
     }
 
-    let urls = match upload_images_and_drop(&rt, images).await {
-        Ok(urls) => urls,
-        Err(err) => {
-            let _ = tx.send(Err(err.with_locale(loc))).await;
-            return false;
-        }
-    };
-    for url in &urls {
+    let mut urls = Vec::with_capacity(upload_handles.len());
+    while let Some(handle) = upload_handles.pop_front() {
+        let url = match handle.await {
+            Ok(Ok(url)) => url,
+            Ok(Err(err)) => {
+                let _ = tx.send(Err(err.with_locale(loc))).await;
+                return false;
+            }
+            Err(join_err) => {
+                let _ = tx
+                    .send(Err(DomainError::internal(format!(
+                        "image upload task failed: {join_err}"
+                    ))
+                    .with_locale(loc)))
+                    .await;
+                return false;
+            }
+        };
         if tx
             .send(Ok(TurnEvent::ImageUploaded(url.clone())))
             .await
@@ -177,6 +216,7 @@ async fn stream_ai_plan_inner(
         {
             return false;
         }
+        urls.push(url);
     }
 
     persist_turn_state(&rt, &plan, &text, &model_id, &usage).await;
@@ -363,17 +403,24 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: ResolvedAIPlan) -> Resu
     Ok(finalize_reply(urls, combined))
 }
 
+async fn upload_image_to_s3(rt: &Runtime, img: ImageFile) -> Result<String> {
+    let _media_permit = rt.http.acquire_media_permit().await?;
+    let key = format!("{}.{}", uuid_v7(), image_ext(&img.media_type));
+    let content_type = img.media_type;
+    // Move `img.data` directly into S3 PutObject so the buffer is dropped immediately after upload.
+    rt.s3.put(&key, img.data, &content_type).await?;
+    rt.s3.presign_get(&key, Duration::from_secs(3600))
+}
+
+async fn upload_single_image(rt: Arc<Runtime>, img: ImageFile) -> Result<String> {
+    upload_image_to_s3(&rt, img).await
+}
+
 async fn upload_images_and_drop(rt: &Runtime, images: Vec<ImageFile>) -> Result<Vec<String>> {
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    let futs = images.into_iter().map(|img| async move {
-        let key = format!("{}.{}", uuid_v7(), image_ext(&img.media_type));
-        let content_type = img.media_type;
-        // Move `img.data` directly into S3 PutObject so the buffer is dropped immediately after upload.
-        rt.s3.put(&key, img.data, &content_type).await?;
-        rt.s3.presign_get(&key, Duration::from_secs(3600))
-    });
+    let futs = images.into_iter().map(|img| upload_image_to_s3(rt, img));
     try_join_all(futs).await
 }
 
