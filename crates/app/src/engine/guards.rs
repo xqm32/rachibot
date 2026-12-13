@@ -122,8 +122,10 @@ impl GcraInner {
             let Some(Some(node)) = self.nodes.get_mut(idx) else {
                 return true;
             };
-            let allow_at = node.tat.checked_sub(self.delay_variation);
-            if allow_at.is_some_and(|t| now < t) {
+            if now
+                .checked_add(self.delay_variation)
+                .is_some_and(|limit| node.tat > limit)
+            {
                 return false;
             }
             node.tat = if node.tat > now {
@@ -255,6 +257,13 @@ impl DedupInner {
 
     fn claim(&mut self, key: &str, now: Instant) -> Option<u64> {
         self.purge_expired(now);
+        if self.queue.len() > self.max_entries.saturating_mul(2) {
+            self.queue.retain(|node| {
+                self.entries
+                    .get(&node.key)
+                    .is_some_and(|s| s.generation == node.generation)
+            });
+        }
         if self.entries.get(key).is_some_and(|slot| slot.expires > now) {
             return None;
         }
@@ -445,5 +454,28 @@ mod tests {
         lease2.commit();
         // Committed -> remains claimed until TTL expires
         assert!(dedup.claim("msg-1").is_none());
+    }
+
+    #[test]
+    fn gcra_handles_large_delay_variation_near_now() {
+        // rate_per_min = 1 => interval = 60s, burst = 3, delay_variation = 120s.
+        let mut inner = GcraInner::new(1, 16);
+        let t0 = Instant::now();
+        assert!(inner.allow_at("u-slow", t0));
+        assert!(inner.allow_at("u-slow", t0));
+        assert!(inner.allow_at("u-slow", t0));
+        assert!(!inner.allow_at("u-slow", t0));
+    }
+
+    #[test]
+    fn dedup_compacts_tombstone_queue_on_repeated_claim_drop() {
+        let dedup = RequestDedup::new(Duration::from_secs(600), 4);
+        let anchor = dedup.claim("anchor").unwrap();
+        for _ in 0..50 {
+            let lease = dedup.claim("churn").unwrap();
+            drop(lease);
+        }
+        anchor.commit();
+        assert!(dedup.inner.lock().queue.len() <= 8);
     }
 }

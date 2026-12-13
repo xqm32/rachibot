@@ -259,9 +259,13 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
         if !u.username().is_empty() || u.password().is_some() {
             return None;
         }
-        let host = u.host_str()?.to_string();
+        let host = u
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = u.port().unwrap_or(443);
-        return (!host.contains(char::is_whitespace)).then_some((host, port));
+        return (!host.is_empty() && !host.contains(char::is_whitespace)).then_some((host, port));
     }
     let s = s.split('/').next().unwrap_or("");
     if s.contains('@') {
@@ -297,28 +301,11 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Err(ctx.usage(txt.tls_syntax, "/x tls example.com"));
     };
 
-    let safe_addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            return Err(DomainError::bad_input(txt.tls_ssrf_blocked));
-        }
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        resolve_public_socket_addrs(&host, port)
-            .await
-            .map_err(|e| {
-                if e.kind() == ErrorKind::InvalidInput {
-                    DomainError::bad_input(txt.tls_ssrf_blocked)
-                } else {
-                    DomainError::unavailable(i18n::render(
-                        txt.tls_handshake_failed,
-                        &[("err", &e.to_string())],
-                    ))
-                }
-            })?
-    };
-    let Some(&target_addr) = safe_addrs.first() else {
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_blocked_ip(ip)
+    {
         return Err(DomainError::bad_input(txt.tls_ssrf_blocked));
-    };
+    }
 
     let server_name = ServerName::try_from(host.clone()).map_err(|_| {
         DomainError::bad_input(i18n::render(
@@ -327,10 +314,41 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         ))
     })?;
     let connector = TlsConnector::from(Arc::clone(shared_tls_config()));
+    let host_for_io = host.clone();
     let io_future = async move {
-        let tcp = TcpStream::connect(target_addr).await?;
-        let tls = connector.connect(server_name, tcp).await?;
-        Ok::<_, std::io::Error>(tls)
+        let safe_addrs: Vec<SocketAddr> = if let Ok(ip) = host_for_io.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            resolve_public_socket_addrs(&host_for_io, port)
+                .await
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::InvalidInput {
+                        DomainError::bad_input(txt.tls_ssrf_blocked)
+                    } else {
+                        DomainError::unavailable(i18n::render(
+                            txt.tls_handshake_failed,
+                            &[("err", &e.to_string())],
+                        ))
+                    }
+                })?
+        };
+        if safe_addrs.is_empty() {
+            return Err(DomainError::bad_input(txt.tls_ssrf_blocked));
+        }
+        let tcp = TcpStream::connect(safe_addrs.as_slice())
+            .await
+            .map_err(|e| {
+                DomainError::unavailable(i18n::render(
+                    txt.tls_handshake_failed,
+                    &[("err", &e.to_string())],
+                ))
+            })?;
+        connector.connect(server_name, tcp).await.map_err(|e| {
+            DomainError::unavailable(i18n::render(
+                txt.tls_handshake_failed,
+                &[("err", &e.to_string())],
+            ))
+        })
     };
     let tls_stream = tokio::time::timeout(Duration::from_secs(10), io_future)
         .await
@@ -339,13 +357,7 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 txt.tls_handshake_failed,
                 &[("err", "timeout")],
             ))
-        })?
-        .map_err(|e| {
-            DomainError::unavailable(i18n::render(
-                txt.tls_handshake_failed,
-                &[("err", &e.to_string())],
-            ))
-        })?;
+        })??;
 
     let (_, conn) = tls_stream.get_ref();
     let ver = conn
@@ -515,6 +527,17 @@ fn parse_der_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     let hour: i64 = rest[4..6].parse().ok()?;
     let min: i64 = rest[6..8].parse().ok()?;
     let sec: i64 = rest[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = rb_core::time::days_in_month(year, month);
+    if !(1..=max_day).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return None;
+    }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
@@ -608,10 +631,17 @@ mod tests {
             Some(("example.com".to_string(), 8443))
         );
         assert_eq!(
+            parse_tls_target("https://[2606:4700::1]:8443/path"),
+            Some(("2606:4700::1".to_string(), 8443))
+        );
+        assert_eq!(
             parse_tls_target("example.com"),
             Some(("example.com".to_string(), 443))
         );
         assert_eq!(parse_tls_target("https://user:pass@example.com"), None);
         assert_eq!(parse_der_time(0x17, b"261211000000Z"), Some(1_796_947_200));
+        assert_eq!(parse_der_time(0x17, b"261311000000Z"), None);
+        assert_eq!(parse_der_time(0x17, b"260229000000Z"), None);
+        assert_eq!(parse_der_time(0x17, b"261211250000Z"), None);
     }
 }

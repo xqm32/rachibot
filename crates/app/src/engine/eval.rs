@@ -4,7 +4,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::{StreamExt, future::join_all};
+use futures_util::{
+    StreamExt,
+    future::{join_all, try_join_all},
+};
 use rb_core::media::uuid_v7;
 use rb_core::{
     DomainError, ErrorKind, ImageFile, MAX_HISTORY_TEXT_BYTES, Message, Part, Reply, Result, Role,
@@ -44,10 +47,43 @@ async fn stream_ai_plan_inner(
     let loc = plan.locale;
     if !plan.versus.is_empty() {
         return match evaluate_versus_and_persist(&rt, plan).await {
-            Ok((reply, _)) => {
-                let text = reply.plain_text().into_owned();
-                if !text.is_empty() && tx.send(Ok(TurnEvent::Delta(text))).await.is_err() {
-                    return false;
+            Ok(reply) => {
+                match &reply {
+                    Reply::Text { text, .. } => {
+                        if !text.is_empty()
+                            && tx
+                                .send(Ok(TurnEvent::Delta(text.clone().into_owned())))
+                                .await
+                                .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    Reply::Images { urls, text } => {
+                        if !text.is_empty()
+                            && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err()
+                        {
+                            return false;
+                        }
+                        for url in urls {
+                            if tx
+                                .send(Ok(TurnEvent::ImageUploaded(url.clone())))
+                                .await
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    Reply::Json(val) => {
+                        if tx
+                            .send(Ok(TurnEvent::Delta(val.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
                 }
                 let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
                 true
@@ -100,7 +136,13 @@ async fn stream_ai_plan_inner(
                 images.push(img);
             }
             Ok(ProviderEvent::Usage(u)) => {
-                usage = usage.add(&u);
+                usage.input_tokens = usage.input_tokens.max(u.input_tokens);
+                usage.output_tokens = usage.output_tokens.max(u.output_tokens);
+                usage.reasoning_tokens = usage.reasoning_tokens.max(u.reasoning_tokens);
+                usage.total_tokens = usage.total_tokens.max(u.total_tokens);
+                if let Some(cost) = u.cost {
+                    usage.cost = Some(usage.cost.map_or(cost, |cur| cur.max(cost)));
+                }
             }
             Ok(ProviderEvent::ModelId(m)) if !m.is_empty() => {
                 model_id = m;
@@ -148,11 +190,8 @@ static VERSUS_ALL_FAILED: rb_core::i18n::LocaleTable<&'static str> = rb_core::i1
     en: &"All contenders failed",
 };
 
-/// Evaluates `plan` into `(Reply, memo_body)` for buffered/`race` execution.
-pub(crate) async fn evaluate_ai_plan(
-    rt: &Runtime,
-    plan: ResolvedAIPlan,
-) -> Result<(Reply, String)> {
+/// Evaluates `plan` into [`Reply`] for buffered/`race` execution.
+pub(crate) async fn evaluate_ai_plan(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Reply> {
     let span = tracing::info_span!(
         "ai.generate",
         target = %plan.target.raw_spec(),
@@ -161,7 +200,7 @@ pub(crate) async fn evaluate_ai_plan(
     evaluate_ai_plan_inner(rt, plan).instrument(span).await
 }
 
-async fn evaluate_ai_plan_inner(rt: &Runtime, plan: ResolvedAIPlan) -> Result<(Reply, String)> {
+async fn evaluate_ai_plan_inner(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Reply> {
     let loc = plan.locale;
     if !plan.versus.is_empty() {
         return evaluate_versus_and_persist(rt, plan)
@@ -199,15 +238,10 @@ async fn evaluate_ai_plan_inner(rt: &Runtime, plan: ResolvedAIPlan) -> Result<(R
         .await
         .map_err(|e| e.with_locale(loc))?;
     persist_turn_state(rt, &plan, &text, &model_id, &out.usage).await;
-    let reply = finalize_reply(urls, text);
-    let memo_body = reply.plain_text().into_owned();
-    Ok((reply, memo_body))
+    Ok(finalize_reply(urls, text))
 }
 
-async fn evaluate_versus_and_persist(
-    rt: &Runtime,
-    plan: ResolvedAIPlan,
-) -> Result<(Reply, String)> {
+async fn evaluate_versus_and_persist(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Reply> {
     let mut targets = Vec::with_capacity(1 + plan.versus.len());
     targets.push(plan.target.clone());
     targets.extend(plan.versus.iter().cloned());
@@ -326,25 +360,21 @@ async fn evaluate_versus_and_persist(
         .await
         .map_err(|e| e.with_locale(plan.locale))?;
     persist_turn_state(rt, &plan, &combined, &model_id, &total_usage).await;
-    let reply = finalize_reply(urls, combined);
-    let memo_body = reply.plain_text().into_owned();
-    Ok((reply, memo_body))
+    Ok(finalize_reply(urls, combined))
 }
 
 async fn upload_images_and_drop(rt: &Runtime, images: Vec<ImageFile>) -> Result<Vec<String>> {
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    let mut urls = Vec::with_capacity(images.len());
-    for img in images {
+    let futs = images.into_iter().map(|img| async move {
         let key = format!("{}.{}", uuid_v7(), image_ext(&img.media_type));
         let content_type = img.media_type;
         // Move `img.data` directly into S3 PutObject so the buffer is dropped immediately after upload.
         rt.s3.put(&key, img.data, &content_type).await?;
-        let presigned = rt.s3.presign_get(&key, Duration::from_secs(3600))?;
-        urls.push(presigned);
-    }
-    Ok(urls)
+        rt.s3.presign_get(&key, Duration::from_secs(3600))
+    });
+    try_join_all(futs).await
 }
 
 fn image_ext(media_type: &str) -> &'static str {
@@ -379,7 +409,7 @@ async fn persist_turn_state(
     let qq = plan.qq.clone();
     let group = plan.group.clone();
     let skip_context = plan.skip_context;
-    let explicit_len = plan.explicit_len;
+    let effective_len = (!skip_context).then_some(plan.explicit_len).flatten();
     let turn_messages = if !skip_context && !assistant_text.trim().is_empty() {
         Some({
             let mut turn = plan.turn_messages.clone();
@@ -404,29 +434,17 @@ async fn persist_turn_state(
             qq: &qq,
             group: &group,
         };
-        if !skip_context {
-            if let Some(len) = explicit_len {
-                let scope = sess.pref_scope();
-                if let Err(err) = db.prefs().update(&qq, scope, |p| {
-                    p.context_len = Some(len);
-                }) {
-                    tracing::warn!(%err, qq = %qq, "save explicit context length failed");
-                }
-            }
-            if let Some(turn) = turn_messages
-                && let Err(err) =
-                    db.sessions()
-                        .append_turn(sess, &turn, now + CONTEXT_TTL_SECS, now)
-            {
-                tracing::warn!(%err, qq = %qq, "persist context turn failed");
-            }
-        }
-
-        if let Err(err) =
-            db.sessions()
-                .record_usage(sess, &model_owned, &usage_owned, now + USAGE_TTL_SECS, now)
-        {
-            tracing::warn!(%err, qq = %qq, "persist usage stats failed");
+        if let Err(err) = db.sessions().persist_turn_state(
+            sess,
+            effective_len,
+            turn_messages.as_deref(),
+            now + CONTEXT_TTL_SECS,
+            &model_owned,
+            &usage_owned,
+            now + USAGE_TTL_SECS,
+            now,
+        ) {
+            tracing::warn!(%err, qq = %qq, "persist turn state failed");
         }
     })
     .await;

@@ -194,7 +194,7 @@ pub(crate) fn run_roll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let m = m_str
             .parse::<i64>()
             .ok()
-            .filter(|&v| v <= 100_000)
+            .filter(|&v| (0..=100_000).contains(&v))
             .ok_or_else(|| DomainError::bad_input(txt.roll_mod))?;
         (&rest[..pos], sign * m)
     } else {
@@ -309,5 +309,19 @@ mod tests {
                 .unwrap(),
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.starts_with("🎯 ")
         ));
+    }
+
+    #[tokio::test]
+    async fn roll_rejects_negative_and_malformed_modifiers() {
+        let rt = test_runtime();
+        let bad_mod = parse(Request {
+            msg: "roll 1d20+-5".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = dispatch_message(&rt, &bad_mod, &bad_mod.msg, Locale::En, 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput);
     }
 }

@@ -155,7 +155,12 @@ pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         ctx.sender_label(),
         ctx.now_unix,
     )?;
-    ctx.reply(format!("{key}: {value}"))
+    let display = if kind == EntryKind::Cfg {
+        REDACTED_VALUE
+    } else {
+        value
+    };
+    ctx.reply(format!("{key}: {display}"))
 }
 
 pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -176,7 +181,7 @@ pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some(val) = ctx.db().entries().get(kind, &normalized_name)? else {
         return Err(ctx.not_found(txt.key_not_found, &[("key", key)]));
     };
-    ctx.reply(val)
+    ctx.reply(format_rev_value(kind, &val, None))
 }
 
 pub(crate) fn run_history(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -824,6 +829,24 @@ mod tests {
         assert!(matches!(
             all,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("/a204") && !text.contains("Showing 50")
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_and_get_cfg_redact_values() {
+        let rt = test_runtime();
+        let set_out = run_cmd(&rt, "set $api_secret top-secret-key", Locale::En)
+            .await
+            .unwrap();
+        assert!(matches!(
+            set_out,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text == "$api_secret: [REDACTED]" && !text.contains("top-secret-key")
+        ));
+        let get_out = run_cmd(&rt, "get $api_secret", Locale::En).await.unwrap();
+        assert!(matches!(
+            get_out,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text == "[REDACTED]"
         ));
     }
 }

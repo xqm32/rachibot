@@ -253,14 +253,12 @@ impl NpmLicense {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct NpmResp {
+struct NpmLatestResp {
     name: String,
+    version: String,
     description: String,
     license: NpmLicense,
     homepage: String,
-    #[serde(rename = "dist-tags")]
-    dist_tags: std::collections::HashMap<String, String>,
-    time: std::collections::HashMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -328,10 +326,11 @@ pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let card = match eco {
         Eco::Npm => {
-            let url = format!("{NPM_REGISTRY_BASE}/{}", percent_encode_component(&name));
-            let res: NpmResp = ctx.get_json_with(&url, &hdrs).await?;
-            let ver = res.dist_tags.get("latest").cloned().unwrap_or_default();
-            let pub_at = res.time.get(&ver).cloned().unwrap_or_default();
+            let url = format!(
+                "{NPM_REGISTRY_BASE}/{}/latest",
+                percent_encode_component(&name)
+            );
+            let res: NpmLatestResp = ctx.get_json_with(&url, &hdrs).await?;
             let pkg_name = if res.name.is_empty() { name } else { res.name };
             let homepage = if res.homepage.is_empty() {
                 format!("https://www.npmjs.com/package/{pkg_name}")
@@ -341,11 +340,11 @@ pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             PkgCard {
                 ecosystem: "npm",
                 name: pkg_name,
-                version: ver,
+                version: res.version,
                 license: res.license.as_str().to_string(),
                 description: res.description,
-                published_at: pub_at,
                 homepage,
+                ..Default::default()
             }
         }
         Eco::PyPI => {
@@ -488,16 +487,26 @@ pub(crate) async fn run_tldr(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
         None => &["common", "linux", "osx"],
     };
-    for &p in candidates {
-        let url = format!(
-            "{TLDR_PAGES_BASE}/{p}/{}.md",
-            percent_encode_component(&cmd)
-        );
-        match ctx.get_bytes(&url, &[("User-Agent", APP_UA)]).await {
+    let encoded_cmd = percent_encode_component(&cmd);
+    let futs = candidates.iter().map(|&p| {
+        let url = format!("{TLDR_PAGES_BASE}/{p}/{encoded_cmd}.md");
+        async move { ctx.get_bytes(&url, &[("User-Agent", APP_UA)]).await }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let mut first_err = None;
+    for res in results {
+        match res {
             Ok(bytes) => return ctx.reply(String::from_utf8_lossy(&bytes).trim().to_string()),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Err(ctx.not_found(txt.tldr_not_found, &[("cmd", &cmd)]))
 }

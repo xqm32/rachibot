@@ -58,6 +58,15 @@ pub(crate) async fn prepare_turn(
     metrics: &Metrics,
     req: Request,
 ) -> Result<TurnPreparation> {
+    if !guards.limiter.allow(&req.qq) {
+        metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+        let raw_loc = peek_raw_header_locale(&req.msg).unwrap_or_default();
+        return Err(DomainError::i18n(ErrorKind::RateLimited, |loc| {
+            PREPARE_TEXT.get(loc).rate_limited
+        })
+        .with_locale(raw_loc));
+    }
+
     let pref = rt
         .db
         .prefs()
@@ -69,13 +78,6 @@ pub(crate) async fn prepare_turn(
     let raw_loc = peek_raw_header_locale(&req.msg)
         .or(pref.lang)
         .unwrap_or_default();
-    if !guards.limiter.allow(&req.qq) {
-        metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-        return Err(DomainError::i18n(ErrorKind::RateLimited, |loc| {
-            PREPARE_TEXT.get(loc).rate_limited
-        })
-        .with_locale(raw_loc));
-    }
 
     let inv = parse(req).map_err(|e| e.with_locale(raw_loc))?;
     let loc = resolve_invocation_locale(&inv, &pref);

@@ -465,7 +465,8 @@ pub(crate) fn format_epic_free_games(loc: Locale, payload: EpicPayload, now_unix
             format!("https://store.epicgames.com/p/{clean_slug}")
         };
 
-        if let Some((_, ed)) = find_free_window(&promos.promotional_offers)
+        if let Some((st, ed)) = find_free_window(&promos.promotional_offers)
+            && st <= now_unix
             && ed > now_unix
         {
             current.push((el.title, ed, game_url));

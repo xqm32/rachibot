@@ -1,7 +1,5 @@
 //! Esports schedules & LPL post-match analysis (`match`, `lol`, `lolm`, `csm`, `valm`).
 
-use std::collections::HashMap;
-
 use futures_util::stream::{self, StreamExt};
 use rb_core::dsl::TagSet;
 use rb_core::i18n::{self, LocaleTable};
@@ -309,7 +307,7 @@ struct LolBriefResp {
 #[serde(default, rename_all = "camelCase")]
 struct LolBriefMsg {
     #[serde(default, deserialize_with = "null_as_default")]
-    s_game_list: HashMap<String, Vec<LolGame>>,
+    s_game_list: std::collections::BTreeMap<String, Vec<LolGame>>,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -499,19 +497,19 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
         return ctx.reply(matched.join("\n"));
     }
 
-    let selected = all_matches
+    let (_, selected) = all_matches
         .into_iter()
         .filter(|m| m.b_match_name.to_ascii_lowercase().contains(&filter))
-        .rfind(|m| {
-            parse_datetime_with_default_offset(m.match_date.trim(), SHANGHAI_OFFSET_SECS)
-                .is_some_and(|ts| {
-                    if has_start {
-                        ts >= start_day_start && ts <= end_day_end
-                    } else {
-                        ts < end_unix
-                    }
-                })
+        .filter_map(|m| {
+            let ts = parse_datetime_with_default_offset(m.match_date.trim(), SHANGHAI_OFFSET_SECS)?;
+            let in_window = if has_start {
+                ts >= start_day_start && ts <= end_day_end
+            } else {
+                ts < end_unix
+            };
+            in_window.then_some((ts, m))
         })
+        .max_by_key(|(ts, _)| *ts)
         .ok_or_else(|| ctx.not_found(txt.lol_match_not_found, &[("q", &filter)]))?;
 
     if ctx.has_tag("last") {

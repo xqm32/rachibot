@@ -205,7 +205,7 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         lines.push(format!(
             "⏱️ {} s | {} ms",
             ctx.now_unix,
-            ctx.now_unix * 1000
+            ctx.now_unix.saturating_mul(1000)
         ));
         return ctx.reply(lines.join("\n"));
     }
@@ -215,13 +215,13 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(format!(
             "⏱️ {} s | {} ms\n🇨🇳 {sh} CST (+08:00)\n🌐 {}",
             ctx.now_unix,
-            ctx.now_unix * 1000,
+            ctx.now_unix.saturating_mul(1000),
             format_utc_iso8601(ctx.now_unix)
         ));
     }
 
     if let Ok(val) = trimmed.parse::<i64>() {
-        let (secs, unit) = if val.abs() >= 100_000_000_000 {
+        let (secs, unit) = if val.unsigned_abs() >= 100_000_000_000 {
             (val.div_euclid(1000), "ms")
         } else {
             (val, "s")
@@ -243,7 +243,7 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let sh = format_shanghai_datetime(secs);
         return ctx.reply(format!(
             "⏱️ {secs} s | {} ms\n🇨🇳 {sh} CST\n🌐 {}",
-            secs * 1000,
+            secs.saturating_mul(1000),
             format_utc_iso8601(secs)
         ));
     }
@@ -277,4 +277,45 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     Err(ctx.not_found(txt.city_not_found, &[("q", trimmed)]))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rb_core::Request;
+    use rb_core::dsl::parse;
+    use rb_core::i18n::Locale;
+
+    use crate::skills::SkillOutcome;
+    use crate::skills::dispatch_message;
+    use crate::testing::test_runtime;
+
+    #[tokio::test]
+    async fn time_handles_i64_min_and_extreme_now_without_panic() {
+        let rt = test_runtime();
+        let min_s = i64::MIN.to_string();
+        let inv = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: format!("time {min_s}"),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_000)
+            .await
+            .unwrap();
+        assert!(matches!(res, SkillOutcome::Reply(_)));
+
+        let inv_now = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "time now".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let res_now = dispatch_message(&rt, &inv_now, &inv_now.msg, Locale::En, i64::MAX)
+            .await
+            .unwrap();
+        assert!(matches!(res_now, SkillOutcome::Reply(_)));
+    }
 }

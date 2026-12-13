@@ -54,6 +54,8 @@ pub(crate) fn github_headers(token: &str) -> Vec<(&'static str, String)> {
     hdrs
 }
 
+const SKILL_REQ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Executes a bounded HTTP request via the supplied trusted `Client` with deferred-i18n error mapping.
 pub(crate) async fn fetch_bytes(
     client: &Client,
@@ -65,13 +67,16 @@ pub(crate) async fn fetch_bytes(
     let hdrs = build_header_map(headers)?;
     http_send_bytes(
         "Upstream API",
-        client.request(method, url).headers(hdrs),
+        client
+            .request(method, url)
+            .headers(hdrs)
+            .timeout(SKILL_REQ_TIMEOUT),
         max_bytes,
     )
     .await
 }
 
-/// Executes an SSRF-validated GET and JSON-decodes `T` using [`HttpClients::public`].
+/// Executes an SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
 pub(crate) async fn fetch_public_json<T: DeserializeOwned>(
     http: &HttpClients,
     url: &str,
@@ -80,7 +85,7 @@ pub(crate) async fn fetch_public_json<T: DeserializeOwned>(
     fetch_public_json_limited(http, url, headers, MAX_SKILL_RESP_BYTES).await
 }
 
-/// Executes a bounded SSRF-validated GET and JSON-decodes `T` using [`HttpClients::public`].
+/// Executes a bounded SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
 pub(crate) async fn fetch_public_json_limited<T: DeserializeOwned>(
     http: &HttpClients,
     url: &str,
@@ -101,7 +106,7 @@ pub(crate) async fn fetch_json<T: DeserializeOwned>(
     let hdrs = build_header_map(headers)?;
     http_send_json(
         "Upstream API",
-        client.get(url).headers(hdrs),
+        client.get(url).headers(hdrs).timeout(SKILL_REQ_TIMEOUT),
         MAX_SKILL_RESP_BYTES,
     )
     .await
@@ -115,7 +120,7 @@ pub(crate) async fn post_json<B: Serialize, T: DeserializeOwned>(
     body: Option<&B>,
 ) -> Result<T> {
     let hdrs = build_header_map(headers)?;
-    let mut req = client.post(url).headers(hdrs);
+    let mut req = client.post(url).headers(hdrs).timeout(SKILL_REQ_TIMEOUT);
     if let Some(payload) = body {
         req = req.json(payload);
     }

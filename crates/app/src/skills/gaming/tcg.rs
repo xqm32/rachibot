@@ -14,7 +14,7 @@ use crate::skills::net::github_headers;
 use crate::skills::{SkillContext, SkillOutcome};
 
 const DECKS_API_URL: &str = "https://api-takumi.mihoyo.com/event/cardsquare/index";
-const GUYU_PULLS_URL: &str = "https://api.github.com/repos/genius-invokation/genius-invokation/pulls?state=all&sort=updated&direction=desc";
+const GUYU_PULLS_URL: &str = "https://api.github.com/repos/genius-invokation/genius-invokation/pulls?state=all&sort=updated&direction=desc&per_page=1";
 const MAX_ROOM_BYTES: usize = 4 << 20;
 
 struct TcgText {
@@ -130,26 +130,37 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                     ),
                 };
             }
-            match ctx
-                .get_public_json_limited::<Vec<RoomItem>>(&url, &[], MAX_ROOM_BYTES)
-                .await
-            {
-                Ok(rooms) => {
-                    let mut label = name;
-                    if let Ok(parsed) = Url::parse(&url)
-                        && parsed.host_str() == Some("lianyu-s1.7shengzhaohuan.online")
-                        && let Ok(settings) = ctx
-                            .get_json::<RegSettings>(
-                                "https://lianyu-s1.7shengzhaohuan.online/api/registration/settings",
-                            )
-                            .await
-                    {
-                        let _ =
-                            write!(label, " ({}/{})", settings.registered_count, settings.limit);
+            let fetch_settings = Url::parse(&url)
+                .is_ok_and(|p| p.host_str() == Some("lianyu-s1.7shengzhaohuan.online"));
+            if fetch_settings {
+                let (rooms_res, settings_res) = tokio::join!(
+                    ctx.get_public_json_limited::<Vec<RoomItem>>(&url, &[], MAX_ROOM_BYTES),
+                    ctx.get_json::<RegSettings>(
+                        "https://lianyu-s1.7shengzhaohuan.online/api/registration/settings",
+                    ),
+                );
+                match rooms_res {
+                    Ok(rooms) => {
+                        let mut label = name;
+                        if let Ok(settings) = settings_res {
+                            let _ = write!(
+                                label,
+                                " ({}/{})",
+                                settings.registered_count, settings.limit
+                            );
+                        }
+                        (idx, label, rooms, None, false)
                     }
-                    (idx, label, rooms, None, false)
+                    Err(e) => (idx, format!("{name} ({e})"), Vec::new(), None, true),
                 }
-                Err(e) => (idx, format!("{name} ({e})"), Vec::new(), None, true),
+            } else {
+                match ctx
+                    .get_public_json_limited::<Vec<RoomItem>>(&url, &[], MAX_ROOM_BYTES)
+                    .await
+                {
+                    Ok(rooms) => (idx, name, rooms, None, false),
+                    Err(e) => (idx, format!("{name} ({e})"), Vec::new(), None, true),
+                }
             }
         })
         .buffer_unordered(8)

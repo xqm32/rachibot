@@ -25,6 +25,22 @@ pub const DEFAULT_RACE_TIMEOUT: Duration = Duration::from_secs(90);
 const MEMO_DETACH_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MEMO_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Executes an AI plan under `race_timeout`, detaching into a Memos placeholder if it exceeds
 /// the timeout (or aborting with `ErrorKind::Unavailable` when Memos is unconfigured).
 pub(crate) async fn execute_ai_with_race(
@@ -35,7 +51,7 @@ pub(crate) async fn execute_ai_with_race(
 ) -> Result<Reply> {
     let loc = plan.locale;
     let want_memo = plan.want_memo;
-    let (done_tx, mut done_rx) = oneshot::channel::<Result<(Reply, String)>>();
+    let (done_tx, mut done_rx) = oneshot::channel::<Result<Reply>>();
     let (memo_tx, memo_rx) = oneshot::channel::<Option<String>>();
     let aborted = Arc::new(AtomicBool::new(false));
 
@@ -48,12 +64,15 @@ pub(crate) async fn execute_ai_with_race(
                 return;
             }
             match res {
-                Ok((reply, memo_body)) => {
-                    if done_tx.send(Ok((reply, memo_body.clone()))).is_err()
+                Ok(reply) => {
+                    if let Err(Ok(reply)) = done_tx.send(Ok(reply))
                         && let Ok(Some(memo_name)) = memo_rx.await
-                        && !memo_body.is_empty()
                     {
-                        let _ = patch_memo_with_retry(&rt_bg.memos, &memo_name, &memo_body).await;
+                        let memo_body = reply.plain_text();
+                        if !memo_body.is_empty() {
+                            let _ =
+                                patch_memo_with_retry(&rt_bg.memos, &memo_name, &memo_body).await;
+                        }
                     }
                 }
                 Err(err) => {
@@ -68,9 +87,11 @@ pub(crate) async fn execute_ai_with_race(
         }
         .in_current_span(),
     );
+    let mut abort_guard = AbortOnDrop(Some(handle));
 
     tokio::select! {
         recv = &mut done_rx => {
+            abort_guard.disarm();
             drop(memo_tx);
             let res = recv.map_err(|_| {
                 DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
@@ -81,6 +102,7 @@ pub(crate) async fn execute_ai_with_race(
         () = tokio::time::sleep(race_timeout) => {
             done_rx.close();
             if let Ok(res) = done_rx.try_recv() {
+                abort_guard.disarm();
                 drop(memo_tx);
                 return finalize_in_time(rt, tasks, want_memo, res).await;
             }
@@ -92,12 +114,13 @@ pub(crate) async fn execute_ai_with_race(
                 )
                 .await
                 {
+                    abort_guard.disarm();
                     let _ = memo_tx.send(Some(memo_name.clone()));
                     return Ok(Reply::text(rt.memos.memo_url(&memo_name)));
                 }
             }
             aborted.store(true, Ordering::Release);
-            handle.abort();
+            drop(abort_guard);
             let _ = memo_tx.send(None);
             Err(
                 DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
@@ -111,10 +134,14 @@ async fn finalize_in_time(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
     want_memo: bool,
-    res: Result<(Reply, String)>,
+    res: Result<Reply>,
 ) -> Result<Reply> {
-    let (mut reply, memo_body) = res?;
-    if !rt.memos.configured() || memo_body.trim().is_empty() {
+    let mut reply = res?;
+    if !rt.memos.configured() {
+        return Ok(reply);
+    }
+    let memo_body = reply.plain_text().into_owned();
+    if memo_body.trim().is_empty() {
         return Ok(reply);
     }
     if want_memo {

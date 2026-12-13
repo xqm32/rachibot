@@ -17,8 +17,11 @@ use crate::skills::{SkillContext, SkillOutcome};
 
 fn todo_scope(qq: &str, group: &str, group_mode: bool) -> String {
     if group_mode {
-        let g = if group.is_empty() { qq } else { group };
-        format!("group:{g}")
+        if group.is_empty() {
+            format!("group:dm:{qq}")
+        } else {
+            format!("group:{group}")
+        }
     } else {
         qq.to_string()
     }
@@ -207,5 +210,27 @@ mod tests {
             1_796_947_200,
         );
         assert!(rendered.contains("本周五下午之前"));
+    }
+
+    #[test]
+    fn dm_group_todo_and_button_completion_share_scope() {
+        let db = Db::open_in_memory().unwrap();
+        let scope = todo_scope("u1", "dm:u1", true);
+        assert_eq!(scope, "group:dm:u1");
+        let _ = apply_todo_ai_response(
+            &db,
+            &scope,
+            true,
+            false,
+            Locale::En,
+            "u1",
+            r#"{"reply":"ok","actions":[{"op":"add","title":"DM shared item"}]}"#,
+        );
+        let reply =
+            complete_from_button(&db, "u1", "", true, 1, Locale::En, 1_796_947_200).unwrap();
+        assert!(matches!(
+            reply,
+            Reply::Text { text, .. } if text.contains("all 1 completed")
+        ));
     }
 }

@@ -148,7 +148,13 @@ pub(crate) async fn format_inline_market_context(
     if queries.is_empty() {
         return None;
     }
-    let quotes = fetch_quotes(client, loc, queries).await.ok()?;
+    let quotes = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        fetch_quotes(client, loc, queries),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if quotes.is_empty() {
         return None;
     }

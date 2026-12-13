@@ -177,17 +177,18 @@ async fn fetch_single_link(
         return Ok(Some(Part::text(content)));
     }
 
-    let mut req = rt.http.public.get(parsed);
+    let mut req = rt.http.public_get_url(parsed)?;
     if let Some(ua) = custom_ua {
         req = req.header(USER_AGENT, ua);
     }
     let resp = req.send().await.map_err(|e| {
-        let err_str = e.to_string();
+        let clean = e.without_url();
+        let err_str = clean.to_string();
         DomainError::i18n_wrap(
             ErrorKind::Unavailable,
             |loc| TEXT.get(loc).fetch_failed,
             &[("url", raw_url), ("err", &err_str)],
-            e,
+            clean,
         )
     })?;
     let status = resp.status();

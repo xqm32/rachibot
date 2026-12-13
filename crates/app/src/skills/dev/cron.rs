@@ -143,7 +143,10 @@ fn parse_cron_field(
         let mut v = lo;
         while v <= hi {
             mask |= 1_u64 << (if is_dow && v == 7 { 0 } else { v });
-            v += step;
+            let Some(next) = v.checked_add(step) else {
+                break;
+            };
+            v = next;
         }
     }
     (mask != 0).then_some(CronField {
@@ -274,5 +277,12 @@ mod tests {
             panic!();
         };
         assert!(text.contains("1. 2026-12-11 08:15"));
+    }
+
+    #[test]
+    fn cron_step_near_u32_max_does_not_overflow() {
+        let f = parse_cron_field("*/4294967295", 0, 59, false, false).unwrap();
+        assert!(f.matches(0));
+        assert!(!f.matches(1));
     }
 }
