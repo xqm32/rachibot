@@ -1,13 +1,19 @@
 //! SSRF guard: IPv4/IPv6 CIDR filtering, URL validation, redirect policy, and DNS resolver.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
+use tokio::sync::Semaphore;
 use url::Url;
 
 const MAX_SAFE_REDIRECTS: usize = 10;
+const PUBLIC_DNS_CONCURRENCY: usize = 2;
+const PUBLIC_DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+static PUBLIC_DNS_SEM: Semaphore = Semaphore::const_new(PUBLIC_DNS_CONCURRENCY);
 
 /// Reports whether `ip` targets loopback, private, link-local, CGNAT, NAT64, multicast,
 /// unspecified, or documentation/reserved ranges that must never be reached by untrusted fetches.
@@ -82,28 +88,28 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return true;
     }
     let segs = ip.segments();
-    // ::/96 (deprecated IPv4-compatible)
-    if segs[..6] == [0, 0, 0, 0, 0, 0] {
-        return true;
-    }
-    // 64:ff9b::/96 (NAT64 well-known)
-    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-        return true;
-    }
-    // 64:ff9b:1::/48 (NAT64 local-use)
-    if segs[..3] == [0x0064, 0xff9b, 0x0001] {
-        return true;
-    }
-    // 100::/64 (Discard-Only)
-    if segs[..4] == [0x0100, 0, 0, 0] {
+    // Strict allowlist: only global unicast 2000::/3 is eligible.
+    if (segs[0] & 0xe000) != 0x2000 {
         return true;
     }
     // 2001::/32 (Teredo) and 2001:db8::/32 (Documentation)
     if segs[0] == 0x2001 && (segs[1] == 0x0000 || segs[1] == 0x0db8) {
         return true;
     }
+    // 2001:2::/48 (Benchmarking) and 2001:3::/32 (AMT)
+    if segs[0] == 0x2001 && ((segs[1] == 0x0002 && segs[2] == 0x0000) || segs[1] == 0x0003) {
+        return true;
+    }
+    // 2001:10::/28 (ORCHID) and 2001:20::/28 (ORCHIDv2)
+    if segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020) {
+        return true;
+    }
     // 2002::/16 (6to4 embeds IPv4)
     if segs[0] == 0x2002 {
+        return true;
+    }
+    // 3fff::/20 (Documentation, RFC 9637)
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000 {
         return true;
     }
     false
@@ -150,12 +156,26 @@ pub fn safe_redirect_policy() -> Policy {
 
 /// Resolves `(host, port)` and rejects the entire lookup if no public addresses exist or any IP is blocked.
 pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| {
-            DomainError::wrap(ErrorKind::Unavailable, format!("dns lookup failed: {e}"), e)
-        })?
-        .collect();
+    let _permit = PUBLIC_DNS_SEM.acquire().await.map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("dns semaphore closed: {e}"),
+            e,
+        )
+    })?;
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(PUBLIC_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| {
+                DomainError::unavailable(format!(
+                    "dns lookup timed out after {}s",
+                    PUBLIC_DNS_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|e| {
+                DomainError::wrap(ErrorKind::Unavailable, format!("dns lookup failed: {e}"), e)
+            })?
+            .collect();
 
     if addrs.is_empty() {
         return Err(DomainError::unavailable(format!(
@@ -229,7 +249,13 @@ mod tests {
             "fc00::1",
             "::ffff:127.0.0.1",
             "64:ff9b::1",
+            "100::1",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001:10::1",
             "2002:c0a8:0101::",
+            "3fff::1",
+            "4000::1",
         ] {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(is_blocked_ip(ip), "expected {raw} to be blocked");

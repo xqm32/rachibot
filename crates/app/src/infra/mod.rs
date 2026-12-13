@@ -60,8 +60,7 @@ impl Runtime {
         let cards = CardRenderer::new(
             &cfg.integrations.fuzzy_match_url,
             &cfg.integrations.cer,
-            http.trusted.clone(),
-            http.public.clone(),
+            http.clone(),
         );
         let providers = Providers::from_config(&cfg, &http);
         Arc::new(Self {

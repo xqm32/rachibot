@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
 use rb_core::types::ImageOptions;
-use rb_core::{DomainError, ErrorKind, ImageFile, Message, Part, Result, Role, Usage};
+use rb_core::{DomainError, ErrorKind, ImageFile, Result, Usage};
 use serde::{Deserialize, Serialize};
 
 use crate::infra::providers::transport::map_decode_error;
@@ -180,6 +180,14 @@ pub(super) struct GeminiResponse {
     prompt_feedback: Option<GeminiPromptFeedback>,
     usage_metadata: Option<GeminiUsageMetadata>,
     model_version: String,
+    error: Option<GeminiErrorPayload>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GeminiErrorPayload {
+    message: String,
+    status: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -226,7 +234,67 @@ struct GeminiUsageMetadata {
     total_token_count: u64,
 }
 
+impl GeminiUsageMetadata {
+    const fn into_domain(self) -> Usage {
+        Usage {
+            input_tokens: self.prompt_token_count,
+            output_tokens: self.candidates_token_count,
+            reasoning_tokens: self.thoughts_token_count,
+            total_tokens: self.total_token_count,
+            cost: None,
+        }
+    }
+}
+
+fn check_gemini_error(err: Option<&GeminiErrorPayload>) -> Result<()> {
+    let Some(err) = err else {
+        return Ok(());
+    };
+    let msg = err.message.trim();
+    if msg.is_empty() && err.status.trim().is_empty() {
+        return Ok(());
+    }
+    let detail = if msg.is_empty() {
+        err.status.trim().to_string()
+    } else if err.status.trim().is_empty() {
+        msg.to_string()
+    } else {
+        format!("{}: {msg}", err.status.trim())
+    };
+    if matches!(
+        err.status.trim(),
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE"
+    ) {
+        Err(DomainError::bad_input(detail))
+    } else {
+        Err(DomainError::unavailable(detail))
+    }
+}
+
+pub(super) struct SseChunkState {
+    pub(super) model: String,
+    pub(super) saw_candidate: bool,
+    pub(super) saw_output: bool,
+    pub(super) last_usage: Option<Usage>,
+    pub(super) last_finish_reason: Option<String>,
+    pub(super) is_image_model: bool,
+}
+
+impl SseChunkState {
+    pub(super) fn new(model: String, is_image_model: bool) -> Self {
+        Self {
+            model,
+            saw_candidate: false,
+            saw_output: false,
+            last_usage: None,
+            last_finish_reason: None,
+            is_image_model,
+        }
+    }
+}
+
 pub(super) fn parse_full_response(req_model: &str, resp: GeminiResponse) -> Result<GenerateOutput> {
+    check_gemini_error(resp.error.as_ref())?;
     if resp.candidates.is_empty() {
         if let Some(fb) = resp.prompt_feedback
             && !fb.block_reason.is_empty()
@@ -254,23 +322,27 @@ pub(super) fn parse_full_response(req_model: &str, resp: GeminiResponse) -> Resu
             if !part.text.is_empty() {
                 text.push_str(&part.text);
             }
-            if let Some(inline) = &part.inline_data
-                && !inline.data.is_empty()
-            {
-                let ct = rb_core::media::normalize_mime(&inline.mime_type);
-                if ct.starts_with("image/")
-                    && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
+        }
+        if is_image_model || text.trim().is_empty() {
+            for part in &content.parts {
+                if part.thought {
+                    continue;
+                }
+                if let Some(inline) = &part.inline_data
+                    && !inline.data.is_empty()
                 {
-                    images.push(ImageFile {
-                        media_type: ct,
-                        data: Bytes::from(decoded),
-                    });
+                    let ct = rb_core::media::normalize_mime(&inline.mime_type);
+                    if ct.starts_with("image/")
+                        && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
+                    {
+                        images.push(ImageFile {
+                            media_type: ct,
+                            data: Bytes::from(decoded),
+                        });
+                    }
                 }
             }
         }
-    }
-    if !is_image_model && !text.trim().is_empty() {
-        images.clear();
     }
 
     if text.is_empty() && images.is_empty() {
@@ -282,13 +354,9 @@ pub(super) fn parse_full_response(req_model: &str, resp: GeminiResponse) -> Resu
         }));
     }
 
-    let usage = resp.usage_metadata.map_or_default(|u| Usage {
-        input_tokens: u.prompt_token_count,
-        output_tokens: u.candidates_token_count,
-        reasoning_tokens: u.thoughts_token_count,
-        total_tokens: u.total_token_count,
-        cost: None,
-    });
+    let usage = resp
+        .usage_metadata
+        .map_or_default(GeminiUsageMetadata::into_domain);
 
     let model_id = if resp.model_version.is_empty() {
         req_model.to_string()
@@ -296,54 +364,48 @@ pub(super) fn parse_full_response(req_model: &str, resp: GeminiResponse) -> Resu
         resp.model_version
     };
 
-    let messages = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Message {
-            role: Role::Assistant,
-            parts: smallvec::smallvec![Part::text(text.clone())],
-        }]
-    };
-
     Ok(GenerateOutput {
         text,
         images,
         usage,
         model_id,
-        messages,
     })
 }
 
 pub(super) fn parse_sse_chunk(
     raw_json: &str,
-    last_model: &mut String,
-    saw_candidate: &mut bool,
-    is_image_model: bool,
+    st: &mut SseChunkState,
 ) -> Result<Vec<ProviderEvent>> {
     let chunk: GeminiResponse =
         serde_json::from_str(raw_json).map_err(|e| map_decode_error("Gemini", e))?;
+    check_gemini_error(chunk.error.as_ref())?;
     if !chunk.model_version.is_empty() {
-        *last_model = chunk.model_version;
+        st.model = chunk.model_version;
     }
     let mut events = Vec::new();
-    if let Some(cand) = chunk.candidates.first() {
-        *saw_candidate = true;
-        if let Some(content) = &cand.content {
-            for part in &content.parts {
+    if let Some(cand) = chunk.candidates.into_iter().next() {
+        st.saw_candidate = true;
+        if !cand.finish_reason.is_empty() {
+            st.last_finish_reason = Some(cand.finish_reason);
+        }
+        if let Some(content) = cand.content {
+            for part in content.parts {
                 if part.thought {
                     continue;
                 }
                 if !part.text.is_empty() {
-                    events.push(ProviderEvent::Delta(part.text.clone()));
+                    st.saw_output = true;
+                    events.push(ProviderEvent::Delta(part.text));
                 }
-                if is_image_model
-                    && let Some(inline) = &part.inline_data
+                if st.is_image_model
+                    && let Some(inline) = part.inline_data
                     && !inline.data.is_empty()
                 {
                     let ct = rb_core::media::normalize_mime(&inline.mime_type);
                     if ct.starts_with("image/")
                         && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
                     {
+                        st.saw_output = true;
                         events.push(ProviderEvent::Image(ImageFile {
                             media_type: ct,
                             data: Bytes::from(decoded),
@@ -352,7 +414,7 @@ pub(super) fn parse_sse_chunk(
                 }
             }
         }
-    } else if !*saw_candidate
+    } else if !st.saw_candidate
         && let Some(fb) = chunk.prompt_feedback
         && !fb.block_reason.is_empty()
     {
@@ -364,18 +426,12 @@ pub(super) fn parse_sse_chunk(
     }
 
     if let Some(u) = chunk.usage_metadata {
-        events.push(ProviderEvent::Usage(Usage {
-            input_tokens: u.prompt_token_count,
-            output_tokens: u.candidates_token_count,
-            reasoning_tokens: u.thoughts_token_count,
-            total_tokens: u.total_token_count,
-            cost: None,
-        }));
+        st.last_usage = Some(u.into_domain());
     }
     Ok(events)
 }
 
-fn classify_finish_reason(reason: &str) -> DomainError {
+pub(super) fn classify_finish_reason(reason: &str) -> DomainError {
     match reason {
         "SAFETY"
         | "PROHIBITED_CONTENT"
@@ -407,17 +463,24 @@ mod tests {
         assert!(supports_image_search_grounding("gemini-nano-banana-3"));
         assert!(!supports_image_search_grounding("gemini-2.5-flash-image"));
 
-        let mut model = "gemini-2.5-pro".to_string();
-        let mut saw = false;
+        let mut st = SseChunkState::new("gemini-2.5-pro".to_string(), false);
         let evs = parse_sse_chunk(
-            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"hello!"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},"modelVersion":"gemini-2.5-pro-001"}"#,
-            &mut model,
-            &mut saw,
-            false,
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"hello!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},"modelVersion":"gemini-2.5-pro-001"}"#,
+            &mut st,
         )
         .unwrap();
-        assert_eq!(model, "gemini-2.5-pro-001");
+        assert_eq!(st.model, "gemini-2.5-pro-001");
+        assert!(st.saw_output);
+        assert_eq!(st.last_finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(evs.len(), 1);
         assert!(matches!(&evs[0], ProviderEvent::Delta(t) if t == "hello!"));
-        assert!(matches!(&evs[1], ProviderEvent::Usage(u) if u.total_tokens == 7));
+        assert_eq!(st.last_usage.as_ref().unwrap().total_tokens, 7);
+
+        let err = parse_sse_chunk(
+            r#"{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#,
+            &mut st,
+        )
+        .unwrap_err();
+        assert!(err.user_message().contains("quota exceeded"));
     }
 }

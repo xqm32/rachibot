@@ -2,22 +2,22 @@
 
 mod wire;
 
+use std::ops::ControlFlow;
+
 use futures_util::StreamExt;
 use rb_core::error::extract_error_message;
-use rb_core::{
-    CatalogEntry, DomainError, ErrorKind, ImageFile, Message, Part, Result, Role, Usage,
-};
-use reqwest::Client;
+use rb_core::{CatalogEntry, DomainError, ErrorKind, ImageFile, Message, Result, Usage};
 use serde::Deserialize;
 use serde_json::Value;
 use smallvec::SmallVec;
+use tokio::sync::mpsc;
 
 use self::wire::{
     ChatCompletionResponse, ChatStreamChunk, ChatUsage, build_chat_request, extract_assistant_text,
 };
 use crate::config::Secret;
 use crate::infra::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, fetch_media_limited, read_bytes_limited,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
 };
 use crate::infra::providers::transport::{
     SseFrameParser, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
@@ -44,17 +44,92 @@ pub struct OpenRouterRequest<'a> {
 pub struct OpenRouterClient {
     api_key: Secret,
     base_url: String,
-    trusted: Client,
-    public: Client,
+    http: HttpClients,
+}
+
+async fn emit_openrouter_chunk(
+    parsed: ChatStreamChunk,
+    tx: &mpsc::Sender<Result<ProviderEvent>>,
+    http: &HttpClients,
+    last_model: &mut String,
+    remaining_img_bytes: &mut usize,
+) -> ControlFlow<()> {
+    if !parsed.model.is_empty() {
+        *last_model = parsed.model;
+    }
+    if let Some(err_obj) = parsed.error {
+        let msg = extract_error_message(&err_obj.to_string());
+        let err = if msg.is_empty() {
+            DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_request_failed,
+                &[("service", "OpenRouter")],
+            )
+        } else {
+            DomainError::unavailable(msg)
+        };
+        let _ = tx.send(Err(err)).await;
+        return ControlFlow::Break(());
+    }
+    if let Some(choice) = parsed.choices.into_iter().next() {
+        if let Some(content) = choice.delta.content
+            && !content.is_empty()
+            && tx.send(Ok(ProviderEvent::Delta(content))).await.is_err()
+        {
+            return ControlFlow::Break(());
+        }
+        if let Some(refusal) = choice.delta.refusal
+            && !refusal.is_empty()
+            && tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err()
+        {
+            return ControlFlow::Break(());
+        }
+        for img in choice.delta.images {
+            if *remaining_img_bytes == 0 {
+                let _ = tx
+                    .send(Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                        HTTP_TEXT.get(loc).media_total_too_large
+                    })))
+                    .await;
+                return ControlFlow::Break(());
+            }
+            let (data, media_type) =
+                match fetch_media_limited(http, &img.image_url.url, "image", *remaining_img_bytes)
+                    .await
+                {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return ControlFlow::Break(());
+                    }
+                };
+            *remaining_img_bytes = remaining_img_bytes.saturating_sub(data.len());
+            if tx
+                .send(Ok(ProviderEvent::Image(ImageFile { media_type, data })))
+                .await
+                .is_err()
+            {
+                return ControlFlow::Break(());
+            }
+        }
+    }
+    if let Some(u) = parsed.usage
+        && tx
+            .send(Ok(ProviderEvent::Usage(u.into_domain())))
+            .await
+            .is_err()
+    {
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
 }
 
 impl OpenRouterClient {
-    pub fn new(api_key: impl Into<String>, trusted: Client, public: Client) -> Self {
+    pub fn new(api_key: impl Into<String>, http: HttpClients) -> Self {
         Self {
             api_key: Secret::new(api_key),
             base_url: DEFAULT_OPENROUTER_BASE_URL.to_string(),
-            trusted,
-            public,
+            http,
         }
     }
 
@@ -77,13 +152,19 @@ impl OpenRouterClient {
     /// Buffered chat completion (`/chat/completions`).
     pub async fn generate(&self, req: OpenRouterRequest<'_>) -> Result<GenerateOutput> {
         self.require_ready()?;
-        let body = build_chat_request(&req, false);
+        let req_bytes = {
+            let body = build_chat_request(&req, false);
+            serde_json::to_vec(&body)
+                .map_err(|e| DomainError::internal(format!("encode OpenRouter request: {e}")))?
+        };
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self
+            .http
             .trusted
             .post(&url)
             .bearer_auth(self.api_key.as_str().trim())
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_bytes)
             .send()
             .await
             .map_err(|e| map_transport_error("OpenRouter", &e))?;
@@ -119,7 +200,7 @@ impl OpenRouterClient {
                 }));
             }
             let (data, media_type) =
-                fetch_media_limited(&self.public, &img.image_url.url, "image", remaining).await?;
+                fetch_media_limited(&self.http, &img.image_url.url, "image", remaining).await?;
             remaining = remaining.saturating_sub(data.len());
             images.push(ImageFile { media_type, data });
         }
@@ -138,33 +219,30 @@ impl OpenRouterClient {
         } else {
             parsed.model
         };
-        let messages = if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Message {
-                role: Role::Assistant,
-                parts: smallvec::smallvec![Part::text(text.clone())],
-            }]
-        };
         Ok(GenerateOutput {
             text,
             images,
             usage,
             model_id,
-            messages,
         })
     }
 
     /// Streaming chat completion (`/chat/completions` with `stream: true`).
     pub async fn generate_stream(&self, req: OpenRouterRequest<'_>) -> Result<ProviderStream> {
         self.require_ready()?;
-        let body = build_chat_request(&req, true);
+        let req_bytes = {
+            let body = build_chat_request(&req, true);
+            serde_json::to_vec(&body)
+                .map_err(|e| DomainError::internal(format!("encode OpenRouter request: {e}")))?
+        };
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self
+            .http
             .trusted
             .post(&url)
             .bearer_auth(self.api_key.as_str().trim())
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_bytes)
             .send()
             .await
             .map_err(|e| map_transport_error("OpenRouter", &e))?;
@@ -182,7 +260,7 @@ impl OpenRouterClient {
         }
 
         let fallback_model = req.model.to_string();
-        let public = self.public.clone();
+        let http = self.http.clone();
         Ok(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
@@ -204,104 +282,50 @@ impl OpenRouterClient {
                         let parsed: ChatStreamChunk = serde_json::from_str(raw_json)
                             .map_err(|e| map_decode_error("OpenRouter", e))?;
                         parsed_batch.push(parsed);
-                        Ok::<(), DomainError>(())
+                        Ok(())
                     });
                     if let Err(err) = parse_res {
                         let _ = tx.send(Err(err)).await;
                         return;
                     }
                     for parsed in parsed_batch {
-                        if !parsed.model.is_empty() {
-                            last_model = parsed.model;
-                        }
-                        if let Some(err_obj) = parsed.error {
-                            let msg = extract_error_message(&err_obj.to_string());
-                            let err = if msg.is_empty() {
-                                DomainError::i18n_tpl(
-                                    ErrorKind::Unavailable,
-                                    |loc| HTTP_TEXT.get(loc).upstream_request_failed,
-                                    &[("service", "OpenRouter")],
-                                )
-                            } else {
-                                DomainError::unavailable(msg)
-                            };
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                        if let Some(choice) = parsed.choices.into_iter().next() {
-                            if let Some(content) = choice.delta.content
-                                && !content.is_empty()
-                                && tx.send(Ok(ProviderEvent::Delta(content))).await.is_err()
-                            {
-                                return;
-                            }
-                            if let Some(refusal) = choice.delta.refusal
-                                && !refusal.is_empty()
-                                && tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err()
-                            {
-                                return;
-                            }
-                            for img in choice.delta.images {
-                                if remaining_img_bytes == 0 {
-                                    let _ = tx
-                                        .send(Err(DomainError::i18n(
-                                            ErrorKind::InvalidInput,
-                                            |loc| HTTP_TEXT.get(loc).media_total_too_large,
-                                        )))
-                                        .await;
-                                    return;
-                                }
-                                let (data, media_type) = match fetch_media_limited(
-                                    &public,
-                                    &img.image_url.url,
-                                    "image",
-                                    remaining_img_bytes,
-                                )
-                                .await
-                                {
-                                    Ok(ok) => ok,
-                                    Err(err) => {
-                                        let _ = tx.send(Err(err)).await;
-                                        return;
-                                    }
-                                };
-                                remaining_img_bytes =
-                                    remaining_img_bytes.saturating_sub(data.len());
-                                if tx
-                                    .send(Ok(ProviderEvent::Image(ImageFile { media_type, data })))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        if let Some(u) = parsed.usage
-                            && tx
-                                .send(Ok(ProviderEvent::Usage(u.into_domain())))
-                                .await
-                                .is_err()
+                        if emit_openrouter_chunk(
+                            parsed,
+                            &tx,
+                            &http,
+                            &mut last_model,
+                            &mut remaining_img_bytes,
+                        )
+                        .await
+                        .is_break()
                         {
                             return;
                         }
                     }
                 }
-                let mut tail_usage = None;
-                let _ = sse.finish_with::<std::convert::Infallible>(|tail| {
-                    if let Ok(parsed) = serde_json::from_str::<ChatStreamChunk>(tail) {
-                        if !parsed.model.is_empty() {
-                            last_model = parsed.model;
-                        }
-                        if let Some(u) = parsed.usage {
-                            tail_usage = Some(u.into_domain());
-                        }
-                    }
+                let mut tail_batch: SmallVec<[ChatStreamChunk; 2]> = SmallVec::new();
+                if let Err(err) = sse.finish_with(|tail| {
+                    let parsed: ChatStreamChunk = serde_json::from_str(tail)
+                        .map_err(|e| map_decode_error("OpenRouter", e))?;
+                    tail_batch.push(parsed);
                     Ok(())
-                });
-                if let Some(u) = tail_usage
-                    && tx.send(Ok(ProviderEvent::Usage(u))).await.is_err()
-                {
+                }) {
+                    let _ = tx.send(Err(err)).await;
                     return;
+                }
+                for parsed in tail_batch {
+                    if emit_openrouter_chunk(
+                        parsed,
+                        &tx,
+                        &http,
+                        &mut last_model,
+                        &mut remaining_img_bytes,
+                    )
+                    .await
+                    .is_break()
+                    {
+                        return;
+                    }
                 }
                 let _ = tx.send(Ok(ProviderEvent::ModelId(last_model))).await;
             },
@@ -355,6 +379,7 @@ impl OpenRouterClient {
 
         let url = format!("{}/alpha/decisions", self.base_url);
         let resp = self
+            .http
             .trusted
             .post(&url)
             .bearer_auth(self.api_key.as_str().trim())
@@ -385,7 +410,6 @@ impl OpenRouterClient {
             images: Vec::new(),
             usage,
             model_id: parsed.model,
-            messages: Vec::new(),
         })
     }
 
@@ -413,6 +437,7 @@ impl OpenRouterClient {
         self.require_ready()?;
         let url = format!("{}/models", self.base_url);
         let resp = self
+            .http
             .trusted
             .get(&url)
             .bearer_auth(self.api_key.as_str().trim())
@@ -454,6 +479,7 @@ impl OpenRouterClient {
         self.require_ready()?;
         let url = format!("{}/credits", self.base_url);
         let resp = self
+            .http
             .trusted
             .get(&url)
             .bearer_auth(self.api_key.as_str().trim())

@@ -107,7 +107,7 @@ pub struct HttpClients {
     /// Pooled client for trusted APIs (AI providers, S3, Memos, Telegram, GitHub, etc.).
     pub trusted: Client,
     /// SSRF-hardened client for user-supplied URLs and untrusted public fetches.
-    pub public: Client,
+    public: Client,
 }
 
 impl HttpClients {
@@ -124,6 +124,7 @@ impl HttpClients {
             .http2_keep_alive_while_idle(true)
             .http2_adaptive_window(true)
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(90))
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|e| {
@@ -140,7 +141,9 @@ impl HttpClients {
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(20))
+            .no_proxy()
             .dns_resolver(Arc::new(SafePublicResolver))
             .redirect(safe_redirect_policy())
             .build()
@@ -162,6 +165,11 @@ impl HttpClients {
                 HTTP_TEXT.get(loc).media_url_invalid
             })
         })?;
+        self.public_get_url(parsed)
+    }
+
+    /// Validates a parsed untrusted URL against SSRF rules and constructs a `GET` builder on [`Self::public`].
+    pub fn public_get_url(&self, parsed: Url) -> Result<reqwest::RequestBuilder> {
         validate_public_url(&parsed).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 HTTP_TEXT.get(loc).media_url_blocked
@@ -260,6 +268,8 @@ pub fn map_decode_error(
 }
 
 /// Executes `req`, bounds response bytes to `max_bytes`, and maps HTTP/transport errors uniformly.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 pub async fn send_bytes(
     service: &str,
     req: reqwest::RequestBuilder,
@@ -270,11 +280,13 @@ pub async fn send_bytes(
         .await
         .map_err(|e| map_transport_error(service, &e))?;
     let status = resp.status();
-    let bytes = read_bytes_limited(resp, max_bytes).await?;
     if !status.is_success() {
-        return Err(map_http_status_error(service, status.as_u16(), &bytes));
+        let err_bytes = read_bytes_limited(resp, max_bytes.min(MAX_ERROR_BODY_BYTES))
+            .await
+            .unwrap_or_default();
+        return Err(map_http_status_error(service, status.as_u16(), &err_bytes));
     }
-    Ok(bytes)
+    read_bytes_limited(resp, max_bytes).await
 }
 
 /// Executes `req` via [`send_bytes`] and JSON-decodes `T` with unified error localization.
@@ -333,14 +345,10 @@ pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Re
         )));
     }
 
-    let initial_cap = hinted_len.and_then(|n| usize::try_from(n).ok()).map_or(
-        first.len().saturating_add(second.len()),
-        |n| {
-            n.min(max_bytes)
-                .min(256 * 1024)
-                .max(first.len().saturating_add(second.len()))
-        },
-    );
+    let pair_len = first.len().saturating_add(second.len());
+    let initial_cap = hinted_len
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(pair_len, |n| n.min(max_bytes).min(256 * 1024).max(pair_len));
     let mut buf = BytesMut::with_capacity(initial_cap);
     buf.extend_from_slice(&first);
     buf.extend_from_slice(&second);
@@ -352,19 +360,24 @@ pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Re
                 e,
             )
         })?;
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
+        let new_len = buf.len().saturating_add(chunk.len());
+        if new_len > max_bytes {
             return Err(DomainError::bad_input(format!(
                 "response body exceeds {max_bytes} bytes limit"
             )));
+        }
+        if new_len > buf.capacity() {
+            let target = new_len.max(buf.capacity().saturating_mul(2).min(max_bytes));
+            buf.reserve(target.saturating_sub(buf.len()));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(buf.freeze())
 }
 
-/// Fetches a media payload from an RFC 2397 `data:` URL or public HTTP(S) URL using `public_client`.
+/// Fetches a media payload from an RFC 2397 `data:` URL or public HTTP(S) URL using [`HttpClients`].
 pub async fn fetch_media_limited(
-    public_client: &Client,
+    http: &HttpClients,
     raw_url: &str,
     fallback_mime: &str,
     max_bytes: usize,
@@ -391,18 +404,7 @@ pub async fn fetch_media_limited(
         return Ok((Bytes::from(data), mime));
     }
 
-    let parsed = Url::parse(raw_url).map_err(|_| {
-        DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-            HTTP_TEXT.get(loc).media_url_invalid
-        })
-    })?;
-    validate_public_url(&parsed).map_err(|_| {
-        DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-            HTTP_TEXT.get(loc).media_url_blocked
-        })
-    })?;
-
-    let resp = public_client.get(parsed).send().await.map_err(|e| {
+    let resp = http.public_get(raw_url)?.send().await.map_err(|e| {
         if is_blocked_fetch_error(&e) {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 HTTP_TEXT.get(loc).media_url_blocked

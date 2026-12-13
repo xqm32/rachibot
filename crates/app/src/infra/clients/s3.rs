@@ -120,6 +120,9 @@ impl S3Client {
             .host_str()
             .ok_or_else(|| DomainError::bad_input("s3 endpoint missing host"))?
             .to_string();
+        if self.cfg.force_path_style == Some(true) {
+            return Ok((url, true));
+        }
         let bucket_prefix = format!("{}.", self.cfg.bucket);
         if host.len() > bucket_prefix.len()
             && host
@@ -307,7 +310,10 @@ impl S3Client {
                 let headers = self.sign_headers("GET", &url, &[], b"")?;
                 let body = send_bytes(
                     "S3 ListObjectsV2",
-                    self.http.get(url).headers(headers),
+                    self.http
+                        .get(url)
+                        .headers(headers)
+                        .timeout(std::time::Duration::from_secs(30)),
                     MAX_S3_XML_BYTES,
                 )
                 .await?;
@@ -360,6 +366,7 @@ impl S3Client {
                 .http
                 .get(url)
                 .headers(headers)
+                .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
                 .map_err(|e| map_transport_error("S3 GetObject", &e))?;
@@ -409,6 +416,7 @@ impl S3Client {
                 .http
                 .put(url)
                 .headers(headers)
+                .timeout(std::time::Duration::from_secs(60))
                 .body(data)
                 .send()
                 .await
@@ -864,5 +872,27 @@ mod tests {
         let list_req = &reqs[1];
         assert!(list_req.contains("prefix=dir%20with%20space%2Fa~b"));
         assert!(!list_req.contains("prefix=dir+with+space"));
+    }
+
+    #[test]
+    fn build_base_url_honors_explicit_force_path_style() {
+        let client = S3Client::new(
+            S3Config {
+                access_key_id: "ak".to_string(),
+                secret_access_key: "sk".into(),
+                bucket: "assets".to_string(),
+                endpoint: "https://assets.r2.example.com".to_string(),
+                region: "auto".to_string(),
+                force_path_style: Some(true),
+            },
+            Client::new(),
+        );
+        let (url, append_bucket) = client.build_base_url().unwrap();
+        assert_eq!(url.as_str(), "https://assets.r2.example.com/");
+        assert!(append_bucket);
+        assert_eq!(
+            client.object_url("img/a.png").unwrap().as_str(),
+            "https://assets.r2.example.com/assets/img/a.png"
+        );
     }
 }

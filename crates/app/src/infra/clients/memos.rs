@@ -26,7 +26,7 @@ static TEXT: LocaleTable<MemosText> = LocaleTable {
 
 const MAX_MEMOS_RESPONSE_BYTES: usize = 10 << 20;
 
-/// REST client for Memos archival, 90s detached fallback, and webhook comments.
+/// REST client for Memos archival and 90s detached fallback.
 #[derive(Debug, Clone)]
 pub struct MemosClient {
     base_url: String,
@@ -130,25 +130,6 @@ impl MemosClient {
         Ok(resp.content)
     }
 
-    /// Posts a public comment onto an existing memo.
-    pub async fn create_comment(&self, name: &str, content: &str) -> Result<()> {
-        self.require_configured()?;
-        let clean = validate_memo_name(name)?;
-        let path = format!("/api/{clean}/comments");
-        let _: serde_json::Value = self
-            .do_json(
-                reqwest::Method::POST,
-                &path,
-                Some(&MemoPayload {
-                    state: Some("NORMAL"),
-                    content,
-                    visibility: Some("PUBLIC"),
-                }),
-            )
-            .await?;
-        Ok(())
-    }
-
     fn require_configured(&self) -> Result<()> {
         if !self.configured() {
             return Err(service_not_configured("Memos"));
@@ -163,7 +144,10 @@ impl MemosClient {
         body: Option<&B>,
     ) -> Result<T> {
         let url = format!("{}{path}", self.base_url);
-        let mut req = self.http.request(method.clone(), &url);
+        let mut req = self
+            .http
+            .request(method.clone(), &url)
+            .timeout(std::time::Duration::from_secs(20));
         if !self.token.is_empty() {
             req = req.bearer_auth(self.token.as_str());
         }
@@ -194,7 +178,8 @@ pub fn validate_memo_name(name: &str) -> Result<String> {
         || rest == "."
         || rest == ".."
         || rest.contains("..")
-        || rest.contains(['/', '\\', '?', '#', ' ', '\t', '\r', '\n'])
+        || rest.contains(['/', '\\', '?', '#', '%', ' ', '\t', '\r', '\n'])
+        || rest.chars().any(char::is_control)
     {
         return Err(invalid());
     }
@@ -217,6 +202,8 @@ mod tests {
         assert!(err_en.user_message().contains("Invalid memo name"));
         assert!(validate_memo_name("notes/123").is_err());
         assert!(validate_memo_name("memos/a/b").is_err());
+        assert!(validate_memo_name("memos/%2fetc%2fpasswd").is_err());
+        assert!(validate_memo_name("memos/123\x07").is_err());
 
         let c = MemosClient::new("https://memos.example.com/", "tok", Client::new());
         assert!(c.configured());

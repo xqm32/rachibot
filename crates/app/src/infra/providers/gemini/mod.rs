@@ -7,19 +7,19 @@ use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
 use rb_core::types::{ImageOptions, is_gemini_image_model};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
-use reqwest::Client;
 use serde::Deserialize;
 use smallvec::SmallVec;
 
 use self::wire::{
     GeminiContentOut, GeminiGenerateRequest, GeminiGenerationConfig, GeminiInlineDataOut,
-    GeminiPartOut, GeminiResponse, GeminiSystemInstruction, GeminiThinkingConfig,
-    build_image_config, parse_full_response, parse_sse_chunk, parse_thinking_level,
-    supports_image_search_grounding,
+    GeminiPartOut, GeminiResponse, GeminiSystemInstruction, GeminiThinkingConfig, SseChunkState,
+    build_image_config, classify_finish_reason, parse_full_response, parse_sse_chunk,
+    parse_thinking_level, supports_image_search_grounding,
 };
 use crate::config::Secret;
 use crate::infra::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, fetch_media_limited, read_bytes_limited, resolve_mime_type,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
+    resolve_mime_type,
 };
 use crate::infra::providers::transport::{
     SseFrameParser, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
@@ -46,16 +46,31 @@ pub struct GeminiClient {
     api_key: Secret,
     api_version: String,
     base_url: String,
-    trusted: Client,
-    public: Client,
+    http: HttpClients,
+}
+
+fn validate_model_name(model: &str) -> Result<&str> {
+    if model.is_empty()
+        || model.contains("..")
+        || model.starts_with('/')
+        || model.ends_with('/')
+        || model.contains("//")
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err(DomainError::bad_input(format!(
+            "invalid Gemini model name: {model:?}"
+        )));
+    }
+    Ok(model)
 }
 
 impl GeminiClient {
     pub fn new(
         api_key: impl Into<String>,
         api_version: impl Into<String>,
-        trusted: Client,
-        public: Client,
+        http: HttpClients,
     ) -> Self {
         let ver = api_version.into();
         let ver = if ver.trim().is_empty() {
@@ -67,8 +82,7 @@ impl GeminiClient {
             api_key: Secret::new(api_key),
             api_version: ver,
             base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
-            trusted,
-            public,
+            http,
         }
     }
 
@@ -88,19 +102,28 @@ impl GeminiClient {
         Ok(())
     }
 
+    async fn serialize_request_body(&self, req: &GeminiRequest<'_>) -> Result<Vec<u8>> {
+        let body = self.build_request_body(req).await?;
+        serde_json::to_vec(&body)
+            .map_err(|e| DomainError::internal(format!("encode Gemini request: {e}")))
+    }
+
     /// Executes a non-streaming `generateContent` request (ideal for native image models & `#vs`).
     pub async fn generate(&self, req: GeminiRequest<'_>) -> Result<GenerateOutput> {
         self.require_ready()?;
-        let body = self.build_request_body(&req).await?;
+        let model = validate_model_name(req.model)?;
+        let req_bytes = self.serialize_request_body(&req).await?;
         let url = format!(
-            "{}/{}/models/{}:generateContent",
-            self.base_url, self.api_version, req.model
+            "{}/{}/models/{model}:generateContent",
+            self.base_url, self.api_version
         );
         let resp = self
+            .http
             .trusted
             .post(&url)
             .header("x-goog-api-key", self.api_key.as_str().trim())
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_bytes)
             .send()
             .await
             .map_err(|e| map_transport_error("Gemini", &e))?;
@@ -113,22 +136,25 @@ impl GeminiClient {
 
         let parsed: GeminiResponse =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
-        parse_full_response(req.model, parsed)
+        parse_full_response(model, parsed)
     }
 
     /// Executes a streaming `streamGenerateContent?alt=sse` request.
     pub async fn generate_stream(&self, req: GeminiRequest<'_>) -> Result<ProviderStream> {
         self.require_ready()?;
-        let body = self.build_request_body(&req).await?;
+        let model = validate_model_name(req.model)?;
+        let req_bytes = self.serialize_request_body(&req).await?;
         let url = format!(
-            "{}/{}/models/{}:streamGenerateContent?alt=sse",
-            self.base_url, self.api_version, req.model
+            "{}/{}/models/{model}:streamGenerateContent?alt=sse",
+            self.base_url, self.api_version
         );
         let resp = self
+            .http
             .trusted
             .post(&url)
             .header("x-goog-api-key", self.api_key.as_str().trim())
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_bytes)
             .send()
             .await
             .map_err(|e| map_transport_error("Gemini", &e))?;
@@ -141,15 +167,14 @@ impl GeminiClient {
             return Err(map_http_status_error("Gemini", status.as_u16(), &err_bytes));
         }
 
-        let model_fallback = req.model.to_string();
-        let is_image = is_gemini_image_model(req.model);
+        let model_fallback = model.to_string();
+        let is_image = is_gemini_image_model(model);
         Ok(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
                 let mut byte_stream = resp.bytes_stream();
                 let mut sse = SseFrameParser::default();
-                let mut last_model = model_fallback;
-                let mut saw_candidate = false;
+                let mut st = SseChunkState::new(model_fallback, is_image);
 
                 while let Some(chunk_res) = byte_stream.next().await {
                     let chunk = match chunk_res {
@@ -161,14 +186,9 @@ impl GeminiClient {
                     };
                     let mut batch: SmallVec<[ProviderEvent; 4]> = SmallVec::new();
                     let parse_res = sse.for_each_data(&chunk, |raw_json| {
-                        let evs = parse_sse_chunk(
-                            raw_json,
-                            &mut last_model,
-                            &mut saw_candidate,
-                            is_image,
-                        )?;
+                        let evs = parse_sse_chunk(raw_json, &mut st)?;
                         batch.extend(evs);
-                        Ok::<(), DomainError>(())
+                        Ok(())
                     });
                     if let Err(err) = parse_res {
                         let _ = tx.send(Err(err)).await;
@@ -182,9 +202,9 @@ impl GeminiClient {
                 }
                 let mut tail_batch: SmallVec<[ProviderEvent; 2]> = SmallVec::new();
                 if let Err(err) = sse.finish_with(|tail| {
-                    let evs = parse_sse_chunk(tail, &mut last_model, &mut saw_candidate, is_image)?;
+                    let evs = parse_sse_chunk(tail, &mut st)?;
                     tail_batch.extend(evs);
-                    Ok::<(), DomainError>(())
+                    Ok(())
                 }) {
                     let _ = tx.send(Err(err)).await;
                     return;
@@ -194,7 +214,19 @@ impl GeminiClient {
                         return;
                     }
                 }
-                let _ = tx.send(Ok(ProviderEvent::ModelId(last_model))).await;
+                if !st.saw_output
+                    && let Some(reason) = st.last_finish_reason.as_deref()
+                    && reason != "STOP"
+                {
+                    let _ = tx.send(Err(classify_finish_reason(reason))).await;
+                    return;
+                }
+                if let Some(usage) = st.last_usage
+                    && tx.send(Ok(ProviderEvent::Usage(usage))).await.is_err()
+                {
+                    return;
+                }
+                let _ = tx.send(Ok(ProviderEvent::ModelId(st.model))).await;
             },
         ))
     }
@@ -213,6 +245,7 @@ impl GeminiClient {
         self.require_ready()?;
         let url = format!("{}/{}/models?pageSize=100", self.base_url, self.api_version);
         let resp = self
+            .http
             .trusted
             .get(&url)
             .header("x-goog-api-key", self.api_key.as_str().trim())
@@ -268,7 +301,7 @@ impl GeminiClient {
                             }));
                         }
                         let (data, resolved_mime) =
-                            fetch_media_limited(&self.public, url, media_type, remaining).await?;
+                            fetch_media_limited(&self.http, url, media_type, remaining).await?;
                         remaining = remaining.saturating_sub(data.len());
                         parts.push(GeminiPartOut::InlineData {
                             inline_data: GeminiInlineDataOut {
@@ -349,5 +382,101 @@ impl GeminiClient {
             tools: (!tools.is_empty()).then_some(tools),
             generation_config: (!gen_cfg.is_empty()).then_some(gen_cfg),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn model_name_validation_rejects_traversal_and_query_smuggling() {
+        assert!(validate_model_name("gemini-2.5-flash").is_ok());
+        assert!(validate_model_name("models/gemini-2.5-pro:latest").is_ok());
+        assert!(validate_model_name("").is_err());
+        assert!(validate_model_name("../other").is_err());
+        assert!(validate_model_name("gemini-2.5-pro?key=evil").is_err());
+        assert!(validate_model_name("gemini 2.5").is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_stream_emits_single_usage_and_surfaces_safety_blocks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = if idx == 0 {
+                    concat!(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi \"}]}}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":1,\"totalTokenCount\":5}}\n\n",
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"there\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6},\"modelVersion\":\"gemini-2.5-flash-002\"}\n\n"
+                    )
+                } else {
+                    "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = GeminiClient::new("test-key", "v1beta", HttpClients::new().unwrap())
+            .with_base_url(format!("http://{addr}"));
+        let msgs = vec![Message {
+            role: Role::User,
+            parts: std::iter::once(Part::Text(std::sync::Arc::from("hello"))).collect(),
+        }];
+
+        let mut stream1 = client
+            .generate_stream(GeminiRequest {
+                model: "gemini-2.5-flash",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        let mut evs1 = Vec::new();
+        while let Some(item) = stream1.next().await {
+            evs1.push(item.unwrap());
+        }
+        let usage_count = evs1
+            .iter()
+            .filter(|ev| matches!(ev, ProviderEvent::Usage(_)))
+            .count();
+        assert_eq!(usage_count, 1);
+        assert!(
+            evs1.iter()
+                .any(|ev| matches!(ev, ProviderEvent::Usage(u) if u.total_tokens == 6))
+        );
+
+        let mut stream2 = client
+            .generate_stream(GeminiRequest {
+                model: "gemini-2.5-flash",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        let mut got_err = None;
+        while let Some(item) = stream2.next().await {
+            if let Err(e) = item {
+                got_err = Some(e);
+            }
+        }
+        assert_eq!(got_err.unwrap().kind(), ErrorKind::InvalidInput);
+        srv.await.unwrap();
     }
 }

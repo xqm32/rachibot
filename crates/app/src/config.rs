@@ -67,7 +67,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            port: 0,
+            port: 3000,
             log_level: "info".to_string(),
             tokio_worker_threads: 0,
             rate_limit_per_min: 0,
@@ -163,7 +163,6 @@ impl DiscordConfig {
 pub struct MemosConfig {
     pub url: String,
     pub token: Secret,
-    pub webhook_secret: Secret,
 }
 
 impl MemosConfig {
@@ -289,7 +288,7 @@ impl Config {
             String::new()
         };
 
-        let port = get("PORT").trim().parse::<u16>().ok().unwrap_or(0);
+        let port = get("PORT").trim().parse::<u16>().ok().unwrap_or(3000);
 
         let log_level = {
             let v = get("LOG_LEVEL");
@@ -380,27 +379,26 @@ impl Config {
                     "GOOGLE_API_KEY",
                 ])),
                 google_genai_api_version: get("GOOGLE_GENAI_API_VERSION").trim().to_string(),
-                openrouter_api_key: Secret::new(get("OPENROUTER_API_KEY")),
-                opencode_url: get("OPENCODE_URL").trim_end_matches('/').to_string(),
-                opencode_server_password: Secret::new(get("OPENCODE_SERVER_PASSWORD")),
+                openrouter_api_key: Secret::new(get("OPENROUTER_API_KEY").trim()),
+                opencode_url: get("OPENCODE_URL").trim().trim_end_matches('/').to_string(),
+                opencode_server_password: Secret::new(get("OPENCODE_SERVER_PASSWORD").trim()),
             },
             telegram: TelegramConfig {
                 bot_token: Secret::new(get("BOT_TOKEN").trim()),
-                webhook_secret: Secret::new(get("TELEGRAM_WEBHOOK_SECRET")),
+                webhook_secret: Secret::new(get("TELEGRAM_WEBHOOK_SECRET").trim()),
             },
             discord: DiscordConfig {
                 bot_token: Secret::new(get("DISCORD_BOT_TOKEN").trim()),
             },
             memos: MemosConfig {
-                url: get("MEMOS_URL").trim_end_matches('/').to_string(),
-                token: Secret::new(get("MEMOS_TOKEN")),
-                webhook_secret: Secret::new(get("MEMOS_WEBHOOK_SECRET")),
+                url: get("MEMOS_URL").trim().trim_end_matches('/').to_string(),
+                token: Secret::new(get("MEMOS_TOKEN").trim()),
             },
             integrations: IntegrationsConfig {
-                fuzzy_match_url: get("FUZZY_MATCH_URL"),
-                cer: get("CER"),
-                github_token: Secret::new(get("GITHUB_TOKEN")),
-                lol_api_token: Secret::new(get("LOL_API_TOKEN")),
+                fuzzy_match_url: get("FUZZY_MATCH_URL").trim().to_string(),
+                cer: get("CER").trim().to_string(),
+                github_token: Secret::new(get("GITHUB_TOKEN").trim()),
+                lol_api_token: Secret::new(get("LOL_API_TOKEN").trim()),
                 aliyun_access_key_id: first_non_empty(&[
                     "ALIBABA_CLOUD_ACCESS_KEY_ID",
                     "ALIBABA_CLOUD_ACCESS_KEY_Id",

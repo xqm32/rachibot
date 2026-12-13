@@ -1,25 +1,27 @@
 //! Shared SSE framing and upstream error classification helpers for AI providers.
 
+use rb_core::{DomainError, Result};
+
 pub(crate) use crate::infra::http::{
     map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
 };
 
 /// Incremental SIMD-accelerated SSE `data:` frame extractor operating over raw byte chunks.
 ///
-/// Uses a zero-copy fast path when `buf` is empty and shrinks transient spike buffers back
-/// down to `8 KiB` once a large inline-image frame finishes.
+/// Uses a zero-copy fast path when `buf` is empty, scans buffered partial frames linearly via
+/// `scanned_up_to`, caps buffered incomplete frames at `32 MiB`, and shrinks transient spike
+/// buffers back down to `8 KiB` once a large inline-image frame finishes.
 #[derive(Debug, Default)]
 pub(crate) struct SseFrameParser {
     buf: Vec<u8>,
+    scanned_up_to: usize,
 }
 
-const MAX_RETAINED_SSE_BUF: usize = 64 * 1024;
+const MAX_SSE_FRAME_BYTES: usize = 32 << 20;
+const MAX_RETAINED_SSE_BUF: usize = 256 * 1024;
 const SHRINK_TO_SSE_BUF: usize = 8 * 1024;
 
-fn emit_sse_line<E>(
-    mut line: &[u8],
-    f: &mut impl FnMut(&str) -> std::result::Result<(), E>,
-) -> std::result::Result<(), E> {
+fn emit_sse_line(mut line: &[u8], f: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
     if let Some(stripped) = line.strip_suffix(b"\r") {
         line = stripped;
     }
@@ -39,11 +41,11 @@ fn emit_sse_line<E>(
 }
 
 impl SseFrameParser {
-    pub(crate) fn for_each_data<E>(
+    pub(crate) fn for_each_data(
         &mut self,
         chunk: &[u8],
-        mut f: impl FnMut(&str) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+        mut f: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         // Zero-copy fast path when no partial frame is buffered across chunks.
         if self.buf.is_empty() {
             let mut cursor = 0;
@@ -53,24 +55,54 @@ impl SseFrameParser {
                 cursor = line_end + 1;
                 if let Err(e) = emit_sse_line(line, &mut f) {
                     if cursor < chunk.len() {
-                        self.buf.extend_from_slice(&chunk[cursor..]);
+                        let rem = chunk.len() - cursor;
+                        if rem <= MAX_SSE_FRAME_BYTES {
+                            self.buf.extend_from_slice(&chunk[cursor..]);
+                            self.scanned_up_to = 0;
+                        }
                     }
                     return Err(e);
                 }
             }
             if cursor < chunk.len() {
-                self.buf.extend_from_slice(&chunk[cursor..]);
+                let tail = &chunk[cursor..];
+                if tail.len() > MAX_SSE_FRAME_BYTES {
+                    return Err(DomainError::bad_input(format!(
+                        "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
+                    )));
+                }
+                self.buf.extend_from_slice(tail);
+                self.scanned_up_to = self.buf.len();
             }
             return Ok(());
         }
 
+        let first_nl = memchr::memchr(b'\n', chunk);
+        if self
+            .buf
+            .len()
+            .saturating_add(first_nl.unwrap_or(chunk.len()))
+            > MAX_SSE_FRAME_BYTES
+        {
+            self.buf.clear();
+            self.scanned_up_to = 0;
+            return Err(DomainError::bad_input(format!(
+                "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
+            )));
+        }
+
         self.buf.extend_from_slice(chunk);
         let mut cursor = 0;
+        let mut scan_from = self.scanned_up_to.min(self.buf.len());
         let mut res = Ok(());
-        while let Some(rel) = memchr::memchr(b'\n', &self.buf[cursor..]) {
-            let line_end = cursor + rel;
+        while scan_from < self.buf.len() {
+            let Some(rel) = memchr::memchr(b'\n', &self.buf[scan_from..]) else {
+                break;
+            };
+            let line_end = scan_from + rel;
             let line = &self.buf[cursor..line_end];
             cursor = line_end + 1;
+            scan_from = cursor;
             if let Err(e) = emit_sse_line(line, &mut f) {
                 res = Err(e);
                 break;
@@ -78,19 +110,27 @@ impl SseFrameParser {
         }
         if cursor >= self.buf.len() {
             self.buf.clear();
+            self.scanned_up_to = 0;
             if self.buf.capacity() > MAX_RETAINED_SSE_BUF {
                 self.buf.shrink_to(SHRINK_TO_SSE_BUF);
             }
-        } else if cursor > 0 {
-            self.buf.drain(..cursor);
+        } else {
+            if cursor > 0 {
+                self.buf.drain(..cursor);
+            }
+            self.scanned_up_to = if res.is_err() { 0 } else { self.buf.len() };
+            if self.buf.len() > MAX_SSE_FRAME_BYTES {
+                self.buf.clear();
+                self.scanned_up_to = 0;
+                return Err(DomainError::bad_input(format!(
+                    "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
+                )));
+            }
         }
         res
     }
 
-    pub(crate) fn finish_with<E>(
-        self,
-        mut f: impl FnMut(&str) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+    pub(crate) fn finish_with(self, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
         emit_sse_line(self.buf.trim_ascii(), &mut f)
     }
 }
@@ -104,19 +144,19 @@ mod tests {
     fn sse_parser_handles_split_chunks_and_done() {
         let mut p = SseFrameParser::default();
         let mut events = Vec::new();
-        p.for_each_data::<std::convert::Infallible>(b": keepalive\n\ndata: {\"a\":1", |s| {
+        p.for_each_data(b": keepalive\n\ndata: {\"a\":1", |s| {
             events.push(s.to_string());
             Ok(())
         })
         .unwrap();
         assert_eq!(events, Vec::<String>::new());
 
-        p.for_each_data::<std::convert::Infallible>(b"}\r\n\ndata: [DONE]\n", |s| {
+        p.for_each_data(b"}\r\n\ndata: [DONE]\n", |s| {
             events.push(s.to_string());
             Ok(())
         })
         .unwrap();
-        p.finish_with::<std::convert::Infallible>(|s| {
+        p.finish_with(|s| {
             events.push(s.to_string());
             Ok(())
         })
@@ -130,14 +170,14 @@ mod tests {
         let line = b"data: {\"text\":\"\xe4\xb8\xad\xe6\x96\x87\"}\n";
         let split = 17; // splits inside '中' (\xe4 \xb8 \xad)
         let mut events = Vec::new();
-        p.for_each_data::<std::convert::Infallible>(&line[..split], |s| {
+        p.for_each_data(&line[..split], |s| {
             events.push(s.to_string());
             Ok(())
         })
         .unwrap();
         assert_eq!(events, Vec::<String>::new());
 
-        p.for_each_data::<std::convert::Infallible>(&line[split..], |s| {
+        p.for_each_data(&line[split..], |s| {
             events.push(s.to_string());
             Ok(())
         })
@@ -149,7 +189,7 @@ mod tests {
     fn sse_parser_fast_path_and_shrinks_after_large_frame() {
         let mut p = SseFrameParser::default();
         let mut events = Vec::new();
-        p.for_each_data::<std::convert::Infallible>(b"data: one\n\ndata: two\n", |s| {
+        p.for_each_data(b"data: one\n\ndata: two\n", |s| {
             events.push(s.to_string());
             Ok(())
         })
@@ -157,19 +197,28 @@ mod tests {
         assert_eq!(events, vec!["one", "two"]);
         assert_eq!(p.buf.capacity(), 0);
 
-        let big_payload = "x".repeat(96 * 1024);
-        let half = format!("data: {}", &big_payload[..48 * 1024]);
-        let rest = format!("{}\n", &big_payload[48 * 1024..]);
-        p.for_each_data::<std::convert::Infallible>(half.as_bytes(), |_| Ok(()))
-            .unwrap();
-        assert!(p.buf.capacity() >= 48 * 1024);
+        let big_payload = "x".repeat(300 * 1024);
+        let half = format!("data: {}", &big_payload[..160 * 1024]);
+        let rest = format!("{}\n", &big_payload[160 * 1024..]);
+        p.for_each_data(half.as_bytes(), |_| Ok(())).unwrap();
+        assert!(p.buf.capacity() >= 160 * 1024);
         let mut got = String::new();
-        p.for_each_data::<std::convert::Infallible>(rest.as_bytes(), |s| {
+        p.for_each_data(rest.as_bytes(), |s| {
             got = s.to_string();
             Ok(())
         })
         .unwrap();
-        assert_eq!(got.len(), 96 * 1024);
+        assert_eq!(got.len(), 300 * 1024);
         assert!(p.buf.capacity() <= SHRINK_TO_SSE_BUF);
+    }
+
+    #[test]
+    fn sse_parser_rejects_oversized_incomplete_frame() {
+        let mut p = SseFrameParser::default();
+        let chunk = vec![b'a'; 16 << 20];
+        p.for_each_data(&chunk, |_| Ok(())).unwrap();
+        p.for_each_data(&chunk, |_| Ok(())).unwrap();
+        let err = p.for_each_data(b"overflow", |_| Ok(())).unwrap_err();
+        assert!(err.user_message().contains("exceeds"));
     }
 }

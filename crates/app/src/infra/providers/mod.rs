@@ -53,13 +53,11 @@ impl Providers {
             gemini: GeminiClient::new(
                 cfg.providers.google_api_key.as_str(),
                 &cfg.providers.google_genai_api_version,
-                http.trusted.clone(),
-                http.public.clone(),
+                http.clone(),
             ),
             openrouter: OpenRouterClient::new(
                 cfg.providers.openrouter_api_key.as_str(),
-                http.trusted.clone(),
-                http.public.clone(),
+                http.clone(),
             ),
             opencode: OpenCodeClient::new(
                 &cfg.providers.opencode_url,
@@ -198,5 +196,4 @@ pub struct GenerateOutput {
     pub images: Vec<ImageFile>,
     pub usage: Usage,
     pub model_id: String,
-    pub messages: Vec<Message>,
 }

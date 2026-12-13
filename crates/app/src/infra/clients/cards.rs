@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
 use rb_core::{DomainError, ErrorKind, Result};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::infra::http::{HTTP_TEXT, send_bytes, send_json, service_not_configured};
+use crate::infra::http::{HTTP_TEXT, HttpClients, send_bytes, send_json, service_not_configured};
 
 struct CardsText {
     missing_url: &'static str,
@@ -82,12 +81,13 @@ struct VersionResponse {
 }
 
 /// Card fuzzy-match and image renderer with 5-minute singleflight-like version caching.
+const CARD_REQ_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct CardRenderer {
     fuzzy_match_url: String,
     cer: String,
-    trusted: Client,
-    public: Client,
+    http: HttpClients,
     cached_version: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
@@ -95,14 +95,12 @@ impl CardRenderer {
     pub fn new(
         fuzzy_match_url: impl Into<String>,
         cer: impl Into<String>,
-        trusted: Client,
-        public: Client,
+        http: HttpClients,
     ) -> Self {
         Self {
             fuzzy_match_url: fuzzy_match_url.into(),
             cer: cer.into(),
-            trusted,
-            public,
+            http,
             cached_version: Arc::new(Mutex::new(None)),
         }
     }
@@ -158,7 +156,12 @@ impl CardRenderer {
         let mut u = Url::parse(&self.fuzzy_match_url)
             .map_err(|e| map_transport_error_url("FuzzyMatch", e))?;
         u.query_pairs_mut().append_pair("query", query);
-        send_json("CardSearch", self.trusted.get(u), MAX_CARD_RESP_BYTES).await
+        send_json(
+            "CardSearch",
+            self.http.trusted.get(u).timeout(CARD_REQ_TIMEOUT),
+            MAX_CARD_RESP_BYTES,
+        )
+        .await
     }
 
     async fn render_card_image(&self, id: i64, is_chs: bool) -> Result<Bytes> {
@@ -181,7 +184,11 @@ impl CardRenderer {
         };
         let rendered: RenderUrlResponse = send_json(
             "CardRender",
-            self.trusted.post(DEFAULT_RENDER_URL).json(&req_body),
+            self.http
+                .trusted
+                .post(DEFAULT_RENDER_URL)
+                .json(&req_body)
+                .timeout(CARD_REQ_TIMEOUT),
             MAX_CARD_RESP_BYTES,
         )
         .await?;
@@ -192,8 +199,12 @@ impl CardRenderer {
             }));
         }
 
-        let img_bytes =
-            send_bytes("CardImage", self.public.get(img_url), MAX_CARD_RESP_BYTES).await?;
+        let img_bytes = send_bytes(
+            "CardImage",
+            self.http.public_get(img_url)?.timeout(CARD_REQ_TIMEOUT),
+            MAX_CARD_RESP_BYTES,
+        )
+        .await?;
         if img_bytes.is_empty() {
             return Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
                 TEXT.get(loc).empty_image
@@ -203,18 +214,24 @@ impl CardRenderer {
     }
 
     async fn resolve_game_version(&self) -> Result<String> {
-        let mut guard = self.cached_version.lock().await;
-        if let Some((ver, at)) = guard.as_ref()
-            && at.elapsed() < VERSION_CACHE_TTL
         {
-            return Ok(ver.clone());
+            let guard = self.cached_version.lock().await;
+            if let Some((ver, at)) = guard.as_ref()
+                && at.elapsed() < VERSION_CACHE_TTL
+            {
+                return Ok(ver.clone());
+            }
         }
         let v: VersionResponse = send_json(
             "CardVersion",
-            self.trusted.get(DEFAULT_VERSION_URL),
+            self.http
+                .trusted
+                .get(DEFAULT_VERSION_URL)
+                .timeout(CARD_REQ_TIMEOUT),
             MAX_CARD_RESP_BYTES,
         )
         .await?;
+        let mut guard = self.cached_version.lock().await;
         *guard = Some((v.current_game_version.clone(), Instant::now()));
         Ok(v.current_game_version)
     }

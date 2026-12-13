@@ -38,13 +38,6 @@ impl<T: Send + 'static> ChannelStream<T> {
         }
     }
 
-    /// Creates a synchronous single-item stream without spawning a Tokio task.
-    pub fn from_single(item: Result<T>) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        let _ = tx.try_send(item);
-        Self { rx, abort: None }
-    }
-
     /// Creates a finite in-memory stream without spawning a Tokio task.
     pub fn from_items<I>(items: I) -> Self
     where

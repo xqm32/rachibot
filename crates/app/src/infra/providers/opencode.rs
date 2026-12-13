@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rb_core::i18n::LocaleTable;
 use rb_core::media::strip_ansi;
-use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role, Usage};
+use rb_core::{DomainError, ErrorKind, Result, Usage};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -15,6 +15,21 @@ use crate::infra::providers::GenerateOutput;
 use crate::infra::providers::transport::{
     map_decode_error, map_http_status_error, map_transport_error,
 };
+
+fn encode_path_segment(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
 
 const MAX_OPENCODE_RESP_BYTES: usize = 10 << 20;
 
@@ -183,8 +198,7 @@ impl OpenCodeClient {
             format!("{}\n---\n{}", req.raw_ref, req.raw_msg)
         };
 
-        let escaped_id: String =
-            url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect();
+        let escaped_id = encode_path_segment(&session_id);
         let prompt_path = format!("/api/session/{escaped_id}/prompt");
         let _: serde_json::Value = self
             .do_json(
@@ -239,26 +253,12 @@ impl OpenCodeClient {
         }
 
         let model_id = format!("{}/{}", req.provider, req.model);
-        let messages = vec![Message {
-            role: Role::Assistant,
-            parts: smallvec::smallvec![Part::text(cleaned.clone())],
-        }];
         Ok(GenerateOutput {
             text: cleaned,
             images: Vec::new(),
             usage: Usage::default(),
             model_id,
-            messages,
         })
-    }
-
-    /// Best-effort abort helper for cancelled `OpenCode` sessions.
-    pub async fn abort_session(&self, session_id: &str) {
-        let escaped: String = url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect();
-        let path = format!("/api/session/{escaped}/abort");
-        let _ = self
-            .do_json::<serde_json::Value, serde_json::Value>(reqwest::Method::POST, &path, None)
-            .await;
     }
 
     async fn do_json<B: Serialize, T: for<'de> Deserialize<'de> + Default>(

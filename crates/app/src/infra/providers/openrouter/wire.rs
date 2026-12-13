@@ -1,65 +1,138 @@
 //! Wire-format request builders and response decoders for `OpenRouter` Chat Completions.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rb_core::media::normalize_mime;
 use rb_core::{Message, Part, Role, Usage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
 use super::OpenRouterRequest;
 use crate::infra::http::sniff_magic_mime;
 
-pub(super) fn build_chat_request(req: &OpenRouterRequest<'_>, stream: bool) -> Value {
-    let mut sdk_msgs = Vec::with_capacity(req.instructions.len() + req.messages.len());
+#[derive(Serialize)]
+pub(super) struct ChatRequestPayload<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessageOut<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptionsOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<ProviderOnlyOut<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ReasoningOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<[OpenRouterToolOut; 3]>,
+}
+
+#[derive(Serialize)]
+struct StreamOptionsOut {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct ProviderOnlyOut<'a> {
+    only: [&'a str; 1],
+}
+
+#[derive(Serialize)]
+struct ReasoningOut {
+    effort: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenRouterToolOut {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+const AGENT_TOOLS: [OpenRouterToolOut; 3] = [
+    OpenRouterToolOut {
+        kind: "openrouter:web_search",
+    },
+    OpenRouterToolOut {
+        kind: "openrouter:web_fetch",
+    },
+    OpenRouterToolOut {
+        kind: "openrouter:datetime",
+    },
+];
+
+#[derive(Serialize)]
+struct ChatMessageOut<'a> {
+    role: &'a str,
+    content: ChatMessageContentOut<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ChatMessageContentOut<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<ChatContentPartOut<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum ChatContentPartOut<'a> {
+    #[serde(rename = "text")]
+    Text { text: &'a str },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: ImageUrlOut<'a> },
+    #[serde(rename = "file")]
+    File { file: FileDataOut<'a> },
+}
+
+#[derive(Serialize)]
+struct ImageUrlOut<'a> {
+    url: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct FileDataOut<'a> {
+    file_data: Cow<'a, str>,
+    filename: Cow<'a, str>,
+}
+
+pub(super) fn build_chat_request<'a>(
+    req: &'a OpenRouterRequest<'a>,
+    stream: bool,
+) -> ChatRequestPayload<'a> {
+    let mut messages = Vec::with_capacity(req.instructions.len() + req.messages.len());
     for inst in req.instructions {
         if !inst.is_empty() {
-            sdk_msgs.push(serde_json::json!({
-                "role": "system",
-                "content": inst,
-            }));
+            messages.push(ChatMessageOut {
+                role: "system",
+                content: ChatMessageContentOut::Text(Cow::Borrowed(inst.as_str())),
+            });
         }
     }
     for m in req.messages {
-        sdk_msgs.push(to_chat_message(m));
+        messages.push(to_chat_message(m));
     }
 
-    let mut obj = serde_json::Map::new();
-    obj.insert("model".to_string(), Value::String(req.model.to_string()));
-    obj.insert("messages".to_string(), Value::Array(sdk_msgs));
-    if stream {
-        obj.insert("stream".to_string(), Value::Bool(true));
-        obj.insert(
-            "stream_options".to_string(),
-            serde_json::json!({ "include_usage": true }),
-        );
+    ChatRequestPayload {
+        model: req.model,
+        messages,
+        stream: stream.then_some(true),
+        stream_options: stream.then_some(StreamOptionsOut {
+            include_usage: true,
+        }),
+        provider: req
+            .provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| ProviderOnlyOut { only: [p] }),
+        reasoning: req
+            .variant
+            .and_then(parse_reasoning_effort)
+            .map(|effort| ReasoningOut { effort }),
+        tools: req.agent_mode.then_some(AGENT_TOOLS),
     }
-    if let Some(prov) = req.provider.map(str::trim).filter(|s| !s.is_empty()) {
-        obj.insert(
-            "provider".to_string(),
-            serde_json::json!({ "only": [prov] }),
-        );
-    }
-    if let Some(effort) = req.variant.and_then(parse_reasoning_effort) {
-        obj.insert(
-            "reasoning".to_string(),
-            serde_json::json!({ "effort": effort }),
-        );
-    }
-    if req.agent_mode {
-        obj.insert(
-            "tools".to_string(),
-            serde_json::json!([
-                { "type": "openrouter:web_search" },
-                { "type": "openrouter:web_fetch" },
-                { "type": "openrouter:datetime" }
-            ]),
-        );
-    }
-    Value::Object(obj)
 }
 
 fn parse_reasoning_effort(variant: &str) -> Option<&'static str> {
@@ -74,38 +147,46 @@ fn parse_reasoning_effort(variant: &str) -> Option<&'static str> {
     }
 }
 
-fn to_chat_message(m: &Message) -> Value {
+fn to_chat_message(m: &Message) -> ChatMessageOut<'_> {
     if m.role == Role::Assistant {
-        let mut text = String::new();
-        for p in &m.parts {
-            if let Part::Text(t) = p {
-                text.push_str(t);
+        let text = if let [Part::Text(single)] = m.parts.as_slice() {
+            Cow::Borrowed(single.as_ref())
+        } else {
+            let mut combined = String::new();
+            for p in &m.parts {
+                if let Part::Text(t) = p {
+                    combined.push_str(t);
+                }
             }
-        }
-        return serde_json::json!({
-            "role": "assistant",
-            "content": text,
-        });
+            Cow::Owned(combined)
+        };
+        return ChatMessageOut {
+            role: "assistant",
+            content: ChatMessageContentOut::Text(text),
+        };
     }
 
     let mut items = Vec::with_capacity(m.parts.len());
     for part in &m.parts {
         match part {
             Part::Text(t) if !t.is_empty() => {
-                items.push(serde_json::json!({ "type": "text", "text": t.as_ref() }));
+                items.push(ChatContentPartOut::Text { text: t.as_ref() });
             }
             Part::File { url, media_type } if !url.is_empty() => {
                 if normalize_mime(media_type) == "application/pdf" {
                     let fname = filename_from_url(url, "document.pdf");
-                    items.push(serde_json::json!({
-                        "type": "file",
-                        "file": { "file_data": url, "filename": fname }
-                    }));
+                    items.push(ChatContentPartOut::File {
+                        file: FileDataOut {
+                            file_data: Cow::Borrowed(url.as_str()),
+                            filename: Cow::Owned(fname),
+                        },
+                    });
                 } else {
-                    items.push(serde_json::json!({
-                        "type": "image_url",
-                        "image_url": { "url": url }
-                    }));
+                    items.push(ChatContentPartOut::ImageUrl {
+                        image_url: ImageUrlOut {
+                            url: Cow::Borrowed(url.as_str()),
+                        },
+                    });
                 }
             }
             Part::InlineFile { data, media_type } if !data.is_empty() => {
@@ -115,24 +196,27 @@ fn to_chat_message(m: &Message) -> Value {
                 }
                 let data_url = format!("data:{mt};base64,{}", STANDARD.encode(data));
                 if mt == "application/pdf" {
-                    items.push(serde_json::json!({
-                        "type": "file",
-                        "file": { "file_data": data_url, "filename": "document.pdf" }
-                    }));
+                    items.push(ChatContentPartOut::File {
+                        file: FileDataOut {
+                            file_data: Cow::Owned(data_url),
+                            filename: Cow::Borrowed("document.pdf"),
+                        },
+                    });
                 } else {
-                    items.push(serde_json::json!({
-                        "type": "image_url",
-                        "image_url": { "url": data_url }
-                    }));
+                    items.push(ChatContentPartOut::ImageUrl {
+                        image_url: ImageUrlOut {
+                            url: Cow::Owned(data_url),
+                        },
+                    });
                 }
             }
             _ => {}
         }
     }
-    serde_json::json!({
-        "role": m.role.as_str(),
-        "content": items,
-    })
+    ChatMessageOut {
+        role: m.role.as_str(),
+        content: ChatMessageContentOut::Parts(items),
+    }
 }
 
 fn filename_from_url(raw_url: &str, fallback: &str) -> String {
@@ -283,7 +367,7 @@ mod tests {
             instructions: &inst,
             messages: &msgs,
         };
-        let payload = build_chat_request(&req, true);
+        let payload = serde_json::to_value(build_chat_request(&req, true)).unwrap();
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["provider"]["only"][0], "anthropic");
         assert_eq!(payload["reasoning"]["effort"], "high");

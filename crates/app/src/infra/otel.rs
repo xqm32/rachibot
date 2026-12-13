@@ -8,6 +8,7 @@
 use std::env;
 use std::io::IsTerminal;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
@@ -26,8 +27,11 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const OTEL_EXPORT_TIMEOUT: Duration = Duration::from_secs(4);
 const BATCH_QUEUE_SIZE: usize = 512;
 const BATCH_EXPORT_SIZE: usize = 128;
+
+static OTEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Guard holding the optional [`SdkTracerProvider`] for graceful span flushing on exit.
 #[derive(Debug, Default)]
@@ -45,6 +49,7 @@ impl TelemetryGuard {
     /// Flushes pending spans with a bounded timeout on a blocking worker so single-threaded
     /// runtimes (`TOKIO_WORKER_THREADS=0`) cannot deadlock during shutdown.
     pub async fn shutdown(mut self) {
+        OTEL_ACTIVE.store(false, Ordering::Release);
         let Some(provider) = self.provider.take() else {
             return;
         };
@@ -100,6 +105,7 @@ fn build_tracer_provider() -> Result<SdkTracerProvider, String> {
     let exporter = SpanExporter::builder()
         .with_http()
         .with_protocol(Protocol::HttpBinary)
+        .with_timeout(OTEL_EXPORT_TIMEOUT)
         .build()
         .map_err(|e| format!("build otlp span exporter: {e}"))?;
 
@@ -136,6 +142,7 @@ pub fn init_tracing(log_level: &str, enable_otel: bool) -> TelemetryGuard {
     };
 
     if !enable_otel {
+        OTEL_ACTIVE.store(false, Ordering::Release);
         tracing_subscriber::registry()
             .with(fmt_layer(use_json))
             .with(targets)
@@ -145,8 +152,14 @@ pub fn init_tracing(log_level: &str, enable_otel: bool) -> TelemetryGuard {
 
     match build_tracer_provider() {
         Ok(provider) => {
-            let otel_layer =
-                tracing_opentelemetry::layer().with_tracer(provider.tracer("rachibot"));
+            let otel_targets = Targets::new()
+                .with_target("rachibot", tracing::Level::TRACE)
+                .with_target("rb_core", tracing::Level::TRACE)
+                .with_target("rb_store", tracing::Level::TRACE);
+            let otel_layer = tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("rachibot"))
+                .with_filter(otel_targets);
+            OTEL_ACTIVE.store(true, Ordering::Release);
             tracing_subscriber::registry()
                 .with(fmt_layer(use_json))
                 .with(otel_layer)
@@ -157,6 +170,7 @@ pub fn init_tracing(log_level: &str, enable_otel: bool) -> TelemetryGuard {
             }
         }
         Err(err) => {
+            OTEL_ACTIVE.store(false, Ordering::Release);
             eprintln!(
                 "WARN: OpenTelemetry traces init failed; falling back to fmt-only logs: {err}"
             );
@@ -197,6 +211,9 @@ where
 
 /// Returns the active 32-hex `trace_id` attached to `span` when an OpenTelemetry context exists.
 pub fn span_trace_id(span: &tracing::Span) -> Option<String> {
+    if !OTEL_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     let sc = span.context().span().span_context().clone();
     sc.is_valid().then(|| sc.trace_id().to_string())
 }
