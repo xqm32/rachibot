@@ -333,7 +333,9 @@ async fn decode_multipart(mp: &mut Multipart) -> std::result::Result<Request, Ht
         let field_ct = field.content_type().map(str::to_string);
         let is_binary_ct = field_ct.as_deref().is_some_and(|ct| {
             let media = ct.split(';').next().unwrap_or("").trim();
-            (media.len() >= 6 && media[..6].eq_ignore_ascii_case("image/"))
+            media
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
                 || media.eq_ignore_ascii_case("application/pdf")
                 || media.eq_ignore_ascii_case("application/octet-stream")
         });

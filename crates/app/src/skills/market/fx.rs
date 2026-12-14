@@ -60,11 +60,11 @@ pub(crate) fn parse_fx_query(msg: &str) -> Option<FxQuery> {
     if trimmed.is_empty() {
         return None;
     }
-    let (explicit_fx, body) = if trimmed.len() >= 2
-        && trimmed[..2].eq_ignore_ascii_case("fx")
-        && (trimmed.len() == 2 || trimmed[2..].starts_with(char::is_whitespace))
+    let (explicit_fx, body) = if let Some((prefix, rest)) = trimmed.split_at_checked(2)
+        && prefix.eq_ignore_ascii_case("fx")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
-        (true, trimmed[2..].trim_start())
+        (true, rest.trim_start())
     } else {
         (false, trimmed)
     };
@@ -199,6 +199,21 @@ mod tests {
         assert_eq!(q3.from, "CNY");
         assert_eq!(q3.to, "EUR");
 
-        assert!(parse_fx_query("hello world").is_none());
+        let q4 = parse_fx_query("Fx usd eur").unwrap();
+        assert_eq!(q4.amount, 1.0);
+        assert_eq!(q4.from, "USD");
+        assert_eq!(q4.to, "EUR");
+
+        let q5 = parse_fx_query("FX cny").unwrap();
+        assert_eq!(q5.amount, 1.0);
+        assert_eq!(q5.from, "CNY");
+        assert_eq!(q5.to, "USD");
+
+        for input in ["hello world", "你好", "你", "😀 usd", "中文 100 usd"] {
+            assert!(
+                parse_fx_query(input).is_none(),
+                "expected None for {input:?}"
+            );
+        }
     }
 }

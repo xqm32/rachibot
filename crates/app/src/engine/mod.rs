@@ -829,4 +829,24 @@ mod tests {
 
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn plain_cjk_and_emoji_messages_pass_stage1_without_panic() {
+        let engine = test_engine();
+        for msg in ["你好", "你", "😀", "你好世界"] {
+            let err = engine
+                .execute(Request {
+                    qq: "u1".to_string(),
+                    msg: msg.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), rb_core::ErrorKind::NotFound);
+            assert!(
+                !err.user_message().is_empty(),
+                "expected non-empty error for {msg}"
+            );
+        }
+    }
 }

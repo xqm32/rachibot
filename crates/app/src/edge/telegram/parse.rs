@@ -199,8 +199,9 @@ fn is_compact_dsl_prefix(raw_cmd: &str) -> bool {
 
 fn is_tg_bot_username(s: &str) -> bool {
     s.len() > 3
-        && s[s.len() - 3..].eq_ignore_ascii_case("bot")
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && s.get(s.len() - 3..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("bot"))
 }
 
 fn message_text(msg: &TgMessage) -> &str {
@@ -378,5 +379,14 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn tg_bot_username_and_non_ascii_mentions_do_not_panic() {
+        assert!(!is_tg_bot_username("你a"));
+        assert!(!is_tg_bot_username("你好"));
+        assert!(!is_tg_bot_username("a你bot"));
+        assert!(is_tg_bot_username("my_Bot"));
+        assert!(parse_update(&group_msg("/help@你a"), "my_bot", true).is_none());
     }
 }
