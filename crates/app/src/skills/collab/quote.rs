@@ -185,11 +185,11 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         _ => {}
     }
 
-    if !matches!(
-        sub_lower.as_str(),
-        "" | "list" | "ls" | "random" | "rand" | "随机"
-    ) && ctx.arg().split_whitespace().count() > 2
-    {
+    let is_list = matches!(sub_lower.as_str(), "list" | "ls") && tail.trim().is_empty();
+    let is_random =
+        matches!(sub_lower.as_str(), "random" | "rand" | "随机") && tail.trim().is_empty();
+
+    if !sub_lower.is_empty() && !is_list && !is_random && ctx.arg().split_whitespace().count() > 2 {
         return Ok(SkillOutcome::Pass);
     }
 
@@ -198,13 +198,13 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Err(DomainError::not_found(txt.empty));
     }
 
-    if ctx.has_tag("raw") && (matches!(sub_lower.as_str(), "" | "list" | "ls")) {
+    if ctx.has_tag("raw") && (ctx.arg().trim().is_empty() || is_list) {
         let raw_json = serde_json::to_value(&quotes)
             .map_err(|e| DomainError::internal(format!("encode quotes json: {e}")))?;
         return ctx.reply_json(raw_json);
     }
 
-    if matches!(sub_lower.as_str(), "list" | "ls") {
+    if is_list {
         let start = quotes.len().saturating_sub(10);
         let lines: Vec<String> = quotes[start..]
             .iter()
@@ -215,7 +215,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(lines.join(&sep));
     }
 
-    if matches!(sub_lower.as_str(), "random" | "rand" | "随机") || ctx.arg().trim().is_empty() {
+    if is_random || ctx.arg().trim().is_empty() {
         let idx = random_usize(quotes.len());
         return ctx.reply(format_single_quote(&quotes[idx]));
     }
@@ -330,6 +330,55 @@ mod tests {
                 assert_eq!(arr[0]["author"], serde_json::Value::Null);
                 assert_eq!(arr[1]["text"], "quoted wisdom");
                 assert_eq!(arr[1]["author"], "Alice");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn quote_prose_starting_with_list_or_random_does_not_misfire() {
+        let rt = test_runtime();
+        for txt_item in ["unrelated alpha", "random rust tip"] {
+            let save_inv = parse(Request {
+                qq: "u1".to_string(),
+                group: "g_sub_edge".to_string(),
+                msg: format!("quote add {txt_item}"),
+                ..Default::default()
+            })
+            .unwrap();
+            dispatch_message(&rt, &save_inv, &save_inv.msg, Locale::En, 200)
+                .await
+                .unwrap();
+        }
+
+        let prose_inv = parse(Request {
+            qq: "u1".to_string(),
+            group: "g_sub_edge".to_string(),
+            msg: "quote list of famous books".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            dispatch_message(&rt, &prose_inv, &prose_inv.msg, Locale::En, 201)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+
+        let search_inv = parse(Request {
+            qq: "u1".to_string(),
+            group: "g_sub_edge".to_string(),
+            msg: "quote random rust".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        match dispatch_message(&rt, &search_inv, &search_inv.msg, Locale::En, 202)
+            .await
+            .unwrap()
+        {
+            SkillOutcome::Reply(rb_core::Reply::Text { text, .. }) => {
+                assert!(text.contains("random rust tip"), "got {text:?}");
+                assert!(!text.contains("unrelated alpha"), "got {text:?}");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }

@@ -45,42 +45,57 @@ static NEWS_TEXT: LocaleTable<NewsText> = LocaleTable {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct V2exTopic {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     url: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     replies: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     node: V2exNode,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct V2exNode {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct HnStory {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     url: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     score: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     descendants: i64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GhSearchResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     items: Vec<GhRepo>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GhRepo {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     full_name: String,
     description: Option<String>,
     language: Option<String>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     stargazers_count: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     html_url: String,
 }
 
@@ -168,13 +183,16 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             }
         }
         "hn" => {
-            let mut ids: Vec<i64> = ctx.get_json(HN_TOP_STORIES_URL).await?;
+            let mut ids: Vec<i64> = ctx
+                .get_json::<Option<Vec<i64>>>(HN_TOP_STORIES_URL)
+                .await?
+                .unwrap_or_default();
             ids.truncate(limit);
-            let fetched: Vec<(usize, Result<HnStory>)> =
+            let fetched: Vec<(usize, Result<Option<HnStory>>)> =
                 stream::iter(ids.iter().copied().enumerate())
                     .map(|(idx, id)| async move {
                         let u = format!("https://hacker-news.firebaseio.com/v0/item/{id}.json");
-                        (idx, ctx.get_json::<HnStory>(&u).await)
+                        (idx, ctx.get_json::<Option<HnStory>>(&u).await)
                     })
                     .buffer_unordered(6)
                     .collect()
@@ -183,9 +201,9 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             let mut first_err = None;
             for (idx, res) in fetched {
                 match res {
-                    Ok(s) => stories.push((idx, s)),
+                    Ok(Some(s)) => stories.push((idx, s)),
                     Err(e) if first_err.is_none() => first_err = Some(e),
-                    Err(_) => {}
+                    Ok(None) | Err(_) => {}
                 }
             }
             if !ids.is_empty()
@@ -301,5 +319,35 @@ mod tests {
                 .unwrap(),
             SkillOutcome::Pass
         );
+    }
+
+    #[test]
+    fn news_dtos_tolerate_null_fields() {
+        let v2ex: V2exTopic =
+            serde_json::from_str(r#"{"title":null,"url":null,"replies":null,"node":null}"#)
+                .unwrap();
+        assert_eq!(v2ex.title, "");
+        assert_eq!(v2ex.replies, 0);
+        assert_eq!(v2ex.node.title, "");
+
+        let hn_null: Option<HnStory> = serde_json::from_str("null").unwrap();
+        assert!(hn_null.is_none());
+
+        let hn_fields: HnStory = serde_json::from_str(
+            r#"{"id":null,"title":null,"url":null,"score":null,"descendants":null}"#,
+        )
+        .unwrap();
+        assert_eq!(hn_fields.id, 0);
+        assert_eq!(hn_fields.title, "");
+
+        let gh: GhSearchResp = serde_json::from_str(
+            r#"{"items":[{"full_name":null,"stargazers_count":null,"html_url":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(gh.items.len(), 1);
+        assert_eq!(gh.items[0].full_name, "");
+
+        let gh_null_items: GhSearchResp = serde_json::from_str(r#"{"items":null}"#).unwrap();
+        assert_eq!(gh_null_items.items.len(), 0);
     }
 }

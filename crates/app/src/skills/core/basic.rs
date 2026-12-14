@@ -19,14 +19,14 @@ static TEXT: LocaleTable<BasicText> = LocaleTable {
         echo_usage: "/x echo <内容>（支持 #ref / #image）",
         tags_empty: "📭 当前消息未携带任何标签",
         lang_status: "🌐 当前语言：{code}（默认 zh）\n切换：/x lang zh | /x lang en | /x lang reset\n单次覆盖：/x#<lang>",
-        lang_reset: "🌐 已恢复默认语言：zh（中文）",
+        lang_reset: "🌐 已恢复默认语言：{code}（{name}）",
         lang_switched: "🌐 已切换当前会话语言为：{code}（{name}）",
     },
     en: &BasicText {
         echo_usage: "/x echo <text> (supports #ref / #image)",
         tags_empty: "📭 No tags on this message",
         lang_status: "🌐 Current language: {code} (default zh)\nSwitch: /x lang zh | /x lang en | /x lang reset\nOne-off override: /x#<lang>",
-        lang_reset: "🌐 Language reset to default: zh (Chinese)",
+        lang_reset: "🌐 Language reset to default: {code} ({name})",
         lang_switched: "🌐 Language switched to: {code} ({name})",
     },
 };
@@ -136,7 +136,16 @@ pub(crate) fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
             p.lang = None;
         })?;
-        return ctx.reply(txt.lang_reset);
+        let eff = ctx
+            .db()
+            .prefs()
+            .effective(ctx.scope())?
+            .lang
+            .unwrap_or_default();
+        return ctx.reply(ctx.render(
+            TEXT.get(eff).lang_reset,
+            &[("code", eff.as_str()), ("name", eff.native_name())],
+        ));
     }
 
     let Some(target_loc) = Locale::parse(&arg) else {
@@ -252,5 +261,49 @@ mod tests {
             echo_img,
             SkillOutcome::Reply(Reply::text("image/png (4 bytes)"))
         );
+
+        let inv_global_en = parse(Request {
+            qq: "u_inh".to_string(),
+            group: String::new(),
+            msg: "lang en".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        dispatch_message(&rt, &inv_global_en, &inv_global_en.msg, Locale::Zh, 1001)
+            .await
+            .unwrap();
+
+        let inv_group_zh = parse(Request {
+            qq: "u_inh".to_string(),
+            group: "g_inh".to_string(),
+            msg: "lang zh".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        dispatch_message(&rt, &inv_group_zh, &inv_group_zh.msg, Locale::En, 1002)
+            .await
+            .unwrap();
+
+        let inv_group_reset = parse(Request {
+            qq: "u_inh".to_string(),
+            group: "g_inh".to_string(),
+            msg: "lang reset".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let reset_out = dispatch_message(
+            &rt,
+            &inv_group_reset,
+            &inv_group_reset.msg,
+            Locale::Zh,
+            1003,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reset_out,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text.contains("en") && text.contains("English")
+        ));
     }
 }

@@ -462,15 +462,14 @@ struct EpicOffer {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicDiscount {
-    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
-    discount_percentage: i64,
+    discount_percentage: Option<i64>,
 }
 
 fn find_active_free_end(groups: &[EpicOfferGroup], now_unix: i64) -> Option<i64> {
     groups
         .iter()
         .flat_map(|g| g.promotional_offers.iter())
-        .filter(|o| o.discount_setting.discount_percentage == 0)
+        .filter(|o| o.discount_setting.discount_percentage == Some(0))
         .filter_map(|o| {
             let st = parse_flexible_utc_secs(&o.start_date)?;
             let ed = parse_flexible_utc_secs(&o.end_date)?;
@@ -485,7 +484,7 @@ fn find_upcoming_free_window(promos: &EpicPromotions, now_unix: i64) -> Option<(
         .iter()
         .chain(promos.promotional_offers.iter())
         .flat_map(|g| g.promotional_offers.iter())
-        .filter(|o| o.discount_setting.discount_percentage == 0)
+        .filter(|o| o.discount_setting.discount_percentage == Some(0))
         .filter_map(|o| {
             let st = parse_flexible_utc_secs(&o.start_date)?;
             let ed = parse_flexible_utc_secs(&o.end_date)?;
@@ -828,6 +827,48 @@ mod tests {
         let epic_null_out = format_epic_free_games(Locale::En, epic_nulls, now);
         assert!(epic_null_out.contains("Nullable Epic Game"));
         assert!(epic_null_out.contains("https://store.epicgames.com/p/nullable-epic"));
+
+        let epic_nonfree: EpicPayload = serde_json::from_str(
+            r#"{
+                "data": {
+                    "Catalog": {
+                        "searchStore": {
+                            "elements": [
+                                {
+                                    "title": "Null Discount Game",
+                                    "urlSlug": "null-discount",
+                                    "promotions": {
+                                        "promotionalOffers": [{
+                                            "promotionalOffers": [{
+                                                "startDate": "2026-12-10T16:00:00.000Z",
+                                                "endDate": "2026-12-17T16:00:00.000Z",
+                                                "discountSetting": {"discountPercentage": null}
+                                            }]
+                                        }]
+                                    }
+                                },
+                                {
+                                    "title": "Missing Discount Game",
+                                    "urlSlug": "missing-discount",
+                                    "promotions": {
+                                        "promotionalOffers": [{
+                                            "promotionalOffers": [{
+                                                "startDate": "2026-12-10T16:00:00.000Z",
+                                                "endDate": "2026-12-17T16:00:00.000Z"
+                                            }]
+                                        }]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let nonfree_out = format_epic_free_games(Locale::En, epic_nonfree, now);
+        assert!(!nonfree_out.contains("Null Discount Game"));
+        assert!(!nonfree_out.contains("Missing Discount Game"));
 
         let bgm: BgmSearchResp = serde_json::from_str(
             r#"{

@@ -559,23 +559,68 @@ fn eval_func(txt: &CalcText, name: &str, args: &[CalcVal]) -> Result<CalcVal> {
 
     let fargs: Vec<f64> = args.iter().map(|v| v.as_f64()).collect();
     let res = match (name, fargs.as_slice()) {
-        ("sqrt", [x]) if *x >= 0.0 => x.sqrt(),
+        ("sqrt", [x]) => {
+            if !x.is_finite() || *x < 0.0 {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
+            x.sqrt()
+        }
         ("abs", [x]) => x.abs(),
         ("sin", [x]) => snap_trig_zero(*x, x.sin()),
         ("cos", [x]) => snap_trig_zero(*x, x.cos()),
         ("tan", [x]) => snap_trig_zero(*x, x.tan()),
-        ("log", [x]) if *x > 0.0 => x.log10(),
-        ("log", [x, base]) if *x > 0.0 && *base > 0.0 && (*base - 1.0).abs() > f64::EPSILON => {
+        ("log", [x]) => {
+            if !x.is_finite() || *x <= 0.0 {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
+            x.log10()
+        }
+        ("log", [x, base]) => {
+            if !x.is_finite()
+                || !base.is_finite()
+                || *x <= 0.0
+                || *base <= 0.0
+                || (*base - 1.0).abs() <= f64::EPSILON
+            {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
             x.ln() / base.ln()
         }
-        ("ln", [x]) if *x > 0.0 => x.ln(),
+        ("ln", [x]) => {
+            if !x.is_finite() || *x <= 0.0 {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
+            x.ln()
+        }
         ("ceil", [x]) => x.ceil(),
         ("floor", [x]) => x.floor(),
         ("round", [x]) => x.round(),
         ("pow", [x, y]) => x.powf(*y),
-        ("clamp", [x, lo, hi]) if lo <= hi => x.clamp(*lo, *hi),
-        ("min", rest) if !rest.is_empty() => rest.iter().copied().fold(f64::INFINITY, f64::min),
-        ("max", rest) if !rest.is_empty() => rest.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        ("clamp", [x, lo, hi]) => {
+            if !lo.is_finite() || !hi.is_finite() || *lo > *hi {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
+            x.clamp(*lo, *hi)
+        }
+        ("min", rest) => {
+            if rest.is_empty() {
+                return Err(DomainError::bad_input(txt.bad_syntax));
+            }
+            rest.iter().copied().fold(f64::INFINITY, f64::min)
+        }
+        ("max", rest) => {
+            if rest.is_empty() {
+                return Err(DomainError::bad_input(txt.bad_syntax));
+            }
+            rest.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        }
+        (
+            "sqrt" | "abs" | "sin" | "cos" | "tan" | "log" | "ln" | "ceil" | "floor" | "round"
+            | "pow" | "clamp",
+            _,
+        ) => {
+            return Err(DomainError::bad_input(txt.bad_syntax));
+        }
         _ => {
             return Err(DomainError::bad_input(i18n::render(
                 txt.unsupported_fn,
@@ -715,5 +760,30 @@ mod tests {
             SkillOutcome::Reply(rb_core::Reply::text("9223372036854775808"))
         );
         assert!(eval("0xffffffffffffffff << 1").is_err());
+
+        for domain_expr in [
+            "sqrt(-1)",
+            "log(0)",
+            "log(8, 1)",
+            "ln(-1)",
+            "clamp(5, 10, 2)",
+        ] {
+            let err = eval(domain_expr).unwrap_err();
+            assert_eq!(
+                err.render(Locale::En),
+                CALC_TEXT.en.out_of_range,
+                "expr={domain_expr}"
+            );
+        }
+        for arity_expr in ["sqrt(1, 2)", "min()", "max()"] {
+            let err = eval(arity_expr).unwrap_err();
+            assert_eq!(
+                err.render(Locale::En),
+                CALC_TEXT.en.bad_syntax,
+                "expr={arity_expr}"
+            );
+        }
+        let unk = eval("foo(1)").unwrap_err();
+        assert!(unk.render(Locale::En).contains("Unsupported function"));
     }
 }

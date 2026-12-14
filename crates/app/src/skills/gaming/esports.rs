@@ -118,7 +118,11 @@ fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
     ) {
         return true;
     }
-    !tail_is_dates && tail_words > 1 && !tail.to_ascii_lowercase().starts_with("vs ")
+    !tail_is_dates
+        && tail_words > 1
+        && !tail
+            .split_whitespace()
+            .any(|w| w.eq_ignore_ascii_case("vs"))
 }
 
 pub(crate) async fn run_match(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -177,6 +181,20 @@ pub(crate) async fn run_valm(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_lol(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let (first, tail) = split_first_word(ctx.arg());
+    let first_lower = first.to_ascii_lowercase();
+    let has_esports_tag = ctx.has_tag("grade")
+        || ctx.has_tag("gaming")
+        || ctx.has_tag("last")
+        || ctx.has_tag("news")
+        || ctx.has_tag("detail");
+    if !has_esports_tag
+        && !first.is_empty()
+        && parse_date_ymd(first).is_none()
+        && is_non_esports_match_prose(&first_lower, tail)
+    {
+        return Ok(SkillOutcome::Pass);
+    }
     run_lol_inner(ctx, ctx.arg()).await
 }
 
@@ -858,5 +876,28 @@ mod tests {
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty())
         );
+        assert!(!is_non_esports_match_prose("dplus", "kia vs gen.g"));
+    }
+
+    #[tokio::test]
+    async fn lol_prose_passes_through_without_hitting_upstream() {
+        let rt = crate::testing::test_runtime();
+        for msg in ["lol that was so funny", "lol what a crazy game"] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1000,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, crate::skills::SkillOutcome::Pass, "msg={msg}");
+        }
     }
 }

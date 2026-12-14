@@ -223,6 +223,9 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
         first
     };
     let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
+        if !first.is_empty() && !first.starts_with(['/', '#', '$']) && !tail.trim().is_empty() {
+            return Ok(SkillOutcome::Pass);
+        }
         return Err(ctx.usage(txt.history_usage, "/x history /g"));
     };
     let target = KeyTarget {
@@ -241,6 +244,9 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
     }
     if sub.is_empty() || sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("ls") {
         return exec_history_list(ctx, txt, target, sub, rest);
+    }
+    if !first.is_empty() && !first.starts_with(['/', '#', '$']) && !tail.trim().is_empty() {
+        return Ok(SkillOutcome::Pass);
     }
     Err(ctx.usage(txt.history_usage, "/x history /g"))
 }
@@ -903,13 +909,18 @@ mod tests {
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("No matching")
         ));
 
-        for pass_cmd in ["get weather in Tokyo", "del old cache files"] {
+        for pass_cmd in [
+            "get weather in Tokyo",
+            "del old cache files",
+            "history rust memory safety",
+        ] {
             assert_eq!(
                 run_cmd(&rt, pass_cmd, Locale::En).await.unwrap(),
                 SkillOutcome::Pass,
                 "expected Pass for {pass_cmd}"
             );
         }
+        assert!(run_cmd(&rt, "history /g badsub", Locale::En).await.is_err());
         run_cmd(&rt, "set /g gemini/gemini-2.5-flash", Locale::En)
             .await
             .unwrap();

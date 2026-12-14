@@ -115,11 +115,32 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(ctx.rt.memos.memo_url(&name))
 }
 
+fn is_single_memo_url(raw: &str) -> bool {
+    let Ok(link) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(link.scheme(), "http" | "https") || link.host_str().is_none() {
+        return false;
+    }
+    let trimmed = link.path().trim_matches('/');
+    let Some(rest) = trimmed.strip_prefix("memos/") else {
+        return false;
+    };
+    !rest.is_empty() && rest != "." && rest != ".." && !rest.contains('/')
+}
+
+fn is_any_memo_url(raw_ref: &str) -> bool {
+    is_single_memo_url(raw_ref)
+        || extract_urls(raw_ref, "")
+            .into_iter()
+            .any(|cand| is_single_memo_url(&cand))
+}
+
 pub(crate) async fn run_poll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let arg = ctx.arg().trim();
     if !arg.is_empty() {
         if !ctx.rt.memos.configured() {
-            if parse_memo_ref_path(arg, "https://invalid.local").is_none() {
+            if !is_any_memo_url(arg) {
                 return Ok(SkillOutcome::Pass);
             }
             return Err(service_not_configured("Memos"));
@@ -325,5 +346,41 @@ mod tests {
         assert_eq!(out3, SkillOutcome::Reply(Reply::text("少女祈祷中...")));
         assert!(hits3.load(Ordering::Acquire) >= 2);
         srv3.abort();
+
+        let unconfigured_rt = crate::testing::test_runtime();
+        let inv_url = parse(Request {
+            qq: "u1".to_string(),
+            msg: "m https://memos.example.com/memos/abc123".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err_unconf = crate::skills::dispatch_message(
+            &unconfigured_rt,
+            &inv_url,
+            &inv_url.msg,
+            Locale::En,
+            100,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_unconf.kind(), rb_core::ErrorKind::Unavailable);
+        assert!(err_unconf.render(Locale::En).contains("Memos"));
+
+        let inv_prose = parse(Request {
+            qq: "u1".to_string(),
+            msg: "m hello world".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out_prose = crate::skills::dispatch_message(
+            &unconfigured_rt,
+            &inv_prose,
+            &inv_prose.msg,
+            Locale::En,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_prose, SkillOutcome::Pass);
     }
 }

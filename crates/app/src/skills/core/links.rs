@@ -149,29 +149,13 @@ async fn fetch_links_parallel(
     let pref = ctx.db().prefs().effective(ctx.scope())?;
     let use_cheerio = pref.cheerio_enabled.unwrap_or(false) || ctx.has_tag("cheerio");
 
-    let memos_host = if ctx.rt.memos.configured() {
-        Url::parse(ctx.rt.memos.base_url())
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-    } else {
-        None
-    };
-
     let rt = ctx.rt;
     let indexed_results: Vec<(usize, String, Result<Option<Part>>)> =
         stream::iter(urls.iter().cloned().enumerate())
             .map(|(idx, raw_url)| {
                 let ua = custom_ua.clone();
-                let memos_host = memos_host.clone();
                 async move {
-                    let res = fetch_single_link(
-                        rt,
-                        &raw_url,
-                        ua.as_deref(),
-                        memos_host.as_deref(),
-                        use_cheerio,
-                    )
-                    .await;
+                    let res = fetch_single_link(rt, &raw_url, ua.as_deref(), use_cheerio).await;
                     (idx, raw_url, res)
                 }
             })
@@ -190,7 +174,6 @@ async fn fetch_single_link(
     rt: &Runtime,
     raw_url: &str,
     custom_ua: Option<&str>,
-    memos_host: Option<&str>,
     use_cheerio: bool,
 ) -> Result<Option<Part>> {
     let Ok(parsed) = Url::parse(raw_url) else {
@@ -203,12 +186,11 @@ async fn fetch_single_link(
             media_type: "application/pdf".to_string(),
         }));
     }
-    if let Some(mhost) = memos_host
-        && host.eq_ignore_ascii_case(mhost)
-        && parsed.path().starts_with("/memos/")
+    if rt.memos.configured()
+        && let Some(memo_name) =
+            crate::skills::core::memo::parse_memo_ref_path(raw_url, rt.memos.base_url())
     {
-        let memo_name = parsed.path().trim_start_matches('/');
-        let content = rt.memos.get_content(memo_name).await?;
+        let content = rt.memos.get_content(&memo_name).await?;
         return Ok(Some(Part::text(content)));
     }
     let is_wechat = host.eq_ignore_ascii_case("mp.weixin.qq.com");

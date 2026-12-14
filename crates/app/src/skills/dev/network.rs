@@ -81,33 +81,47 @@ static NET_TEXT: LocaleTable<NetText> = LocaleTable {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ZxIncResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: ZxIncData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ZxIncData {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     location: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct IpApiResp {
-    #[serde(rename = "as")]
+    #[serde(rename = "as", deserialize_with = "rb_core::deserialize_null_default")]
     asn: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     city: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     country: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     country_code: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     isp: String,
-    lat: f64,
-    lon: f64,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     org: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     query: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     region: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     region_name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     status: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     timezone: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     zip: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     message: String,
 }
 
@@ -177,10 +191,12 @@ pub(crate) async fn run_ip(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ip.asn.is_empty() {
         lines.push(format!("🪪 {}", ip.asn));
     }
-    lines.push(format!(
-        "📍 https://maps.google.com/?q={},{}",
-        ip.lat, ip.lon
-    ));
+    if let (Some(lat), Some(lon)) = (ip.lat, ip.lon)
+        && lat.is_finite()
+        && lon.is_finite()
+    {
+        lines.push(format!("📍 https://maps.google.com/?q={lat},{lon}"));
+    }
     ctx.reply(lines.join("\n"))
 }
 
@@ -190,7 +206,10 @@ fn extract_resolve_host(raw: &str) -> Option<String> {
     } else {
         raw.to_string()
     };
-    if host.is_empty() || host.contains(['/', '?', '#', '\\']) {
+    if host.is_empty()
+        || host.contains(['/', '?', '#', '\\', ':'])
+        || host.contains(char::is_whitespace)
+    {
         return None;
     }
     let trimmed = host.trim_end_matches('.');
@@ -200,20 +219,48 @@ fn extract_resolve_host(raw: &str) -> Option<String> {
     Some(host)
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Str(String),
+        Vec(Vec<String>),
+    }
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None => Ok(String::new()),
+        Some(StringOrVec::Str(s)) => Ok(s),
+        Some(StringOrVec::Vec(items)) => Ok(items
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("; ")),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DnsGoogleResp {
-    #[serde(rename = "Status")]
+    #[serde(
+        rename = "Status",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     status: i64,
-    #[serde(rename = "Answer")]
+    #[serde(
+        rename = "Answer",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     answer: Vec<DnsAnswer>,
-    #[serde(rename = "Comment")]
+    #[serde(rename = "Comment", deserialize_with = "deserialize_string_or_vec")]
     comment: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DnsAnswer {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: String,
 }
 
@@ -263,6 +310,9 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
         if !u.username().is_empty() || u.password().is_some() {
             return None;
         }
+        if u.port() == Some(0) {
+            return None;
+        }
         let host = u
             .host_str()?
             .trim_start_matches('[')
@@ -293,7 +343,8 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
         } else {
             return None;
         };
-        return (!h.is_empty()).then_some((h.to_string(), port));
+        return (!h.is_empty() && !h.contains(char::is_whitespace))
+            .then_some((h.to_string(), port));
     }
     (!s.is_empty() && !s.contains(char::is_whitespace)).then_some((s.to_string(), 443))
 }
@@ -588,14 +639,22 @@ fn parse_der_name(mut body: &[u8]) -> String {
 
 fn parse_der_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(bytes).ok()?;
-    if !s.is_ascii() {
-        return None;
-    }
-    let (year, rest) = if tag == 0x17 && s.len() >= 13 {
-        let yy = s.get(..2)?.parse::<i64>().ok()?;
-        (if yy >= 50 { 1900 + yy } else { 2000 + yy }, s.get(2..)?)
-    } else if tag == 0x18 && s.len() >= 15 {
-        (s.get(..4)?.parse::<i64>().ok()?, s.get(4..)?)
+    let (year, rest) = if tag == 0x17 && s.len() == 13 {
+        let digits = s.strip_suffix('Z')?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let yy = digits.get(..2)?.parse::<i64>().ok()?;
+        (
+            if yy >= 50 { 1900 + yy } else { 2000 + yy },
+            digits.get(2..)?,
+        )
+    } else if tag == 0x18 && s.len() == 15 {
+        let digits = s.strip_suffix('Z')?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (digits.get(..4)?.parse::<i64>().ok()?, digits.get(4..)?)
     } else {
         return None;
     };
@@ -720,5 +779,38 @@ mod tests {
         assert_eq!(parse_der_time(0x17, b"261311000000Z"), None);
         assert_eq!(parse_der_time(0x17, b"260229000000Z"), None);
         assert_eq!(parse_der_time(0x17, b"261211250000Z"), None);
+        assert_eq!(parse_der_time(0x17, b"261211000000Zextra"), None);
+        assert_eq!(parse_der_time(0x17, b"261211000000X"), None);
+        assert_eq!(parse_der_time(0x17, b"+61211000000Z"), None);
+        assert_eq!(parse_der_time(0x18, b"+0261211000000Z"), None);
+
+        assert_eq!(parse_tls_target("https://example.com:0/path"), None);
+        assert_eq!(parse_tls_target("[::1 2]:443"), None);
+        assert_eq!(extract_resolve_host("bad host.com"), None);
+        assert_eq!(extract_resolve_host("example.com:80"), None);
+        assert_eq!(
+            extract_resolve_host("example.com"),
+            Some("example.com".to_string())
+        );
+
+        let ip_null: IpApiResp =
+            serde_json::from_str(r#"{"status":null,"lat":null,"lon":null,"query":"1.1.1.1"}"#)
+                .unwrap();
+        assert!(ip_null.lat.is_none());
+        assert!(ip_null.lon.is_none());
+        assert_eq!(ip_null.status, "");
+
+        let doh_arr: DnsGoogleResp =
+            serde_json::from_str(r#"{"Status":null,"Answer":null,"Comment":["one","two"]}"#)
+                .unwrap();
+        assert_eq!(doh_arr.status, 0);
+        assert_eq!(doh_arr.answer.len(), 0);
+        assert_eq!(doh_arr.comment, "one; two");
+
+        let doh_str: DnsGoogleResp = serde_json::from_str(r#"{"Comment":"solo"}"#).unwrap();
+        assert_eq!(doh_str.comment, "solo");
+
+        let doh_null: DnsGoogleResp = serde_json::from_str(r#"{"Comment":null}"#).unwrap();
+        assert_eq!(doh_null.comment, "");
     }
 }

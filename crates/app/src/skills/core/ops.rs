@@ -421,6 +421,7 @@ struct MatchLogDoc {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct MatchLogMeta {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     room_id: i64,
     #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     players: Vec<MatchLogPlayer>,
@@ -720,5 +721,10 @@ mod tests {
         assert_eq!(log_doc.m.players.len(), 2);
         assert_eq!(log_doc.m.players[0].name, "");
         assert_eq!(log_doc.m.players[1].name, "Alice");
+
+        let null_room: MatchLogDoc =
+            serde_json::from_str(r#"{"m":{"roomId":null,"players":null}}"#).unwrap();
+        assert_eq!(null_room.m.room_id, 0);
+        assert_eq!(null_room.m.players.len(), 0);
     }
 }

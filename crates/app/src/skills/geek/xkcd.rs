@@ -41,10 +41,15 @@ static XKCD_TEXT: LocaleTable<XkcdText> = LocaleTable {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct XkcdComic {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     num: u64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     safe_title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     alt: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     img: String,
 }
 
@@ -230,6 +235,13 @@ mod tests {
             xkcd_image_mime("https://imgs.xkcd.com/comics/anim.gif"),
             "image/gif"
         );
+
+        let nulled: XkcdComic = serde_json::from_str(
+            r#"{"num":null,"title":null,"safe_title":null,"alt":null,"img":null}"#,
+        )
+        .unwrap();
+        assert_eq!(nulled.num, 0);
+        assert_eq!(nulled.display_title(), "");
     }
 
     #[tokio::test]

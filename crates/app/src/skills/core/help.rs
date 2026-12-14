@@ -142,14 +142,11 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let (force_raw, question) = parse_help_args(ctx.has_tag("raw"), ctx.arg());
 
-    if question.is_empty() && force_raw {
+    if question.is_empty() && (force_raw || ctx.has_tag("full")) {
         return ctx.reply(txt.doc);
     }
 
     if question.is_empty() && ctx.inv.ref_text.trim().is_empty() {
-        if ctx.has_tag("full") {
-            return ctx.reply(txt.doc);
-        }
         return ctx.reply(render_overview(ctx.locale, txt));
     }
 
@@ -386,6 +383,30 @@ mod tests {
         assert!(matches!(
             prefixed_empty,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("rachibot Guide")
+        ));
+
+        let inv_full_with_ref = parse(Request {
+            msg: "#full help".to_string(),
+            ref_text: "some quoted message".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let full_with_ref = SkillId::Help
+            .run(SkillContext {
+                rt: &rt,
+                inv: &inv_full_with_ref,
+                trigger: TriggerKind::Command {
+                    word: "help",
+                    arg: "",
+                },
+                locale: Locale::En,
+                now_unix: 1000,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            full_with_ref,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("rachibot Guide") && text.contains("/x status")
         ));
     }
 }

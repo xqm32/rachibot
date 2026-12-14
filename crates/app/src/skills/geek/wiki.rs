@@ -33,21 +33,27 @@ static WIKI_TEXT: LocaleTable<WikiText> = LocaleTable {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WikiSummary {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     description: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     extract: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     content_urls: WikiContentUrls,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WikiContentUrls {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     desktop: WikiDesktopUrl,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WikiDesktopUrl {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     page: String,
 }
 
@@ -147,4 +153,26 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         msg_override: Some(question),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::WikiSummary;
+
+    #[test]
+    fn wiki_summary_tolerates_null_fields() {
+        let s: WikiSummary = serde_json::from_str(
+            r#"{"title":null,"description":null,"extract":null,"content_urls":{"desktop":{"page":null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.title, "");
+        assert_eq!(s.description, "");
+        assert_eq!(s.extract, "");
+        assert_eq!(s.content_urls.desktop.page, "");
+
+        let nested_null: WikiSummary =
+            serde_json::from_str(r#"{"content_urls":{"desktop":null}}"#).unwrap();
+        assert_eq!(nested_null.content_urls.desktop.page, "");
+    }
 }

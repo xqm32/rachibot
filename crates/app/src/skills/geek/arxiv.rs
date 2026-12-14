@@ -255,7 +255,7 @@ fn format_card(p: &ArxivPaper) -> String {
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&ARXIV_TEXT);
     let Some((id, tail)) = resolve_arxiv_from_args(ctx.arg(), &ctx.inv.ref_text) else {
-        if ctx.trigger.token().eq_ignore_ascii_case("paper") {
+        if ctx.trigger.token().eq_ignore_ascii_case("paper") || ctx.trigger.token() == "论文" {
             return Ok(SkillOutcome::Pass);
         }
         return Err(ctx.usage(txt.syntax, "/x arxiv 2401.00001"));
@@ -346,5 +346,20 @@ mod tests {
         let err = decode_arxiv_atom(ARXIV_TEXT.get(rb_core::Locale::En), err_atom, "9999.99999")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn chinese_paper_prose_passes_through() {
+        let rt = crate::testing::test_runtime();
+        let inv = rb_core::dsl::parse(rb_core::Request {
+            msg: "论文 怎么写综述".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out =
+            crate::skills::dispatch_message(&rt, &inv, &inv.msg, rb_core::i18n::Locale::Zh, 1000)
+                .await
+                .unwrap();
+        assert_eq!(out, SkillOutcome::Pass);
     }
 }

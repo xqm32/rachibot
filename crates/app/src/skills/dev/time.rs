@@ -273,6 +273,10 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         ));
     }
 
+    if !arg_trimmed.is_empty() && is_english_time_prose(arg_trimmed) {
+        return Ok(SkillOutcome::Pass);
+    }
+
     if let Some(place) = geocode_place(ctx, trimmed).await? {
         if let Some((off, abbr)) = city_utc_offset_secs(&place.timezone, ctx.now_unix) {
             return ctx.reply(format!(
@@ -306,12 +310,85 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     Err(ctx.not_found(txt.city_not_found, &[("q", trimmed)]))
 }
 
+fn is_english_time_prose(raw: &str) -> bool {
+    let mut words = raw.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let lower = first.to_ascii_lowercase();
+    if words.next().is_some() {
+        matches!(
+            lower.as_str(),
+            "to" | "is"
+                | "was"
+                | "were"
+                | "are"
+                | "for"
+                | "of"
+                | "in"
+                | "on"
+                | "at"
+                | "with"
+                | "by"
+                | "from"
+                | "that"
+                | "this"
+                | "these"
+                | "those"
+                | "it"
+                | "my"
+                | "your"
+                | "our"
+                | "their"
+                | "a"
+                | "an"
+                | "the"
+                | "does"
+                | "did"
+                | "do"
+                | "can"
+                | "could"
+                | "will"
+                | "would"
+                | "should"
+                | "has"
+                | "have"
+                | "had"
+                | "not"
+                | "no"
+                | "and"
+                | "or"
+                | "but"
+                | "if"
+                | "when"
+                | "while"
+                | "before"
+                | "after"
+                | "until"
+                | "since"
+                | "about"
+                | "out"
+                | "up"
+                | "off"
+                | "down"
+                | "back"
+                | "left"
+                | "spent"
+        )
+    } else {
+        matches!(
+            lower.as_str(),
+            "out" | "up" | "off" | "flies" | "complexity" | "left" | "spent"
+        )
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use rb_core::Request;
     use rb_core::dsl::parse;
     use rb_core::i18n::Locale;
+    use rb_core::{Reply, Request};
 
     use crate::skills::SkillOutcome;
     use crate::skills::dispatch_message;
@@ -344,5 +421,40 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(res_now, SkillOutcome::Reply(_)));
+    }
+
+    #[tokio::test]
+    async fn time_passes_english_prose_and_keeps_city_lookup() {
+        let rt = test_runtime();
+        for msg in ["time to sleep", "time is money", "time flies"] {
+            let inv = parse(Request {
+                qq: "u1".to_string(),
+                group: "g1".to_string(),
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let res = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1_700_000_000)
+                .await
+                .unwrap();
+            assert_eq!(res, SkillOutcome::Pass, "msg={msg}");
+        }
+
+        let inv_tokyo = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "time Tokyo".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        match dispatch_message(&rt, &inv_tokyo, &inv_tokyo.msg, Locale::En, 1_700_000_000)
+            .await
+            .unwrap()
+        {
+            SkillOutcome::Reply(Reply::Text { text, .. }) => {
+                assert!(text.contains("Asia/Tokyo"), "got {text:?}");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }
