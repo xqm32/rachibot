@@ -105,6 +105,17 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
     let mut rem = normalized.as_ref();
 
     while !rem.is_empty() {
+        if let Some(ref fence) = open_fence
+            && let Some(after_close) = consume_leading_fence_close(rem, fence.ticks)
+        {
+            open_fence = None;
+            rem = after_close;
+            continue;
+        }
+        if rem.trim().is_empty() {
+            break;
+        }
+
         let (prefix, active_closing_units) = match open_fence.as_ref() {
             Some(fence) => {
                 let c_units = measure_units(&fence.closing, utf16);
@@ -137,10 +148,34 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
             .min(max_units.saturating_sub(prefix_units).max(1));
 
         let (head, raw_next_rem, split_on_nl, mut next_fence, append_closing) = loop {
-            let (head, raw_next_rem, split_on_nl) = pick_chunk_split(rem, cur_budget, utf16);
+            let (mut head, mut raw_next_rem, mut split_on_nl) =
+                pick_chunk_split(rem, cur_budget, utf16);
             let mut next_fence = open_fence.clone();
             for line in head.split('\n') {
                 update_fence_state(line, &mut next_fence);
+            }
+
+            if let Some((open_start, open_end)) =
+                find_empty_trailing_fence_open(head, open_fence.as_ref())
+            {
+                let before_open = rem.get(..open_start).unwrap_or("").trim_end_matches('\n');
+                if before_open.trim().is_empty() {
+                    let min_split_byte = if rem.as_bytes().get(open_end) == Some(&b'\n') {
+                        open_end + 1
+                    } else {
+                        open_end
+                    };
+                    (head, raw_next_rem, split_on_nl) =
+                        pick_chunk_split_after(rem, cur_budget, utf16, min_split_byte);
+                } else {
+                    head = before_open;
+                    raw_next_rem = rem.get(open_start..).unwrap_or("");
+                    split_on_nl = false;
+                }
+                next_fence.clone_from(&open_fence);
+                for line in head.split('\n') {
+                    update_fence_state(line, &mut next_fence);
+                }
             }
 
             let next_closing_units = next_fence
@@ -194,6 +229,88 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
     chunks
 }
 
+fn consume_leading_fence_close(rem: &str, ticks: usize) -> Option<&str> {
+    let mut offset = 0usize;
+    for line in rem.split('\n') {
+        let line_end = offset + line.len();
+        let after = if line_end < rem.len() {
+            rem.get(line_end + 1..).unwrap_or("")
+        } else {
+            ""
+        };
+        if is_fence_close(line, ticks) {
+            return Some(after.trim_start_matches('\n'));
+        }
+        if !line.trim().is_empty() {
+            return None;
+        }
+        offset = line_end.saturating_add(1);
+    }
+    None
+}
+
+fn find_empty_trailing_fence_open(
+    head: &str,
+    initial_fence: Option<&OpenFence>,
+) -> Option<(usize, usize)> {
+    let mut state = initial_fence.cloned();
+    let mut last_open: Option<(usize, usize)> = None;
+    let mut has_content_after_open = false;
+    let mut offset = 0usize;
+    for line in head.split('\n') {
+        let line_end = offset + line.len();
+        let was_open = state.is_some();
+        update_fence_state(line, &mut state);
+        if !was_open && state.is_some() {
+            last_open = Some((offset, line_end));
+            has_content_after_open = false;
+        } else if state.is_none() {
+            last_open = None;
+            has_content_after_open = false;
+        } else if last_open.is_some() && !line.trim().is_empty() {
+            has_content_after_open = true;
+        }
+        offset = line_end.saturating_add(1);
+    }
+    if state.is_some() && !has_content_after_open {
+        last_open
+    } else {
+        None
+    }
+}
+
+fn pick_chunk_split_after(
+    rem: &str,
+    budget: usize,
+    utf16: bool,
+    min_split_byte: usize,
+) -> (&str, &str, bool) {
+    let mut max_byte = byte_offset_for_units(rem, budget, utf16);
+    if max_byte == 0 {
+        max_byte = rem.chars().next().map_or(rem.len(), char::len_utf8);
+    }
+    if max_byte <= min_split_byte {
+        return pick_chunk_split(rem, budget, utf16);
+    }
+    let slice = rem.get(..max_byte).unwrap_or(rem);
+    let tail_after_max = rem.get(max_byte..).unwrap_or("");
+    let searchable = slice.get(min_split_byte..).unwrap_or("");
+    if let Some((rel_ws, ch)) = searchable.char_indices().rfind(|(_, c)| c.is_whitespace()) {
+        let abs_ws = min_split_byte + rel_ws;
+        if let (Some(before_ws), Some(after_ws)) =
+            (rem.get(..abs_ws), rem.get(abs_ws + ch.len_utf8()..))
+            && !before_ws
+                .get(min_split_byte..)
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return (before_ws, after_ws, ch == '\n');
+        }
+    }
+    (slice, tail_after_max, false)
+}
+
 fn pick_chunk_split(rem: &str, budget: usize, utf16: bool) -> (&str, &str, bool) {
     let mut max_byte = byte_offset_for_units(rem, budget, utf16);
     if max_byte == 0 {
@@ -208,7 +325,7 @@ fn pick_chunk_split(rem: &str, budget: usize, utf16: bool) -> (&str, &str, bool)
         .and_then(|nl| Some((rem.get(..nl)?, rem.get(nl + 1..)?)))
     {
         let raw_head = raw_before_nl.trim_end_matches('\n');
-        if raw_head.is_empty() {
+        if raw_head.trim().is_empty() {
             (slice, tail_after_max, false)
         } else {
             (raw_head, after_nl, true)
@@ -771,6 +888,55 @@ mod tests {
                 .is_ok(),
                 "expected valid dsl::parse for {valid}"
             );
+        }
+
+        let long_json = format!("```json\n{}\n```", "x".repeat(3500));
+        let tg_json_chunks = split_fenced_chunks_utf16(&long_json, 3500);
+        assert_eq!(tg_json_chunks.len(), 2);
+        for chunk in &tg_json_chunks {
+            assert_ne!(chunk, "```json\n```");
+            assert!(chunk.starts_with("```json\n"));
+            assert!(chunk.ends_with("\n```"));
+            assert!(rb_core::media::utf16_len(chunk) <= 3500);
+        }
+
+        let dc_json = format!("```json\n{}\n```", "x".repeat(2000));
+        let dc_json_chunks = split_fenced_chunks(&dc_json, 1900);
+        assert_eq!(dc_json_chunks.len(), 2);
+        for chunk in &dc_json_chunks {
+            assert_ne!(chunk, "```json\n```");
+            assert!(chunk.chars().count() <= 1900);
+        }
+
+        let intro_json = format!("Intro\n```json\n{}\n```", "x".repeat(3500));
+        let intro_chunks = split_fenced_chunks_utf16(&intro_json, 3500);
+        assert!(intro_chunks.len() >= 2);
+        assert_eq!(intro_chunks[0], "Intro");
+        assert!(intro_chunks[1].starts_with("```json\n"));
+        assert_ne!(intro_chunks[1], "```json\n```");
+
+        let isolated_close = format!(
+            "```rust\n{}{}\n   ```",
+            format!("{}\n", "a".repeat(99)).repeat(34),
+            "a".repeat(87)
+        );
+        let iso_chunks = split_fenced_chunks_utf16(&isolated_close, 3500);
+        assert_eq!(iso_chunks.len(), 1);
+        assert!(rb_core::media::utf16_len(&iso_chunks[0]) <= 3500);
+
+        let isolated_with_tail = format!("{isolated_close}\nNext paragraph");
+        let tail_chunks = split_fenced_chunks_utf16(&isolated_with_tail, 3500);
+        assert_eq!(tail_chunks.len(), 2);
+        assert_eq!(tail_chunks[1], "Next paragraph");
+
+        let four_backtick = format!("````json\n{}\n````", "x".repeat(3500));
+        let four_chunks = split_fenced_chunks_utf16(&four_backtick, 3500);
+        assert_eq!(four_chunks.len(), 2);
+        for chunk in &four_chunks {
+            assert_ne!(chunk, "````json\n````");
+            assert!(chunk.starts_with("````json\n"));
+            assert!(chunk.ends_with("\n````"));
+            assert!(rb_core::media::utf16_len(chunk) <= 3500);
         }
     }
 }

@@ -79,17 +79,26 @@ fn current_shanghai_ymd(now_unix: i64) -> String {
 }
 
 fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
-    let mut tail_words = 0usize;
-    let mut all_dates = true;
-    for w in tail.split_whitespace() {
-        tail_words += 1;
-        if parse_date_ymd(w).is_none() {
-            all_dates = false;
-        }
-    }
-    let tail_is_dates = tail_words <= 2 && all_dates;
+    let mut tokens = Vec::with_capacity(6);
+    tokens.push(first_lower);
+    tokens.extend(tail.split_whitespace());
+
+    let is_date_or_like = |tok: &str| parse_date_ymd(tok).is_some() || looks_like_date_token(tok);
+    let filter_len = if tokens.len() >= 2
+        && ((is_date_or_like(tokens[tokens.len() - 2])
+            && is_date_or_like(tokens[tokens.len() - 1]))
+            || parse_date_ymd(tokens[tokens.len() - 2]).is_some())
+    {
+        tokens.len() - 2
+    } else if !tokens.is_empty() && is_date_or_like(tokens[tokens.len() - 1]) {
+        tokens.len() - 1
+    } else {
+        tokens.len()
+    };
+    let filter_tokens = &tokens[..filter_len];
+
     if first_lower == "all" {
-        return !tail_is_dates;
+        return filter_tokens.len() != 1;
     }
     if matches!(
         first_lower,
@@ -118,11 +127,24 @@ fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
     ) {
         return true;
     }
-    !tail_is_dates
-        && tail_words > 1
-        && !tail
-            .split_whitespace()
-            .any(|w| w.eq_ignore_ascii_case("vs"))
+
+    let mut vs_pos = None;
+    for (idx, tok) in filter_tokens.iter().enumerate() {
+        if tok.eq_ignore_ascii_case("vs") {
+            if vs_pos.is_some() {
+                return true;
+            }
+            vs_pos = Some(idx);
+        }
+    }
+    match vs_pos {
+        None => filter_tokens.len() > 2,
+        Some(idx) => {
+            let left = idx;
+            let right = filter_tokens.len() - idx - 1;
+            !(1..=2).contains(&left) || !(1..=2).contains(&right)
+        }
+    }
 }
 
 pub(crate) async fn run_match(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -915,5 +937,72 @@ mod tests {
 
         let null_titles: Option<Vec<LolNewsTitle>> = serde_json::from_str("null").unwrap();
         assert_eq!(null_titles.unwrap_or_default().len(), 0);
+
+        assert!(!is_non_esports_match_prose("top", "Esports 2026-05-01"));
+        assert!(!is_non_esports_match_prose(
+            "hanwha",
+            "Life 2026-05-01 2026-05-03"
+        ));
+        assert!(!is_non_esports_match_prose("blg", "2026-05-01 bad"));
+        assert!(!is_non_esports_match_prose(
+            "top",
+            "Esports vs Bilibili Gaming 2026-05-01"
+        ));
+        assert!(!is_non_esports_match_prose("all", "2026-05-01 2026-05-03"));
+
+        assert!(is_non_esports_match_prose("all", "of us"));
+        assert!(is_non_esports_match_prose(
+            "why",
+            "is Rust vs Go such a debate"
+        ));
+        assert!(is_non_esports_match_prose(
+            "python",
+            "vs Rust performance in web servers"
+        ));
+        assert!(is_non_esports_match_prose("a", "vs b"));
+        assert!(is_non_esports_match_prose("blg", "vs tes vs jdg"));
+
+        for bad_date_msg in ["lol blg 2026-05-01 bad", "lol Top Esports 2026-05-01 bad"] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: bad_date_msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1000,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                rb_core::ErrorKind::InvalidInput,
+                "msg={bad_date_msg}"
+            );
+        }
+
+        for vs_prose_msg in [
+            "lol why is Rust vs Go such a debate",
+            "match Python vs Rust performance in web servers",
+        ] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: vs_prose_msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1000,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, crate::skills::SkillOutcome::Pass, "msg={vs_prose_msg}");
+        }
     }
 }

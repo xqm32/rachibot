@@ -484,22 +484,19 @@ impl DiscordBot {
             .render_card_or_suggestions(qq, is_chs, query, loc)
             .await
         {
-            Ok(CardRenderResult::Image(bytes)) => match self
-                .api
-                .send_interaction_file(app_id, token, "card.webp", bytes, "")
-                .await
-            {
-                Ok(()) => {
-                    let _ = self.api.delete_interaction_original(app_id, token).await;
-                }
-                Err(err) => {
+            Ok(CardRenderResult::Image(bytes)) => {
+                if let Err(err) = self
+                    .api
+                    .edit_interaction_original_file(app_id, token, "card.webp", bytes, "")
+                    .await
+                {
                     let msg = err.render(loc);
                     let _ = self
                         .api
                         .edit_interaction_original(app_id, token, &msg, &[])
                         .await;
                 }
-            },
+            }
             Ok(CardRenderResult::Suggestions { prompt, rows }) => {
                 let _ = self
                     .api

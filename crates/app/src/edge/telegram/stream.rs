@@ -8,7 +8,7 @@ use rb_core::{ActionButton, Reply, TurnEvent};
 use crate::edge::common::{PreviewTracker, TypingHeartbeat};
 use crate::edge::telegram::api::TelegramApi;
 use crate::edge::telegram::html::{
-    MAX_TELEGRAM_CHARS, markdown_to_telegram_html, split_telegram_chunks,
+    MAX_TELEGRAM_CHARS, html_has_visible_text, markdown_to_telegram_html, split_telegram_chunks,
 };
 use crate::edge::telegram::types::ReplyTarget;
 use crate::engine::TurnStream;
@@ -170,6 +170,24 @@ pub(crate) async fn deliver_final_reply(
     }
 }
 
+fn prepare_telegram_chunks(raw_text: &str) -> Vec<(String, bool)> {
+    let md_chunks = split_telegram_chunks(raw_text, SPLIT_MD_BUDGET_CHARS);
+    let mut html_chunks = Vec::with_capacity(md_chunks.len());
+    for md in md_chunks {
+        let html = markdown_to_telegram_html(&md);
+        if html_has_visible_text(&html) && rb_core::media::utf16_len(&html) <= MAX_TELEGRAM_CHARS {
+            html_chunks.push((html, true));
+        } else {
+            for plain in split_telegram_chunks(&md, MAX_TELEGRAM_CHARS) {
+                if !plain.trim().is_empty() {
+                    html_chunks.push((plain, false));
+                }
+            }
+        }
+    }
+    html_chunks
+}
+
 async fn deliver_text_chunks(
     api: &TelegramApi,
     target: ReplyTarget,
@@ -177,24 +195,12 @@ async fn deliver_text_chunks(
     raw_text: &str,
     buttons: &[Vec<ActionButton>],
 ) {
-    let md_chunks = split_telegram_chunks(raw_text, SPLIT_MD_BUDGET_CHARS);
-    if md_chunks.is_empty() {
+    let html_chunks = prepare_telegram_chunks(raw_text);
+    if html_chunks.is_empty() {
         if let Some(msg_id) = sent_msg_id {
             let _ = api.delete_message(target.chat_id, msg_id).await;
         }
         return;
-    }
-
-    let mut html_chunks = Vec::with_capacity(md_chunks.len());
-    for md in md_chunks {
-        let html = markdown_to_telegram_html(&md);
-        if rb_core::media::utf16_len(&html) <= MAX_TELEGRAM_CHARS {
-            html_chunks.push((html, true));
-        } else {
-            for plain in split_telegram_chunks(&md, MAX_TELEGRAM_CHARS) {
-                html_chunks.push((plain, false));
-            }
-        }
     }
 
     let last_idx = html_chunks.len().saturating_sub(1);
@@ -220,5 +226,38 @@ async fn deliver_text_chunks(
         {
             tracing::error!(chat_id = target.chat_id, idx, %err, "telegram send chunk failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_telegram_chunks_never_emits_empty_html_payloads() {
+        assert_eq!(
+            prepare_telegram_chunks("```\n```"),
+            vec![("```\n```".to_string(), false)]
+        );
+        assert_eq!(prepare_telegram_chunks(">"), vec![(">".to_string(), false)]);
+
+        let long_json = format!("```json\n{}\n```", "x".repeat(3500));
+        let json_chunks = prepare_telegram_chunks(&long_json);
+        assert_eq!(json_chunks.len(), 2);
+        for (body, is_html) in &json_chunks {
+            assert!(*is_html);
+            assert!(html_has_visible_text(body));
+            assert!(rb_core::media::utf16_len(body) <= MAX_TELEGRAM_CHARS);
+        }
+
+        let isolated_close = format!(
+            "```rust\n{}{}\n   ```",
+            format!("{}\n", "a".repeat(99)).repeat(34),
+            "a".repeat(87)
+        );
+        let iso_chunks = prepare_telegram_chunks(&isolated_close);
+        assert_eq!(iso_chunks.len(), 1);
+        assert!(iso_chunks[0].1);
+        assert!(html_has_visible_text(&iso_chunks[0].0));
     }
 }

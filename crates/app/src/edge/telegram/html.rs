@@ -605,6 +605,11 @@ pub fn telegram_html_to_plain(html: &str) -> String {
     out
 }
 
+/// Returns `true` when `html` contains at least one non-whitespace visible character after stripping tags.
+pub fn html_has_visible_text(html: &str) -> bool {
+    !telegram_html_to_plain(html).trim().is_empty()
+}
+
 fn match_telegram_html_tag(s: &str) -> Option<usize> {
     const SIMPLE_TAGS: &[&str] = &[
         "<b>",

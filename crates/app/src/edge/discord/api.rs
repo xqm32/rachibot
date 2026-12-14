@@ -43,6 +43,7 @@ static TEXT: LocaleTable<DiscordApiText> = LocaleTable {
 /// Thin async client for `https://discord.com/api/v10`.
 #[derive(Clone)]
 pub struct DiscordApi {
+    api_base: String,
     auth_header: String,
     http: HttpClients,
 }
@@ -64,7 +65,17 @@ impl DiscordApi {
         } else {
             format!("Bot {trimmed}")
         };
-        Self { auth_header, http }
+        Self {
+            api_base: DISCORD_API_BASE.to_string(),
+            auth_header,
+            http,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base(mut self, base: impl Into<String>) -> Self {
+        self.api_base = base.into();
+        self
     }
 
     pub fn configured(&self) -> bool {
@@ -289,7 +300,8 @@ impl DiscordApi {
             );
         }
         let path = format!("/channels/{channel_id}/messages");
-        self.post_multipart_file(
+        self.send_multipart_file(
+            reqwest::Method::POST,
             &path,
             "/channels/{id}/messages",
             &serde_json::Value::Object(payload),
@@ -466,9 +478,43 @@ impl DiscordApi {
             );
         }
         let path = format!("/webhooks/{app_id}/{token}");
-        self.post_multipart_file(
+        self.send_multipart_file(
+            reqwest::Method::POST,
             &path,
             "/webhooks/{id}",
+            &serde_json::Value::Object(payload),
+            filename,
+            bytes,
+            true,
+        )
+        .await
+    }
+
+    /// Edits the original deferred interaction response (`@original`) with a multipart file upload.
+    pub async fn edit_interaction_original_file(
+        &self,
+        app_id: &str,
+        token: &str,
+        filename: &str,
+        bytes: Bytes,
+        caption: &str,
+    ) -> Result<()> {
+        let mut payload = serde_json::Map::new();
+        if !caption.trim().is_empty() {
+            payload.insert(
+                "content".to_string(),
+                serde_json::Value::String(truncate_chars(caption, 2000).to_string()),
+            );
+        }
+        payload.insert(
+            "attachments".to_string(),
+            serde_json::json!([{ "id": 0, "filename": filename }]),
+        );
+        let path = format!("/webhooks/{app_id}/{token}/messages/@original");
+        self.send_multipart_file(
+            reqwest::Method::PATCH,
+            &path,
+            "/webhooks/{id}/messages/@original",
             &serde_json::Value::Object(payload),
             filename,
             bytes,
@@ -542,8 +588,10 @@ impl DiscordApi {
         Ok((data, mime))
     }
 
-    async fn post_multipart_file(
+    #[allow(clippy::too_many_arguments)]
+    async fn send_multipart_file(
         &self,
+        method: reqwest::Method,
         path: &str,
         route: &'static str,
         payload_json: &serde_json::Value,
@@ -557,11 +605,11 @@ impl DiscordApi {
             "files[0]",
             MultipartPart::stream_with_length(bytes, len).file_name(filename.to_string()),
         );
-        let url = format!("{DISCORD_API_BASE}{path}");
+        let url = format!("{}{path}", self.api_base);
         let mut req = self
             .http
             .trusted
-            .post(&url)
+            .request(method, &url)
             .timeout(DISCORD_FILE_TIMEOUT)
             .header(USER_AGENT, DISCORD_UA)
             .multipart(form);
@@ -589,7 +637,7 @@ impl DiscordApi {
         route: &'static str,
         body: Option<&P>,
     ) -> Result<T> {
-        let url = format!("{DISCORD_API_BASE}{path}");
+        let url = format!("{}{path}", self.api_base);
         let is_public_interaction =
             path.starts_with("/webhooks/") || path.starts_with("/interactions/");
         let mut attempt = 0u8;
@@ -780,5 +828,86 @@ mod tests {
             sanitize_retry_after_secs(Some(99.0), None),
             Duration::from_secs(10)
         );
+    }
+
+    #[tokio::test]
+    async fn edit_interaction_original_file_sends_patch_multipart_without_bot_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n != 0, "unexpected EOF before HTTP headers completed");
+                buf.extend_from_slice(&tmp[..n]);
+            };
+
+            let hdr_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_len = hdr_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+            let _ = sock.shutdown().await;
+            (hdr_text, buf.split_off(header_end))
+        });
+
+        let api = DiscordApi::new("secret-bot-token", HttpClients::new().unwrap())
+            .with_api_base(format!("http://{addr}"));
+        api.edit_interaction_original_file(
+            "app1",
+            "tok1",
+            "card.webp",
+            Bytes::from_static(b"RIFFwebp"),
+            "",
+        )
+        .await
+        .unwrap();
+
+        let (hdr_text, body_bytes) = server.await.unwrap();
+        let mut lines = hdr_text.lines();
+        let req_line = lines.next().unwrap();
+        assert!(
+            req_line.starts_with("PATCH /webhooks/app1/tok1/messages/@original "),
+            "req_line={req_line}"
+        );
+        for hdr in lines {
+            assert!(
+                !hdr.to_ascii_lowercase().starts_with("authorization:"),
+                "unexpected auth header on webhook request: {hdr}"
+            );
+        }
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        assert!(body_text.contains("payload_json"), "body={body_text}");
+        assert!(body_text.contains("\"attachments\""), "body={body_text}");
+        assert!(body_text.contains("\"card.webp\""), "body={body_text}");
+        assert!(body_text.contains("RIFFwebp"), "body={body_text}");
     }
 }

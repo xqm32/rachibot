@@ -37,7 +37,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::edge::common::{CallbackLimit, build_card_suggestion_rows, parse_card_callback};
 use crate::edge::telegram::api::TelegramApi;
-use crate::edge::telegram::html::{MAX_TELEGRAM_CHARS, markdown_to_telegram_html};
+use crate::edge::telegram::html::{
+    MAX_TELEGRAM_CHARS, html_has_visible_text, markdown_to_telegram_html,
+};
 use crate::edge::telegram::parse::{BotCommand, chat_group, message_has_at_mention, parse_update};
 use crate::edge::telegram::types::{ReplyTarget, TgChat, Update};
 use crate::engine::Engine;
@@ -482,11 +484,12 @@ impl TelegramBot {
                     ),
                 };
                 let html = markdown_to_telegram_html(&text);
-                let (body, is_html) = if utf16_len(&html) <= MAX_TELEGRAM_CHARS {
-                    (html.as_str(), true)
-                } else {
-                    (truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS), false)
-                };
+                let (body, is_html) =
+                    if html_has_visible_text(&html) && utf16_len(&html) <= MAX_TELEGRAM_CHARS {
+                        (html.as_str(), true)
+                    } else {
+                        (truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS), false)
+                    };
                 let _ = self
                     .api
                     .edit_message_text(target.chat_id, target.message_id, body, is_html, &buttons)

@@ -251,7 +251,7 @@ fn format_model_lines(mut lines: Vec<String>, show_all: bool, txt: &OpsText) -> 
 
 pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if ctx.trigger.token().eq_ignore_ascii_case("models")
-        && ctx.arg().split_whitespace().count() > 2
+        && ctx.arg().split_whitespace().count() > 1
     {
         return Ok(SkillOutcome::Pass);
     }
@@ -693,6 +693,21 @@ mod tests {
             .unwrap(),
             SkillOutcome::Pass
         );
+
+        for msg in ["models for coding", "models vs agents", "models in pytorch"] {
+            let req = parse(Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                dispatch_message(&rt, &req, &req.msg, Locale::En, rt.started_at)
+                    .await
+                    .unwrap(),
+                SkillOutcome::Pass,
+                "msg={msg}"
+            );
+        }
 
         let bare_when_inv = parse(Request {
             msg: "#WHEN logs prod".to_string(),
