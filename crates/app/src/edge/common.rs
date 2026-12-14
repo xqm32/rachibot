@@ -204,11 +204,11 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
             ""
         };
         let next_closing_units = measure_units(closing_slice, utf16);
-        let mut chunk = String::with_capacity(prefix.len() + head.len() + closing_slice.len());
-        chunk.push_str(&prefix);
-        chunk.push_str(head);
-        chunk.push_str(closing_slice);
-        if !chunk.is_empty() {
+        if !head.trim().is_empty() {
+            let mut chunk = String::with_capacity(prefix.len() + head.len() + closing_slice.len());
+            chunk.push_str(&prefix);
+            chunk.push_str(head);
+            chunk.push_str(closing_slice);
             chunks.push(chunk);
         }
         if let Some(ref fence) = next_fence
@@ -938,5 +938,30 @@ mod tests {
             assert!(chunk.ends_with("\n````"));
             assert!(rb_core::media::utf16_len(chunk) <= 3500);
         }
+
+        let leading_ws = format!("{}hello", " ".repeat(2000));
+        let ws_chunks = split_fenced_chunks(&leading_ws, 1900);
+        assert_eq!(ws_chunks.len(), 1);
+        assert_ne!(ws_chunks[0].trim(), "");
+        assert!(ws_chunks[0].contains("hello"));
+
+        let mid_ws = format!("Intro\n{}Outro", " \n".repeat(2500));
+        let mid_chunks = split_fenced_chunks(&mid_ws, 1900);
+        assert_eq!(mid_chunks.len(), 2);
+        for chunk in &mid_chunks {
+            assert_ne!(chunk.trim(), "");
+        }
+        assert!(mid_chunks[0].starts_with("Intro"));
+        assert!(mid_chunks[1].contains("Outro"));
+
+        let fenced_ws = format!("```rust\nlet a = 1;\n{}let b = 2;\n```", " \n".repeat(1500));
+        let fenced_chunks = split_fenced_chunks(&fenced_ws, 1900);
+        assert_eq!(fenced_chunks.len(), 2);
+        for chunk in &fenced_chunks {
+            assert!(chunk.starts_with("```rust\n"));
+            assert!(chunk.ends_with("```"));
+        }
+        assert!(fenced_chunks[0].contains("let a = 1;"));
+        assert!(fenced_chunks[1].contains("let b = 2;"));
     }
 }
