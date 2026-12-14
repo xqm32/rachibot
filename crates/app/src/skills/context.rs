@@ -95,6 +95,18 @@ impl PromptPatch {
             });
         }
     }
+
+    /// Reports whether this patch carries no enrichments or overrides.
+    pub fn is_empty(&self) -> bool {
+        self.extra_parts.is_empty()
+            && self.system_notes.is_empty()
+            && self.extra_tags.is_empty()
+            && self.consumed_tags.is_empty()
+            && self.route_override.is_none()
+            && self.msg_override.is_none()
+            && !self.skip_context
+            && self.post_process.is_none()
+    }
 }
 
 /// Unified result returned by every skill slice.

@@ -371,24 +371,32 @@ pub fn extract_error_message(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed("");
     }
     if s.len() > MAX_SCAN_BYTES {
-        s = &s[..s.floor_char_boundary(MAX_SCAN_BYTES)];
+        let cap = s.floor_char_boundary(MAX_SCAN_BYTES);
+        s = s.get(..cap).unwrap_or(s);
     }
 
     let mut i = 0;
     let mut probes = 0usize;
     while i < s.len() && probes < MAX_JSON_PROBES {
-        let Some(rel) = s[i..].find(['{', '[']) else {
+        let Some(tail) = s.get(i..) else {
+            break;
+        };
+        let Some(rel) = tail.find(['{', '[']) else {
             break;
         };
         let idx = i + rel;
         probes += 1;
-        if let Some((parsed, trailing_non_empty)) = decode_json_container(&s[idx..]) {
+        if let Some(json_slice) = s.get(idx..)
+            && let Some((parsed, trailing_non_empty)) = decode_json_container(json_slice)
+        {
             let msg = extract_from_json_value(&parsed, 0);
             if msg.is_empty() && (parsed.is_array() || trailing_non_empty) {
                 i = idx + 1;
                 continue;
             }
-            let prefix = s[..idx]
+            let prefix = s
+                .get(..idx)
+                .unwrap_or("")
                 .trim_end_matches([':', ' ', '\t', '\r', '\n'])
                 .trim();
             if !msg.is_empty() {
@@ -419,8 +427,11 @@ fn decode_json_container(s: &str) -> Option<(Value, bool)> {
     if !matches!(value, Value::Object(_) | Value::Array(_)) {
         return None;
     }
-    let offset = stream.byte_offset().min(s.len());
-    let trailing_non_empty = !s[offset..].trim().is_empty();
+    let mut offset = stream.byte_offset().min(s.len());
+    while offset < s.len() && !s.is_char_boundary(offset) {
+        offset += 1;
+    }
+    let trailing_non_empty = s.get(offset..).is_some_and(|tail| !tail.trim().is_empty());
     Some((value, trailing_non_empty))
 }
 
@@ -440,7 +451,10 @@ fn extract_from_json_value(v: &Value, depth: u8) -> String {
             if (s.starts_with('{') || s.starts_with('['))
                 && let Some((parsed, false)) = decode_json_container(s)
             {
-                return extract_from_json_value(&parsed, depth + 1);
+                let inner = extract_from_json_value(&parsed, depth + 1);
+                if !inner.is_empty() {
+                    return inner;
+                }
             }
             s.to_string()
         }
@@ -466,6 +480,7 @@ fn extract_from_json_value(v: &Value, depth: u8) -> String {
                 }
             }
             for key in [
+                "errors",
                 "Message",
                 "msg",
                 "detail",
@@ -502,12 +517,20 @@ fn extract_from_json_value(v: &Value, depth: u8) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
-    fn extract_nested_provider_error() {
+    fn extract_nested_provider_error_and_fallbacks() {
         let raw = r#"API error occurred: {"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"quota exceeded\"}}"}}}"#;
         assert_eq!(extract_error_message(raw), "quota exceeded");
+
+        let errors_array = r#"{"errors":[{"message":"bad token"}]}"#;
+        assert_eq!(extract_error_message(errors_array), "bad token");
+
+        let empty_inner = r#"{"error":"[]"}"#;
+        assert_eq!(extract_error_message(empty_inner), "[]");
     }
 
     #[test]
@@ -568,5 +591,12 @@ mod tests {
             err.with_locale(Locale::En).user_message(),
             "Key /fast not found"
         );
+    }
+
+    proptest! {
+        #[test]
+        fn extract_error_message_never_panics_on_arbitrary_utf8(raw in "\\PC{0,160}") {
+            let _ = extract_error_message(&raw);
+        }
     }
 }

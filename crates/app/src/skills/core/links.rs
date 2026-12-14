@@ -45,8 +45,10 @@ static TEXT: LocaleTable<LinksText> = LocaleTable {
 };
 
 fn strip_fetched_urls(raw: &str, urls: &[String]) -> String {
+    let mut sorted: Vec<&str> = urls.iter().map(String::as_str).collect();
+    sorted.sort_by_key(|u| std::cmp::Reverse(u.len()));
     let mut cleaned = raw.to_string();
-    for url in urls {
+    for url in sorted {
         cleaned = cleaned.replace(url, " ");
     }
     collapse_whitespace(&cleaned)
@@ -84,13 +86,22 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     let parts = fetch_links_parallel(ctx, &urls).await?;
+    if parts.is_empty() {
+        if is_tag {
+            return ctx.prompt(PromptPatch {
+                consumed_tags: vec!["cheerio".to_string()],
+                ..Default::default()
+            });
+        }
+        return ctx.reply(txt.none_found);
+    }
 
     if is_tag || !ctx.inv.name.is_empty() {
         let extra_parts = parts.into_iter().map(|(_, p)| p).collect();
         let msg_override = if is_tag {
             let cleaned = strip_fetched_urls(&ctx.inv.msg, &urls);
-            (cleaned.is_empty() && ctx.inv.ref_text.trim().is_empty())
-                .then(|| txt.default_prompt.to_string())
+            let cleaned_ref = strip_fetched_urls(&ctx.inv.ref_text, &urls);
+            (cleaned.is_empty() && cleaned_ref.is_empty()).then(|| txt.default_prompt.to_string())
         } else {
             let cleaned = strip_fetched_urls(arg, &urls);
             Some(if cleaned.is_empty() {

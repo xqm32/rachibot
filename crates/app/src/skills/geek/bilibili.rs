@@ -76,7 +76,11 @@ pub(crate) fn find_bvid_span(s: &str) -> Option<(String, usize, usize)> {
             && bytes[i + 3..i + 12].iter().all(u8::is_ascii_alphanumeric)
             && (i + 12 == bytes.len() || !bytes[i + 12].is_ascii_alphanumeric())
         {
-            return Some((format!("BV{}", &s[i + 2..i + 12]), i, i + 12));
+            return Some((
+                format!("BV{}", s.get(i + 2..i + 12).unwrap_or("")),
+                i,
+                i + 12,
+            ));
         }
     }
     None
@@ -98,7 +102,7 @@ fn strip_matched_bv_span(s: &str, bv_start: usize, bv_end: usize) -> String {
     {
         tok_end += 1;
     }
-    let tok = &s[tok_start..tok_end];
+    let tok = s.get(tok_start..tok_end).unwrap_or("");
     let lower_tok = tok.to_ascii_lowercase();
     let (strip_start, strip_end) = if let Some(idx) = lower_tok
         .find("https://")
@@ -111,8 +115,8 @@ fn strip_matched_bv_span(s: &str, bv_start: usize, bv_end: usize) -> String {
     } else {
         (bv_start, bv_end)
     };
-    let left = s[..strip_start].trim();
-    let right = s[strip_end..].trim();
+    let left = s.get(..strip_start).unwrap_or("").trim();
+    let right = s.get(strip_end..).unwrap_or("").trim();
     match (left, right) {
         ("", r) => r.to_string(),
         (l, "") => l.to_string(),

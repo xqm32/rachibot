@@ -369,15 +369,38 @@ mod tests {
 
     #[test]
     fn build_components_respects_discord_row_and_button_caps() {
-        let row: Vec<ActionButton> = (0..7)
-            .map(|i| ActionButton {
-                label: format!("Btn {i}"),
-                data: format!("v:{i}"),
+        let rows: Vec<Vec<ActionButton>> = (0..6)
+            .map(|r| {
+                (0..7)
+                    .map(|i| ActionButton {
+                        label: format!("Btn {r}.{i}"),
+                        data: format!("v:{r}:{i}"),
+                    })
+                    .collect()
             })
             .collect();
-        let rows = vec![row.clone(); 6];
         let out = build_components(&rows);
         assert_eq!(out.len(), 5);
         assert_eq!(out[0]["components"].as_array().unwrap().len(), 5);
+
+        let mixed = vec![
+            vec![
+                ActionButton {
+                    label: "Keep".to_string(),
+                    data: "dup:1".to_string(),
+                },
+                ActionButton {
+                    label: "TooLong".to_string(),
+                    data: "x".repeat(101),
+                },
+            ],
+            vec![ActionButton {
+                label: "DupDrop".to_string(),
+                data: "dup:1".to_string(),
+            }],
+        ];
+        let filtered = build_components(&mixed);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["components"].as_array().unwrap().len(), 1);
     }
 }

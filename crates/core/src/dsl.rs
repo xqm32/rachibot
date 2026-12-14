@@ -30,7 +30,46 @@ use crate::types::{Part, Request};
 /// Maximum persisted conversation turns `[0, 42]`.
 pub const MAX_CONTEXT_LENGTH: u8 = 42;
 
-/// Single parsed tag entry preserving insertion order.
+/// Canonical built-in DSL tags consumed by routing, locale resolution, arena mode, or context control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinTag {
+    Locale(Locale),
+    Lang,
+    Vs,
+    Judge,
+    Context,
+    Memo,
+}
+
+impl BuiltinTag {
+    /// Parses a built-in DSL tag key (case-insensitive).
+    pub fn parse(key: &str) -> Option<Self> {
+        let trimmed = key.trim();
+        if let Some(loc) = Locale::from_tag(trimmed) {
+            return Some(Self::Locale(loc));
+        }
+        if trimmed.eq_ignore_ascii_case("lang") {
+            Some(Self::Lang)
+        } else if trimmed.eq_ignore_ascii_case("vs") {
+            Some(Self::Vs)
+        } else if trimmed.eq_ignore_ascii_case("judge") {
+            Some(Self::Judge)
+        } else if trimmed.eq_ignore_ascii_case("context") {
+            Some(Self::Context)
+        } else if trimmed.eq_ignore_ascii_case("memo") {
+            Some(Self::Memo)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `key` is a reserved built-in tag that should never trigger `#prompt` or alias routing.
+    pub fn is_reserved_key(key: &str) -> bool {
+        Self::parse(key).is_some()
+    }
+}
+
+/// Single parsed tag entry preserving last-seen order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagEntry {
     pub key: String,
@@ -69,6 +108,13 @@ impl TagSet {
 
     pub fn has(&self, key: &str) -> bool {
         self.entries.iter().any(|e| e.key == key)
+    }
+
+    /// Checks for a reserved [`BuiltinTag`] (case-insensitive).
+    pub fn has_builtin(&self, tag: BuiltinTag) -> bool {
+        self.entries
+            .iter()
+            .any(|e| BuiltinTag::parse(&e.key) == Some(tag))
     }
 
     pub fn has_bare(&self, key: &str) -> bool {
@@ -164,7 +210,12 @@ impl TagSetBuilder {
 
     fn ensure_entry(&mut self, key: &str) -> &mut TagEntry {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            return &mut self.entries[pos];
+            if pos + 1 < self.entries.len() {
+                let existing = self.entries.remove(pos);
+                self.entries.push(existing);
+            }
+            let last = self.entries.len() - 1;
+            return &mut self.entries[last];
         }
         self.entries.push(TagEntry {
             key: key.to_string(),
@@ -290,22 +341,19 @@ impl ParseErrorCode {
 }
 
 /// Scans the leading DSL header token in `msg` for an explicit `#zh`, `#en`, or `#lang:<val>`
-/// tag even when `<N>` context syntax is malformed, so parse errors can be localized.
+/// tag even when `<N>` / `>` context syntax is malformed, so parse errors can be localized.
 pub fn peek_raw_header_locale(msg: &str) -> Option<Locale> {
     let (mut head, _) = split_header(msg);
     if !is_header_token(head) {
         return None;
     }
-    if head.ends_with('>') {
-        if let Some(lt_idx) = head.rfind('<') {
-            head = &head[..lt_idx];
-        } else {
-            head = &head[..head.len() - 1];
-        }
+    if let Some((before_lt, _)) = head.split_once('<') {
+        head = before_lt;
     }
-    let idx = head.find('#')?;
+    head = head.trim_end_matches('>');
+    let (_, tail) = head.split_once('#')?;
     let mut found = None;
-    for seg in head[idx + 1..].split('#') {
+    for seg in tail.split('#') {
         if let Some(loc) = Locale::from_tag(seg) {
             found = Some(loc);
         } else if let Some((k, v)) = seg.split_once(':')
@@ -354,9 +402,8 @@ pub fn parse(req: Request) -> Result<Invocation> {
         return Ok(inv);
     }
 
-    if head.ends_with('>') {
-        if let Some(lt_idx) = head.rfind('<') {
-            let num_str = &head[lt_idx + 1..head.len() - 1];
+    if let Some(stripped_gt) = head.strip_suffix('>') {
+        if let Some((before_lt, num_str)) = stripped_gt.rsplit_once('<') {
             let Some(n) = parse_non_neg_digits(num_str) else {
                 return Err(ParseErrorCode::ContextFormat.into_domain_error());
             };
@@ -367,10 +414,10 @@ pub fn parse(req: Request) -> Result<Invocation> {
             {
                 inv.context = ContextDirective::with_length(n as u8);
             }
-            head = &head[..lt_idx];
+            head = before_lt;
         } else {
             inv.context = ContextDirective::Default;
-            head = &head[..head.len() - 1];
+            head = stripped_gt;
         }
     }
 
@@ -379,16 +426,16 @@ pub fn parse(req: Request) -> Result<Invocation> {
     }
 
     if !head.is_empty() {
-        let hash_idx = head.find('#');
-        if let Some(rest) = head.strip_prefix('/') {
-            inv.name = match hash_idx {
-                Some(idx) => head[1..idx].to_string(),
-                None => rest.to_string(),
-            };
+        let (route_part, tags_part) = match head.split_once('#') {
+            Some((r, t)) => (r, Some(t)),
+            None => (head, None),
+        };
+        if let Some(name) = route_part.strip_prefix('/') {
+            inv.name = name.to_string();
         }
-        if let Some(idx) = hash_idx {
+        if let Some(tags_str) = tags_part {
             let mut tb = TagSetBuilder::new();
-            for seg in head[idx + 1..].split('#') {
+            for seg in tags_str.split('#') {
                 if let Some((k, v)) = seg.split_once(':') {
                     tb.add_label(k, v);
                 } else {
@@ -505,7 +552,11 @@ pub fn format_invocation(inv: &Invocation) -> String {
 
 fn split_header(s: &str) -> (&str, &str) {
     match s.find(char::is_whitespace) {
-        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        Some(idx) => {
+            let head = s.get(..idx).unwrap_or(s);
+            let tail = s.get(idx..).unwrap_or("").trim_start();
+            (head, tail)
+        }
         None => (s, ""),
     }
 }
@@ -517,11 +568,10 @@ fn is_header_token(head: &str) -> bool {
     match first {
         b'/' | b'#' => true,
         b'>' => head == ">",
-        b'<' => {
-            head.len() >= 3
-                && head.ends_with('>')
-                && parse_non_neg_digits(&head[1..head.len() - 1]).is_some()
-        }
+        b'<' => head
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .is_some_and(|n| parse_non_neg_digits(n).is_some()),
         _ => false,
     }
 }
@@ -569,9 +619,14 @@ pub fn extract_urls(ref_text: &str, msg: &str) -> Vec<String> {
 
 fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
     let mut i = 0;
-    while let Some(rel_http) = src[i..].find("http") {
+    while let Some(rest_slice) = src.get(i..) {
+        let Some(rel_http) = rest_slice.find("http") else {
+            break;
+        };
         i += rel_http;
-        let rest = &src[i..];
+        let Some(rest) = src.get(i..) else {
+            break;
+        };
         let scheme_len = if rest.starts_with("https://") {
             "https://".len()
         } else if rest.starts_with("http://") {
@@ -582,11 +637,22 @@ fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
         };
 
         let auth_start = i + scheme_len;
+        let Some(after_scheme) = src.get(auth_start..) else {
+            break;
+        };
         let mut end = auth_start;
         let mut bracket_open = 0usize;
-        for (rel, ch) in src[auth_start..].char_indices() {
+        let mut paren_open = 0usize;
+        let mut saw_path_or_query = false;
+        for (rel, ch) in after_scheme.char_indices() {
+            if matches!(ch, '/' | '?' | '#') {
+                saw_path_or_query = true;
+            }
             if ch == '[' {
-                if rel == 0 {
+                let is_bbcode_close = after_scheme
+                    .get(rel + 1..)
+                    .is_some_and(|after| after.starts_with('/'));
+                if rel == 0 || (saw_path_or_query && !is_bbcode_close) {
                     bracket_open += 1;
                 } else {
                     end = auth_start + rel;
@@ -599,21 +665,34 @@ fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
                     end = auth_start + rel;
                     break;
                 }
-            } else if is_url_stop_char(ch)
+            } else if ch == '(' {
+                paren_open += 1;
+            } else if ch == ')' {
+                if paren_open > 0 {
+                    paren_open -= 1;
+                } else {
+                    end = auth_start + rel;
+                    break;
+                }
+            } else if (!saw_path_or_query && !ch.is_ascii())
+                || is_url_stop_char(ch)
                 || (ch == ','
-                    && (src[auth_start + rel + 1..].starts_with("http://")
-                        || src[auth_start + rel + 1..].starts_with("https://")))
+                    && after_scheme.get(rel + 1..).is_some_and(|after| {
+                        after.starts_with("http://") || after.starts_with("https://")
+                    }))
             {
                 end = auth_start + rel;
                 break;
             }
             end = auth_start + rel + ch.len_utf8();
         }
-        let candidate = trim_trailing_url_punct(&src[i..end]);
-        if candidate.len() > scheme_len {
-            emit(candidate);
+        if let Some(raw_slice) = src.get(i..end) {
+            let candidate = trim_trailing_url_punct(raw_slice);
+            if candidate.len() > scheme_len {
+                emit(candidate);
+            }
         }
-        i = end;
+        i = if end > i { end } else { i + scheme_len };
     }
 }
 
@@ -680,7 +759,7 @@ fn trim_trailing_url_punct(mut raw: &str) -> &str {
             _ => false,
         };
         if drop_last {
-            raw = &raw[..raw.len() - ch.len_utf8()];
+            raw = raw.strip_suffix(ch).unwrap_or("");
         } else {
             break;
         }
@@ -711,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_escape_and_errors() {
+    fn parse_escape_locale_ordering_and_errors() {
         let esc = parse(Request {
             msg: "# ping".to_string(),
             ..Default::default()
@@ -719,6 +798,19 @@ mod tests {
         .unwrap();
         assert!(esc.escaped);
         assert_eq!(esc.msg, "ping");
+
+        let inv_repeated = parse(Request {
+            msg: "/g#zh#en#zh hi".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(inv_repeated.tags.locale(), Some(Locale::Zh));
+        assert!(BuiltinTag::is_reserved_key("CONTEXT"));
+        assert!(
+            inv_repeated
+                .tags
+                .has_builtin(BuiltinTag::Locale(Locale::Zh))
+        );
 
         let err_range = parse(Request {
             msg: "/g<43> hi".to_string(),
@@ -740,6 +832,9 @@ mod tests {
         );
 
         assert_eq!(peek_raw_header_locale("/g#en<abc> hi"), Some(Locale::En));
+        assert_eq!(peek_raw_header_locale("/g#en<10 hi"), Some(Locale::En));
+        assert_eq!(peek_raw_header_locale("/g#en>> hi"), Some(Locale::En));
+        assert_eq!(peek_raw_header_locale("/g#en<10>foo hi"), Some(Locale::En));
         assert_eq!(
             peek_raw_header_locale("/x#lang:zh-CN<99> hi"),
             Some(Locale::Zh)
@@ -759,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_urls_balances_parens_and_dedups() {
+    fn extract_urls_balances_parens_brackets_and_cjk_authority() {
         let urls = extract_urls(
             "see https://en.wikipedia.org/wiki/Rust_(programming_language).",
             "and https://example.com/a, https://en.wikipedia.org/wiki/Rust_(programming_language)!",
@@ -780,6 +875,25 @@ mod tests {
                 ""
             ),
             vec!["https://a.com", "https://b.com", "https://c.com"]
+        );
+        assert_eq!(
+            extract_urls("(https://a.com)(https://b.com)", ""),
+            vec!["https://a.com", "https://b.com"]
+        );
+        assert_eq!(
+            extract_urls("https://api.example.com/v1?filter[id]=1&tags[0]=rust", ""),
+            vec!["https://api.example.com/v1?filter[id]=1&tags[0]=rust"]
+        );
+        assert_eq!(
+            extract_urls(
+                "https://example.com总结一下 https://example.com:8080总结一下",
+                ""
+            ),
+            vec!["https://example.com", "https://example.com:8080"]
+        );
+        assert_eq!(
+            extract_urls("https://zh.wikipedia.org/wiki/编程", ""),
+            vec!["https://zh.wikipedia.org/wiki/编程"]
         );
         assert_eq!(
             extract_urls("http://[::1]:8080/path?q=1,https://next.example/ok", ""),
@@ -821,6 +935,20 @@ mod tests {
             inv1.raw_msg = rendered.clone();
             prop_assert_eq!(&inv1, &inv2);
             prop_assert_eq!(format_invocation(&inv2), rendered);
+        }
+
+        #[test]
+        fn dsl_and_url_scanners_never_panic_on_arbitrary_utf8(
+            ref_text in "\\PC{0,64}",
+            msg in "\\PC{0,96}",
+        ) {
+            let _ = peek_raw_header_locale(&msg);
+            let _ = parse(Request {
+                msg: msg.clone(),
+                ref_text: ref_text.clone(),
+                ..Default::default()
+            });
+            let _ = extract_urls(&ref_text, &msg);
         }
     }
 }

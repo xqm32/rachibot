@@ -1,4 +1,4 @@
-//! Immutable AI execution IR (`ResolvedAIPlan`), image option parsing, `#vs` / lazy `#judge`.
+//! Immutable AI execution IR (`ExecutionPlan`: `OpenCodePlan` vs `StandardPlan`), image option parsing, `#vs` / lazy `#judge`.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -39,9 +39,21 @@ static TEXT: LocaleTable<PlanText> = LocaleTable {
     },
 };
 
-/// Immutable lowered IR passed from planning to streaming/raced evaluation.
+/// Stripped-down execution plan for isolated `OpenCode` turns (no skills, prompts, or session history).
+#[derive(Clone, Debug)]
+pub struct OpenCodePlan {
+    pub qq: String,
+    pub group: String,
+    pub locale: Locale,
+    pub target: Target,
+    pub raw_msg: String,
+    pub raw_ref: String,
+    pub want_memo: bool,
+}
+
+/// Full execution IR for standard single-model, multimodal, `Jev`, and `#vs` turns.
 #[derive(Clone)]
-pub struct ResolvedAIPlan {
+pub struct StandardPlan {
     pub qq: String,
     pub group: String,
     pub locale: Locale,
@@ -63,9 +75,9 @@ pub struct ResolvedAIPlan {
     pub post_process: Option<PostProcessor>,
 }
 
-impl std::fmt::Debug for ResolvedAIPlan {
+impl std::fmt::Debug for StandardPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResolvedAIPlan")
+        f.debug_struct("StandardPlan")
             .field("qq", &self.qq)
             .field("group", &self.group)
             .field("locale", &self.locale)
@@ -76,6 +88,13 @@ impl std::fmt::Debug for ResolvedAIPlan {
             .field("skip_context", &self.skip_context)
             .finish_non_exhaustive()
     }
+}
+
+/// Lowered AI execution IR distinguishing isolated `OpenCode` tasks from standard AI turns.
+#[derive(Clone, Debug)]
+pub enum ExecutionPlan {
+    OpenCode(OpenCodePlan),
+    Standard(Box<StandardPlan>),
 }
 
 /// Extracts native Gemini image-generation tag options (`#ratio:`, `#size:`, `#bg:`, `#task:`, `#search`).
@@ -224,14 +243,46 @@ pub fn aggregate_versus_usage(entries: &[ContenderOutput], judge_usage: &Usage) 
     total.add(judge_usage)
 }
 
-impl ResolvedAIPlan {
+impl ExecutionPlan {
+    /// Returns the resolved display locale for this turn.
+    #[must_use]
+    pub const fn locale(&self) -> Locale {
+        match self {
+            Self::OpenCode(p) => p.locale,
+            Self::Standard(p) => p.locale,
+        }
+    }
+
+    /// Returns whether the user explicitly requested a `#memo` archive link.
+    #[must_use]
+    pub const fn want_memo(&self) -> bool {
+        match self {
+            Self::OpenCode(p) => p.want_memo,
+            Self::Standard(p) => p.want_memo,
+        }
+    }
+
+    /// Returns the primary routed model target.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        match self {
+            Self::OpenCode(p) => &p.target,
+            Self::Standard(p) => &p.target,
+        }
+    }
+
     /// Returns `true` if any target in this turn (primary, `#vs` contender, or `#judge`) routes to `OpenCode`.
     #[must_use]
     pub fn uses_opencode(&self) -> bool {
         let is_opencode = |t: &Target| matches!(t, Target::OpenCode { .. });
-        is_opencode(&self.target)
-            || self.versus.iter().any(is_opencode)
-            || self.judge.as_ref().is_some_and(is_opencode)
+        match self {
+            Self::OpenCode(_) => true,
+            Self::Standard(p) => {
+                is_opencode(&p.target)
+                    || p.versus.iter().any(is_opencode)
+                    || p.judge.as_ref().is_some_and(is_opencode)
+            }
+        }
     }
 }
 

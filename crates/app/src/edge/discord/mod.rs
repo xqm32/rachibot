@@ -6,18 +6,20 @@ pub mod parse;
 pub mod stream;
 pub mod types;
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
-use rb_core::time::now_unix_secs;
 use rb_core::{ActionButton, DomainError, Request, Result, SessionKey, Surface};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::edge::common::{build_card_suggestion_rows, parse_card_callback};
+use crate::edge::common::{CallbackLimit, build_card_suggestion_rows, parse_card_callback};
 use crate::edge::discord::api::DiscordApi;
 use crate::edge::discord::parse::{
     DiscordCommand, channel_group, parse_interaction, parse_message, user_qq,
@@ -32,14 +34,17 @@ const MAX_DISCORD_CONCURRENT_JOBS: usize = 64;
 
 struct DiscordText {
     card_choose: &'static str,
+    busy: &'static str,
 }
 
 static TEXT: LocaleTable<DiscordText> = LocaleTable {
     zh: &DiscordText {
         card_choose: "🔍 找到多张相关卡牌「{query}」，请点击选择：",
+        busy: "⏳ 当前请求较多，请稍后再试。",
     },
     en: &DiscordText {
         card_choose: "🔍 Multiple cards matched \"{query}\"; click to choose:",
+        busy: "⏳ Server is busy right now, please try again shortly.",
     },
 };
 
@@ -145,7 +150,13 @@ impl DiscordBot {
         self.engine.tasks().spawn(
             async move {
                 let _permit = permit;
-                bot.process_message(msg_id, cmd).await;
+                if AssertUnwindSafe(bot.process_message(msg_id.clone(), cmd))
+                    .catch_unwind()
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(message_id = %msg_id, "discord message handler panicked");
+                }
             }
             .instrument(span),
         );
@@ -156,6 +167,34 @@ impl DiscordBot {
             return;
         };
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            let api = self.api.clone();
+            let inter_id = inter.id;
+            let token = inter.token;
+            let loc = match &cmd {
+                DiscordCommand::SlashCard { locale, .. } => *locale,
+                DiscordCommand::SlashX { req, .. } => {
+                    self.effective_locale(&req.qq, &req.group, &req.msg)
+                }
+                DiscordCommand::Button {
+                    user_id,
+                    guild_id,
+                    channel_id,
+                    ..
+                } => self.effective_locale(
+                    &user_qq(user_id),
+                    &channel_group(guild_id.as_deref(), channel_id),
+                    "",
+                ),
+                DiscordCommand::MessageX { .. } | DiscordCommand::MessageCard { .. } => {
+                    Locale::default()
+                }
+            };
+            let busy = TEXT.get(loc).busy;
+            self.engine.tasks().spawn(async move {
+                let _ = api
+                    .respond_interaction_ephemeral(&inter_id, &token, busy)
+                    .await;
+            });
             return;
         };
         let span = tracing::info_span!(
@@ -171,7 +210,16 @@ impl DiscordBot {
         self.engine.tasks().spawn(
             async move {
                 let _permit = permit;
-                bot.process_interaction(inter_id, inter_app_id, cmd).await;
+                if AssertUnwindSafe(bot.process_interaction(inter_id.clone(), inter_app_id, cmd))
+                    .catch_unwind()
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(
+                        interaction_id = %inter_id,
+                        "discord interaction handler panicked"
+                    );
+                }
             }
             .instrument(span),
         );
@@ -282,7 +330,9 @@ impl DiscordBot {
                     .await
                     .is_ok()
                 {
-                    let turn_stream = self.engine.run_stream(req);
+                    let hard_cap = (!self.engine.runtime().memos.configured())
+                        .then_some(Duration::from_mins(14));
+                    let turn_stream = self.engine.run_stream_with_hard_cap(req, hard_cap);
                     stream::deliver_interaction_stream(&self.api, &app_id, &token, turn_stream)
                         .await;
                 }
@@ -366,7 +416,7 @@ impl DiscordBot {
         Ok(match output {
             CardRenderOutput::Image(bytes) => CardRenderResult::Image(bytes),
             CardRenderOutput::Suggestions(names) => {
-                let rows = build_card_suggestion_rows(&names, is_chs, 100);
+                let rows = build_card_suggestion_rows(&names, is_chs, CallbackLimit::Chars(100));
                 let mut prompt = render(TEXT.get(loc).card_choose, &[("query", query)]);
                 if rows.is_empty() {
                     prompt.push('\n');
@@ -477,16 +527,14 @@ impl DiscordBot {
         let group = channel_group(guild_id, channel_id);
         let res = match action {
             CallbackAction::TodoComplete { group_mode, id } => {
-                let loc = self.effective_locale(&qq, &group, "");
-                crate::skills::collab::todo::complete_from_button(
-                    self.engine.db(),
-                    &qq,
-                    &group,
+                crate::skills::complete_todo_callback(
+                    Arc::clone(self.engine.runtime()),
+                    qq,
+                    group,
                     group_mode,
                     id,
-                    loc,
-                    now_unix_secs(),
                 )
+                .await
             }
             CallbackAction::Command(cmd_text) | CallbackAction::FollowupCommand(cmd_text) => {
                 self.engine

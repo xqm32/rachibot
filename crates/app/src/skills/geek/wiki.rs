@@ -57,6 +57,9 @@ fn contains_han(s: &str) -> bool {
 }
 
 fn detect_wiki_lang(ctx: SkillContext<'_>, query: &str) -> &'static str {
+    if let Some(loc) = ctx.inv.tags.locale() {
+        return loc.as_str();
+    }
     for &loc in Locale::ALL {
         if ctx.has_tag(loc.as_str()) {
             return loc.as_str();

@@ -365,8 +365,9 @@ mod tests {
             }
             total += n;
             let raw = String::from_utf8_lossy(&buf[..total]);
-            if let Some(hdr_end) = raw.find("\r\n\r\n") {
-                let content_len = raw[..hdr_end]
+            if let Some((headers, _)) = raw.split_once("\r\n\r\n") {
+                let hdr_end = headers.len();
+                let content_len = headers
                     .lines()
                     .find_map(|line| {
                         let (name, val) = line.split_once(':')?;

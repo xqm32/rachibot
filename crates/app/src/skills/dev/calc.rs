@@ -44,10 +44,47 @@ static CALC_TEXT: LocaleTable<CalcText> = LocaleTable {
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CalcVal {
+    Int(i128),
+    Float(f64),
+}
+
+impl CalcVal {
+    #[allow(clippy::cast_precision_loss)]
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(n) => n as f64,
+            Self::Float(v) => v,
+        }
+    }
+
+    fn require_bitwise_i128(self, txt: &CalcText) -> Result<i128> {
+        let min = i128::from(i64::MIN);
+        let max = i128::from(u64::MAX);
+        let n = match self {
+            Self::Int(n) => n,
+            Self::Float(v) => {
+                if !v.is_finite() || v.fract() != 0.0 || v < -9_223_372_036_854_775_808.0 {
+                    return Err(DomainError::bad_input(txt.out_of_range));
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let n = v as i128;
+                n
+            }
+        };
+        if !(min..=max).contains(&n) {
+            return Err(DomainError::bad_input(txt.out_of_range));
+        }
+        Ok(n)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Eof,
-    Num(f64),
+    Int(i128),
+    Float(f64),
     Ident(String),
     Plus,
     Minus,
@@ -65,18 +102,23 @@ enum Tok {
     RParen,
 }
 
-fn unit_factor(suf: &str) -> Option<f64> {
+fn unit_factor_int(suf: &str) -> Option<i128> {
     match suf {
-        "tib" => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
-        "gib" => Some(1024.0 * 1024.0 * 1024.0),
-        "mib" => Some(1024.0 * 1024.0),
-        "kib" => Some(1024.0),
-        "tb" => Some(1e12),
-        "gb" => Some(1e9),
-        "mb" => Some(1e6),
-        "kb" => Some(1e3),
+        "tib" => Some(1024_i128 * 1024 * 1024 * 1024),
+        "gib" => Some(1024_i128 * 1024 * 1024),
+        "mib" => Some(1024_i128 * 1024),
+        "kib" => Some(1024_i128),
+        "tb" => Some(1_000_000_000_000),
+        "gb" => Some(1_000_000_000),
+        "mb" => Some(1_000_000),
+        "kb" => Some(1_000),
         _ => None,
     }
+}
+
+fn unit_factor(suf: &str) -> Option<f64> {
+    #[allow(clippy::cast_precision_loss)]
+    unit_factor_int(suf).map(|v| v as f64)
 }
 
 fn tokenize_calc(txt: &CalcText, src: &str) -> Result<Vec<Tok>> {
@@ -179,16 +221,19 @@ fn tokenize_calc(txt: &CalcText, src: &str) -> Result<Vec<Tok>> {
                     {
                         i += 1;
                     }
-                    let clean = src[dstart..i].replace('_', "");
+                    let clean = src.get(dstart..i).unwrap_or("").replace('_', "");
                     let parsed = u64::from_str_radix(&clean, radix)
                         .map_err(|_| DomainError::bad_input(txt.bad_syntax))?;
-                    #[allow(clippy::cast_precision_loss)]
-                    push_tok(&mut tokens, Tok::Num(parsed as f64))?;
+                    push_tok(&mut tokens, Tok::Int(i128::from(parsed)))?;
                     continue;
                 }
+                let mut is_float_lit = false;
                 while i < bytes.len()
                     && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'_')
                 {
+                    if bytes[i] == b'.' {
+                        is_float_lit = true;
+                    }
                     i += 1;
                 }
                 if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
@@ -202,34 +247,55 @@ fn tokenize_calc(txt: &CalcText, src: &str) -> Result<Vec<Tok>> {
                         has_exp = true;
                         i += 1;
                     }
-                    if !has_exp {
+                    if has_exp {
+                        is_float_lit = true;
+                    } else {
                         i = save;
                     }
                 }
-                let clean = src[start..i].replace('_', "");
-                let mut val: f64 = clean
-                    .parse()
-                    .map_err(|_| DomainError::bad_input(txt.bad_syntax))?;
+                let clean = src.get(start..i).unwrap_or("").replace('_', "");
                 let suf_start = i;
                 while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                     i += 1;
                 }
-                if i > suf_start {
-                    let suf = src[suf_start..i].to_ascii_lowercase();
-                    if let Some(factor) = unit_factor(&suf) {
-                        val *= factor;
+                let matched_unit = if i > suf_start {
+                    let suf = src.get(suf_start..i).unwrap_or("").to_ascii_lowercase();
+                    if unit_factor(&suf).is_some() {
+                        Some(suf)
                     } else {
                         i = suf_start;
+                        None
                     }
+                } else {
+                    None
+                };
+
+                if !is_float_lit
+                    && let Ok(n) = clean.parse::<i128>()
+                    && let Some(scaled) = match matched_unit.as_deref().and_then(unit_factor_int) {
+                        Some(factor) => n.checked_mul(factor),
+                        None => Some(n),
+                    }
+                {
+                    push_tok(&mut tokens, Tok::Int(scaled))?;
+                    continue;
                 }
-                push_tok(&mut tokens, Tok::Num(val))?;
+
+                let mut val: f64 = clean
+                    .parse()
+                    .map_err(|_| DomainError::bad_input(txt.bad_syntax))?;
+                if let Some(factor) = matched_unit.as_deref().and_then(unit_factor) {
+                    val *= factor;
+                }
+                push_tok(&mut tokens, Tok::Float(val))?;
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                push_tok(&mut tokens, Tok::Ident(src[start..i].to_ascii_lowercase()))?;
+                let ident = src.get(start..i).unwrap_or("").to_ascii_lowercase();
+                push_tok(&mut tokens, Tok::Ident(ident))?;
             }
             _ => return Err(DomainError::bad_input(txt.bad_syntax)),
         }
@@ -258,7 +324,7 @@ impl CalcParser<'_> {
         tok
     }
 
-    fn parse_expr(&mut self, min_bp: u8) -> Result<f64> {
+    fn parse_expr(&mut self, min_bp: u8) -> Result<CalcVal> {
         self.depth += 1;
         if self.depth > MAX_CALC_DEPTH {
             self.depth -= 1;
@@ -269,11 +335,18 @@ impl CalcParser<'_> {
         res
     }
 
-    fn parse_expr_inner(&mut self, min_bp: u8) -> Result<f64> {
+    fn parse_expr_inner(&mut self, min_bp: u8) -> Result<CalcVal> {
         let mut lhs = match self.next() {
-            Tok::Num(v) => v,
+            Tok::Int(v) => CalcVal::Int(v),
+            Tok::Float(v) => CalcVal::Float(v),
             Tok::Plus => self.parse_expr(7)?,
-            Tok::Minus => -self.parse_expr(7)?,
+            Tok::Minus => match self.parse_expr(7)? {
+                #[allow(clippy::cast_precision_loss)]
+                CalcVal::Int(n) => n
+                    .checked_neg()
+                    .map_or_else(|| CalcVal::Float(-(n as f64)), CalcVal::Int),
+                CalcVal::Float(v) => CalcVal::Float(-v),
+            },
             Tok::LParen => {
                 let v = self.parse_expr(0)?;
                 if !matches!(self.next(), Tok::RParen) {
@@ -301,9 +374,9 @@ impl CalcParser<'_> {
                     eval_func(self.txt, &name, &args)?
                 } else {
                     match name.as_str() {
-                        "pi" => std::f64::consts::PI,
-                        "e" => std::f64::consts::E,
-                        "tau" => std::f64::consts::TAU,
+                        "pi" => CalcVal::Float(std::f64::consts::PI),
+                        "e" => CalcVal::Float(std::f64::consts::E),
+                        "tau" => CalcVal::Float(std::f64::consts::TAU),
                         _ => {
                             return Err(DomainError::bad_input(i18n::render(
                                 self.txt.unsupported_fn,
@@ -342,12 +415,25 @@ impl CalcParser<'_> {
     }
 }
 
-fn factorial(txt: &CalcText, v: f64) -> Result<f64> {
-    if !v.is_finite() || v < 0.0 || v.fract() != 0.0 || v > 170.0 {
-        return Err(DomainError::bad_input(txt.out_of_range));
+fn factorial(txt: &CalcText, val: CalcVal) -> Result<CalcVal> {
+    let n: u64 = match val {
+        CalcVal::Int(i) if (0..=170).contains(&i) => {
+            u64::try_from(i).map_err(|_| DomainError::bad_input(txt.out_of_range))?
+        }
+        CalcVal::Float(v) if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 170.0 => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = v as u64;
+            n
+        }
+        _ => return Err(DomainError::bad_input(txt.out_of_range)),
+    };
+    if n <= 33 {
+        let mut acc = 1_i128;
+        for k in 2..=n {
+            acc *= i128::from(k);
+        }
+        return Ok(CalcVal::Int(acc));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let n = v as u64;
     let mut acc = 1.0_f64;
     for k in 2..=n {
         #[allow(clippy::cast_precision_loss)]
@@ -355,73 +441,93 @@ fn factorial(txt: &CalcText, v: f64) -> Result<f64> {
             acc *= k as f64;
         }
     }
-    Ok(acc)
+    Ok(CalcVal::Float(acc))
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
-fn apply_bin_op(txt: &CalcText, op: &Tok, lhs: f64, rhs: f64) -> Result<f64> {
-    let val = match op {
-        Tok::Plus => lhs + rhs,
-        Tok::Minus => lhs - rhs,
-        Tok::Mul => lhs * rhs,
-        Tok::Div => {
-            if rhs == 0.0 {
-                return Err(DomainError::bad_input(txt.div_zero));
-            }
-            lhs / rhs
-        }
-        Tok::Mod => {
-            if rhs == 0.0 {
-                return Err(DomainError::bad_input(txt.div_zero));
-            }
-            lhs % rhs
-        }
-        Tok::Pow => lhs.powf(rhs),
+fn apply_bin_op(txt: &CalcText, op: &Tok, lhs: CalcVal, rhs: CalcVal) -> Result<CalcVal> {
+    match op {
         Tok::BitAnd | Tok::BitOr => {
-            let l = require_exact_i64(txt, lhs)?;
-            let r = require_exact_i64(txt, rhs)?;
-            #[allow(clippy::cast_precision_loss)]
-            let res = if *op == Tok::BitAnd { l & r } else { l | r } as f64;
-            res
+            let l = lhs.require_bitwise_i128(txt)?;
+            let r = rhs.require_bitwise_i128(txt)?;
+            return Ok(CalcVal::Int(if *op == Tok::BitAnd { l & r } else { l | r }));
         }
         Tok::Shl | Tok::Shr => {
-            let l = require_exact_i64(txt, lhs)?;
-            let r = require_exact_i64(txt, rhs)?;
+            let l = lhs.require_bitwise_i128(txt)?;
+            let r = rhs.require_bitwise_i128(txt)?;
             let Ok(shift) = u32::try_from(r) else {
                 return Err(DomainError::bad_input(txt.out_of_range));
             };
             if shift >= 64 {
                 return Err(DomainError::bad_input(txt.out_of_range));
             }
-            #[allow(clippy::cast_precision_loss)]
-            let res = if *op == Tok::Shl {
-                l << shift
+            let shifted = if *op == Tok::Shl {
+                l.checked_shl(shift)
             } else {
-                l >> shift
-            } as f64;
-            res
+                l.checked_shr(shift)
+            }
+            .ok_or_else(|| DomainError::bad_input(txt.out_of_range))?;
+            return Ok(CalcVal::Int(shifted));
         }
+        _ => {}
+    }
+
+    if let (CalcVal::Int(a), CalcVal::Int(b)) = (lhs, rhs) {
+        let exact = match op {
+            Tok::Plus => a.checked_add(b),
+            Tok::Minus => a.checked_sub(b),
+            Tok::Mul => a.checked_mul(b),
+            Tok::Div => {
+                if b == 0 {
+                    return Err(DomainError::bad_input(txt.div_zero));
+                }
+                if a.checked_rem(b) == Some(0) {
+                    a.checked_div(b)
+                } else {
+                    None
+                }
+            }
+            Tok::Mod => {
+                if b == 0 {
+                    return Err(DomainError::bad_input(txt.div_zero));
+                }
+                a.checked_rem(b)
+            }
+            Tok::Pow => u32::try_from(b)
+                .ok()
+                .filter(|&e| e < 128)
+                .and_then(|e| a.checked_pow(e)),
+            _ => return Err(DomainError::bad_input(txt.bad_syntax)),
+        };
+        if let Some(res) = exact {
+            return Ok(CalcVal::Int(res));
+        }
+    }
+
+    let lf = lhs.as_f64();
+    let rf = rhs.as_f64();
+    let val = match op {
+        Tok::Plus => lf + rf,
+        Tok::Minus => lf - rf,
+        Tok::Mul => lf * rf,
+        Tok::Div => {
+            if rf == 0.0 {
+                return Err(DomainError::bad_input(txt.div_zero));
+            }
+            lf / rf
+        }
+        Tok::Mod => {
+            if rf == 0.0 {
+                return Err(DomainError::bad_input(txt.div_zero));
+            }
+            lf % rf
+        }
+        Tok::Pow => lf.powf(rf),
         _ => return Err(DomainError::bad_input(txt.bad_syntax)),
     };
     if !val.is_finite() {
         return Err(DomainError::bad_input(txt.out_of_range));
     }
-    Ok(val)
-}
-
-fn require_exact_i64(txt: &CalcText, val: f64) -> Result<i64> {
-    if !val.is_finite()
-        || val.fract() != 0.0
-        || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&val)
-    {
-        return Err(DomainError::bad_input(txt.out_of_range));
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    Ok(val as i64)
+    Ok(CalcVal::Float(val))
 }
 
 fn snap_trig_zero(arg: f64, res: f64) -> f64 {
@@ -432,8 +538,21 @@ fn snap_trig_zero(arg: f64, res: f64) -> f64 {
     }
 }
 
-fn eval_func(txt: &CalcText, name: &str, args: &[f64]) -> Result<f64> {
-    let res = match (name, args) {
+fn eval_func(txt: &CalcText, name: &str, args: &[CalcVal]) -> Result<CalcVal> {
+    if name == "abs"
+        && let [CalcVal::Int(n)] = args
+        && let Some(pos) = n.checked_abs()
+    {
+        return Ok(CalcVal::Int(pos));
+    }
+    if matches!(name, "ceil" | "floor" | "round")
+        && let [CalcVal::Int(n)] = args
+    {
+        return Ok(CalcVal::Int(*n));
+    }
+
+    let fargs: Vec<f64> = args.iter().map(|v| v.as_f64()).collect();
+    let res = match (name, fargs.as_slice()) {
         ("sqrt", [x]) if *x >= 0.0 => x.sqrt(),
         ("abs", [x]) => x.abs(),
         ("sin", [x]) => snap_trig_zero(*x, x.sin()),
@@ -461,7 +580,7 @@ fn eval_func(txt: &CalcText, name: &str, args: &[f64]) -> Result<f64> {
     if !res.is_finite() {
         return Err(DomainError::bad_input(txt.out_of_range));
     }
-    Ok(res)
+    Ok(CalcVal::Float(res))
 }
 
 pub(crate) fn run_calc(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -477,34 +596,36 @@ pub(crate) fn run_calc(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         pos: 0,
         depth: 0,
     };
-    let mut val = parser.parse_expr(0)?;
+    let val = parser.parse_expr(0)?;
     if !matches!(parser.peek(), Tok::Eof) {
         return Err(DomainError::bad_input(txt.trailing_tokens));
     }
-    if !val.is_finite() {
-        return Err(DomainError::bad_input(txt.out_of_range));
-    }
-    let rounded = val.round();
-    if rounded != 0.0 && (val - rounded).abs() < 1e-12 && val.abs() < 1e15 {
-        val = rounded;
-    }
-    if val == 0.0 {
-        val = 0.0;
-    }
 
-    let mut out = if val.fract() == 0.0 && val.abs() < 1e15 {
-        format!("{val:.0}")
-    } else {
-        format!("{val}")
+    let (mut out, exact_u64) = match val {
+        CalcVal::Int(n) => (n.to_string(), u64::try_from(n).ok()),
+        CalcVal::Float(mut f) => {
+            if !f.is_finite() {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
+            if f == 0.0 {
+                f = 0.0;
+            }
+            let formatted = if f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{f:.0}")
+            } else {
+                format!("{f}")
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let u = (f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f))
+                .then_some(f as u64);
+            (formatted, u)
+        }
     };
     let lower = expr.to_ascii_lowercase();
     if (lower.contains("0x") || lower.contains("0b"))
-        && val.fract() == 0.0
-        && (0.0..9_223_372_036_854_775_808.0).contains(&val)
+        && let Some(u) = exact_u64
     {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let int_val = val as u64;
-        let _ = write!(out, " (0x{int_val:x})");
+        let _ = write!(out, " (0x{u:x})");
     }
     ctx.reply(out)
 }
@@ -563,6 +684,20 @@ mod tests {
         assert_eq!(
             eval("1 << 4").unwrap(),
             SkillOutcome::Reply(rb_core::Reply::text("16"))
+        );
+        assert_eq!(
+            eval("0xffffffffffffffff & 1").unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("1 (0x1)"))
+        );
+        assert_eq!(
+            eval("0xffffffffffffffff & 0xffffffffffffffff").unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text(
+                "18446744073709551615 (0xffffffffffffffff)"
+            ))
+        );
+        assert_eq!(
+            eval("1e-13").unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("0.0000000000001"))
         );
         assert!(eval("1 << 64").is_err());
         assert!(eval("1 << -1").is_err());

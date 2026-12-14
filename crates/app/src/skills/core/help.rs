@@ -52,11 +52,6 @@ static TEXT: LocaleTable<HelpText> = LocaleTable {
     },
 };
 
-/// Returns the static manual markdown for `loc`.
-pub const fn help_markdown(loc: Locale) -> &'static str {
-    TEXT.get(loc).doc
-}
-
 fn render_overview(loc: Locale, txt: &HelpText) -> String {
     let total_s = SkillId::ALL.len().to_string();
     let mut out = rb_core::i18n::render(txt.overview, &[("total", &total_s)]);

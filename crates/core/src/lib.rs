@@ -5,6 +5,7 @@ pub mod error;
 pub mod html;
 pub mod i18n;
 pub mod media;
+pub mod str_ext;
 pub mod time;
 pub mod types;
 pub mod ui;

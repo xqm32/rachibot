@@ -1,18 +1,17 @@
 //! Wire-format request builders and response decoders for `OpenRouter` Chat Completions.
 
 use std::borrow::Cow;
-use std::path::Path;
 
 use rb_core::media::{decode_data_url, normalize_mime, strip_data_url_prefix};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use url::Url;
 
 use super::OpenRouterRequest;
 use crate::infra::http::{DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, resolve_mime_type};
 use crate::infra::providers::transport::{
     CompletionUsage, MediaBytes, MediaPayloadOut, StreamOptionsOut, estimate_base64_json_bytes,
+    resolve_upload_filename,
 };
 
 #[derive(Serialize)]
@@ -227,7 +226,7 @@ fn to_chat_message<'a>(
                 }
                 *text_est = text_est.saturating_add(url.len());
                 if normalize_mime(media_type) == "application/pdf" {
-                    let fname = filename_from_url(url, "document.pdf");
+                    let fname = resolve_upload_filename(url, "application/pdf");
                     items.push(ChatContentPartOut::File {
                         file: FileDataOut {
                             file_data: MediaPayloadOut::Url(Cow::Borrowed(url.as_str())),
@@ -279,24 +278,6 @@ fn to_chat_message<'a>(
         role: m.role.as_str(),
         content: ChatMessageContentOut::Parts(items),
     }))
-}
-
-fn filename_from_url(raw_url: &str, fallback: &str) -> String {
-    let Ok(parsed) = Url::parse(raw_url) else {
-        return fallback.to_string();
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return fallback.to_string();
-    }
-    let name = Path::new(parsed.path())
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if name.is_empty() || name == "." || name == "/" {
-        fallback.to_string()
-    } else {
-        name.to_string()
-    }
 }
 
 #[derive(Deserialize, Default)]

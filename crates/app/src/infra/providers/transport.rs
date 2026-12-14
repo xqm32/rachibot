@@ -1,14 +1,20 @@
-//! Shared SSE framing and upstream error classification helpers for AI providers.
+//! Shared transcript normalization, SSE framing, streaming guards, and error helpers for AI providers.
 
 use std::borrow::Cow;
 use std::fmt;
+use std::pin::Pin;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use rb_core::error::extract_error_message_from_value;
-use rb_core::{DomainError, ErrorKind, Result, Usage};
+use rb_core::media::normalize_mime;
+use rb_core::str_ext::ends_with_ignore_ascii_case;
+use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role, Usage};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+use smallvec::SmallVec;
+use url::Url;
 
 pub(crate) use crate::infra::http::{
     HTTP_TEXT, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
@@ -54,6 +60,243 @@ pub(crate) fn format_upstream_error_obj(service: &'static str, err_obj: &Value) 
         )
     } else {
         DomainError::unavailable(msg)
+    }
+}
+
+/// Normalizes system instructions and multi-turn conversation messages into clean alternating turns:
+/// - Hoists non-empty `instructions` and any `Role::System` text parts into returned system prompts.
+/// - Drops `Role::Tool` and empty/whitespace-only turns with no valid media.
+/// - Coalesces adjacent same-role (`User + User`, `Assistant + Assistant`) turns, joining adjacent text parts with `"\n\n"`.
+pub(crate) fn normalize_transcript(
+    instructions: &[String],
+    messages: &[Message],
+) -> (Vec<String>, Vec<Message>) {
+    let mut sys: Vec<String> = instructions
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .collect();
+    let mut turns: Vec<Message> = Vec::with_capacity(messages.len());
+
+    for msg in messages {
+        match msg.role {
+            Role::System => {
+                for part in &msg.parts {
+                    if let Part::Text(t) = part
+                        && !t.trim().is_empty()
+                    {
+                        sys.push(t.as_ref().to_string());
+                    }
+                }
+            }
+            Role::Tool => {}
+            Role::User | Role::Assistant => {
+                let mut kept: SmallVec<[Part; 2]> = SmallVec::with_capacity(msg.parts.len());
+                for part in &msg.parts {
+                    match part {
+                        Part::Text(t) => {
+                            if !t.trim().is_empty() {
+                                kept.push(Part::Text(std::sync::Arc::clone(t)));
+                            }
+                        }
+                        Part::File { url, .. } => {
+                            if !url.trim().is_empty() {
+                                kept.push(part.clone());
+                            }
+                        }
+                        Part::InlineFile { data, .. } => {
+                            if !data.is_empty() {
+                                kept.push(part.clone());
+                            }
+                        }
+                    }
+                }
+                if kept.is_empty() {
+                    continue;
+                }
+                if let Some(prev) = turns.last_mut().filter(|p| p.role == msg.role) {
+                    for part in kept {
+                        match (prev.parts.last_mut(), part) {
+                            (Some(Part::Text(prev_t)), Part::Text(next_t)) => {
+                                let merged = format!("{prev_t}\n\n{next_t}");
+                                *prev_t = std::sync::Arc::from(merged);
+                            }
+                            (_, other) => prev.parts.push(other),
+                        }
+                    }
+                } else {
+                    turns.push(Message {
+                        role: msg.role,
+                        parts: kept,
+                    });
+                }
+            }
+        }
+    }
+
+    (sys, turns)
+}
+
+pub(crate) fn default_filename_for_mime(mime: &str) -> &'static str {
+    let norm = normalize_mime(mime);
+    match norm.as_str() {
+        "application/pdf" => "document.pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            "document.docx"
+        }
+        "application/msword" => "document.doc",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            "document.pptx"
+        }
+        "application/vnd.ms-powerpoint" => "document.ppt",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "spreadsheet.xlsx",
+        "application/vnd.ms-excel" => "spreadsheet.xls",
+        "application/json" => "data.json",
+        "text/csv" | "application/csv" => "data.csv",
+        "text/markdown" => "document.md",
+        "application/epub+zip" => "book.epub",
+        "application/x-mobipocket-ebook" => "book.mobi",
+        "image/jpeg" => "image.jpg",
+        "image/png" => "image.png",
+        "image/gif" => "image.gif",
+        "image/webp" => "image.webp",
+        "image/bmp" => "image.bmp",
+        "image/tiff" => "image.tiff",
+        m if m.starts_with("text/") => "document.txt",
+        _ => "document.bin",
+    }
+}
+
+fn sanitize_url_basename(segment: &str) -> Option<String> {
+    let cleaned: String = segment
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\\' | '/' | '\r' | '\n'))
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+/// Resolves a safe upload filename for an external `http(s)` or `data:` attachment URL.
+/// Never derives filenames from `data:` URLs and guarantees `.pdf` suffix for `application/pdf`.
+pub(crate) fn resolve_upload_filename(raw_url: &str, mime: &str) -> String {
+    let norm = normalize_mime(mime);
+    let fallback = default_filename_for_mime(&norm);
+    let expected_ext = fallback.rsplit_once('.').map(|(_, ext)| ext);
+
+    let Some(parsed) = Url::parse(raw_url).ok() else {
+        return fallback.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return fallback.to_string();
+    }
+    let Some(segment) = parsed.path().rsplit('/').next() else {
+        return fallback.to_string();
+    };
+    let Some(base) = sanitize_url_basename(segment) else {
+        return fallback.to_string();
+    };
+
+    if norm == "application/pdf" {
+        if ends_with_ignore_ascii_case(&base, ".pdf") {
+            return base;
+        }
+        return format!("{base}.pdf");
+    }
+
+    let has_ascii_ext = base.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=5).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    });
+    if has_ascii_ext {
+        base
+    } else if let Some(ext) = expected_ext.filter(|&e| e != "bin") {
+        format!("{base}.{ext}")
+    } else {
+        base
+    }
+}
+
+/// Tracks streamed provider output visibility and upstream safety blocks so a partial
+/// safety-aborted response always fails cleanly instead of committing truncated text.
+#[derive(Debug, Default)]
+pub(crate) struct StreamFinishGuard {
+    saw_visible_output: bool,
+    safety_block: Option<DomainError>,
+}
+
+impl StreamFinishGuard {
+    pub(crate) fn record_text(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.saw_visible_output = true;
+        }
+    }
+
+    pub(crate) const fn record_image(&mut self) {
+        self.saw_visible_output = true;
+    }
+
+    pub(crate) fn record_safety_block(&mut self, err: DomainError) {
+        if self.safety_block.is_none() {
+            self.safety_block = Some(err);
+        }
+    }
+
+    pub(crate) fn finish(self, empty_err: impl FnOnce() -> DomainError) -> Result<()> {
+        if let Some(err) = self.safety_block {
+            return Err(err);
+        }
+        if !self.saw_visible_output {
+            return Err(empty_err());
+        }
+        Ok(())
+    }
+}
+
+/// Incremental `Send`-safe SSE batch reader driving `resp.bytes_stream()` through [`SseFrameParser`].
+pub(crate) struct SseBatchReader {
+    service: &'static str,
+    stream: Pin<
+        Box<dyn futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>,
+    >,
+    sse: SseFrameParser,
+    finished: bool,
+}
+
+impl SseBatchReader {
+    pub(crate) fn new(service: &'static str, resp: reqwest::Response) -> Self {
+        Self {
+            service,
+            stream: Box::pin(resp.bytes_stream()),
+            sse: SseFrameParser::default(),
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn next_batch<T>(
+        &mut self,
+        batch: &mut Vec<T>,
+        mut parse: impl FnMut(&str, &mut Vec<T>) -> Result<()>,
+    ) -> Result<bool> {
+        batch.clear();
+        while !self.finished {
+            if let Some(chunk_res) = self.stream.next().await {
+                let chunk = chunk_res.map_err(|e| map_transport_error(self.service, &e))?;
+                self.sse.for_each_data(&chunk, |raw| parse(raw, batch))?;
+                if !batch.is_empty() {
+                    return Ok(true);
+                }
+            } else {
+                self.finished = true;
+                std::mem::take(&mut self.sse).finish_with(|tail| parse(tail, batch))?;
+                return Ok(!batch.is_empty());
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -309,6 +552,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_transcript_hoists_system_drops_empty_and_merges_same_role() {
+        let inst = vec!["base inst".to_string(), "   ".to_string()];
+        let msgs = vec![
+            Message {
+                role: Role::System,
+                parts: smallvec::smallvec![Part::text("extra system")],
+            },
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::text("first user")],
+            },
+            Message {
+                role: Role::Tool,
+                parts: smallvec::smallvec![Part::text("ignored tool")],
+            },
+            Message {
+                role: Role::Assistant,
+                parts: smallvec::smallvec![Part::text("   \n  ")],
+            },
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::text("second user")],
+            },
+            Message {
+                role: Role::Assistant,
+                parts: smallvec::smallvec![Part::text("reply one")],
+            },
+            Message {
+                role: Role::Assistant,
+                parts: smallvec::smallvec![Part::text("reply two")],
+            },
+        ];
+
+        let (sys, turns) = normalize_transcript(&inst, &msgs);
+        assert_eq!(sys, vec!["base inst", "extra system"]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, Role::User);
+        assert_eq!(
+            turns[0].parts.as_slice(),
+            &[Part::text("first user\n\nsecond user")]
+        );
+        assert_eq!(turns[1].role, Role::Assistant);
+        assert_eq!(
+            turns[1].parts.as_slice(),
+            &[Part::text("reply one\n\nreply two")]
+        );
+    }
+
+    #[test]
+    fn resolve_upload_filename_guards_data_urls_and_enforces_pdf_ext() {
+        assert_eq!(
+            resolve_upload_filename("https://arxiv.org/pdf/2401.00001v1", "application/pdf"),
+            "2401.00001v1.pdf"
+        );
+        assert_eq!(
+            resolve_upload_filename("https://arxiv.org/pdf/0601001", "application/pdf"),
+            "0601001.pdf"
+        );
+        assert_eq!(
+            resolve_upload_filename(
+                "https://example.com/files/report.PDF?dl=1",
+                "application/pdf"
+            ),
+            "report.PDF"
+        );
+        assert_eq!(
+            resolve_upload_filename("data:application/pdf;base64,JVBERi0x", "application/pdf"),
+            "document.pdf"
+        );
+        assert_eq!(
+            resolve_upload_filename("data:text/plain,hello.world", "text/plain"),
+            "document.txt"
+        );
+        assert_eq!(
+            resolve_upload_filename("https://example.com/img?x=1", "image/png"),
+            "img.png"
+        );
+    }
+
+    #[test]
+    fn stream_finish_guard_prioritizes_safety_block_over_partial_output() {
+        let mut g = StreamFinishGuard::default();
+        g.record_text("   ");
+        assert!(g.finish(|| DomainError::unavailable("empty")).is_err());
+
+        let mut g2 = StreamFinishGuard::default();
+        g2.record_text("partial safe prefix");
+        g2.record_safety_block(DomainError::bad_input("blocked mid-stream"));
+        let err = g2.finish(|| DomainError::unavailable("empty")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.user_message().contains("blocked mid-stream"));
+
+        let mut g3 = StreamFinishGuard::default();
+        g3.record_image();
+        assert!(g3.finish(|| DomainError::unavailable("empty")).is_ok());
+    }
+
+    #[test]
     fn sse_parser_handles_split_chunks_and_done() {
         let mut p = SseFrameParser::default();
         let mut events = Vec::new();
@@ -366,8 +707,8 @@ mod tests {
         assert_eq!(p.buf.capacity(), 0);
 
         let big_payload = "x".repeat(300 * 1024);
-        let half = format!("data: {}", &big_payload[..160 * 1024]);
-        let rest = format!("{}\n", &big_payload[160 * 1024..]);
+        let half = format!("data: {}", big_payload.get(..160 * 1024).unwrap());
+        let rest = format!("{}\n", big_payload.get(160 * 1024..).unwrap());
         p.for_each_data(half.as_bytes(), |_| Ok(())).unwrap();
         assert!(p.buf.capacity() >= 160 * 1024);
         let mut got = String::new();

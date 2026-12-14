@@ -499,7 +499,11 @@ impl Target {
             ));
         }
         if let Some(rest) = cleaned.strip_prefix("gemini/") {
-            let (m, variant) = split_variant(rest);
+            let Ok((m, variant)) = split_variant(rest) else {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).gemini_model_empty
+                }));
+            };
             if !is_valid_segment(m) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).gemini_model_empty
@@ -512,7 +516,11 @@ impl Target {
             });
         }
         if let Some(rest) = cleaned.strip_prefix("openrouter/") {
-            let (m, provider, variant) = split_model_provider_variant(rest);
+            let Ok((m, provider, variant)) = split_model_provider_variant(rest) else {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).openrouter_model_empty
+                }));
+            };
             if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).openrouter_model_empty
@@ -527,7 +535,11 @@ impl Target {
             });
         }
         if let Some(rest) = cleaned.strip_prefix("deepseek/") {
-            let (m, provider, variant) = split_model_provider_variant(rest);
+            let Ok((m, provider, variant)) = split_model_provider_variant(rest) else {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).deepseek_model_empty
+                }));
+            };
             if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).deepseek_model_empty
@@ -549,7 +561,11 @@ impl Target {
             });
         }
         if let Some(rest) = cleaned.strip_prefix("opencode/") {
-            let (base, mut variant) = split_variant(rest);
+            let Ok((base, mut variant)) = split_variant(rest) else {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).opencode_model_format
+                }));
+            };
             let (provider, model) = if variant.is_some() {
                 match base.split_once('/') {
                     Some((p, m)) => (p.to_string(), m.to_string()),
@@ -580,7 +596,11 @@ impl Target {
             });
         }
         if let Some(rest) = cleaned.strip_prefix("agent/") {
-            let (m, provider, variant) = split_model_provider_variant(rest);
+            let Ok((m, provider, variant)) = split_model_provider_variant(rest) else {
+                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                    TEXT.get(loc).agent_model_empty
+                }));
+            };
             if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).agent_model_empty
@@ -595,7 +615,7 @@ impl Target {
             });
         }
         if let Some(rest) = cleaned.strip_prefix("jev/") {
-            if !is_valid_segment(rest) || rest.starts_with('$') {
+            if !is_valid_segment(rest) || rest.contains('$') {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).jev_model_empty
                 }));
@@ -606,7 +626,11 @@ impl Target {
             });
         }
 
-        let (m, provider, variant) = split_model_provider_variant(cleaned);
+        let Ok((m, provider, variant)) = split_model_provider_variant(cleaned) else {
+            return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                TEXT.get(loc).empty_model_name
+            }));
+        };
         if !is_valid_segment(m) || provider.as_deref().is_some_and(|p| !is_valid_segment(p)) {
             return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 TEXT.get(loc).empty_model_name
@@ -634,21 +658,30 @@ fn is_known_reasoning_variant(s: &str) -> bool {
     )
 }
 
-fn split_variant(s: &str) -> (&str, Option<String>) {
+fn split_variant(s: &str) -> std::result::Result<(&str, Option<String>), ()> {
     match s.split_once('$') {
-        Some((model_name, variant)) => (
-            model_name,
-            (!variant.is_empty()).then(|| variant.to_string()),
-        ),
-        None => (s, None),
+        Some((model_name, variant)) => {
+            if variant.is_empty() || variant.contains(['$', '@', '/']) {
+                return Err(());
+            }
+            Ok((model_name, Some(variant.to_string())))
+        }
+        None => Ok((s, None)),
     }
 }
 
-fn split_model_provider_variant(s: &str) -> (&str, Option<String>, Option<String>) {
-    let (base, variant) = split_variant(s);
+fn split_model_provider_variant(
+    s: &str,
+) -> std::result::Result<(&str, Option<String>, Option<String>), ()> {
+    let (base, variant) = split_variant(s)?;
     match base.split_once('@') {
-        Some((m, p)) => (m, (!p.is_empty()).then(|| p.to_string()), variant),
-        None => (base, None, variant),
+        Some((m, p)) => {
+            if p.is_empty() || p.contains(['@', '/']) {
+                return Err(());
+            }
+            Ok((m, Some(p.to_string()), variant))
+        }
+        None => Ok((base, None, variant)),
     }
 }
 
@@ -664,6 +697,8 @@ pub enum TurnEvent {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -780,6 +815,11 @@ mod tests {
                 .contains("DeepSeek model name cannot be empty")
         );
         assert!(Target::parse("deepseek/@together").is_err());
+        assert!(Target::parse("deepseek/deepseek-r1@").is_err());
+        assert!(Target::parse("deepseek/deepseek-r1$").is_err());
+        assert!(Target::parse("deepseek/deepseek-r1$high@together").is_err());
+        assert!(Target::parse("openai/gpt-5@").is_err());
+        assert!(Target::parse("gemini/gemini-2.5-pro$").is_err());
         assert!(Target::parse("gemini/foo/$high").is_err());
         assert!(Target::parse("openrouter/openai/@together").is_err());
         assert!(Target::parse("opencode/openai/gpt-5/$high").is_err());
@@ -802,5 +842,12 @@ mod tests {
         });
         assert_eq!(added.input_tokens, u64::MAX);
         assert_eq!(added.cost, Some(1.5));
+    }
+
+    proptest! {
+        #[test]
+        fn target_parse_never_panics_on_arbitrary_utf8(raw in "\\PC{0,96}") {
+            let _ = Target::parse(&raw);
+        }
     }
 }

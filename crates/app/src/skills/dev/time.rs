@@ -165,6 +165,13 @@ fn format_zone_clock(unix_secs: i64, offset_secs: i64, abbr: &str) -> String {
     )
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct OpenMeteoTzResp {
+    utc_offset_seconds: Option<i64>,
+    timezone_abbreviation: String,
+}
+
 pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TIME_TEXT);
     let arg_trimmed = ctx.arg().trim();
@@ -265,15 +272,34 @@ pub(crate) async fn run_time(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         ));
     }
 
-    if let Some(place) = geocode_place(ctx, trimmed).await?
-        && let Some((off, abbr)) = city_utc_offset_secs(&place.timezone, ctx.now_unix)
-    {
-        return ctx.reply(format!(
-            "🕒 {} ({})\n{}",
-            place.place,
-            place.timezone,
-            format_zone_clock(ctx.now_unix, off, abbr)
-        ));
+    if let Some(place) = geocode_place(ctx, trimmed).await? {
+        if let Some((off, abbr)) = city_utc_offset_secs(&place.timezone, ctx.now_unix) {
+            return ctx.reply(format!(
+                "🕒 {} ({})\n{}",
+                place.place,
+                place.timezone,
+                format_zone_clock(ctx.now_unix, off, abbr)
+            ));
+        }
+        let tz_url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m&forecast_days=1&timezone=auto",
+            place.latitude, place.longitude
+        );
+        if let Ok(tz) = ctx.get_json::<OpenMeteoTzResp>(&tz_url).await
+            && let Some(off) = tz.utc_offset_seconds
+        {
+            let abbr = if tz.timezone_abbreviation.trim().is_empty() {
+                "LOC"
+            } else {
+                tz.timezone_abbreviation.trim()
+            };
+            return ctx.reply(format!(
+                "🕒 {} ({})\n{}",
+                place.place,
+                place.timezone,
+                format_zone_clock(ctx.now_unix, off, abbr)
+            ));
+        }
     }
 
     Err(ctx.not_found(txt.city_not_found, &[("q", trimmed)]))

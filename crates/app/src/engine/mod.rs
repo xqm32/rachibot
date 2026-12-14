@@ -17,11 +17,12 @@ use rb_store::Db;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub(crate) use eval::{evaluate_ai_plan, stream_ai_plan};
+pub(crate) use eval::stream_ai_plan;
 use prepare::{TurnPreparation, prepare_turn};
 
 use crate::config::Config;
 use crate::engine::guards::Guards;
+use crate::engine::plan::ExecutionPlan;
 use crate::engine::race::DEFAULT_RACE_TIMEOUT;
 use crate::infra::{ChannelStream, Runtime, STREAM_CHANNEL_CAPACITY};
 
@@ -89,27 +90,31 @@ impl Engine {
         self
     }
 
-    pub(crate) fn plan_timeouts(
-        &self,
-        plan: &crate::engine::plan::ResolvedAIPlan,
-    ) -> (Duration, Duration) {
-        Self::resolve_plan_timeouts(&self.rt, self.race_timeout_override, plan)
+    pub(crate) fn plan_timeouts(&self, plan: &ExecutionPlan) -> (Duration, Duration) {
+        Self::resolve_plan_timeouts(&self.rt, self.race_timeout_override, plan, None)
     }
 
     fn resolve_plan_timeouts(
         rt: &Runtime,
         override_timeout: Option<Duration>,
-        plan: &crate::engine::plan::ResolvedAIPlan,
+        plan: &ExecutionPlan,
+        max_hard_timeout: Option<Duration>,
     ) -> (Duration, Duration) {
-        if let Some(timeout) = override_timeout {
-            return (timeout, timeout);
-        }
-        let hard = if plan.uses_opencode() {
-            rt.cfg.providers.opencode_timeout()
+        let (mut detach, mut hard) = if let Some(timeout) = override_timeout {
+            (timeout, timeout)
         } else {
-            DEFAULT_RACE_TIMEOUT
+            let hard = if plan.uses_opencode() {
+                rt.cfg.providers.opencode_timeout()
+            } else {
+                DEFAULT_RACE_TIMEOUT
+            };
+            (DEFAULT_RACE_TIMEOUT, hard)
         };
-        (DEFAULT_RACE_TIMEOUT, hard)
+        if let Some(cap) = max_hard_timeout {
+            hard = hard.min(cap);
+            detach = detach.min(hard);
+        }
+        (detach, hard)
     }
 
     pub const fn runtime(&self) -> &Arc<Runtime> {
@@ -248,6 +253,15 @@ impl Engine {
 
     /// Runs `req` and yields incremental [`TurnEvent`]s for `curl` SSE and Telegram/Discord progressive editing.
     pub fn run_stream(&self, req: Request) -> TurnStream {
+        self.run_stream_with_hard_cap(req, None)
+    }
+
+    /// Runs `req` and yields incremental [`TurnEvent`]s while optionally clamping the hard wait ceiling.
+    pub fn run_stream_with_hard_cap(
+        &self,
+        req: Request,
+        max_hard_timeout: Option<Duration>,
+    ) -> TurnStream {
         let rt = Arc::clone(&self.rt);
         let guards = Arc::clone(&self.guards);
         let metrics = Arc::clone(&self.metrics);
@@ -262,8 +276,12 @@ impl Engine {
                     let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
                 }
                 Ok(TurnPreparation::Ai(plan)) => {
-                    let (detach_timeout, hard_timeout) =
-                        Self::resolve_plan_timeouts(&rt, race_timeout_override, &plan);
+                    let (detach_timeout, hard_timeout) = Self::resolve_plan_timeouts(
+                        &rt,
+                        race_timeout_override,
+                        &plan,
+                        max_hard_timeout,
+                    );
                     if race::stream_ai_with_race(rt, tasks, plan, detach_timeout, hard_timeout, tx)
                         .await
                     {
@@ -291,7 +309,7 @@ mod tests {
     use smallvec::smallvec;
 
     use super::*;
-    use crate::engine::plan::ResolvedAIPlan;
+    use crate::engine::plan::{ExecutionPlan, StandardPlan};
 
     fn test_engine() -> Engine {
         let mut cfg = Config::default();
@@ -502,30 +520,11 @@ mod tests {
         let rt = Runtime::new(cfg, db).unwrap();
         let engine = Engine::new(rt).with_race_timeout(Duration::from_nanos(1));
 
-        let plan = Box::new(ResolvedAIPlan {
-            qq: "u1".to_string(),
-            group: String::new(),
-            locale: Locale::En,
-            target: Target::parse("gemini/gemini-2.5-flash").unwrap(),
-            image_opts: None,
-            jev_rule_yaml: None,
-            versus: Vec::new(),
-            judge: None,
-            effective_tags: TagSet::new(),
-            instructions: Arc::from(Vec::<String>::new()),
-            all_messages: Arc::from(vec![Message {
-                role: Role::User,
-                parts: smallvec![Part::text("hi")],
-            }]),
-            turn_messages: Vec::new(),
-            raw_msg: "hi".to_string(),
-            raw_ref: String::new(),
-            judge_question: String::new(),
-            want_memo: false,
-            skip_context: true,
-            explicit_len: None,
-            post_process: None,
-        });
+        let plan = dummy_ai_plan(
+            Target::parse("gemini/gemini-2.5-flash").unwrap(),
+            Vec::new(),
+            None,
+        );
         let res = race::execute_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
@@ -573,8 +572,8 @@ mod tests {
             },
         )
         .await;
-        let TurnPreparation::Ai(plan) = prep.unwrap() else {
-            panic!("expected Ai turn preparation");
+        let TurnPreparation::Ai(ExecutionPlan::Standard(plan)) = prep.unwrap() else {
+            panic!("expected Standard Ai turn preparation");
         };
         assert!(plan.skip_context);
         assert_eq!(plan.explicit_len, None);
@@ -628,12 +627,8 @@ mod tests {
         }
     }
 
-    fn dummy_ai_plan(
-        target: Target,
-        versus: Vec<Target>,
-        judge: Option<Target>,
-    ) -> Box<ResolvedAIPlan> {
-        Box::new(ResolvedAIPlan {
+    fn dummy_ai_plan(target: Target, versus: Vec<Target>, judge: Option<Target>) -> ExecutionPlan {
+        ExecutionPlan::Standard(Box::new(StandardPlan {
             qq: "u1".to_string(),
             group: String::new(),
             locale: Locale::En,
@@ -656,7 +651,7 @@ mod tests {
             skip_context: true,
             explicit_len: None,
             post_process: None,
-        })
+        }))
     }
 
     #[test]
@@ -728,8 +723,9 @@ mod tests {
             }
             total += n;
             let raw = String::from_utf8_lossy(&buf[..total]);
-            if let Some(hdr_end) = raw.find("\r\n\r\n") {
-                let content_len = raw[..hdr_end]
+            if let Some((headers, _body)) = raw.split_once("\r\n\r\n") {
+                let hdr_end = headers.len();
+                let content_len = headers
                     .lines()
                     .find_map(|line| {
                         let (name, val) = line.split_once(':')?;

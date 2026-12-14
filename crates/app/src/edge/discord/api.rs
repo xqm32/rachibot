@@ -196,7 +196,7 @@ impl DiscordApi {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".to_string(),
-            serde_json::Value::String(content.to_string()),
+            serde_json::Value::String(truncate_chars(content, 2000).to_string()),
         );
         if let Some(mid) = reply_to.filter(|s| !s.is_empty()) {
             body.insert(
@@ -234,7 +234,7 @@ impl DiscordApi {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".to_string(),
-            serde_json::Value::String(content.to_string()),
+            serde_json::Value::String(truncate_chars(content, 2000).to_string()),
         );
         body.insert(
             "components".to_string(),
@@ -279,7 +279,7 @@ impl DiscordApi {
         if !caption.trim().is_empty() {
             payload.insert(
                 "content".to_string(),
-                serde_json::Value::String(caption.to_string()),
+                serde_json::Value::String(truncate_chars(caption, 2000).to_string()),
             );
         }
         if let Some(mid) = reply_to.filter(|s| !s.is_empty()) {
@@ -321,6 +321,32 @@ impl DiscordApi {
         Ok(())
     }
 
+    /// Sends an immediate ephemeral response (`type: 4`, `flags: 64`) to an interaction.
+    pub async fn respond_interaction_ephemeral(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        content: &str,
+    ) -> Result<()> {
+        let path = format!("/interactions/{interaction_id}/{token}/callback");
+        let body = serde_json::json!({
+            "type": 4,
+            "data": {
+                "content": truncate_chars(content, 2000),
+                "flags": 64,
+            }
+        });
+        let _: serde_json::Value = self
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                "/interactions/{id}/callback",
+                Some(&body),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Edits the original deferred interaction response (`@original`).
     pub async fn edit_interaction_original(
         &self,
@@ -332,7 +358,7 @@ impl DiscordApi {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".to_string(),
-            serde_json::Value::String(content.to_string()),
+            serde_json::Value::String(truncate_chars(content, 2000).to_string()),
         );
         body.insert(
             "components".to_string(),
@@ -399,7 +425,7 @@ impl DiscordApi {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".to_string(),
-            serde_json::Value::String(content.to_string()),
+            serde_json::Value::String(truncate_chars(content, 2000).to_string()),
         );
         if ephemeral {
             body.insert("flags".to_string(), serde_json::Value::from(64));
@@ -436,7 +462,7 @@ impl DiscordApi {
         if !caption.trim().is_empty() {
             payload.insert(
                 "content".to_string(),
-                serde_json::Value::String(caption.to_string()),
+                serde_json::Value::String(truncate_chars(caption, 2000).to_string()),
             );
         }
         let path = format!("/webhooks/{app_id}/{token}");
@@ -653,20 +679,29 @@ fn decode_discord_json<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result
 
 /// Converts [`ActionButton`] rows to Discord `ActionRow` (`type: 1`) + Secondary Button (`type: 2`, `style: 2`) JSON.
 ///
-/// Discord caps action rows at 5 rows and 5 buttons per row, `label` at 80 chars, and `custom_id` at 100 chars.
+/// Discord caps action rows at 5 rows and 5 buttons per row, `label` at 80 chars, and `custom_id`
+/// at 100 chars (must be unique per message).
 pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value> {
     let mut rows = Vec::new();
-    for row in buttons.iter().take(5) {
+    let mut seen_custom_ids = std::collections::HashSet::new();
+    for row in buttons {
+        if rows.len() == 5 {
+            break;
+        }
         let mut comps = Vec::new();
         for btn in row {
-            if btn.label.is_empty() || btn.data.is_empty() {
+            if btn.label.is_empty()
+                || btn.data.is_empty()
+                || btn.data.chars().count() > 100
+                || !seen_custom_ids.insert(btn.data.as_str())
+            {
                 continue;
             }
             comps.push(serde_json::json!({
                 "type": 2,
                 "style": 2,
                 "label": truncate_chars(&btn.label, 80),
-                "custom_id": truncate_chars(&btn.data, 100),
+                "custom_id": btn.data,
             }));
             if comps.len() == 5 {
                 break;

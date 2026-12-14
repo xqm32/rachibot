@@ -40,10 +40,8 @@ pub fn authorize_bearer(headers: &HeaderMap, expected: &str) -> bool {
     else {
         return false;
     };
-    let Some(token) = auth
-        .get(..7)
-        .filter(|p| p.eq_ignore_ascii_case("bearer "))
-        .map(|_| auth[7..].trim())
+    let Some(token) =
+        rb_core::str_ext::strip_ascii_prefix_ignore_case(auth, "bearer ").map(str::trim)
     else {
         return false;
     };
@@ -154,31 +152,34 @@ pub async fn handle_command(
     }
 
     let _permit = permit;
-    match state.engine.execute(req).await? {
+    let reply = state.engine.execute(req).await?;
+    Ok(reply_to_http_response(reply))
+}
+
+pub(crate) fn reply_to_http_response(reply: Reply) -> Response {
+    match reply {
         Reply::Json(val) => {
             let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
-            Ok((StatusCode::OK, [(header::CONTENT_TYPE, JSON_UTF8)], body).into_response())
+            (StatusCode::OK, [(header::CONTENT_TYPE, JSON_UTF8)], body).into_response()
         }
         Reply::Images { urls, text } => {
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(PLAIN_UTF8));
-            if !urls.is_empty()
-                && let Ok(val) = HeaderValue::from_str(&urls.len().to_string())
-            {
+            let valid_urls: Vec<&str> = urls
+                .iter()
+                .map(|u| u.trim())
+                .filter(|u| !u.is_empty())
+                .collect();
+            if valid_urls.is_empty() {
+                return (StatusCode::OK, resp_headers, text).into_response();
+            }
+            if let Ok(val) = HeaderValue::from_str(&valid_urls.len().to_string()) {
                 resp_headers.insert("X-Images", val);
             }
-            let mut body = urls.join("\n");
-            let caption = text.trim();
-            if !caption.is_empty() {
-                if !body.is_empty() {
-                    body.push_str("\n\n");
-                }
-                body.push_str(caption);
-            }
-            Ok((StatusCode::OK, resp_headers, body).into_response())
+            (StatusCode::OK, resp_headers, valid_urls.join("\n")).into_response()
         }
         Reply::Text { text, .. } => {
-            Ok((StatusCode::OK, [(header::CONTENT_TYPE, PLAIN_UTF8)], text).into_response())
+            (StatusCode::OK, [(header::CONTENT_TYPE, PLAIN_UTF8)], text).into_response()
         }
     }
 }

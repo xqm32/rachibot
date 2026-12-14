@@ -274,36 +274,19 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
 
 fn normalize_exec_msg(raw: &str) -> String {
     let trimmed = raw.trim_start();
-    if let Some(after_slash) = trimmed.strip_prefix('/') {
-        let first_seg = after_slash
-            .split(|c: char| c.is_whitespace() || matches!(c, '#' | '>' | '<'))
-            .next()
-            .unwrap_or("");
-        if first_seg.starts_with(['x', 'X']) {
-            let after_x = &after_slash[1..];
-            if after_x.is_empty() {
-                return String::new();
-            }
-            if after_x.starts_with(char::is_whitespace)
-                || matches!(
-                    after_x.as_bytes()[0],
-                    b'/' | b'#' | b'>' | b'<' | b'$' | b'\\'
-                )
-            {
-                return after_x.trim_start().to_string();
-            }
-            if !first_seg.contains('/') && rachibot::skills::is_known_command(first_seg) {
-                return after_slash.to_string();
-            }
-            let after_x_word = &first_seg[1..];
-            if !after_x_word.contains('/') && rachibot::skills::is_known_command(after_x_word) {
-                return after_x.to_string();
-            }
-        } else if !first_seg.contains('/') && rachibot::skills::is_known_command(first_seg) {
-            return after_slash.to_string();
-        }
-    }
-    raw.to_string()
+    let Some(after_slash) = trimmed.strip_prefix('/') else {
+        return raw.to_string();
+    };
+    let (cmd, tail) = match after_slash.find(char::is_whitespace) {
+        Some(idx) => (
+            after_slash.get(..idx).unwrap_or(""),
+            after_slash.get(idx..).unwrap_or("").trim_start(),
+        ),
+        None => (after_slash, ""),
+    };
+    rachibot::edge::common::lower_x_slash_command(cmd, tail)
+        .or_else(|| rachibot::edge::common::rewrite_known_command_token(cmd, tail))
+        .unwrap_or_else(|| raw.to_string())
 }
 
 #[cfg(test)]
@@ -321,7 +304,10 @@ mod tests {
         assert_eq!(normalize_exec_msg("/x> hi"), "> hi");
         assert_eq!(normalize_exec_msg("/xkcd"), "xkcd");
         assert_eq!(normalize_exec_msg("/xm"), "m");
+        assert_eq!(normalize_exec_msg("/xm#now url"), "m#now url");
         assert_eq!(normalize_exec_msg("/help"), "help");
+        assert_eq!(normalize_exec_msg("/help#en"), "help#en");
+        assert_eq!(normalize_exec_msg("/models#gemini"), "models#gemini");
         assert_eq!(normalize_exec_msg("/g hi"), "/g hi");
         assert_eq!(normalize_exec_msg("ping"), "ping");
     }

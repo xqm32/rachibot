@@ -127,16 +127,15 @@ fn format_hk_yahoo(padded5: &str) -> String {
 }
 
 fn a_share_quote(code: &str) -> Option<QuoteQuery> {
-    let (suffix, sec_prefix) = match code.as_bytes().first()? {
-        b'6' | b'5' | b'9' => {
-            if code.starts_with("920") {
-                (".BJ", "0.")
-            } else {
-                (".SS", "1.")
-            }
-        }
-        b'0' | b'1' | b'2' | b'3' => (".SZ", "0."),
-        b'4' | b'8' => (".BJ", "0."),
+    let p3 = code.get(..3)?;
+    let (suffix, sec_prefix) = match p3 {
+        "600" | "601" | "603" | "605" | "688" | "689" | "510" | "511" | "512" | "513" | "514"
+        | "515" | "516" | "517" | "518" | "560" | "561" | "562" | "563" | "588" => (".SS", "1."),
+        "900" if code != "900000" => (".SS", "1."),
+        "000" | "001" | "002" | "003" | "159" | "300" | "301" => (".SZ", "0."),
+        "200" if code != "200000" => (".SZ", "0."),
+        "430" | "920" => (".BJ", "0."),
+        p if ("830"..="839").contains(&p) || ("870"..="879").contains(&p) => (".BJ", "0."),
         _ => return None,
     };
     Some(plain_quote(
@@ -165,7 +164,7 @@ fn looks_like_numeric_amount(s: &str) -> bool {
 }
 
 fn is_valid_us_ticker(s: &str) -> bool {
-    if s.is_empty() || s.len() > 7 {
+    if s.is_empty() || s.len() > 10 {
         return false;
     }
     let (base, suffix) = match s.split_once('.').or_else(|| s.split_once('-')) {
@@ -176,7 +175,7 @@ fn is_valid_us_ticker(s: &str) -> bool {
         return false;
     }
     match suffix {
-        Some(suf) => (1..=3).contains(&suf.len()) && suf.bytes().all(|b| b.is_ascii_uppercase()),
+        Some(suf) => (1..=4).contains(&suf.len()) && suf.bytes().all(|b| b.is_ascii_uppercase()),
         None => true,
     }
 }
@@ -238,11 +237,11 @@ pub(crate) fn resolve_quote_symbol(raw: &str) -> Option<QuoteQuery> {
     }
 
     if lower.len() == 8
-        && (lower.starts_with("sh") || lower.starts_with("sz") || lower.starts_with("bj"))
-        && lower[2..].bytes().all(|b| b.is_ascii_digit())
+        && let (Some(prefix), Some(code)) = (lower.get(..2), lower.get(2..))
+        && code.bytes().all(|b| b.is_ascii_digit())
+        && matches!(prefix, "sh" | "sz" | "bj")
     {
-        let code = &lower[2..];
-        let (suf, em) = match &lower[..2] {
+        let (suf, em) = match prefix {
             "sh" => (".SS", "1."),
             "sz" => (".SZ", "0."),
             _ => (".BJ", "0."),
@@ -261,14 +260,23 @@ pub(crate) fn resolve_quote_symbol(raw: &str) -> Option<QuoteQuery> {
             ));
         }
     }
-    if (lower.starts_with("us:") || lower.starts_with("us.")) && body.len() >= 4 {
-        let ticker = body[3..].to_ascii_uppercase();
+    if let Some(rest) = lower
+        .strip_prefix("us:")
+        .or_else(|| lower.strip_prefix("us."))
+        && !rest.is_empty()
+    {
+        let ticker = rest.to_ascii_uppercase();
         if is_valid_us_ticker(&ticker) {
             return Some(plain_quote(ticker.replace('.', "-"), String::new()));
         }
     }
 
-    if body.len() == 5 && body.bytes().all(|b| b.is_ascii_digit()) {
+    if body.len() == 5
+        && body.bytes().all(|b| b.is_ascii_digit())
+        && matches!(body.as_bytes().first(), Some(b'0' | b'8'))
+        && body != "00000"
+        && body != "80000"
+    {
         return Some(plain_quote(format_hk_yahoo(body), format!("116.{body}")));
     }
     if body.len() == 6 && body.bytes().all(|b| b.is_ascii_digit()) {
@@ -293,20 +301,21 @@ fn strip_code_and_math(msg: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if msg[i..].starts_with("\\$") {
+        let rest = msg.get(i..).unwrap_or("");
+        if rest.starts_with("\\$") {
             out.push(' ');
             i += 2;
             continue;
         }
-        if msg[i..].starts_with("\\[")
-            && let Some(rel) = msg[i + 2..].find("\\]")
+        if rest.starts_with("\\[")
+            && let Some(rel) = msg.get(i + 2..).and_then(|s| s.find("\\]"))
         {
             out.push(' ');
             i += 2 + rel + 2;
             continue;
         }
-        if msg[i..].starts_with("\\(")
-            && let Some(rel) = msg[i + 2..].find("\\)")
+        if rest.starts_with("\\(")
+            && let Some(rel) = msg.get(i + 2..).and_then(|s| s.find("\\)"))
         {
             out.push(' ');
             i += 2 + rel + 2;
@@ -314,8 +323,10 @@ fn strip_code_and_math(msg: &str) -> String {
         }
         if bytes[i] == b'`' {
             let tick_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let delim = &msg[i..i + tick_len];
-            if let Some(rel) = msg[i + tick_len..].find(delim) {
+            let delim = msg.get(i..i + tick_len).unwrap_or("");
+            if !delim.is_empty()
+                && let Some(rel) = msg.get(i + tick_len..).and_then(|s| s.find(delim))
+            {
                 out.push(' ');
                 i += tick_len + rel + tick_len;
                 while tick_len >= 3 && i < bytes.len() && bytes[i] == b'`' {
@@ -331,12 +342,15 @@ fn strip_code_and_math(msg: &str) -> String {
             i += tick_len;
             continue;
         }
-        if msg[i..].starts_with("$$") {
+        if rest.starts_with("$$") {
             let mut j = i + 2;
             let mut closed = None;
             while j + 1 < bytes.len() {
                 if bytes[j] == b'\\' {
-                    let ch_len = msg[j + 1..].chars().next().map_or(0, char::len_utf8);
+                    let ch_len = msg
+                        .get(j + 1..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(0, char::len_utf8);
                     j += 1 + ch_len;
                     continue;
                 }
@@ -356,27 +370,34 @@ fn strip_code_and_math(msg: &str) -> String {
             continue;
         }
         if bytes[i] == b'$'
-            && msg[i + 1..]
-                .chars()
-                .next()
+            && msg
+                .get(i + 1..)
+                .and_then(|s| s.chars().next())
                 .is_some_and(|c| c != '$' && !c.is_whitespace())
         {
             let mut j = i + 1;
             let mut closed = None;
             while j < bytes.len() {
                 if bytes[j] >= 0x80 {
-                    let ch_len = msg[j..].chars().next().map_or(1, char::len_utf8);
+                    let ch_len = msg
+                        .get(j..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(1, char::len_utf8);
                     j += ch_len;
                     continue;
                 }
                 if bytes[j] == b'`'
-                    || (bytes[j] == b'\n' && msg[j..].starts_with("\n\n"))
-                    || (bytes[j] == b'\r' && msg[j..].starts_with("\r\n\r\n"))
+                    || (bytes[j] == b'\n' && msg.get(j..).is_some_and(|s| s.starts_with("\n\n")))
+                    || (bytes[j] == b'\r'
+                        && msg.get(j..).is_some_and(|s| s.starts_with("\r\n\r\n")))
                 {
                     break;
                 }
                 if bytes[j] == b'\\' {
-                    let ch_len = msg[j + 1..].chars().next().map_or(0, char::len_utf8);
+                    let ch_len = msg
+                        .get(j + 1..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(0, char::len_utf8);
                     j += 1 + ch_len;
                     continue;
                 }
@@ -384,12 +405,12 @@ fn strip_code_and_math(msg: &str) -> String {
                     if j + 1 < bytes.len() && bytes[j + 1] == b'$' {
                         break;
                     }
-                    let content = &msg[i + 1..j];
-                    let prev_ok = msg[..j]
-                        .chars()
-                        .next_back()
+                    let content = msg.get(i + 1..j).unwrap_or("");
+                    let prev_ok = msg
+                        .get(..j)
+                        .and_then(|s| s.chars().next_back())
                         .is_some_and(|c| !c.is_whitespace());
-                    let next_ok = match msg[j + 1..].chars().next() {
+                    let next_ok = match msg.get(j + 1..).and_then(|s| s.chars().next()) {
                         None => true,
                         Some(c) if !c.is_alphanumeric() => true,
                         Some(c) if !c.is_ascii() => content.bytes().any(|b| {
@@ -429,7 +450,7 @@ fn strip_code_and_math(msg: &str) -> String {
             }
         }
 
-        let Some(ch) = msg[i..].chars().next() else {
+        let Some(ch) = rest.chars().next() else {
             break;
         };
         out.push(ch);
@@ -511,14 +532,14 @@ pub(crate) fn extract_market_tokens(msg: &str, limit: usize) -> Vec<QuoteQuery> 
     let mut out = Vec::new();
     for (idx, _) in scrubbed.match_indices('$') {
         if idx > 0
-            && scrubbed[..idx]
-                .chars()
-                .next_back()
+            && scrubbed
+                .get(..idx)
+                .and_then(|s| s.chars().next_back())
                 .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '\\'))
         {
             continue;
         }
-        let after = &scrubbed[idx + 1..];
+        let after = scrubbed.get(idx + 1..).unwrap_or("");
         let Some(&first) = after.as_bytes().first() else {
             continue;
         };
@@ -532,7 +553,10 @@ pub(crate) fn extract_market_tokens(msg: &str, limit: usize) -> Vec<QuoteQuery> 
             {
                 end += 1;
             }
-            let cand = after[..end].trim_end_matches(['.', '-', ':']);
+            let cand = after
+                .get(..end)
+                .unwrap_or("")
+                .trim_end_matches(['.', '-', ':']);
             if cand.is_empty()
                 || cand.contains(',')
                 || cand.bytes().any(|b| b.is_ascii_lowercase())
@@ -550,7 +574,9 @@ pub(crate) fn extract_market_tokens(msg: &str, limit: usize) -> Vec<QuoteQuery> 
             };
             matched
         };
-        let tok = &scrubbed[idx..idx + 1 + body.len()];
+        let Some(tok) = scrubbed.get(idx..idx + 1 + body.len()) else {
+            continue;
+        };
         if let Some(q) = resolve_quote_symbol(tok)
             && seen.insert(q.symbol.clone())
         {

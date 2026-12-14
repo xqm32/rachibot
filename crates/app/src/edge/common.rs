@@ -16,7 +16,7 @@ const MAX_BACKOFF_SHIFT: u32 = 4;
 /// Strips up to 3 leading ASCII spaces per `CommonMark` block/fence indentation rules.
 pub(crate) fn trim_up_to_3_spaces(s: &str) -> &str {
     let spaces = s.bytes().take(3).take_while(|&b| b == b' ').count();
-    &s[spaces..]
+    s.get(spaces..).unwrap_or("")
 }
 
 /// Parses an opening backtick fence line, returning the info string language token (if valid).
@@ -127,29 +127,37 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
             // Single non-BMP scalar exceeds budget=1 UTF-16 unit; emit at least one char to advance.
             max_byte = rem.chars().next().map_or(rem.len(), char::len_utf8);
         }
-        let slice = &rem[..max_byte];
+        let slice = rem.get(..max_byte).unwrap_or(rem);
+        let tail_after_max = rem.get(max_byte..).unwrap_or("");
 
-        let (head, raw_next_rem, split_on_nl) = if let Some(nl) = slice.rfind('\n') {
-            let raw_head = rem[..nl].trim_end_matches('\n');
+        let (head, raw_next_rem, split_on_nl) = if let Some((raw_before_nl, after_nl)) = slice
+            .rfind('\n')
+            .and_then(|nl| Some((rem.get(..nl)?, rem.get(nl + 1..)?)))
+        {
+            let raw_head = raw_before_nl.trim_end_matches('\n');
             if raw_head.is_empty() {
-                (slice, &rem[max_byte..], false)
+                (slice, tail_after_max, false)
             } else {
-                (raw_head, &rem[nl + 1..], true)
+                (raw_head, after_nl, true)
             }
-        } else if let Some((ws, ch)) = slice.char_indices().rfind(|(_, c)| c.is_whitespace()) {
-            if rem[..ws].trim().is_empty() {
-                (slice, &rem[max_byte..], false)
+        } else if let Some((before_ws, after_ws)) = slice
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .and_then(|(ws, ch)| Some((rem.get(..ws)?, rem.get(ws + ch.len_utf8()..)?)))
+        {
+            if before_ws.trim().is_empty() {
+                (slice, tail_after_max, false)
             } else {
-                (&rem[..ws], &rem[ws + ch.len_utf8()..], false)
+                (before_ws, after_ws, false)
             }
         } else {
-            (slice, &rem[max_byte..], false)
+            (slice, tail_after_max, false)
         };
 
         // Ensure strict forward progress even on degenerate inputs where head is empty.
         let (head, raw_next_rem, split_on_nl) =
             if head.is_empty() && raw_next_rem.len() == rem.len() {
-                (slice, &rem[max_byte..], false)
+                (slice, tail_after_max, false)
             } else {
                 (head, raw_next_rem, split_on_nl)
             };
@@ -215,37 +223,47 @@ fn update_fence_state(line: &str, open_fence: &mut Option<String>) {
     }
 }
 
-/// Lowers `/x ...`, `/x/model ...`, `/x#tag ...`, and `/x<cmd> ...` into engine DSL input.
-pub(crate) fn lower_x_slash_command(cmd: &str, tail: &str) -> Option<String> {
-    if cmd.is_empty() {
+/// Rewrites `<known_cmd>[<dsl_mods>]` + `tail` into `<lower_cmd><dsl_mods> [tail]`
+/// when the base command prefix before DSL delimiters (`#`, `>`, `<`, `$`, `\`) is registered.
+pub fn rewrite_known_command_token(cmd_with_mods: &str, tail: &str) -> Option<String> {
+    if cmd_with_mods.is_empty() || cmd_with_mods.contains('/') {
         return None;
     }
-    if cmd.eq_ignore_ascii_case("x") {
+    let mod_idx = cmd_with_mods.find(['#', '>', '<', '$', '\\']);
+    let (base, mods) = match mod_idx {
+        Some(idx) => (
+            cmd_with_mods.get(..idx).unwrap_or(""),
+            cmd_with_mods.get(idx..).unwrap_or(""),
+        ),
+        None => (cmd_with_mods, ""),
+    };
+    if base.is_empty() || !crate::skills::is_known_command(base) {
+        return None;
+    }
+    let mut forwarded = base.to_ascii_lowercase();
+    forwarded.push_str(mods);
+    if !tail.is_empty() {
+        forwarded.push(' ');
+        forwarded.push_str(tail);
+    }
+    Some(forwarded)
+}
+
+/// Lowers `/x ...`, `/x/model ...`, `/x#tag ...`, and `/x<cmd>[#tag] ...` into engine DSL input.
+pub fn lower_x_slash_command(cmd: &str, tail: &str) -> Option<String> {
+    let after_x = cmd.strip_prefix(['x', 'X'])?;
+    if after_x.is_empty() {
         return Some(tail.to_string());
     }
-    if cmd.len() >= 2
-        && matches!(cmd.as_bytes()[0], b'x' | b'X')
-        && matches!(cmd.as_bytes()[1], b'/' | b'#' | b'>' | b'<' | b'$' | b'\\')
-    {
-        let mut forwarded = cmd[1..].to_string();
+    if after_x.starts_with(['/', '#', '>', '<', '$', '\\']) {
+        let mut forwarded = after_x.to_string();
         if !tail.is_empty() {
             forwarded.push(' ');
             forwarded.push_str(tail);
         }
         return Some(forwarded);
     }
-    if cmd.len() > 1 && matches!(cmd.as_bytes()[0], b'x' | b'X') {
-        let sub = &cmd[1..];
-        if crate::skills::is_known_command(sub) {
-            let mut forwarded = sub.to_ascii_lowercase();
-            if !tail.is_empty() {
-                forwarded.push(' ');
-                forwarded.push_str(tail);
-            }
-            return Some(forwarded);
-        }
-    }
-    None
+    rewrite_known_command_token(cmd, tail).or_else(|| rewrite_known_command_token(after_x, tail))
 }
 
 /// Cancels the background typing indicator task when dropped.
@@ -417,21 +435,39 @@ pub(crate) fn parse_card_callback(data: &str) -> Option<(bool, Locale, &str)> {
         })
 }
 
-/// Builds up to 3 rows of 2 card suggestion buttons respecting platform `callback_data`/`custom_id` byte caps.
+/// Platform cap for inline callback payloads (`Telegram` caps UTF-8 bytes; `Discord` caps UTF chars).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallbackLimit {
+    Bytes(usize),
+    Chars(usize),
+}
+
+impl CallbackLimit {
+    fn fits(self, s: &str) -> bool {
+        match self {
+            Self::Bytes(max) => s.len() <= max,
+            Self::Chars(max) => s.chars().count() <= max,
+        }
+    }
+}
+
+/// Builds up to 3 rows of 2 card suggestion buttons respecting platform `callback_data`/`custom_id` caps.
 pub(crate) fn build_card_suggestion_rows(
     names: &[String],
     is_chs: bool,
-    max_data_bytes: usize,
+    limit: CallbackLimit,
 ) -> Vec<Vec<ActionButton>> {
     let prefix = if is_chs { "c:zh:" } else { "c:en:" };
     let items: Vec<ActionButton> = names
         .iter()
-        .filter(|name| prefix.len() + name.len() <= max_data_bytes)
-        .take(6)
-        .map(|name| ActionButton {
-            label: name.clone(),
-            data: format!("{prefix}{name}"),
+        .filter_map(|name| {
+            let data = format!("{prefix}{name}");
+            limit.fits(&data).then(|| ActionButton {
+                label: name.clone(),
+                data,
+            })
         })
+        .take(6)
         .collect();
     pack_button_rows(items, 2)
 }
@@ -471,10 +507,20 @@ mod tests {
         assert_eq!(parse_card_callback("other:x"), None);
 
         let names: Vec<String> = (0..8).map(|i| format!("Card_{i}")).collect();
-        let rows = build_card_suggestion_rows(&names, false, 64);
+        let rows = build_card_suggestion_rows(&names, false, CallbackLimit::Bytes(64));
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[0][0].data, "c:en:Card_0");
+
+        let cjk = vec!["甲".repeat(30)]; // 5 + 30*3 = 95 bytes (>64), 35 chars (<=100)
+        assert_eq!(
+            build_card_suggestion_rows(&cjk, false, CallbackLimit::Bytes(64)).len(),
+            0
+        );
+        assert_eq!(
+            build_card_suggestion_rows(&cjk, false, CallbackLimit::Chars(100)).len(),
+            1
+        );
     }
 
     #[test]

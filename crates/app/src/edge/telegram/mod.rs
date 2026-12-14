@@ -6,14 +6,15 @@ pub mod parse;
 pub mod stream;
 pub mod types;
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use parking_lot::RwLock;
 use rb_core::i18n::{Locale, LocaleTable, render};
 use rb_core::media::{truncate_utf16, utf16_len};
-use rb_core::time::now_unix_secs;
-use rb_core::{Request, Result, SessionKey, Surface};
+use rb_core::{Request, Result, Surface};
 use tracing::Instrument as _;
 
 struct TelegramText {
@@ -34,7 +35,7 @@ static TEXT: LocaleTable<TelegramText> = LocaleTable {
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::edge::common::{build_card_suggestion_rows, parse_card_callback};
+use crate::edge::common::{CallbackLimit, build_card_suggestion_rows, parse_card_callback};
 use crate::edge::telegram::api::TelegramApi;
 use crate::edge::telegram::html::{MAX_TELEGRAM_CHARS, markdown_to_telegram_html};
 use crate::edge::telegram::parse::{BotCommand, chat_group, message_has_at_mention, parse_update};
@@ -82,18 +83,25 @@ impl TelegramBot {
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return false;
         };
+        let update_id = upd.update_id;
         let span = tracing::info_span!(
             "telegram.update",
             otel.kind = "consumer",
             trace_id = tracing::field::Empty,
-            update_id = upd.update_id
+            update_id
         );
         crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
         self.engine.tasks().spawn(
             async move {
                 let _permit = permit;
-                bot.process_update(upd).await;
+                if AssertUnwindSafe(bot.process_update(upd))
+                    .catch_unwind()
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(update_id, "telegram update handler panicked");
+                }
             }
             .instrument(span),
         );
@@ -108,18 +116,25 @@ impl TelegramBot {
         let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
             return;
         };
+        let update_id = upd.update_id;
         let span = tracing::info_span!(
             "telegram.update",
             otel.kind = "consumer",
             trace_id = tracing::field::Empty,
-            update_id = upd.update_id
+            update_id
         );
         crate::infra::otel::record_span_trace_id(&span);
         let bot = Arc::clone(self);
         self.engine.tasks().spawn(
             async move {
                 let _permit = permit;
-                bot.process_update(upd).await;
+                if AssertUnwindSafe(bot.process_update(upd))
+                    .catch_unwind()
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(update_id, "telegram update handler panicked");
+                }
             }
             .instrument(span),
         );
@@ -367,7 +382,7 @@ impl TelegramBot {
                     .await?;
             }
             CardRenderOutput::Suggestions(names) => {
-                let rows = build_card_suggestion_rows(&names, is_chs, 64);
+                let rows = build_card_suggestion_rows(&names, is_chs, CallbackLimit::Bytes(64));
                 let mut prompt = render(TEXT.get(loc).card_choose, &[("query", query)]);
                 if rows.is_empty() {
                     prompt.push('\n');
@@ -420,26 +435,14 @@ impl TelegramBot {
 
         let res = match action {
             CallbackAction::TodoComplete { group_mode, id } => {
-                let loc = self
-                    .engine
-                    .db()
-                    .prefs()
-                    .effective(SessionKey {
-                        qq: &qq,
-                        group: &group,
-                    })
-                    .ok()
-                    .and_then(|p| p.lang)
-                    .unwrap_or_default();
-                crate::skills::collab::todo::complete_from_button(
-                    self.engine.db(),
-                    &qq,
-                    &group,
+                crate::skills::complete_todo_callback(
+                    Arc::clone(self.engine.runtime()),
+                    qq,
+                    group,
                     group_mode,
                     id,
-                    loc,
-                    now_unix_secs(),
                 )
+                .await
             }
             CallbackAction::Command(cmd_text) | CallbackAction::FollowupCommand(cmd_text) => {
                 self.engine

@@ -169,6 +169,118 @@ pub async fn dispatch_tag(
         .await
 }
 
+/// Unified Extension Host hook running Stage-1 commands/patterns and concurrent Stage-2 `#tag` enrichers.
+pub async fn intercept_turn(
+    rt: &Runtime,
+    inv: &Invocation,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<SkillOutcome> {
+    let mut patch = crate::skills::PromptPatch::default();
+    let stage1 = if inv.name.is_empty() {
+        dispatch_message(rt, inv, &inv.msg, locale, now_unix).await?
+    } else if let Some((skill, word, arg)) = lookup_trigger_for_message(&inv.msg)
+        && skill.supports_prefixed_model()
+    {
+        dispatch_resolved(rt, inv, skill, word, arg, locale, now_unix).await?
+    } else {
+        SkillOutcome::Pass
+    };
+    match stage1 {
+        SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
+        SkillOutcome::Prompt(p) => patch.merge(*p),
+        SkillOutcome::Pass => {}
+    }
+
+    let base_msg = patch
+        .msg_override
+        .as_deref()
+        .unwrap_or(&inv.msg)
+        .to_string();
+    let tag_futs: Vec<_> = inv
+        .tags
+        .keys()
+        .filter(|tag| SkillId::from_tag(tag).is_some())
+        .map(|tag| dispatch_tag(tag, rt, inv, &base_msg, locale, now_unix))
+        .collect();
+    if !tag_futs.is_empty() {
+        for res in futures_util::future::join_all(tag_futs).await {
+            match res? {
+                SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
+                SkillOutcome::Prompt(p) => patch.merge(*p),
+                SkillOutcome::Pass => {}
+            }
+        }
+    }
+
+    Ok(if patch.is_empty() {
+        SkillOutcome::Pass
+    } else {
+        SkillOutcome::prompt(patch)
+    })
+}
+
+/// Extension Host hook appending passive inline context (such as `$TICKER` live quotes) to `patch`.
+pub async fn enrich_inline_context(
+    rt: &Runtime,
+    msg: &str,
+    locale: Locale,
+    patch: &mut crate::skills::PromptPatch,
+) {
+    const MAX_ENRICH_TICKERS: usize = 5;
+    let inline_tickers = market::quotes::extract_market_tokens(msg, MAX_ENRICH_TICKERS);
+    if !inline_tickers.is_empty()
+        && let Some(block) =
+            market::quotes::format_inline_market_context(&rt.http.trusted, locale, &inline_tickers)
+                .await
+    {
+        patch.extra_parts.push(rb_core::Part::text(block));
+    }
+}
+
+/// Extension Host hook rendering the bare `>` context-memory status panel.
+pub fn inspect_bare_context(
+    rt: &Runtime,
+    inv: &Invocation,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<rb_core::Reply> {
+    crate::skills::core::pref::inspect_context(&rt.db, inv, locale, now_unix)
+}
+
+/// Extension Host hook completing an interactive Todo button callback without blocking the async reactor.
+pub async fn complete_todo_callback(
+    rt: std::sync::Arc<Runtime>,
+    qq: String,
+    group: String,
+    group_mode: bool,
+    id: i64,
+) -> Result<rb_core::Reply> {
+    tokio::task::spawn_blocking(move || {
+        let loc = rt
+            .db
+            .prefs()
+            .effective(rb_core::SessionKey {
+                qq: &qq,
+                group: &group,
+            })
+            .ok()
+            .and_then(|p| p.lang)
+            .unwrap_or_default();
+        crate::skills::collab::todo::complete_from_button(
+            &rt.db,
+            &qq,
+            &group,
+            group_mode,
+            id,
+            loc,
+            rb_core::time::now_unix_secs(),
+        )
+    })
+    .await
+    .map_err(|e| rb_core::DomainError::internal(format!("todo callback task failed: {e}")))?
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

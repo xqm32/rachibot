@@ -10,21 +10,22 @@
 //! 3. Add one declarative entry to `define_skills!` in [`registry`] specifying variant,
 //!    triggers, optional tags, and handler.
 
-pub mod collab;
+mod collab;
 pub mod context;
-pub mod core;
-pub mod dev;
+mod core;
+mod dev;
 pub mod dispatch;
-pub mod gaming;
-pub mod geek;
+mod gaming;
+mod geek;
 pub(crate) mod geo;
-pub mod market;
+mod market;
 pub(crate) mod net;
 pub mod registry;
 
 pub use context::{PostProcessor, PromptPatch, SkillContext, SkillOutcome, TriggerKind};
 pub use dispatch::{
-    CallbackAction, decode_callback_action, dispatch_message, dispatch_resolved, dispatch_tag,
+    CallbackAction, complete_todo_callback, decode_callback_action, dispatch_message,
+    dispatch_resolved, dispatch_tag, enrich_inline_context, inspect_bare_context, intercept_turn,
     is_known_command, lookup_trigger_for_message,
 };
 pub use registry::{SkillCategory, SkillId};

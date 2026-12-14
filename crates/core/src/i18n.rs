@@ -117,27 +117,26 @@ pub fn is_memo_pending(content: &str) -> bool {
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('}') {
-            if let Some(reopen) = after_open[..close].rfind('{') {
+    while let Some((before_open, after_open)) = rest.split_once('{') {
+        out.push_str(before_open);
+        if let Some((inside, after_close)) = after_open.split_once('}') {
+            if let Some(reopen) = inside.rfind('{') {
                 out.push('{');
-                out.push_str(&after_open[..reopen]);
-                rest = &after_open[reopen..];
+                out.push_str(inside.get(..reopen).unwrap_or(""));
+                rest = after_open.get(reopen..).unwrap_or("");
                 continue;
             }
-            let key = &after_open[..close];
-            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == inside) {
                 out.push_str(val);
             } else {
                 out.push('{');
-                out.push_str(key);
+                out.push_str(inside);
                 out.push('}');
             }
-            rest = &after_open[close + 1..];
+            rest = after_close;
         } else {
-            out.push_str(&rest[open..]);
+            out.push('{');
+            out.push_str(after_open);
             return out;
         }
     }

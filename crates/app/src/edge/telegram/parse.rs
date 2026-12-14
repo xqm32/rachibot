@@ -1,5 +1,7 @@
 //! Pure zero-I/O parser turning Telegram [`Update`]s into [`BotCommand`] ADTs.
 
+use std::borrow::Cow;
+
 use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
 use rb_core::{Request, Surface};
@@ -72,56 +74,26 @@ pub fn parse_update(
 
     if let Some(rest) = raw_text.strip_prefix('/') {
         let (raw_cmd, tail) = match rest.find(char::is_whitespace) {
-            Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+            Some(idx) => (
+                rest.get(..idx).unwrap_or(""),
+                rest.get(idx..).unwrap_or("").trim_start(),
+            ),
             None => (rest, ""),
         };
-        let mut raw_cmd_owned = raw_cmd.to_string();
+        let cmd_resolved = resolve_cmd_target(
+            raw_cmd,
+            bot_username,
+            strict_group_mention,
+            is_group_chat(&msg.chat),
+        )?;
+        let cmd = cmd_resolved.as_ref();
 
-        // Compact DSL directly after `/x` or `/X` (e.g. `/x/g hi`, `/x#en hi`, `/x<10> hi`, `/x> hi`).
-        if is_compact_dsl_prefix(&raw_cmd_owned) {
-            if let Some(last_at) = raw_cmd_owned.rfind('@') {
-                let after = &raw_cmd_owned[last_at + 1..];
-                let mention_len = after
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                let mention = &after[..mention_len];
-                if mention.is_empty() {
-                    return None;
-                }
-                let is_slash_model = raw_cmd_owned.as_bytes().get(1) == Some(&b'/');
-                if !bot_username.is_empty() && mention.eq_ignore_ascii_case(bot_username) {
-                    raw_cmd_owned.drain(last_at..last_at + 1 + mention_len);
-                } else if (!bot_username.is_empty()
-                    || (strict_group_mention && is_group_chat(&msg.chat)))
-                    && (!is_slash_model || is_tg_bot_username(mention))
-                {
-                    return None;
-                }
-            }
-            let forwarded = crate::edge::common::lower_x_slash_command(&raw_cmd_owned, tail)?;
+        if is_compact_dsl_prefix(cmd) {
+            let forwarded = crate::edge::common::lower_x_slash_command(cmd, tail)?;
             return Some(build_x_command(msg, target, forwarded));
         }
 
-        let (cmd, bot_mention) = match raw_cmd_owned.split_once('@') {
-            Some((c, m)) => {
-                if m.is_empty() {
-                    return None;
-                }
-                if !bot_username.is_empty() {
-                    if !m.eq_ignore_ascii_case(bot_username) {
-                        return None;
-                    }
-                } else if strict_group_mention && is_group_chat(&msg.chat) {
-                    return None;
-                }
-                (c, Some(m))
-            }
-            None => (raw_cmd_owned.as_str(), None),
-        };
-        let _ = bot_mention;
-
-        if cmd == "7s" || cmd == "card" {
+        if cmd == "7s" || cmd.eq_ignore_ascii_case("card") {
             let query = tail.trim();
             let default_loc = if cmd == "7s" { Locale::Zh } else { Locale::En };
             let locale = peek_raw_header_locale(query).unwrap_or(default_loc);
@@ -140,19 +112,18 @@ pub fn parse_update(
                 group: chat_group(&msg.chat),
             });
         }
-        if cmd == "help" {
-            let mut forwarded = String::from("help");
+        if let Some(forwarded) = crate::edge::common::lower_x_slash_command(cmd, tail)
+            .or_else(|| crate::edge::common::rewrite_known_command_token(cmd, tail))
+        {
+            return Some(build_x_command(msg, target, forwarded));
+        }
+        if msg.chat.kind == "private" {
+            let mut forwarded = format!("/{cmd}");
             if !tail.is_empty() {
                 forwarded.push(' ');
                 forwarded.push_str(tail);
             }
             return Some(build_x_command(msg, target, forwarded));
-        }
-        if let Some(forwarded) = crate::edge::common::lower_x_slash_command(cmd, tail) {
-            return Some(build_x_command(msg, target, forwarded));
-        }
-        if msg.chat.kind == "private" {
-            return Some(build_x_command(msg, target, raw_text.to_string()));
         }
         return None;
     }
@@ -202,6 +173,42 @@ fn is_tg_bot_username(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && s.get(s.len() - 3..)
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case("bot"))
+}
+
+fn resolve_cmd_target<'a>(
+    raw_cmd: &'a str,
+    bot_username: &str,
+    strict_group_mention: bool,
+    in_group: bool,
+) -> Option<Cow<'a, str>> {
+    let Some(last_at) = raw_cmd.rfind('@') else {
+        return Some(Cow::Borrowed(raw_cmd));
+    };
+    let after = raw_cmd.get(last_at + 1..).unwrap_or("");
+    let mention_end = after
+        .find(['#', '>', '<', '$', '\\'])
+        .unwrap_or(after.len());
+    let mention = after.get(..mention_end).unwrap_or("");
+    let trailing_mods = after.get(mention_end..).unwrap_or("");
+    if mention.is_empty() {
+        return None;
+    }
+
+    if !bot_username.is_empty() && mention.eq_ignore_ascii_case(bot_username) {
+        let head = raw_cmd.get(..last_at).unwrap_or("");
+        return Some(Cow::Owned(format!("{head}{trailing_mods}")));
+    }
+
+    if raw_cmd.contains('/') && !is_tg_bot_username(mention) {
+        return Some(Cow::Borrowed(raw_cmd));
+    }
+
+    if !bot_username.is_empty() || (strict_group_mention && in_group) {
+        return None;
+    }
+
+    let head = raw_cmd.get(..last_at).unwrap_or("");
+    Some(Cow::Owned(format!("{head}{trailing_mods}")))
 }
 
 fn message_text(msg: &TgMessage) -> &str {
@@ -388,5 +395,84 @@ mod tests {
         assert!(!is_tg_bot_username("a你bot"));
         assert!(is_tg_bot_username("my_Bot"));
         assert!(parse_update(&group_msg("/help@你a"), "my_bot", true).is_none());
+    }
+
+    #[test]
+    fn provider_suffixes_dm_mentions_and_modified_commands_parse_correctly() {
+        match parse_update(
+            &group_msg("/x#vs:deepseek/deepseek-r1@together hi"),
+            "my_bot",
+            true,
+        )
+        .unwrap()
+        {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.msg, "#vs:deepseek/deepseek-r1@together hi");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(
+            &group_msg("/x/deepseek/deepseek-r1@together hi"),
+            "my_bot",
+            true,
+        )
+        .unwrap()
+        {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.msg, "/deepseek/deepseek-r1@together hi");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(&group_msg("/help#en"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "help#en"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(&group_msg("/xm#now https://example.com"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "m#now https://example.com"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(&group_msg("/models#gemini"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "models#gemini"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let pm = |text: &str| Update {
+            update_id: 3,
+            message: Some(TgMessage {
+                message_id: 12,
+                chat: TgChat {
+                    id: 99,
+                    kind: "private".to_string(),
+                    ..Default::default()
+                },
+                from: Some(TgUser {
+                    id: 99,
+                    first_name: "Bob".to_string(),
+                    ..Default::default()
+                }),
+                text: text.to_string(),
+                ..Default::default()
+            }),
+            callback_query: None,
+        };
+
+        match parse_update(&pm("/deepseek/deepseek-r1@together hi"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.msg, "/deepseek/deepseek-r1@together hi");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_update(&pm("/g@my_bot hi"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "/g hi"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_update(&pm("/help#en"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "help#en"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

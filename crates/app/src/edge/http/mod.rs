@@ -5,6 +5,7 @@ pub mod error;
 pub mod webhooks;
 
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use axum::Router;
@@ -14,6 +15,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve::{Listener, ListenerExt};
+use futures_util::FutureExt as _;
 use rb_core::{DomainError, ErrorKind, Result};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -214,7 +216,13 @@ async fn access_log_and_nosniff_middleware(
     });
     let start = std::time::Instant::now();
 
-    let mut resp = next.run(req).await;
+    let mut resp = AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!(method = %method, path = %safe_path, "http request handler panicked");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+        });
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -533,5 +541,79 @@ mod tests {
             redacted_http_uri(&encoded_uri, token),
             "/<telegram-webhook>"
         );
+    }
+
+    #[tokio::test]
+    async fn http_panic_returns_500_with_nosniff_and_images_omit_caption() {
+        use axum::body::Body;
+        use axum::http::Method;
+        use tower::ServiceExt;
+
+        let panicking_router = Router::new()
+            .route(
+                "/panic",
+                get(|| async {
+                    panic!("simulated handler panic");
+                    #[allow(unreachable_code)]
+                    StatusCode::OK
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                Arc::<str>::from(""),
+                access_log_and_nosniff_middleware,
+            ));
+
+        let resp = panicking_router
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("/panic")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        let img_resp = crate::edge::http::command::reply_to_http_response(rb_core::Reply::Images {
+            urls: vec![
+                "https://cdn.example.com/1.png".to_string(),
+                "   ".to_string(),
+                "https://cdn.example.com/2.png".to_string(),
+            ],
+            text: "Caption text must not leak into X-Images body".to_string(),
+        });
+        assert_eq!(img_resp.status(), StatusCode::OK);
+        assert_eq!(
+            img_resp
+                .headers()
+                .get("X-Images")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        let body = axum::body::to_bytes(img_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"https://cdn.example.com/1.png\nhttps://cdn.example.com/2.png"
+        );
+
+        let empty_img_resp =
+            crate::edge::http::command::reply_to_http_response(rb_core::Reply::Images {
+                urls: vec![" ".to_string()],
+                text: "fallback plain caption".to_string(),
+            });
+        assert_eq!(empty_img_resp.headers().get("X-Images"), None);
+        let empty_body = axum::body::to_bytes(empty_img_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(empty_body.as_ref(), b"fallback plain caption");
     }
 }

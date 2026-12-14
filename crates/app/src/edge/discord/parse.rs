@@ -135,7 +135,10 @@ fn strip_bot_mention<'a>(raw: &'a str, bot_user_id: &str) -> Option<&'a str> {
 fn parse_slash_command_text(raw: &str) -> Option<String> {
     let rest = raw.strip_prefix('/')?;
     let (cmd, tail) = match rest.find(char::is_whitespace) {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+        Some(idx) => (
+            rest.get(..idx).unwrap_or(""),
+            rest.get(idx..).unwrap_or("").trim_start(),
+        ),
         None => (rest, ""),
     };
     crate::edge::common::lower_x_slash_command(cmd, tail)
@@ -176,7 +179,10 @@ pub fn parse_message(msg: &DcMessage, bot_user_id: &str) -> Option<DiscordComman
     let trimmed = msg.content.trim();
     if let Some(after_slash) = trimmed.strip_prefix('/') {
         let (cmd, tail) = match after_slash.find(char::is_whitespace) {
-            Some(idx) => (&after_slash[..idx], after_slash[idx..].trim_start()),
+            Some(idx) => (
+                after_slash.get(..idx).unwrap_or(""),
+                after_slash.get(idx..).unwrap_or("").trim_start(),
+            ),
             None => (after_slash, ""),
         };
         if cmd == "7s" || cmd.eq_ignore_ascii_case("card") {

@@ -2,17 +2,15 @@
 
 mod wire;
 
-use futures_util::StreamExt;
 use rb_core::types::{ImageOptions, is_gemini_image_model};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
 use serde::Deserialize;
-use smallvec::SmallVec;
 
 use self::wire::{
     GeminiContentOut, GeminiGenerateRequest, GeminiGenerationConfig, GeminiInlineDataOut,
     GeminiPartOut, GeminiResponse, GeminiSystemInstruction, GeminiThinkingConfig, SseChunkState,
-    build_image_config, classify_finish_reason, empty_stream_error, parse_full_response,
-    parse_sse_chunk, parse_thinking_level, supports_image_search_grounding,
+    build_image_config, parse_full_response, parse_sse_chunk, parse_thinking_level,
+    supports_image_search_grounding,
 };
 use crate::config::Secret;
 use crate::infra::http::{
@@ -20,8 +18,9 @@ use crate::infra::http::{
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
-    MediaBytes, SseFrameParser, encode_json_with_capacity, estimate_base64_json_bytes,
-    map_decode_error, map_http_status_error, map_transport_error, missing_api_key, read_error_body,
+    MediaBytes, SseBatchReader, encode_json_with_capacity, estimate_base64_json_bytes,
+    map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
+    normalize_transcript, read_error_body,
 };
 use crate::infra::providers::{GenerateOutput, ProviderEvent, ProviderStream};
 use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
@@ -106,7 +105,15 @@ impl GeminiClient {
     }
 
     async fn serialize_request_body(&self, req: &GeminiRequest<'_>) -> Result<Vec<u8>> {
-        let (body, extra_cap) = self.build_request_body(req).await?;
+        let (norm_inst, norm_msgs) = normalize_transcript(req.instructions, req.messages);
+        let norm_req = GeminiRequest {
+            model: req.model,
+            variant: req.variant,
+            instructions: &norm_inst,
+            messages: &norm_msgs,
+            image_opts: req.image_opts,
+        };
+        let (body, extra_cap) = self.build_request_body(&norm_req).await?;
         encode_json_with_capacity(&body, extra_cap, "Gemini")
     }
 
@@ -174,64 +181,42 @@ impl GeminiClient {
         Ok(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
-                let mut byte_stream = resp.bytes_stream();
-                let mut sse = SseFrameParser::default();
+                let mut reader = SseBatchReader::new("Gemini", resp);
                 let mut st = SseChunkState::new(model_fallback);
+                let mut batch = Vec::with_capacity(8);
 
-                while let Some(chunk_res) = byte_stream.next().await {
-                    let chunk = match chunk_res {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = tx.send(Err(map_transport_error("Gemini", &e))).await;
-                            return;
-                        }
-                    };
-                    let mut batch: SmallVec<[ProviderEvent; 4]> = SmallVec::new();
-                    let parse_res = sse.for_each_data(&chunk, |raw_json| {
-                        let evs = parse_sse_chunk(raw_json, &mut st)?;
-                        batch.extend(evs);
-                        Ok(())
-                    });
-                    if let Err(err) = parse_res {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
-                    for ev in batch {
-                        if tx.send(Ok(ev)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                let mut tail_batch: SmallVec<[ProviderEvent; 2]> = SmallVec::new();
-                if let Err(err) = sse.finish_with(|tail| {
-                    let evs = parse_sse_chunk(tail, &mut st)?;
-                    tail_batch.extend(evs);
-                    Ok(())
-                }) {
-                    let _ = tx.send(Err(err)).await;
-                    return;
-                }
-                for ev in tail_batch {
-                    if tx.send(Ok(ev)).await.is_err() {
-                        return;
-                    }
-                }
-                if !st.saw_output {
-                    if let Some(reason) = st.last_finish_reason.as_deref()
-                        && reason != "STOP"
+                loop {
+                    match reader
+                        .next_batch(&mut batch, |raw, out| parse_sse_chunk(raw, &mut st, out))
+                        .await
                     {
-                        let _ = tx.send(Err(classify_finish_reason(reason))).await;
-                        return;
+                        Ok(true) => {
+                            for ev in batch.drain(..) {
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
                     }
-                    let _ = tx.send(Err(empty_stream_error(&st))).await;
-                    return;
                 }
-                if let Some(usage) = st.last_usage
-                    && tx.send(Ok(ProviderEvent::Usage(usage))).await.is_err()
-                {
-                    return;
+                match st.finish() {
+                    Ok((model_id, usage)) => {
+                        if let Some(u) = usage
+                            && tx.send(Ok(ProviderEvent::Usage(u))).await.is_err()
+                        {
+                            return;
+                        }
+                        let _ = tx.send(Ok(ProviderEvent::ModelId(model_id))).await;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                    }
                 }
-                let _ = tx.send(Ok(ProviderEvent::ModelId(st.model))).await;
             },
         ))
     }
@@ -404,6 +389,7 @@ impl GeminiClient {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

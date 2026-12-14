@@ -63,6 +63,9 @@ impl Db {
     /// Opens (or creates) a SQLite WAL database at `path`, runs versioned schema migrations,
     /// and returns both [`Db`] and a [`SchemaMigrationReport`].
     pub fn open_and_migrate(path: &Path) -> Result<(Self, SchemaMigrationReport)> {
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Self::open_in_memory_and_migrate();
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -124,8 +127,7 @@ impl Db {
         ))
     }
 
-    /// Opens an isolated in-memory SQLite database (for tests).
-    pub fn open_in_memory() -> Result<Self> {
+    fn open_in_memory_and_migrate() -> Result<(Self, SchemaMigrationReport)> {
         let mut conn = Connection::open_in_memory().map_err(sqlite_err("open in-memory sqlite"))?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
@@ -135,13 +137,22 @@ impl Db {
              PRAGMA foreign_keys = ON;",
         )
         .map_err(sqlite_err("apply in-memory sqlite pragmas"))?;
-        let _report = run_schema_migrations(&mut conn)?;
+        let report = run_schema_migrations(&mut conn)?;
         conn.set_prepared_statement_cache_capacity(32);
         let shared = Arc::new(Mutex::new(conn));
-        Ok(Self {
-            conn: Arc::clone(&shared),
-            read_conn: shared,
-        })
+        Ok((
+            Self {
+                conn: Arc::clone(&shared),
+                read_conn: shared,
+            },
+            report,
+        ))
+    }
+
+    /// Opens an isolated in-memory SQLite database (for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let (db, _) = Self::open_in_memory_and_migrate()?;
+        Ok(db)
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -317,7 +328,7 @@ pub(crate) fn next_prefix_bound(prefix: &str) -> Option<String> {
         };
         if let Some(next_ch) = char::from_u32(next_code) {
             let mut out = String::with_capacity(idx + next_ch.len_utf8());
-            out.push_str(&prefix[..idx]);
+            out.push_str(prefix.get(..idx).unwrap_or(""));
             out.push(next_ch);
             return Some(out);
         }
@@ -820,5 +831,20 @@ mod tests {
             .unwrap();
         assert_eq!(pkv.len(), 2);
         assert!(pkv.iter().all(|e| e.key.starts_with('西')));
+    }
+
+    #[test]
+    fn open_and_migrate_memory_shares_writer_and_reader() {
+        for mem_path in [Path::new(":memory:"), Path::new("")] {
+            let (db, report) = Db::open_and_migrate(mem_path).unwrap();
+            assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+            db.entries()
+                .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 10)
+                .unwrap();
+            assert_eq!(
+                db.entries().get(EntryKind::Alias, "g").unwrap().as_deref(),
+                Some("gemini/gemini-2.5-flash")
+            );
+        }
     }
 }

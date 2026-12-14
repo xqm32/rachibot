@@ -1,6 +1,6 @@
 //! HTTP (QQ fixed protocol, `curl` SSE, webhooks), Telegram, and Discord Bot delivery adapters.
 
-pub(crate) mod common;
+pub mod common;
 pub mod discord;
 pub mod http;
 pub mod telegram;

@@ -204,7 +204,7 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
                     j += 1;
                 }
                 if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
-                    out.push_str(&s[last_copy..i]);
+                    out.push_str(s.get(last_copy..i).unwrap_or(""));
                     i = j + 1;
                     last_copy = i;
                     continue;
@@ -214,14 +214,14 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
                 let mut matched = false;
                 while j < bytes.len() {
                     if bytes[j] == 0x07 {
-                        out.push_str(&s[last_copy..i]);
+                        out.push_str(s.get(last_copy..i).unwrap_or(""));
                         i = j + 1;
                         last_copy = i;
                         matched = true;
                         break;
                     }
                     if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                        out.push_str(&s[last_copy..i]);
+                        out.push_str(s.get(last_copy..i).unwrap_or(""));
                         i = j + 2;
                         last_copy = i;
                         matched = true;
@@ -236,7 +236,7 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
         }
         i += 1;
     }
-    out.push_str(&s[last_copy..]);
+    out.push_str(s.get(last_copy..).unwrap_or(""));
     Cow::Owned(out)
 }
 
@@ -255,13 +255,13 @@ pub fn truncate_utf16(s: &str, max_units: usize) -> &str {
         return "";
     }
     if s.is_ascii() {
-        return &s[..s.len().min(max_units)];
+        return s.get(..s.len().min(max_units)).unwrap_or(s);
     }
     let mut units = 0usize;
     for (idx, ch) in s.char_indices() {
         let next = units + ch.len_utf16();
         if next > max_units {
-            return &s[..idx];
+            return s.get(..idx).unwrap_or("");
         }
         units = next;
     }
@@ -274,7 +274,7 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
         return "";
     }
     match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => &s[..idx],
+        Some((idx, _)) => s.get(..idx).unwrap_or(""),
         None => s,
     }
 }
@@ -284,7 +284,8 @@ pub fn truncate_bytes_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
-    &s[..s.floor_char_boundary(max_bytes)]
+    let bound = s.floor_char_boundary(max_bytes);
+    s.get(..bound).unwrap_or("")
 }
 
 /// Generates an RFC 9562 `UUIDv4` random string.
@@ -342,7 +343,11 @@ pub fn split_first_word(s: &str) -> (&str, &str) {
         return ("", "");
     }
     match trimmed.find(char::is_whitespace) {
-        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        Some(idx) => {
+            let head = trimmed.get(..idx).unwrap_or(trimmed);
+            let tail = trimmed.get(idx..).unwrap_or("").trim_start();
+            (head, tail)
+        }
         None => (trimmed, ""),
     }
 }
@@ -350,6 +355,8 @@ pub fn split_first_word(s: &str) -> (&str, &str) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -410,5 +417,24 @@ mod tests {
         assert_eq!(collapse_whitespace("  a \t b\n\n c  "), "a b c");
         assert_eq!(split_first_word("  ping  ok "), ("ping", "ok "));
         assert_eq!(split_first_word("   "), ("", ""));
+    }
+
+    proptest! {
+        #[test]
+        fn media_helpers_respect_bounds_on_arbitrary_utf8(s in "\\PC{0,128}", cap in 0usize..128) {
+            let clean = strip_ansi(&s);
+            prop_assert!(!clean.contains("\x1b["));
+
+            let t_utf16 = truncate_utf16(&s, cap);
+            prop_assert!(utf16_len(t_utf16) <= cap);
+
+            let t_chars = truncate_chars(&s, cap);
+            prop_assert!(t_chars.chars().count() <= cap);
+
+            let t_bytes = truncate_bytes_utf8(&s, cap);
+            prop_assert!(t_bytes.len() <= cap);
+
+            let _ = decode_data_url(&s, cap);
+        }
     }
 }

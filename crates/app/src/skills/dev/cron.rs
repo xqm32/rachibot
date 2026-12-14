@@ -124,7 +124,10 @@ fn parse_cron_field(
             (min_val, max_val)
         } else if let Some((a, b)) = range_s.split_once('-') {
             let va = parse_cron_atom(a, min_val, max_val, is_month, is_dow)?;
-            let vb = parse_cron_atom(b, min_val, max_val, is_month, is_dow)?;
+            let mut vb = parse_cron_atom(b, min_val, max_val, is_month, is_dow)?;
+            if is_dow && vb == 0 && va > 0 {
+                vb = 7;
+            }
             if va > vb {
                 return None;
             }
@@ -154,7 +157,7 @@ fn parse_cron_field(
     }
     (mask != 0).then_some(CronField {
         bits: mask,
-        wild: false,
+        wild: field.trim().starts_with('*'),
     })
 }
 
@@ -297,5 +300,14 @@ mod tests {
         assert!(dow_even.matches(2));
         assert!(dow_even.matches(4));
         assert!(dow_even.matches(6));
+
+        let fri_sun = parse_cron_field("fri-sun", 0, 6, false, true).unwrap();
+        assert!(fri_sun.matches(5));
+        assert!(fri_sun.matches(6));
+        assert!(fri_sun.matches(0));
+        assert!(!fri_sun.matches(1));
+
+        let stepped_wild = parse_cron_field("*/2", 1, 31, false, false).unwrap();
+        assert!(stepped_wild.wild);
     }
 }

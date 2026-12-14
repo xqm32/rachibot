@@ -42,10 +42,10 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
         let Some((mut block, after_end)) = rest.split_once("```") else {
             break;
         };
-        if let Some(nl) = block.find('\n')
-            && !block[..nl].trim().starts_with('{')
+        if let Some((first_line, body)) = block.split_once('\n')
+            && !first_line.trim().starts_with('{')
         {
-            block = &block[nl + 1..];
+            block = body;
         }
         let cand = block.trim();
         if cand.starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok() {
@@ -55,12 +55,15 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     }
 
     for (start, _) in trimmed.match_indices('{') {
-        let mut stream = serde_json::Deserializer::from_str(&trimmed[start..])
-            .into_iter::<serde::de::IgnoredAny>();
+        let Some(sub) = trimmed.get(start..) else {
+            continue;
+        };
+        let mut stream =
+            serde_json::Deserializer::from_str(sub).into_iter::<serde::de::IgnoredAny>();
         if let Some(Ok(_)) = stream.next() {
             let end = start + stream.byte_offset();
             if end > start {
-                return Some(&trimmed[start..end]);
+                return trimmed.get(start..end);
             }
         }
     }

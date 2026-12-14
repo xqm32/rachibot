@@ -51,7 +51,7 @@ fn split_amount_currency(s: &str) -> Option<(&str, &str)> {
     if split_at == 0 || split_at >= s.len() {
         None
     } else {
-        Some((&s[..split_at], &s[split_at..]))
+        s.split_at_checked(split_at)
     }
 }
 

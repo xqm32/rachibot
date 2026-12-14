@@ -165,20 +165,28 @@ pub(crate) async fn format_inline_market_context(
     ))
 }
 
+fn canonical_watch_symbol(tok: &str) -> Option<String> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with('$') {
+        trimmed.to_string()
+    } else {
+        format!("${trimmed}")
+    };
+    parse::resolve_quote_symbol(&normalized).map(|q| format!("${}", q.symbol))
+}
+
+fn watch_entry_key(tok: &str) -> String {
+    canonical_watch_symbol(tok)
+        .unwrap_or_else(|| tok.trim().to_string())
+        .to_ascii_uppercase()
+}
+
 fn normalize_watch_inputs(raw: &str) -> Vec<String> {
     raw.split_whitespace()
-        .filter_map(|tok| {
-            let trimmed = tok.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let normalized = if trimmed.starts_with('$') {
-                trimmed.to_string()
-            } else {
-                format!("${trimmed}")
-            };
-            parse::resolve_quote_symbol(&normalized).map(|_| normalized)
-        })
+        .filter_map(canonical_watch_symbol)
         .collect()
 }
 
@@ -229,11 +237,10 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             let max_s = MAX_WATCH_TICKERS.to_string();
             let updated = ns.update(owner, "symbols", ctx.now_unix, None, |slot| {
                 let mut list = slot.take().unwrap_or_default();
-                let mut seen: HashSet<String> =
-                    list.iter().map(|s| s.to_ascii_uppercase()).collect();
+                let mut seen: HashSet<String> = list.iter().map(|s| watch_entry_key(s)).collect();
                 for tok in &tokens {
-                    let upper = tok.to_ascii_uppercase();
-                    if !seen.insert(upper) {
+                    let key = watch_entry_key(tok);
+                    if !seen.insert(key) {
                         continue;
                     }
                     if list.len() >= MAX_WATCH_TICKERS {
@@ -255,10 +262,10 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             if tokens.is_empty() {
                 return Err(ctx.usage(txt.watch_rm_syntax, "/x watch rm btc"));
             }
-            let drop_set: HashSet<String> = tokens.iter().map(|s| s.to_ascii_uppercase()).collect();
+            let drop_set: HashSet<String> = tokens.iter().map(|s| watch_entry_key(s)).collect();
             let kept = ns.update(owner, "symbols", ctx.now_unix, None, |slot| {
                 let mut list = slot.take().unwrap_or_default();
-                list.retain(|s| !drop_set.contains(&s.to_ascii_uppercase()));
+                list.retain(|s| !drop_set.contains(&watch_entry_key(s)));
                 let ret = list.clone();
                 *slot = (!list.is_empty()).then_some(list);
                 Ok(ret)
@@ -282,10 +289,22 @@ mod tests {
     fn parse_various_market_tickers_and_ignores_prices() {
         assert_eq!(resolve_quote_symbol("$100"), None);
         assert_eq!(resolve_quote_symbol("$99.5"), None);
+        assert_eq!(resolve_quote_symbol("$10000"), None);
+        assert_eq!(resolve_quote_symbol("$50000"), None);
+        assert_eq!(resolve_quote_symbol("$100000"), None);
+        assert_eq!(resolve_quote_symbol("$500000"), None);
         assert_eq!(resolve_quote_symbol("$NVDA").unwrap().symbol, "NVDA");
+        assert_eq!(
+            resolve_quote_symbol("$DOGE-USD").unwrap().symbol,
+            "DOGE-USD"
+        );
         assert_eq!(resolve_quote_symbol("$00700").unwrap().symbol, "0700.HK");
         assert_eq!(resolve_quote_symbol("$600519").unwrap().symbol, "600519.SS");
         assert_eq!(resolve_quote_symbol("$btc").unwrap().symbol, "BTC-USD");
+
+        assert_eq!(normalize_watch_inputs("btc"), vec!["$BTC-USD"]);
+        assert_eq!(watch_entry_key("$btc"), watch_entry_key("$BTC-USD"));
+        assert_eq!(watch_entry_key("600519"), watch_entry_key("$sh600519"));
 
         let parsed = parse_market_query("$NVDA $00700 $600519 $btc").unwrap();
         assert_eq!(parsed.len(), 4);

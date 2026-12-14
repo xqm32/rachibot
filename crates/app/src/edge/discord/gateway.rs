@@ -155,6 +155,8 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                     sess.session_id.clear();
                     sess.resume_url.clear();
                     sess.seq = None;
+                } else if !was_healthy {
+                    sess.resume_url.clear();
                 }
                 if was_healthy {
                     retry_delay = Duration::from_secs(1);

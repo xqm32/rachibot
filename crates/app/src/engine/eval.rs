@@ -1,4 +1,4 @@
-//! AI evaluation (streaming, buffered, `#vs` multi-model race), S3 upload, and state persistence.
+//! Unified AI streaming evaluation, `#vs` multi-model arena, S3 media upload, and state persistence.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -10,19 +10,20 @@ use futures_util::{
     future::{join_all, try_join_all},
 };
 use rb_core::media::uuid_v7;
+use rb_core::time::now_unix_secs;
 use rb_core::{
-    DomainError, ErrorKind, ImageFile, MAX_HISTORY_TEXT_BYTES, Message, Part, Reply, Result, Role,
-    SessionKey, TurnEvent, Usage,
+    DomainError, ErrorKind, ImageFile, ImageOptions, MAX_HISTORY_TEXT_BYTES, Message, Part, Reply,
+    Result, Role, SessionKey, Target, TurnEvent, Usage,
 };
 use smallvec::smallvec;
 use tracing::Instrument as _;
 
 use crate::engine::plan::{
-    ContenderOutput, ResolvedAIPlan, aggregate_versus_usage, build_judge_prompt,
+    ContenderOutput, ExecutionPlan, StandardPlan, aggregate_versus_usage, build_judge_prompt,
     extract_image_options, format_contender_label, format_versus_result, validate_target,
 };
 use crate::infra::{GenerateRequest, ProviderEvent, Runtime};
-use rb_core::time::now_unix_secs;
+use crate::skills::PostProcessor;
 
 const CONTEXT_TTL_SECS: i64 = 2 * 3600;
 const USAGE_TTL_SECS: i64 = 30 * 86400;
@@ -38,8 +39,10 @@ impl<T> AbortHandlesOnDrop<T> {
         self.0.push_back(handle);
     }
 
-    fn pop_front(&mut self) -> Option<tokio::task::JoinHandle<T>> {
-        self.0.pop_front()
+    async fn next_result(&mut self) -> Option<std::result::Result<T, tokio::task::JoinError>> {
+        let res = self.0.front_mut()?.await;
+        let _ = self.0.pop_front();
+        Some(res)
     }
 
     fn len(&self) -> usize {
@@ -57,84 +60,164 @@ impl<T> Drop for AbortHandlesOnDrop<T> {
 
 pub(crate) async fn stream_ai_plan(
     rt: Arc<Runtime>,
-    plan: ResolvedAIPlan,
+    plan: ExecutionPlan,
     tx: tokio::sync::mpsc::Sender<Result<TurnEvent>>,
 ) -> bool {
+    let target_spec = plan.target().raw_spec();
+    let is_opencode = matches!(plan, ExecutionPlan::OpenCode(_));
+    let is_versus = matches!(&plan, ExecutionPlan::Standard(s) if !s.versus.is_empty());
     let span = tracing::info_span!(
         "ai.generate",
-        target = %plan.target.raw_spec(),
-        versus = !plan.versus.is_empty(),
+        target = %target_spec,
+        opencode = is_opencode,
+        versus = is_versus,
     );
     stream_ai_plan_inner(rt, plan, tx).instrument(span).await
 }
 
+struct SingleTargetInput<'a> {
+    qq: &'a str,
+    group: &'a str,
+    locale: rb_core::i18n::Locale,
+    target: &'a Target,
+    instructions: &'a [String],
+    messages: &'a [Message],
+    turn_messages: &'a [Message],
+    image_opts: Option<&'a ImageOptions>,
+    jev_rule_yaml: Option<&'a str>,
+    raw_msg: &'a str,
+    raw_ref: &'a str,
+    skip_context: bool,
+    explicit_len: Option<u8>,
+    post_process: Option<PostProcessor>,
+}
+
 async fn stream_ai_plan_inner(
     rt: Arc<Runtime>,
-    plan: ResolvedAIPlan,
+    plan: ExecutionPlan,
     tx: tokio::sync::mpsc::Sender<Result<TurnEvent>>,
 ) -> bool {
-    let loc = plan.locale;
-    if !plan.versus.is_empty() {
-        return match evaluate_versus_and_persist(&rt, plan).await {
-            Ok(reply) => {
-                match &reply {
-                    Reply::Text { text, .. } => {
-                        if !text.is_empty()
-                            && tx
-                                .send(Ok(TurnEvent::Delta(text.clone().into_owned())))
-                                .await
-                                .is_err()
-                        {
-                            return false;
-                        }
-                    }
-                    Reply::Images { urls, text } => {
-                        if !text.is_empty()
-                            && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err()
-                        {
-                            return false;
-                        }
-                        for url in urls {
-                            if tx
-                                .send(Ok(TurnEvent::ImageUploaded(url.clone())))
-                                .await
-                                .is_err()
-                            {
-                                return false;
+    match plan {
+        ExecutionPlan::OpenCode(oc) => {
+            stream_single_target(
+                &rt,
+                SingleTargetInput {
+                    qq: &oc.qq,
+                    group: &oc.group,
+                    locale: oc.locale,
+                    target: &oc.target,
+                    instructions: &[],
+                    messages: &[],
+                    turn_messages: &[],
+                    image_opts: None,
+                    jev_rule_yaml: None,
+                    raw_msg: &oc.raw_msg,
+                    raw_ref: &oc.raw_ref,
+                    skip_context: true,
+                    explicit_len: None,
+                    post_process: None,
+                },
+                &tx,
+            )
+            .await
+        }
+        ExecutionPlan::Standard(sp) => {
+            let sp = *sp;
+            let loc = sp.locale;
+            if !sp.versus.is_empty() {
+                return match evaluate_versus_and_persist(&rt, sp).await {
+                    Ok(reply) => {
+                        match &reply {
+                            Reply::Text { text, .. } => {
+                                if !text.is_empty()
+                                    && tx
+                                        .send(Ok(TurnEvent::Delta(text.clone().into_owned())))
+                                        .await
+                                        .is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                            Reply::Images { urls, text } => {
+                                if !text.is_empty()
+                                    && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err()
+                                {
+                                    return false;
+                                }
+                                for url in urls {
+                                    if tx
+                                        .send(Ok(TurnEvent::ImageUploaded(url.clone())))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                            Reply::Json(val) => {
+                                if tx
+                                    .send(Ok(TurnEvent::Delta(val.to_string())))
+                                    .await
+                                    .is_err()
+                                {
+                                    return false;
+                                }
                             }
                         }
+                        let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
+                        true
                     }
-                    Reply::Json(val) => {
-                        if tx
-                            .send(Ok(TurnEvent::Delta(val.to_string())))
-                            .await
-                            .is_err()
-                        {
-                            return false;
-                        }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.with_locale(loc))).await;
+                        false
                     }
-                }
-                let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
-                true
+                };
             }
-            Err(err) => {
-                let _ = tx.send(Err(err.with_locale(loc))).await;
-                false
-            }
-        };
+
+            stream_single_target(
+                &rt,
+                SingleTargetInput {
+                    qq: &sp.qq,
+                    group: &sp.group,
+                    locale: loc,
+                    target: &sp.target,
+                    instructions: &sp.instructions,
+                    messages: &sp.all_messages,
+                    turn_messages: &sp.turn_messages,
+                    image_opts: sp.image_opts.as_ref(),
+                    jev_rule_yaml: sp.jev_rule_yaml.as_deref(),
+                    raw_msg: &sp.raw_msg,
+                    raw_ref: &sp.raw_ref,
+                    skip_context: sp.skip_context,
+                    explicit_len: sp.explicit_len,
+                    post_process: sp.post_process,
+                },
+                &tx,
+            )
+            .await
+        }
     }
+}
+
+async fn stream_single_target(
+    rt: &Arc<Runtime>,
+    input: SingleTargetInput<'_>,
+    tx: &tokio::sync::mpsc::Sender<Result<TurnEvent>>,
+) -> bool {
+    let loc = input.locale;
+    let has_post_process = input.post_process.is_some();
 
     let mut prov_stream = match rt
         .providers
         .generate_stream(GenerateRequest {
-            target: &plan.target,
-            instructions: &plan.instructions,
-            messages: &plan.all_messages,
-            image_opts: plan.image_opts.as_ref(),
-            jev_rule_yaml: plan.jev_rule_yaml.as_deref(),
-            raw_msg: &plan.raw_msg,
-            raw_ref: &plan.raw_ref,
-            user_id: &plan.qq,
+            target: input.target,
+            instructions: input.instructions,
+            messages: input.messages,
+            image_opts: input.image_opts,
+            jev_rule_yaml: input.jev_rule_yaml,
+            raw_msg: input.raw_msg,
+            raw_ref: input.raw_ref,
+            user_id: input.qq,
         })
         .await
     {
@@ -148,20 +231,18 @@ async fn stream_ai_plan_inner(
     let mut text = String::new();
     let mut upload_handles = AbortHandlesOnDrop::new();
     let mut usage = Usage::default();
-    let mut model_id = plan.target.raw_spec().to_string();
+    let mut model_id = input.target.raw_spec().to_string();
 
     while let Some(ev) = prov_stream.next().await {
         match ev {
             Ok(ProviderEvent::Delta(chunk)) => {
                 text.push_str(&chunk);
-                if plan.post_process.is_none()
-                    && tx.send(Ok(TurnEvent::Delta(chunk))).await.is_err()
-                {
+                if !has_post_process && tx.send(Ok(TurnEvent::Delta(chunk))).await.is_err() {
                     return false;
                 }
             }
             Ok(ProviderEvent::Image(img)) => {
-                upload_handles.push(tokio::spawn(upload_single_image(Arc::clone(&rt), img)));
+                upload_handles.push(tokio::spawn(upload_single_image(Arc::clone(rt), img)));
             }
             Ok(ProviderEvent::Usage(u)) => {
                 usage.input_tokens = usage.input_tokens.max(u.input_tokens);
@@ -183,16 +264,30 @@ async fn stream_ai_plan_inner(
         }
     }
 
-    if let Some(pp) = &plan.post_process {
-        text = pp(text);
+    if let Some(pp) = input.post_process {
+        let raw_text = std::mem::take(&mut text);
+        match tokio::task::spawn_blocking(move || pp(raw_text)).await {
+            Ok(processed) => {
+                text = processed;
+            }
+            Err(join_err) => {
+                let _ = tx
+                    .send(Err(DomainError::internal(format!(
+                        "post-process task failed: {join_err}"
+                    ))
+                    .with_locale(loc)))
+                    .await;
+                return false;
+            }
+        }
         if !text.is_empty() && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err() {
             return false;
         }
     }
 
     let mut urls = Vec::with_capacity(upload_handles.len());
-    while let Some(handle) = upload_handles.pop_front() {
-        let url = match handle.await {
+    while let Some(join_res) = upload_handles.next_result().await {
+        let url = match join_res {
             Ok(Ok(url)) => url,
             Ok(Err(err)) => {
                 let _ = tx.send(Err(err.with_locale(loc))).await;
@@ -218,7 +313,21 @@ async fn stream_ai_plan_inner(
         urls.push(url);
     }
 
-    persist_turn_state(&rt, &plan, &text, &model_id, &usage).await;
+    persist_turn_state(
+        rt,
+        PersistTurnInput {
+            qq: input.qq,
+            group: input.group,
+            skip_context: input.skip_context,
+            explicit_len: input.explicit_len,
+            turn_messages: input.turn_messages,
+            assistant_text: &text,
+            image_count: urls.len(),
+            model_id: &model_id,
+            usage: &usage,
+        },
+    )
+    .await;
     let reply = finalize_reply(urls, text);
     let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
     true
@@ -229,57 +338,7 @@ static VERSUS_ALL_FAILED: rb_core::i18n::LocaleTable<&'static str> = rb_core::i1
     en: &"All contenders failed",
 };
 
-/// Evaluates `plan` into [`Reply`] for buffered/`race` execution.
-pub(crate) async fn evaluate_ai_plan(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Reply> {
-    let span = tracing::info_span!(
-        "ai.generate",
-        target = %plan.target.raw_spec(),
-        versus = !plan.versus.is_empty(),
-    );
-    evaluate_ai_plan_inner(rt, plan).instrument(span).await
-}
-
-async fn evaluate_ai_plan_inner(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Reply> {
-    let loc = plan.locale;
-    if !plan.versus.is_empty() {
-        return evaluate_versus_and_persist(rt, plan)
-            .await
-            .map_err(|e| e.with_locale(loc));
-    }
-
-    let out = rt
-        .providers
-        .generate(GenerateRequest {
-            target: &plan.target,
-            instructions: &plan.instructions,
-            messages: &plan.all_messages,
-            image_opts: plan.image_opts.as_ref(),
-            jev_rule_yaml: plan.jev_rule_yaml.as_deref(),
-            raw_msg: &plan.raw_msg,
-            raw_ref: &plan.raw_ref,
-            user_id: &plan.qq,
-        })
-        .await
-        .map_err(|e| e.with_locale(loc))?;
-
-    let text = match &plan.post_process {
-        Some(pp) => pp(out.text),
-        None => out.text,
-    };
-    let model_id = if out.model_id.is_empty() {
-        plan.target.raw_spec().to_string()
-    } else {
-        out.model_id
-    };
-
-    let urls = upload_images_and_drop(rt, out.images)
-        .await
-        .map_err(|e| e.with_locale(loc))?;
-    persist_turn_state(rt, &plan, &text, &model_id, &out.usage).await;
-    Ok(finalize_reply(urls, text))
-}
-
-async fn evaluate_versus_and_persist(rt: &Runtime, plan: ResolvedAIPlan) -> Result<Reply> {
+async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result<Reply> {
     let mut targets = Vec::with_capacity(1 + plan.versus.len());
     targets.push(plan.target.clone());
     targets.extend(plan.versus.iter().cloned());
@@ -395,7 +454,21 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: ResolvedAIPlan) -> Resu
     let urls = upload_images_and_drop(rt, all_images)
         .await
         .map_err(|e| e.with_locale(plan.locale))?;
-    persist_turn_state(rt, &plan, &combined, &model_id, &total_usage).await;
+    persist_turn_state(
+        rt,
+        PersistTurnInput {
+            qq: &plan.qq,
+            group: &plan.group,
+            skip_context: plan.skip_context,
+            explicit_len: plan.explicit_len,
+            turn_messages: &plan.turn_messages,
+            assistant_text: &combined,
+            image_count: urls.len(),
+            model_id: &model_id,
+            usage: &total_usage,
+        },
+    )
+    .await;
     Ok(finalize_reply(urls, combined))
 }
 
@@ -405,7 +478,7 @@ async fn upload_image_to_s3(rt: &Runtime, img: ImageFile) -> Result<String> {
     let content_type = img.media_type;
     // Move `img.data` directly into S3 PutObject so the buffer is dropped immediately after upload.
     rt.s3.put(&key, img.data, &content_type).await?;
-    rt.s3.presign_get(&key, Duration::from_secs(3600))
+    rt.s3.presign_get(&key, Duration::from_hours(1))
 }
 
 async fn upload_single_image(rt: Arc<Runtime>, img: ImageFile) -> Result<String> {
@@ -441,24 +514,40 @@ fn finalize_reply(urls: Vec<String>, text: String) -> Reply {
     }
 }
 
-async fn persist_turn_state(
-    rt: &Runtime,
-    plan: &ResolvedAIPlan,
-    assistant_text: &str,
-    model_id: &str,
-    usage: &Usage,
-) {
+struct PersistTurnInput<'a> {
+    qq: &'a str,
+    group: &'a str,
+    skip_context: bool,
+    explicit_len: Option<u8>,
+    turn_messages: &'a [Message],
+    assistant_text: &'a str,
+    image_count: usize,
+    model_id: &'a str,
+    usage: &'a Usage,
+}
+
+async fn persist_turn_state(rt: &Runtime, input: PersistTurnInput<'_>) {
     let db = rt.db.clone();
-    let qq = plan.qq.clone();
-    let group = plan.group.clone();
-    let skip_context = plan.skip_context;
-    let effective_len = (!skip_context).then_some(plan.explicit_len).flatten();
-    let serialized_turn = if !skip_context && !assistant_text.trim().is_empty() {
-        let mut turn = plan.turn_messages.clone();
+    let qq = input.qq.to_string();
+    let group = input.group.to_string();
+    let skip_context = input.skip_context;
+    let effective_len = (!skip_context).then_some(input.explicit_len).flatten();
+    let history_text: Option<String> = if skip_context {
+        None
+    } else if !input.assistant_text.trim().is_empty() {
+        Some(input.assistant_text.to_string())
+    } else if input.image_count > 0 {
+        Some(format!("[Generated {} image(s)]", input.image_count))
+    } else {
+        None
+    };
+
+    let serialized_turn = if let Some(ref content) = history_text {
+        let mut turn = input.turn_messages.to_vec();
         turn.push(Message {
             role: Role::Assistant,
             parts: smallvec![Part::text(rb_core::media::truncate_bytes_utf8(
-                assistant_text,
+                content,
                 MAX_HISTORY_TEXT_BYTES,
             ))],
         });
@@ -472,8 +561,8 @@ async fn persist_turn_state(
     } else {
         None
     };
-    let model_owned = model_id.to_string();
-    let usage_owned = usage.clone();
+    let model_owned = input.model_id.to_string();
+    let usage_owned = input.usage.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let now = now_unix_secs();

@@ -592,18 +592,18 @@ fn parse_der_time(tag: u8, bytes: &[u8]) -> Option<i64> {
         return None;
     }
     let (year, rest) = if tag == 0x17 && s.len() >= 13 {
-        let yy = s[..2].parse::<i64>().ok()?;
-        (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &s[2..])
+        let yy = s.get(..2)?.parse::<i64>().ok()?;
+        (if yy >= 50 { 1900 + yy } else { 2000 + yy }, s.get(2..)?)
     } else if tag == 0x18 && s.len() >= 15 {
-        (s[..4].parse::<i64>().ok()?, &s[4..])
+        (s.get(..4)?.parse::<i64>().ok()?, s.get(4..)?)
     } else {
         return None;
     };
-    let month: u32 = rest[..2].parse().ok()?;
-    let day: u32 = rest[2..4].parse().ok()?;
-    let hour: i64 = rest[4..6].parse().ok()?;
-    let min: i64 = rest[6..8].parse().ok()?;
-    let sec: i64 = rest[8..10].parse().ok()?;
+    let month: u32 = rest.get(..2)?.parse().ok()?;
+    let day: u32 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let min: i64 = rest.get(6..8)?.parse().ok()?;
+    let sec: i64 = rest.get(8..10)?.parse().ok()?;
     if !(1..=12).contains(&month) {
         return None;
     }

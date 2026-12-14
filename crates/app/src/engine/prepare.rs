@@ -1,13 +1,13 @@
-//! Turn preparation pipeline: guard checks, DSL lowering, skill dispatch, alias resolution,
-//! context loading, and `#vs` / `#judge` validation.
+//! Turn preparation pipeline: guard checks, DSL lowering, `OpenCode` isolation fast-path,
+//! extension hooks, alias resolution, context loading, and `#vs` / `#judge` validation.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use futures_util::future::join_all;
-use rb_core::dsl::{Invocation, MAX_CONTEXT_LENGTH, TagSet, parse, peek_raw_header_locale};
-use rb_core::i18n::Locale;
-use rb_core::i18n::LocaleTable;
+use rb_core::dsl::{
+    BuiltinTag, Invocation, MAX_CONTEXT_LENGTH, TagSet, parse, peek_raw_header_locale,
+};
+use rb_core::i18n::{Locale, LocaleTable};
 use rb_core::{
     DomainError, ErrorKind, Message, Part, Reply, Request, Result, Role, SessionKey, Target,
 };
@@ -16,17 +16,16 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::engine::Metrics;
 use crate::engine::guards::Guards;
-use crate::engine::plan::{ResolvedAIPlan, extract_image_options, validate_target};
+use crate::engine::plan::{
+    ExecutionPlan, OpenCodePlan, StandardPlan, extract_image_options, validate_target,
+};
 use crate::infra::Runtime;
-use crate::skills::market::quotes::{extract_market_tokens, format_inline_market_context};
 use crate::skills::{
-    PromptPatch, SkillId, SkillOutcome, dispatch_message, dispatch_resolved, dispatch_tag,
-    lookup_trigger_for_message,
+    PromptPatch, SkillId, SkillOutcome, enrich_inline_context, inspect_bare_context, intercept_turn,
 };
 
 const DEFAULT_CONTEXT_LEN: u8 = 7;
 const MAX_VERSUS_CONTENDERS: usize = 3;
-const MAX_ENRICH_TICKERS: usize = 5;
 
 pub(crate) struct PrepareText {
     pub rate_limited: &'static str,
@@ -49,7 +48,7 @@ pub(crate) static PREPARE_TEXT: LocaleTable<PrepareText> = LocaleTable {
 
 pub(crate) enum TurnPreparation {
     Immediate(Reply),
-    Ai(Box<ResolvedAIPlan>),
+    Ai(ExecutionPlan),
 }
 
 pub(crate) async fn prepare_turn(
@@ -86,6 +85,18 @@ pub(crate) async fn prepare_turn(
         .map_err(|e| e.with_locale(loc))
 }
 
+fn strip_configured_prefix(rt: &Runtime, raw_ref: &str) -> Result<String> {
+    let mut ref_text = raw_ref.to_string();
+    if !ref_text.is_empty()
+        && let Some(prefix) = rt.db.entries().get(EntryKind::Cfg, "prefix")?
+        && !prefix.is_empty()
+        && let Some(stripped) = ref_text.strip_prefix(&prefix)
+    {
+        ref_text = stripped.trim().to_string();
+    }
+    Ok(ref_text)
+}
+
 async fn prepare_turn_localized(
     rt: &Runtime,
     metrics: &Metrics,
@@ -95,39 +106,51 @@ async fn prepare_turn_localized(
 ) -> Result<TurnPreparation> {
     let now = rb_core::time::now_unix_secs();
 
+    // Pre-extension fast-path for explicit `OpenCode` routes: bypass all Stage-1/Stage-2 skills,
+    // `#prompt` instructions, `$TICKER` enrichment, and conversation history.
+    if !inv.tags.has_builtin(BuiltinTag::Vs) {
+        let explicit_chain: Option<SmallVec<[String; 2]>> = if inv.name.is_empty() {
+            find_tag_route(rt, &inv.tags)?.map(|r| smallvec![r])
+        } else {
+            Some(inv.chain.clone())
+        };
+        if let Some(chain) = explicit_chain
+            && let Ok(resolved) = rt
+                .db
+                .entries()
+                .resolve_alias(&chain, usize::from(MAX_CONTEXT_LENGTH))
+            && let Ok(target @ Target::OpenCode { .. }) = Target::parse(&resolved.target_spec)
+        {
+            let ref_text = strip_configured_prefix(rt, &inv.ref_text)?;
+            if inv.attachment.is_none() && ref_text.trim().is_empty() && inv.msg.trim().is_empty() {
+                metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
+                return Ok(TurnPreparation::Immediate(Reply::text(format_alias_chain(
+                    &resolved.chain,
+                ))));
+            }
+            metrics.ai_turns.fetch_add(1, Ordering::Relaxed);
+            return Ok(TurnPreparation::Ai(ExecutionPlan::OpenCode(OpenCodePlan {
+                qq: inv.qq,
+                group: inv.group,
+                locale: loc,
+                target,
+                raw_msg: inv.msg,
+                raw_ref: ref_text,
+                want_memo: inv.tags.has_builtin(BuiltinTag::Memo),
+            })));
+        }
+    }
+
     let mut chain_start: SmallVec<[String; 2]> = inv.chain.clone();
     let mut patch = PromptPatch::default();
     if !inv.escaped {
-        let allow_stage1 = inv.name.is_empty();
-        let outcome = dispatch_stage1(rt, &inv, loc, now, allow_stage1).await?;
-        match outcome {
+        match intercept_turn(rt, &inv, loc, now).await? {
             SkillOutcome::Reply(reply) => {
                 metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
                 return Ok(TurnPreparation::Immediate(reply));
             }
             SkillOutcome::Prompt(p) => patch.merge(*p),
             SkillOutcome::Pass => {}
-        }
-
-        // Concurrent Stage-2 tag enrichers (e.g. `#links`)
-        let tag_futs: Vec<_> = inv
-            .tags
-            .keys()
-            .filter(|tag| SkillId::from_tag(tag).is_some())
-            .map(|tag| {
-                let msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
-                dispatch_tag(tag, rt, &inv, msg, loc, now)
-            })
-            .collect();
-        for res in join_all(tag_futs).await {
-            match res? {
-                SkillOutcome::Reply(reply) => {
-                    metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-                    return Ok(TurnPreparation::Immediate(reply));
-                }
-                SkillOutcome::Prompt(p) => patch.merge(*p),
-                SkillOutcome::Pass => {}
-            }
         }
     }
 
@@ -159,9 +182,9 @@ async fn prepare_turn_localized(
         && patch.route_override.is_none()
     {
         metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-        return Ok(TurnPreparation::Immediate(
-            crate::skills::core::pref::inspect_context(&rt.db, &inv, loc, now)?,
-        ));
+        return Ok(TurnPreparation::Immediate(inspect_bare_context(
+            rt, &inv, loc, now,
+        )?));
     }
 
     let resolved = rt
@@ -181,33 +204,7 @@ async fn prepare_turn_localized(
         }));
     }
 
-    let (image_opts, mut img_consumed) = extract_image_options(&target, &effective_tags);
-    if img_consumed.is_empty() {
-        for vt in &versus {
-            let (_, contender_consumed) = extract_image_options(vt, &effective_tags);
-            if !contender_consumed.is_empty() {
-                img_consumed = contender_consumed;
-                break;
-            }
-        }
-    }
-
-    let mut consumed = patch.consumed_tags;
-    consumed.extend(img_consumed.into_iter().map(str::to_string));
-    consumed.extend(Locale::ALL.iter().map(|l| l.as_str().to_string()));
-    consumed.extend(["lang", "memo"].into_iter().map(str::to_string));
-
-    let mut instructions = patch.system_notes;
-    instructions.extend(load_tag_instructions(rt, &effective_tags, &consumed)?);
-
-    let mut ref_text = inv.ref_text.clone();
-    if !ref_text.is_empty()
-        && let Some(prefix) = rt.db.entries().get(EntryKind::Cfg, "prefix")?
-        && !prefix.is_empty()
-        && let Some(stripped) = ref_text.strip_prefix(&prefix)
-    {
-        ref_text = stripped.trim().to_string();
-    }
+    let ref_text = strip_configured_prefix(rt, &inv.ref_text)?;
 
     if inv.attachment.is_none()
         && patch.extra_parts.is_empty()
@@ -225,6 +222,38 @@ async fn prepare_turn_localized(
         ))));
     }
 
+    let want_memo = effective_tags.has_builtin(BuiltinTag::Memo);
+    if matches!(target, Target::OpenCode { .. }) && versus.is_empty() {
+        let eff_msg = patch.msg_override.unwrap_or(inv.msg);
+        metrics.ai_turns.fetch_add(1, Ordering::Relaxed);
+        return Ok(TurnPreparation::Ai(ExecutionPlan::OpenCode(OpenCodePlan {
+            qq: inv.qq,
+            group: inv.group,
+            locale: loc,
+            target,
+            raw_msg: eff_msg,
+            raw_ref: ref_text,
+            want_memo,
+        })));
+    }
+
+    let (image_opts, mut img_consumed) = extract_image_options(&target, &effective_tags);
+    if img_consumed.is_empty() {
+        for vt in &versus {
+            let (_, contender_consumed) = extract_image_options(vt, &effective_tags);
+            if !contender_consumed.is_empty() {
+                img_consumed = contender_consumed;
+                break;
+            }
+        }
+    }
+
+    let mut consumed = patch.consumed_tags;
+    consumed.extend(img_consumed.into_iter().map(str::to_string));
+
+    let mut instructions = patch.system_notes;
+    instructions.extend(load_tag_instructions(rt, &effective_tags, &consumed)?);
+
     let jev_rule_yaml = validate_target(&target, &instructions)?;
     for vt in &versus {
         let _ = validate_target(vt, &instructions)?;
@@ -232,26 +261,23 @@ async fn prepare_turn_localized(
 
     let stateless_zero = inv.context.length() == Some(0);
     let skip_context = stateless_zero
-        || (patch.skip_context && !inv.context.enabled() && !effective_tags.has("context"));
+        || (patch.skip_context
+            && !inv.context.enabled()
+            && !effective_tags.has_builtin(BuiltinTag::Context));
     let (history, explicit_len) = if skip_context {
         (Vec::new(), None)
     } else {
-        load_context_for_plan(rt, &inv, pref, now)?
+        load_context_for_plan(rt, &inv, &effective_tags, pref, now)?
     };
 
+    let eff_msg_owned = patch.msg_override.take().unwrap_or_else(|| inv.msg.clone());
+    patch.system_notes = Vec::new();
+    patch.consumed_tags = Vec::new();
     if !inv.escaped {
-        let inline_msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
-        let inline_tickers = extract_market_tokens(inline_msg, MAX_ENRICH_TICKERS);
-        if !inline_tickers.is_empty()
-            && let Some(block) =
-                format_inline_market_context(&rt.http.trusted, loc, &inline_tickers).await
-        {
-            patch.extra_parts.push(Part::text(block));
-        }
+        enrich_inline_context(rt, &eff_msg_owned, loc, &mut patch).await;
     }
 
-    let eff_msg = patch.msg_override.as_deref().unwrap_or(&inv.msg);
-    let user_parts = build_user_parts(&inv, patch.extra_parts, eff_msg, &ref_text);
+    let user_parts = build_user_parts(&inv, patch.extra_parts, &eff_msg_owned, &ref_text);
     let turn_messages = vec![Message {
         role: Role::User,
         parts: user_parts,
@@ -259,56 +285,38 @@ async fn prepare_turn_localized(
     let mut all_messages = history;
     all_messages.extend(turn_messages.iter().cloned());
 
-    let want_memo = effective_tags.has("memo");
     let judge_question = if ref_text.is_empty() {
-        eff_msg.to_string()
-    } else if eff_msg.is_empty() {
+        eff_msg_owned.clone()
+    } else if eff_msg_owned.is_empty() {
         ref_text.clone()
     } else {
-        format!("{ref_text}\n\n{eff_msg}")
+        format!("{ref_text}\n\n{eff_msg_owned}")
     };
 
     metrics.ai_turns.fetch_add(1, Ordering::Relaxed);
-    Ok(TurnPreparation::Ai(Box::new(ResolvedAIPlan {
-        qq: inv.qq,
-        group: inv.group,
-        locale: loc,
-        target,
-        image_opts,
-        jev_rule_yaml,
-        versus,
-        judge,
-        effective_tags,
-        instructions: Arc::from(instructions),
-        all_messages: Arc::from(all_messages),
-        turn_messages,
-        raw_msg: eff_msg.to_string(),
-        raw_ref: ref_text,
-        judge_question,
-        want_memo,
-        skip_context,
-        explicit_len,
-        post_process: patch.post_process,
-    })))
-}
-
-async fn dispatch_stage1(
-    rt: &Runtime,
-    inv: &Invocation,
-    loc: Locale,
-    now: i64,
-    allow_all: bool,
-) -> Result<SkillOutcome> {
-    if allow_all {
-        return dispatch_message(rt, inv, &inv.msg, loc, now).await;
-    }
-    let Some((skill, word, arg)) = lookup_trigger_for_message(&inv.msg) else {
-        return Ok(SkillOutcome::Pass);
-    };
-    if !skill.supports_prefixed_model() {
-        return Ok(SkillOutcome::Pass);
-    }
-    dispatch_resolved(rt, inv, skill, word, arg, loc, now).await
+    Ok(TurnPreparation::Ai(ExecutionPlan::Standard(Box::new(
+        StandardPlan {
+            qq: inv.qq,
+            group: inv.group,
+            locale: loc,
+            target,
+            image_opts,
+            jev_rule_yaml,
+            versus,
+            judge,
+            effective_tags,
+            instructions: Arc::from(instructions),
+            all_messages: Arc::from(all_messages),
+            turn_messages,
+            raw_msg: eff_msg_owned,
+            raw_ref: ref_text,
+            judge_question,
+            want_memo,
+            skip_context,
+            explicit_len,
+            post_process: patch.post_process,
+        },
+    ))))
 }
 
 fn resolve_invocation_locale(inv: &Invocation, pref: &UserPref) -> Locale {
@@ -316,12 +324,7 @@ fn resolve_invocation_locale(inv: &Invocation, pref: &UserPref) -> Locale {
 }
 
 fn is_reserved_route_tag(tag: &str) -> bool {
-    Locale::from_tag(tag).is_some()
-        || SkillId::from_tag(tag).is_some()
-        || matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "vs" | "judge" | "context" | "memo" | "lang"
-        )
+    BuiltinTag::is_reserved_key(tag) || SkillId::from_tag(tag).is_some()
 }
 
 fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
@@ -342,10 +345,13 @@ fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
 fn load_context_for_plan(
     rt: &Runtime,
     inv: &Invocation,
+    effective_tags: &TagSet,
     pref: &UserPref,
     now: i64,
 ) -> Result<(Vec<Message>, Option<u8>)> {
-    let enabled = inv.context.enabled() || pref.context_enabled.unwrap_or(false);
+    let enabled = inv.context.enabled()
+        || effective_tags.has_builtin(BuiltinTag::Context)
+        || pref.context_enabled.unwrap_or(false);
     let explicit_len = inv.context.length();
     if !enabled && explicit_len.is_none() {
         return Ok((Vec::new(), None));
@@ -369,9 +375,8 @@ fn load_tag_instructions(rt: &Runtime, tags: &TagSet, consumed: &[String]) -> Re
         .keys()
         .filter(|k| {
             !k.is_empty()
+                && !BuiltinTag::is_reserved_key(k)
                 && !consumed.iter().any(|c| c.eq_ignore_ascii_case(k))
-                && !k.eq_ignore_ascii_case("vs")
-                && !k.eq_ignore_ascii_case("judge")
         })
         .collect();
     if active_keys.is_empty() {

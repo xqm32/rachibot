@@ -147,7 +147,7 @@ impl MemosClient {
         let mut req = self
             .http
             .request(method.clone(), &url)
-            .timeout(std::time::Duration::from_secs(20));
+            .timeout(std::time::Duration::from_secs(10));
         if !self.token.is_empty() {
             req = req.bearer_auth(self.token.as_str());
         }

@@ -113,7 +113,9 @@ fn resolve_arxiv_from_args<'a>(rest: &'a str, ref_text: &str) -> Option<(String,
     if let Some(id) = parse_arxiv_id(first) {
         return Some((id, tail));
     }
-    if let Some(id) = parse_arxiv_id(ref_text) {
+    if let Some(id) =
+        parse_arxiv_id(ref_text).or_else(|| ref_text.split_whitespace().find_map(parse_arxiv_id))
+    {
         return Some((id, rest));
     }
     None
@@ -194,10 +196,16 @@ pub(crate) fn decode_arxiv_atom(
         .filter(|n| !n.is_empty())
         .collect();
     let mut abs_url = format!("https://arxiv.org/abs/{fallback_id}");
-    let mut pdf_url = format!("https://arxiv.org/pdf/{fallback_id}");
+    let mut pdf_url = format!("https://arxiv.org/pdf/{fallback_id}.pdf");
     for l in entry.link {
         if l.title == "pdf" && !l.href.is_empty() {
-            pdf_url = l.href;
+            pdf_url = if l.href.contains("arxiv.org/pdf/")
+                && !rb_core::str_ext::ends_with_ignore_ascii_case(&l.href, ".pdf")
+            {
+                format!("{}.pdf", l.href.trim_end_matches('/'))
+            } else {
+                l.href
+            };
         } else if l.rel == "alternate" && !l.href.is_empty() {
             abs_url = l.href;
         }

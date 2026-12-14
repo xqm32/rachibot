@@ -9,20 +9,18 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::StreamExt;
 use rb_core::i18n::LocaleTable;
 use rb_core::media::{normalize_mime, strip_data_url_prefix};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
 use reqwest::multipart::{Form, Part as MultipartPart};
 use serde::Deserialize;
-use smallvec::SmallVec;
 use tokio::sync::mpsc;
 
 use self::wire::{
     CompletionUsage, DeepSeekCompletionResponse, DeepSeekContentOut, DeepSeekContentPartOut,
     DeepSeekImageUrlOut, DeepSeekMessageOut, DeepSeekStreamChunk, MediaBytes, MediaPayloadOut,
     build_chat_request_payload, default_filename_for_mime, file_upload_purpose,
-    filename_from_url_or_mime, has_image_extension, is_deepseek_image_mime,
+    has_image_extension, is_deepseek_image_mime, resolve_upload_filename,
 };
 pub use self::wire::{DeepSeekBalance, DeepSeekBalanceInfo};
 use crate::config::Secret;
@@ -31,9 +29,9 @@ use crate::infra::http::{
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
-    SseFrameParser, encode_json_with_capacity, estimate_base64_json_bytes,
+    SseBatchReader, StreamFinishGuard, encode_json_with_capacity, estimate_base64_json_bytes,
     format_upstream_error_obj, map_decode_error, map_http_status_error, map_transport_error,
-    missing_api_key, read_error_body,
+    missing_api_key, normalize_transcript, read_error_body,
 };
 use crate::infra::providers::{GenerateOutput, ProviderEvent, ProviderStream};
 use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
@@ -82,36 +80,32 @@ async fn emit_deepseek_chunk(
     parsed: DeepSeekStreamChunk,
     tx: &mpsc::Sender<Result<ProviderEvent>>,
     last_model: &mut String,
-    saw_text: &mut bool,
-    saw_content_filter: &mut bool,
-) -> ControlFlow<()> {
+    guard: &mut StreamFinishGuard,
+) -> ControlFlow<Option<DomainError>> {
     if !parsed.model.is_empty() {
         *last_model = parsed.model;
     }
     if let Some(err_obj) = parsed.error {
-        let _ = tx
-            .send(Err(format_upstream_error_obj("DeepSeek", &err_obj)))
-            .await;
-        return ControlFlow::Break(());
+        return ControlFlow::Break(Some(format_upstream_error_obj("DeepSeek", &err_obj)));
     }
     if let Some(choice) = parsed.choices.into_iter().next() {
         if choice.finish_reason.as_deref() == Some("content_filter") {
-            *saw_content_filter = true;
+            guard.record_safety_block(content_filtered_error());
         }
         if let Some(content) = choice.delta.content
             && !content.is_empty()
         {
-            *saw_text = true;
+            guard.record_text(&content);
             if tx.send(Ok(ProviderEvent::Delta(content))).await.is_err() {
-                return ControlFlow::Break(());
+                return ControlFlow::Break(None);
             }
         }
         if let Some(refusal) = choice.delta.refusal
             && !refusal.is_empty()
         {
-            *saw_text = true;
+            guard.record_text(&refusal);
             if tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err() {
-                return ControlFlow::Break(());
+                return ControlFlow::Break(None);
             }
         }
     }
@@ -121,7 +115,7 @@ async fn emit_deepseek_chunk(
             .await
             .is_err()
     {
-        return ControlFlow::Break(());
+        return ControlFlow::Break(None);
     }
     ControlFlow::Continue(())
 }
@@ -349,7 +343,7 @@ impl DeepSeekClient {
                                 },
                             });
                         } else {
-                            let filename = filename_from_url_or_mime(url, &resolved_mime);
+                            let filename = resolve_upload_filename(url, &resolved_mime);
                             let purpose = file_upload_purpose(&resolved_mime);
                             let file_id =
                                 self.upload_document_file(data, &filename, purpose).await?;
@@ -397,14 +391,27 @@ impl DeepSeekClient {
         Ok((out, extra_cap))
     }
 
+    async fn serialize_chat_request(
+        &self,
+        req: &DeepSeekRequest<'_>,
+        stream: bool,
+    ) -> Result<Vec<u8>> {
+        let (norm_inst, norm_msgs) = normalize_transcript(req.instructions, req.messages);
+        let norm_req = DeepSeekRequest {
+            model: req.model,
+            variant: req.variant,
+            instructions: &norm_inst,
+            messages: &norm_msgs,
+        };
+        let (messages, extra_cap) = self.build_messages(&norm_req).await?;
+        let body = build_chat_request_payload(req.model, req.variant, messages, stream);
+        encode_json_with_capacity(&body, extra_cap, "DeepSeek")
+    }
+
     /// Buffered chat completion (`/chat/completions`).
     pub async fn generate(&self, req: DeepSeekRequest<'_>) -> Result<GenerateOutput> {
         self.require_ready()?;
-        let req_bytes = {
-            let (messages, extra_cap) = self.build_messages(&req).await?;
-            let body = build_chat_request_payload(req.model, req.variant, messages, false);
-            encode_json_with_capacity(&body, extra_cap, "DeepSeek")?
-        };
+        let req_bytes = self.serialize_chat_request(&req, false).await?;
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self
             .http
@@ -441,16 +448,16 @@ impl DeepSeekClient {
                 &[("service", "DeepSeek")],
             ));
         };
+        if choice.finish_reason.as_deref() == Some("content_filter") {
+            return Err(content_filtered_error());
+        }
         let mut text = choice.message.content.unwrap_or_default();
         if text.is_empty()
             && let Some(refusal) = choice.message.refusal
         {
             text = refusal;
         }
-        if text.is_empty() {
-            if choice.finish_reason.as_deref() == Some("content_filter") {
-                return Err(content_filtered_error());
-            }
+        if text.trim().is_empty() {
             return Err(DomainError::i18n_tpl(
                 ErrorKind::Unavailable,
                 |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
@@ -475,11 +482,7 @@ impl DeepSeekClient {
     /// Real-time SSE streaming chat completion (`/chat/completions` with `stream: true`).
     pub async fn generate_stream(&self, req: DeepSeekRequest<'_>) -> Result<ProviderStream> {
         self.require_ready()?;
-        let req_bytes = {
-            let (messages, extra_cap) = self.build_messages(&req).await?;
-            let body = build_chat_request_payload(req.model, req.variant, messages, true);
-            encode_json_with_capacity(&body, extra_cap, "DeepSeek")?
-        };
+        let req_bytes = self.serialize_chat_request(&req, true).await?;
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self
             .http
@@ -506,80 +509,48 @@ impl DeepSeekClient {
         Ok(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
-                let mut byte_stream = resp.bytes_stream();
-                let mut sse = SseFrameParser::default();
+                let mut reader = SseBatchReader::new("DeepSeek", resp);
                 let mut last_model = fallback_model;
-                let mut saw_text = false;
-                let mut saw_content_filter = false;
+                let mut guard = StreamFinishGuard::default();
+                let mut batch: Vec<DeepSeekStreamChunk> = Vec::with_capacity(8);
 
-                while let Some(chunk_res) = byte_stream.next().await {
-                    let chunk = match chunk_res {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = tx.send(Err(map_transport_error("DeepSeek", &e))).await;
-                            return;
-                        }
-                    };
-                    let mut parsed_batch: SmallVec<[DeepSeekStreamChunk; 4]> = SmallVec::new();
-                    let parse_res = sse.for_each_data(&chunk, |raw_json| {
-                        let parsed: DeepSeekStreamChunk = serde_json::from_str(raw_json)
-                            .map_err(|e| map_decode_error("DeepSeek", e))?;
-                        parsed_batch.push(parsed);
-                        Ok(())
-                    });
-                    if let Err(err) = parse_res {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
-                    for parsed in parsed_batch {
-                        if emit_deepseek_chunk(
-                            parsed,
-                            &tx,
-                            &mut last_model,
-                            &mut saw_text,
-                            &mut saw_content_filter,
-                        )
+                loop {
+                    match reader
+                        .next_batch(&mut batch, |raw_json, out| {
+                            let parsed: DeepSeekStreamChunk = serde_json::from_str(raw_json)
+                                .map_err(|e| map_decode_error("DeepSeek", e))?;
+                            out.push(parsed);
+                            Ok(())
+                        })
                         .await
-                        .is_break()
-                        {
+                    {
+                        Ok(true) => {
+                            for parsed in batch.drain(..) {
+                                if let ControlFlow::Break(maybe_err) =
+                                    emit_deepseek_chunk(parsed, &tx, &mut last_model, &mut guard)
+                                        .await
+                                {
+                                    if let Some(err) = maybe_err {
+                                        let _ = tx.send(Err(err)).await;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
                             return;
                         }
                     }
                 }
-                let mut tail_batch: SmallVec<[DeepSeekStreamChunk; 2]> = SmallVec::new();
-                if let Err(err) = sse.finish_with(|tail| {
-                    let parsed: DeepSeekStreamChunk =
-                        serde_json::from_str(tail).map_err(|e| map_decode_error("DeepSeek", e))?;
-                    tail_batch.push(parsed);
-                    Ok(())
-                }) {
-                    let _ = tx.send(Err(err)).await;
-                    return;
-                }
-                for parsed in tail_batch {
-                    if emit_deepseek_chunk(
-                        parsed,
-                        &tx,
-                        &mut last_model,
-                        &mut saw_text,
-                        &mut saw_content_filter,
+                if let Err(err) = guard.finish(|| {
+                    DomainError::i18n_tpl(
+                        ErrorKind::Unavailable,
+                        |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
+                        &[("service", "DeepSeek")],
                     )
-                    .await
-                    .is_break()
-                    {
-                        return;
-                    }
-                }
-                if !saw_text {
-                    let err = if saw_content_filter {
-                        content_filtered_error()
-                    } else {
-                        DomainError::i18n_tpl(
-                            ErrorKind::Unavailable,
-                            |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
-                            &[("service", "DeepSeek")],
-                        )
-                    };
+                }) {
                     let _ = tx.send(Err(err)).await;
                     return;
                 }
@@ -654,6 +625,7 @@ impl DeepSeekClient {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

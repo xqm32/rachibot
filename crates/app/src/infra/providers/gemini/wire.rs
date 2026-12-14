@@ -10,7 +10,7 @@ use rb_core::types::ImageOptions;
 use rb_core::{DomainError, ErrorKind, ImageFile, Result, Usage};
 use serde::{Deserialize, Serialize};
 
-use crate::infra::providers::transport::{MediaBytes, map_decode_error};
+use crate::infra::providers::transport::{MediaBytes, StreamFinishGuard, map_decode_error};
 use crate::infra::providers::{GenerateOutput, ProviderEvent};
 
 struct GeminiText {
@@ -282,7 +282,7 @@ fn check_gemini_error(err: Option<&GeminiErrorPayload>) -> Result<()> {
 pub(super) struct SseChunkState {
     pub(super) model: String,
     pub(super) saw_candidate: bool,
-    pub(super) saw_output: bool,
+    pub(super) guard: StreamFinishGuard,
     pub(super) last_usage: Option<Usage>,
     pub(super) last_finish_reason: Option<String>,
 }
@@ -292,20 +292,32 @@ impl SseChunkState {
         Self {
             model,
             saw_candidate: false,
-            saw_output: false,
+            guard: StreamFinishGuard::default(),
             last_usage: None,
             last_finish_reason: None,
         }
     }
-}
 
-pub(super) fn empty_stream_error(st: &SseChunkState) -> DomainError {
-    if st.saw_candidate {
-        DomainError::i18n(ErrorKind::Unavailable, |loc| {
-            TEXT.get(loc).no_text_or_images
-        })
-    } else {
-        DomainError::i18n(ErrorKind::Unavailable, |loc| TEXT.get(loc).no_candidates)
+    pub(super) fn finish(self) -> Result<(String, Option<Usage>)> {
+        let saw_candidate = self.saw_candidate;
+        let last_finish_reason = self.last_finish_reason;
+        let model = self.model;
+        let usage = self.last_usage;
+        self.guard.finish(|| {
+            if let Some(reason) = last_finish_reason.as_deref()
+                && reason != "STOP"
+            {
+                return classify_finish_reason(reason);
+            }
+            if saw_candidate {
+                DomainError::i18n(ErrorKind::Unavailable, |loc| {
+                    TEXT.get(loc).no_text_or_images
+                })
+            } else {
+                DomainError::i18n(ErrorKind::Unavailable, |loc| TEXT.get(loc).no_candidates)
+            }
+        })?;
+        Ok((model, usage))
     }
 }
 
@@ -314,22 +326,24 @@ pub(super) fn parse_full_response(
     resp: GeminiResponse<'_>,
 ) -> Result<GenerateOutput> {
     check_gemini_error(resp.error.as_ref())?;
-    if resp.candidates.is_empty() {
-        if let Some(fb) = resp.prompt_feedback
-            && !fb.block_reason.is_empty()
-        {
-            return Err(DomainError::i18n_tpl(
-                ErrorKind::InvalidInput,
-                |loc| TEXT.get(loc).prompt_blocked,
-                &[("reason", &fb.block_reason)],
-            ));
-        }
+    if let Some(fb) = resp.prompt_feedback.as_ref()
+        && !fb.block_reason.is_empty()
+    {
+        return Err(DomainError::i18n_tpl(
+            ErrorKind::InvalidInput,
+            |loc| TEXT.get(loc).prompt_blocked,
+            &[("reason", &fb.block_reason)],
+        ));
+    }
+    let Some(cand) = resp.candidates.first() else {
         return Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
             TEXT.get(loc).no_candidates
         }));
+    };
+    if is_safety_finish_reason(&cand.finish_reason) {
+        return Err(classify_finish_reason(&cand.finish_reason));
     }
 
-    let cand = &resp.candidates[0];
     let mut text = String::new();
     let mut images = Vec::new();
     if let Some(content) = &cand.content {
@@ -356,7 +370,7 @@ pub(super) fn parse_full_response(
         }
     }
 
-    if text.is_empty() && images.is_empty() {
+    if text.trim().is_empty() && images.is_empty() {
         if !cand.finish_reason.is_empty() && cand.finish_reason != "STOP" {
             return Err(classify_finish_reason(&cand.finish_reason));
         }
@@ -386,17 +400,30 @@ pub(super) fn parse_full_response(
 pub(super) fn parse_sse_chunk(
     raw_json: &str,
     st: &mut SseChunkState,
-) -> Result<Vec<ProviderEvent>> {
+    events: &mut Vec<ProviderEvent>,
+) -> Result<()> {
     let chunk: GeminiResponse<'_> =
         serde_json::from_str(raw_json).map_err(|e| map_decode_error("Gemini", e))?;
     check_gemini_error(chunk.error.as_ref())?;
     if !chunk.model_version.is_empty() {
         st.model = chunk.model_version;
     }
-    let mut events = Vec::new();
+    if let Some(fb) = chunk.prompt_feedback
+        && !fb.block_reason.is_empty()
+    {
+        return Err(DomainError::i18n_tpl(
+            ErrorKind::InvalidInput,
+            |loc| TEXT.get(loc).prompt_blocked,
+            &[("reason", &fb.block_reason)],
+        ));
+    }
     if let Some(cand) = chunk.candidates.into_iter().next() {
         st.saw_candidate = true;
         if !cand.finish_reason.is_empty() {
+            if is_safety_finish_reason(&cand.finish_reason) {
+                st.guard
+                    .record_safety_block(classify_finish_reason(&cand.finish_reason));
+            }
             st.last_finish_reason = Some(cand.finish_reason);
         }
         if let Some(content) = cand.content {
@@ -405,7 +432,7 @@ pub(super) fn parse_sse_chunk(
                     continue;
                 }
                 if !part.text.is_empty() {
-                    st.saw_output = true;
+                    st.guard.record_text(&part.text);
                     events.push(ProviderEvent::Delta(part.text.into_owned()));
                 }
                 if let Some(inline) = part.inline_data
@@ -415,7 +442,7 @@ pub(super) fn parse_sse_chunk(
                     if ct.starts_with("image/")
                         && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
                     {
-                        st.saw_output = true;
+                        st.guard.record_image();
                         events.push(ProviderEvent::Image(ImageFile {
                             media_type: ct,
                             data: Bytes::from(decoded),
@@ -424,41 +451,40 @@ pub(super) fn parse_sse_chunk(
                 }
             }
         }
-    } else if !st.saw_candidate
-        && let Some(fb) = chunk.prompt_feedback
-        && !fb.block_reason.is_empty()
-    {
-        return Err(DomainError::i18n_tpl(
-            ErrorKind::InvalidInput,
-            |loc| TEXT.get(loc).prompt_blocked,
-            &[("reason", &fb.block_reason)],
-        ));
     }
 
     if let Some(u) = chunk.usage_metadata {
         st.last_usage = Some(u.into_domain());
     }
-    Ok(events)
+    Ok(())
+}
+
+pub(super) fn is_safety_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SAFETY"
+            | "PROHIBITED_CONTENT"
+            | "BLOCKLIST"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "RECITATION"
+    )
 }
 
 pub(super) fn classify_finish_reason(reason: &str) -> DomainError {
-    match reason {
-        "SAFETY"
-        | "PROHIBITED_CONTENT"
-        | "BLOCKLIST"
-        | "SPII"
-        | "IMAGE_SAFETY"
-        | "IMAGE_PROHIBITED_CONTENT"
-        | "RECITATION" => DomainError::i18n_tpl(
+    if is_safety_finish_reason(reason) {
+        DomainError::i18n_tpl(
             ErrorKind::InvalidInput,
             |loc| TEXT.get(loc).response_blocked,
             &[("reason", reason)],
-        ),
-        _ => DomainError::i18n_tpl(
+        )
+    } else {
+        DomainError::i18n_tpl(
             ErrorKind::Unavailable,
             |loc| TEXT.get(loc).stopped_without_text,
             &[("reason", reason)],
-        ),
+        )
     }
 }
 
@@ -474,23 +500,54 @@ mod tests {
         assert!(!supports_image_search_grounding("gemini-2.5-flash-image"));
 
         let mut st = SseChunkState::new("gemini-2.5-pro".to_string());
-        let evs = parse_sse_chunk(
+        let mut evs = Vec::new();
+        parse_sse_chunk(
             r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"hello!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},"modelVersion":"gemini-2.5-pro-001"}"#,
             &mut st,
+            &mut evs,
         )
         .unwrap();
         assert_eq!(st.model, "gemini-2.5-pro-001");
-        assert!(st.saw_output);
         assert_eq!(st.last_finish_reason.as_deref(), Some("STOP"));
         assert_eq!(evs.len(), 1);
         assert!(matches!(&evs[0], ProviderEvent::Delta(t) if t == "hello!"));
         assert_eq!(st.last_usage.as_ref().unwrap().total_tokens, 7);
+        assert!(st.finish().is_ok());
 
+        let mut err_st = SseChunkState::new("gemini-2.5-pro".to_string());
         let err = parse_sse_chunk(
             r#"{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#,
-            &mut st,
+            &mut err_st,
+            &mut evs,
         )
         .unwrap_err();
         assert!(err.user_message().contains("quota exceeded"));
+    }
+
+    #[test]
+    fn mid_stream_and_buffered_safety_blocks_override_partial_text() {
+        let mut st = SseChunkState::new("gemini-2.5-flash".to_string());
+        let mut evs = Vec::new();
+        parse_sse_chunk(
+            r#"{"candidates":[{"content":{"parts":[{"text":"partial answer "}]}}]}"#,
+            &mut st,
+            &mut evs,
+        )
+        .unwrap();
+        parse_sse_chunk(
+            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
+            &mut st,
+            &mut evs,
+        )
+        .unwrap();
+        let err = st.finish().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let full: GeminiResponse<'_> = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"RECITATION"}]}"#,
+        )
+        .unwrap();
+        let full_err = parse_full_response("gemini-2.5-flash", full).unwrap_err();
+        assert_eq!(full_err.kind(), ErrorKind::InvalidInput);
     }
 }

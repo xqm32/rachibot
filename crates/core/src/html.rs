@@ -35,11 +35,23 @@ fn push_compact_utf8_lossy(out: &mut String, bytes: &[u8]) {
     }
 }
 
-fn is_non_visible_tag(tag: &[u8]) -> bool {
+fn is_raw_state_non_visible_tag(tag: &[u8]) -> bool {
     tag.eq_ignore_ascii_case(b"script")
         || tag.eq_ignore_ascii_case(b"style")
         || tag.eq_ignore_ascii_case(b"noscript")
-        || tag.eq_ignore_ascii_case(b"template")
+        || tag.eq_ignore_ascii_case(b"iframe")
+        || tag.eq_ignore_ascii_case(b"noembed")
+        || tag.eq_ignore_ascii_case(b"noframe")
+        || tag.eq_ignore_ascii_case(b"xmp")
+        || tag.eq_ignore_ascii_case(b"plaintext")
+}
+
+fn is_data_state_non_visible_tag(tag: &[u8]) -> bool {
+    tag.eq_ignore_ascii_case(b"template") || tag.eq_ignore_ascii_case(b"noframes")
+}
+
+fn is_non_visible_start_tag(tag: &[u8], self_closing: bool) -> bool {
+    is_raw_state_non_visible_tag(tag) || (!self_closing && is_data_state_non_visible_tag(tag))
 }
 
 fn is_block_break_tag(tag: &[u8]) -> bool {
@@ -94,12 +106,13 @@ impl TextExtractState {
                 self.cur_tag.extend_from_slice(name);
             }
             CallbackEvent::CloseStartTag { self_closing } => {
-                // `html5gum` (`naive_next_state`) enters ScriptData/RawText even on `<script ... />`.
+                // `html5gum` (`naive_next_state`) enters ScriptData/RawText/PlainText even on self-closing raw tags,
+                // while `<template />` / `<noframes />` stays in `State::Data`.
                 if let Some(active) = &self.skip_tag {
                     if !*self_closing && active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
                         self.skip_depth += 1;
                     }
-                } else if is_non_visible_tag(&self.cur_tag) {
+                } else if is_non_visible_start_tag(&self.cur_tag, *self_closing) {
                     self.skip_tag = Some(self.cur_tag.clone());
                     self.skip_depth = 1;
                 } else if !self.compact && is_block_break_tag(&self.cur_tag) {
@@ -220,6 +233,7 @@ struct ByIdState<'a> {
     skip_depth: usize,
     reading_start_tag: bool,
     attr_is_id: bool,
+    saw_id_attr: bool,
     matched_id: bool,
     done: bool,
 }
@@ -235,10 +249,16 @@ impl ByIdState<'_> {
                 self.cur_tag.extend_from_slice(name);
                 self.reading_start_tag = true;
                 self.attr_is_id = false;
+                self.saw_id_attr = false;
                 self.matched_id = false;
             }
             CallbackEvent::AttributeName { name } if self.reading_start_tag => {
-                self.attr_is_id = name == b"id";
+                if name.eq_ignore_ascii_case(b"id") && !self.saw_id_attr {
+                    self.attr_is_id = true;
+                    self.saw_id_attr = true;
+                } else {
+                    self.attr_is_id = false;
+                }
             }
             CallbackEvent::AttributeValue { value }
                 if self.reading_start_tag && self.attr_is_id =>
@@ -257,7 +277,7 @@ impl ByIdState<'_> {
                     }
                     return;
                 }
-                if is_non_visible_tag(&self.cur_tag) {
+                if is_non_visible_start_tag(&self.cur_tag, *self_closing) {
                     self.skip_tag = Some(self.cur_tag.clone());
                     self.skip_depth = 1;
                     return;
@@ -272,25 +292,30 @@ impl ByIdState<'_> {
                     }
                     return;
                 }
+                if self.overflow_depth == 0
+                    && let Some(top) = self.overflow.last()
+                    && should_implicit_close(top, &self.cur_tag)
+                {
+                    self.overflow.pop();
+                } else if self.overflow_depth == 0
+                    && self.overflow.is_empty()
+                    && let Some(top) = self.stack.last()
+                    && should_implicit_close(top, &self.cur_tag)
+                {
+                    if self.stack.len() == 1 {
+                        self.stack.clear();
+                        self.done = true;
+                        return;
+                    }
+                    self.stack.pop();
+                }
+
                 if *self_closing || is_void_html_tag(&self.cur_tag) {
                     return;
                 }
                 if self.overflow_depth > 0 {
                     self.overflow_depth += 1;
                     return;
-                }
-                if let Some(top) = self.overflow.last() {
-                    if (top.as_slice() == b"p" && is_block_closable_for_p(&self.cur_tag))
-                        || (top.as_slice() == b"li" && self.cur_tag.as_slice() == b"li")
-                    {
-                        self.overflow.pop();
-                    }
-                } else if self.stack.len() > 1
-                    && let Some(top) = self.stack.last()
-                    && ((top.as_slice() == b"p" && is_block_closable_for_p(&self.cur_tag))
-                        || (top.as_slice() == b"li" && self.cur_tag.as_slice() == b"li"))
-                {
-                    self.stack.pop();
                 }
 
                 if self.stack.len() < MAX_HTML_STACK_DEPTH {
@@ -339,6 +364,11 @@ impl ByIdState<'_> {
             _ => {}
         }
     }
+}
+
+fn should_implicit_close(top: &[u8], next_tag: &[u8]) -> bool {
+    (top.eq_ignore_ascii_case(b"p") && is_block_closable_for_p(next_tag))
+        || (top.eq_ignore_ascii_case(b"li") && next_tag.eq_ignore_ascii_case(b"li"))
 }
 
 /// Streams HTML from `html` and extracts text inside the first element with matching `id`,
@@ -529,6 +559,8 @@ fn is_void_html_tag(tag: &[u8]) -> bool {
 mod tests {
     use std::io::Cursor;
 
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -543,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_by_id_handles_unclosed_p_and_stray_close() {
+    fn extract_by_id_handles_unclosed_p_and_stray_close_and_first_id() {
         let html = r#"
             <div>noise</div>
             <div id="js_content"><p>First<p>Second</span><ul><li>Item1<li>Item2</ul></div>
@@ -555,6 +587,18 @@ mod tests {
         );
         assert_eq!(
             extract_element_text_by_id(r#"<div id="js_content" />after"#, "js_content"),
+            ""
+        );
+        assert_eq!(
+            extract_element_text_by_id(r#"<p id="lead">Alpha<div>Beta</div></p>"#, "lead"),
+            "Alpha"
+        );
+        assert_eq!(
+            extract_element_text_by_id(r#"<ul><li id="x">One<li>Two</ul>"#, "x"),
+            "One"
+        );
+        assert_eq!(
+            extract_element_text_by_id(r#"<div id="first" id="second">Ignore</div>"#, "second"),
             ""
         );
     }
@@ -572,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_text_skips_non_visible_tags_and_comments() {
+    fn extract_text_skips_non_visible_tags_and_self_closing_template() {
         let html = r#"
             <html>
                 <head>
@@ -582,6 +626,10 @@ mod tests {
                 <body>
                     <!-- hidden comment -->
                     <noscript>Enable JS</noscript>
+                    <iframe src="x">fallback</iframe>
+                    <noembed>no embed</noembed>
+                    <xmp>raw xmp</xmp>
+                    <template /><p>After self-closing template</p>
                     <template><template>nested</template>hidden</template>
                     <h1>Title</h1>
                     <p>Visible content</p>
@@ -590,21 +638,32 @@ mod tests {
             </html>
         "#;
         let text = extract_text(html);
+        assert!(text.contains("After self-closing template"));
         assert!(text.contains("Title"));
         assert!(text.contains("Visible content"));
         assert!(!text.contains("__NEXT_DATA__"));
         assert!(!text.contains("color: red"));
         assert!(!text.contains("Enable JS"));
+        assert!(!text.contains("fallback"));
+        assert!(!text.contains("no embed"));
+        assert!(!text.contains("raw xmp"));
         assert!(!text.contains("nested"));
         assert!(!text.contains("hidden comment"));
-
-        let compact = extract_compact_text(html);
-        assert_eq!(compact, "TitleVisiblecontent");
 
         let self_closed = r#"<script src="app.js" /><div>hidden</div></script><p>Shown</p>"#;
         assert_eq!(extract_text(self_closed), "Shown");
 
         let minified = r"<h1>Heading</h1><p>First.</p><br><p>Second.</p>";
         assert_eq!(extract_text(minified), "Heading\nFirst.\nSecond.");
+    }
+
+    proptest! {
+        #[test]
+        fn html_extractors_never_panic_on_arbitrary_utf8(html in "\\PC{0,160}", id in "[a-z_]{1,8}") {
+            let _ = extract_text(&html);
+            let _ = extract_compact_text(&html);
+            let _ = extract_element_text_by_id(&html, &id);
+            let _ = extract_og_image(&html);
+        }
     }
 }

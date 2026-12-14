@@ -190,13 +190,13 @@ pub(crate) fn run_roll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         } else {
             1_i64
         };
-        let m_str = &rest[pos + 1..];
+        let m_str = rest.get(pos + 1..).unwrap_or("");
         let m = m_str
             .parse::<i64>()
             .ok()
             .filter(|&v| (0..=100_000).contains(&v))
             .ok_or_else(|| DomainError::bad_input(txt.roll_mod))?;
-        (&rest[..pos], sign * m)
+        (rest.get(..pos).unwrap_or(""), sign * m)
     } else {
         (rest, 0_i64)
     };
