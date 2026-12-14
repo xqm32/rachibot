@@ -38,7 +38,7 @@ use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
 
 const DEFAULT_DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
 const MAX_DEEPSEEK_RESP_BYTES: usize = 32 << 20;
-const DEEPSEEK_FILE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const DEEPSEEK_META_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct DeepSeekText {
     content_filtered: &'static str,
@@ -182,7 +182,6 @@ impl DeepSeekClient {
             .http
             .trusted
             .post(&url)
-            .timeout(DEEPSEEK_FILE_UPLOAD_TIMEOUT)
             .bearer_auth(self.api_key.as_str().trim())
             .multipart(form)
             .send()
@@ -577,6 +576,7 @@ impl DeepSeekClient {
             .http
             .trusted
             .get(&url)
+            .timeout(DEEPSEEK_META_TIMEOUT)
             .bearer_auth(self.api_key.as_str().trim())
             .send()
             .await
@@ -604,6 +604,7 @@ impl DeepSeekClient {
             .http
             .trusted
             .get(&url)
+            .timeout(DEEPSEEK_META_TIMEOUT)
             .bearer_auth(self.api_key.as_str().trim())
             .send()
             .await

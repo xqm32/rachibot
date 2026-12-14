@@ -18,7 +18,7 @@ const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const DISCORD_UA: &str = "DiscordBot (https://github.com/xqm32/rachibot, 3.0.0)";
 const MAX_DISCORD_RESP_BYTES: usize = 12 << 20;
 const DISCORD_API_TIMEOUT: Duration = Duration::from_secs(20);
-const DISCORD_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const DISCORD_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const DISCORD_MAX_RATE_LIMIT_RETRIES: u8 = 2;
 
 struct DiscordApiText {

@@ -1,6 +1,7 @@
 //! Alibaba Cloud BSS `QueryAccountBalance` client with ACS3-HMAC-SHA256 signing.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use rb_core::media::encode_hex_lower;
@@ -17,6 +18,7 @@ const ALIYUN_EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const DEFAULT_ALIYUN_ENDPOINT: &str = "https://business.aliyuncs.com";
 const MAX_ALIYUN_RESP_BYTES: usize = 4 << 20;
+const ALIYUN_REQ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Alibaba Cloud BSS credentials with redacted secret fields.
 #[derive(Debug, Clone, Default)]
@@ -129,7 +131,10 @@ pub async fn query_account_balance(
     sign_hdrs.push(("host".to_string(), host.to_string()));
     let auth = sign_acs3_hmac_sha256(&sign_hdrs, ak_id, ak_secret)?;
 
-    let mut req = client.post(&target_url).header("Authorization", auth);
+    let mut req = client
+        .post(&target_url)
+        .timeout(ALIYUN_REQ_TIMEOUT)
+        .header("Authorization", auth);
     for (k, v) in &hdrs {
         req = req.header(k.as_str(), v.as_str());
     }

@@ -40,7 +40,7 @@ use crate::infra::{HttpClients, read_bytes_limited, resolve_mime_type};
 
 const MAX_TG_RESP_BYTES: usize = 12 << 20;
 const TG_API_TIMEOUT: Duration = Duration::from_secs(20);
-const TG_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const TG_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const TG_MAX_RATE_LIMIT_RETRIES: u8 = 2;
 
 /// Thin async client for `https://api.telegram.org/bot<token>`.

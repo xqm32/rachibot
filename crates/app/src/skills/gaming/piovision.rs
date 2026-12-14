@@ -14,7 +14,7 @@ use crate::skills::net::APP_UA;
 use crate::skills::{SkillContext, SkillOutcome};
 
 const DEFAULT_PIOVISION_URL: &str = "https://piovision.piovium.org";
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_DISPLAY_ITEMS: usize = 12;
 
 struct PiovisionText {

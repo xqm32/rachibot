@@ -101,6 +101,8 @@ pub(crate) fn missing_api_key(key: &str) -> DomainError {
 
 /// Default cumulative media byte limit (`25 MiB`).
 pub const DEFAULT_MAX_MEDIA_BYTES: usize = 25 << 20;
+/// Default total timeout for trusted HTTP requests (AI generation, streaming, uploads: 1 hour).
+pub const DEFAULT_TRUSTED_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_CONCURRENT_MEDIA: usize = 4;
 
 /// Pair of shared `reqwest` connection pools reused across the entire process.
@@ -127,8 +129,7 @@ impl HttpClients {
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_adaptive_window(true)
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(90))
-            .timeout(Duration::from_secs(600))
+            .timeout(DEFAULT_TRUSTED_TIMEOUT)
             .build()
             .map_err(|e| {
                 DomainError::wrap(
@@ -144,8 +145,8 @@ impl HttpClients {
             .pool_max_idle_per_host(1)
             .pool_idle_timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .no_proxy()
             .dns_resolver(Arc::new(SafePublicResolver))
             .redirect(safe_redirect_policy())

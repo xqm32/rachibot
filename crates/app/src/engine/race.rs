@@ -21,7 +21,9 @@ static TIMEOUT_UNAVAILABLE: LocaleTable<&'static str> = LocaleTable {
 
 /// Default foreground wait ceiling before detaching generation to a Memos link.
 pub const DEFAULT_RACE_TIMEOUT: Duration = Duration::from_secs(90);
-const MEMO_DETACH_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default hard timeout ceiling across all AI provider turns (1 hour, matching `OpenCode`).
+pub const DEFAULT_AI_TIMEOUT: Duration = Duration::from_secs(3600);
+const MEMO_DETACH_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 const MEMO_OP_TIMEOUT: Duration = Duration::from_secs(35);
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -211,24 +213,65 @@ pub(crate) async fn stream_ai_with_race(
                 )
                 .await
                 {
-                    abort_guard.disarm();
+                    let mut bg_guard = AbortOnDrop(abort_guard.0.take());
+                    let bg_deadline = if hard_timeout > detach_timeout {
+                        hard_at
+                    } else {
+                        start + DEFAULT_AI_TIMEOUT
+                    };
                     let memo_url = rt.memos.memo_url(&memo_name);
                     let rt_drain = Arc::clone(&rt);
                     tasks.spawn(
                         async move {
-                            while let Some(ev) = inner_rx.recv().await {
-                                match ev {
-                                    Ok(TurnEvent::Done(reply)) => {
+                            loop {
+                                match tokio::time::timeout_at(bg_deadline, inner_rx.recv()).await {
+                                    Ok(Some(Ok(TurnEvent::Done(reply)))) => {
+                                        bg_guard.disarm();
                                         let body = detached_memo_body(&reply);
-                                        let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &body).await;
+                                        let _ = patch_memo_with_retry(
+                                            &rt_drain.memos,
+                                            &memo_name,
+                                            &body,
+                                        )
+                                        .await;
                                         break;
                                     }
-                                    Err(err) => {
+                                    Ok(Some(Err(err))) => {
+                                        bg_guard.disarm();
                                         let err_msg = format!("❌ {}", err.render(loc));
-                                        let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
+                                        let _ = patch_memo_with_retry(
+                                            &rt_drain.memos,
+                                            &memo_name,
+                                            &err_msg,
+                                        )
+                                        .await;
                                         break;
                                     }
-                                    Ok(_) => {}
+                                    Ok(Some(Ok(_))) => {}
+                                    Ok(None) => {
+                                        bg_guard.disarm();
+                                        let err_msg =
+                                            format!("❌ {}", *TIMEOUT_UNAVAILABLE.get(loc));
+                                        let _ = patch_memo_with_retry(
+                                            &rt_drain.memos,
+                                            &memo_name,
+                                            &err_msg,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        drop(bg_guard);
+                                        let err_msg =
+                                            format!("❌ {}", *TIMEOUT_UNAVAILABLE.get(loc));
+                                        let _ = patch_memo_with_retry(
+                                            &rt_drain.memos,
+                                            &memo_name,
+                                            &err_msg,
+                                        )
+                                        .await;
+                                        break;
+                                    }
                                 }
                             }
                         }

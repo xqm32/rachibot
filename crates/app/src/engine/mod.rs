@@ -23,7 +23,7 @@ use prepare::{TurnPreparation, prepare_turn};
 use crate::config::Config;
 use crate::engine::guards::Guards;
 use crate::engine::plan::ExecutionPlan;
-use crate::engine::race::DEFAULT_RACE_TIMEOUT;
+use crate::engine::race::{DEFAULT_AI_TIMEOUT, DEFAULT_RACE_TIMEOUT};
 use crate::infra::{ChannelStream, Runtime, STREAM_CHANNEL_CAPACITY};
 
 const JANITOR_INTERVAL: Duration = Duration::from_secs(600);
@@ -106,7 +106,7 @@ impl Engine {
             let hard = if plan.uses_opencode() {
                 rt.cfg.providers.opencode_timeout()
             } else {
-                DEFAULT_RACE_TIMEOUT
+                DEFAULT_AI_TIMEOUT
             };
             (DEFAULT_RACE_TIMEOUT, hard)
         };
@@ -662,13 +662,37 @@ mod tests {
         let engine = Engine::from_config(cfg, db).unwrap();
 
         let gemini = Target::parse("gemini/gemini-2.5-flash").unwrap();
+        let deepseek = Target::parse("deepseek/deepseek-reasoner").unwrap();
+        let openrouter = Target::parse("openai/gpt-5").unwrap();
         let opencode = Target::parse("opencode/anthropic/claude-sonnet-4").unwrap();
 
         let gemini_plan = dummy_ai_plan(gemini.clone(), Vec::new(), None);
         assert!(!gemini_plan.uses_opencode());
         assert_eq!(
             engine.plan_timeouts(&gemini_plan),
-            (Duration::from_secs(90), Duration::from_secs(90))
+            (Duration::from_secs(90), Duration::from_secs(3600))
+        );
+
+        let deepseek_plan = dummy_ai_plan(deepseek, Vec::new(), None);
+        assert_eq!(
+            engine.plan_timeouts(&deepseek_plan),
+            (Duration::from_secs(90), Duration::from_secs(3600))
+        );
+
+        let openrouter_plan = dummy_ai_plan(openrouter, Vec::new(), None);
+        assert_eq!(
+            engine.plan_timeouts(&openrouter_plan),
+            (Duration::from_secs(90), Duration::from_secs(3600))
+        );
+
+        assert_eq!(
+            Engine::resolve_plan_timeouts(
+                engine.runtime(),
+                None,
+                &gemini_plan,
+                Some(Duration::from_mins(14)),
+            ),
+            (Duration::from_secs(90), Duration::from_mins(14))
         );
 
         let direct_oc = dummy_ai_plan(opencode.clone(), Vec::new(), None);

@@ -2,6 +2,8 @@
 
 mod wire;
 
+use std::time::Duration;
+
 use rb_core::types::{ImageOptions, is_gemini_image_model};
 use rb_core::{DomainError, ErrorKind, Message, Part, Result, Role};
 use serde::Deserialize;
@@ -27,6 +29,7 @@ use crate::infra::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const MAX_GEMINI_RESP_BYTES: usize = 64 << 20;
+const GEMINI_META_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Request payload for [`GeminiClient`].
 #[derive(Debug, Clone)]
@@ -240,6 +243,7 @@ impl GeminiClient {
             .http
             .trusted
             .get(&url)
+            .timeout(GEMINI_META_TIMEOUT)
             .header("x-goog-api-key", self.api_key.as_str().trim())
             .send()
             .await
