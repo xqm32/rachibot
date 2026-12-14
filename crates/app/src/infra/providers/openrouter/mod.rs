@@ -535,7 +535,10 @@ impl OpenRouterClient {
             input_tokens: parsed.usage.input_tokens,
             output_tokens: parsed.usage.output_tokens,
             reasoning_tokens: 0,
-            total_tokens: parsed.usage.input_tokens + parsed.usage.output_tokens,
+            total_tokens: parsed
+                .usage
+                .input_tokens
+                .saturating_add(parsed.usage.output_tokens),
             cost: parsed.usage.cost,
         };
         Ok(GenerateOutput {

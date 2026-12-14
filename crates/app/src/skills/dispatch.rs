@@ -216,6 +216,9 @@ mod tests {
         assert!(!is_known_command("disable"));
         assert!(!is_known_command("nonexistent"));
         assert_eq!(SkillId::from_trigger("?"), Some(SkillId::Help));
+        assert_eq!(SkillId::from_trigger("B站"), Some(SkillId::Bilibili));
+        assert_eq!(SkillId::from_trigger("b站"), Some(SkillId::Bilibili));
+        assert!(is_known_command("B站"));
         assert_eq!(SkillId::from_trigger("💰💰"), Some(SkillId::Balance));
         assert_eq!(SkillId::from_tag("LINKS"), Some(SkillId::Links));
         assert_eq!(

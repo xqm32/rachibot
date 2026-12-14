@@ -130,16 +130,19 @@ fn format_duration_clock(sec: i64) -> String {
     }
 }
 
+fn extract_bvid_and_prompt(arg: &str, ref_text: &str) -> Option<(String, String)> {
+    if let Some((id, s, e)) = find_bvid_span(arg) {
+        Some((id, strip_matched_bv_span(arg, s, e)))
+    } else if let Some((id, _, _)) = find_bvid_span(ref_text) {
+        Some((id, arg.trim().to_string()))
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&BV_TEXT);
-    let (first, tail) = ctx.split_arg();
-    let (bvid, prompt) = if let Some((id, _, _)) = find_bvid_span(first) {
-        (id, tail.to_string())
-    } else if let Some((id, s, e)) = find_bvid_span(ctx.arg()) {
-        (id, strip_matched_bv_span(ctx.arg(), s, e))
-    } else if let Some((id, _, _)) = find_bvid_span(&ctx.inv.ref_text) {
-        (id, ctx.arg().trim().to_string())
-    } else {
+    let Some((bvid, prompt)) = extract_bvid_and_prompt(ctx.arg(), &ctx.inv.ref_text) else {
         return Err(ctx.usage(txt.syntax, "/x bv BV1xx411c7mD"));
     };
 
@@ -242,5 +245,14 @@ mod tests {
         let (id, start, end) = find_bvid_span(joined).unwrap();
         assert_eq!(id, "BV1xx411c7mD");
         assert_eq!(strip_matched_bv_span(joined, start, end), "总结一下");
+
+        assert_eq!(
+            extract_bvid_and_prompt(joined, ""),
+            Some(("BV1xx411c7mD".to_string(), "总结一下".to_string()))
+        );
+        assert_eq!(
+            extract_bvid_and_prompt("BV1xx411c7mD总结一下 重点", ""),
+            Some(("BV1xx411c7mD".to_string(), "总结一下 重点".to_string()))
+        );
     }
 }

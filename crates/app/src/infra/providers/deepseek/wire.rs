@@ -197,6 +197,7 @@ pub(super) fn default_filename_for_mime(mime: &str) -> &'static str {
 
 pub(super) fn filename_from_url_or_mime(raw_url: &str, mime: &str) -> String {
     if let Ok(parsed) = Url::parse(raw_url)
+        && matches!(parsed.scheme(), "http" | "https")
         && let Some(name) = Path::new(parsed.path())
             .file_name()
             .and_then(|s| s.to_str())
@@ -414,5 +415,18 @@ mod tests {
         assert!(bal.is_available);
         assert_eq!(bal.balance_infos[0].currency, "CNY");
         assert_eq!(bal.balance_infos[0].total_balance, "110.00");
+
+        assert_eq!(
+            filename_from_url_or_mime("data:text/plain,hello.world", "text/plain"),
+            "document.txt"
+        );
+        assert_eq!(
+            filename_from_url_or_mime("data:image/svg+xml,<svg version=\"1.1\">", "image/png"),
+            "image.png"
+        );
+        assert_eq!(
+            filename_from_url_or_mime("https://example.com/files/report.pdf", "application/pdf"),
+            "report.pdf"
+        );
     }
 }

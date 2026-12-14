@@ -10,7 +10,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::OpenRouterRequest;
-use crate::infra::http::{DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, sniff_magic_mime};
+use crate::infra::http::{DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, resolve_mime_type};
 use crate::infra::providers::transport::{
     CompletionUsage, MediaBytes, MediaPayloadOut, StreamOptionsOut, estimate_base64_json_bytes,
 };
@@ -250,10 +250,7 @@ fn to_chat_message<'a>(
                 }
                 *remaining_media -= data.len();
                 *media_est = media_est.saturating_add(data.len());
-                let mut mt = normalize_mime(media_type);
-                if mt.is_empty() {
-                    mt = sniff_magic_mime(data).to_string();
-                }
+                let mt = resolve_mime_type("", media_type, data);
                 let is_pdf = mt == "application/pdf";
                 let payload = MediaPayloadOut::InlineDataUrl {
                     media_type: mt,
@@ -288,6 +285,9 @@ fn filename_from_url(raw_url: &str, fallback: &str) -> String {
     let Ok(parsed) = Url::parse(raw_url) else {
         return fallback.to_string();
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return fallback.to_string();
+    }
     let name = Path::new(parsed.path())
         .file_name()
         .and_then(|s| s.to_str())
@@ -493,5 +493,41 @@ mod tests {
             messages: &bad_msgs,
         };
         assert!(build_chat_request(&bad_req, false).is_err());
+
+        let edge_msgs = vec![Message {
+            role: Role::User,
+            parts: smallvec::smallvec![
+                Part::File {
+                    url: "data:application/pdf;base64,JVBERi0x".to_string(),
+                    media_type: "application/pdf".to_string(),
+                },
+                Part::InlineFile {
+                    data: bytes::Bytes::from_static(pdf_bytes),
+                    media_type: "application/octet-stream".to_string(),
+                },
+            ],
+        }];
+        let edge_req = OpenRouterRequest {
+            model: "google/gemini-2.5-pro",
+            provider: None,
+            variant: None,
+            agent_mode: false,
+            instructions: &inst,
+            messages: &edge_msgs,
+        };
+        let (edge_built, _) = build_chat_request(&edge_req, false).unwrap();
+        let edge_json = serde_json::to_value(edge_built).unwrap();
+        assert_eq!(edge_json["messages"][0]["content"][0]["type"], "file");
+        assert_eq!(
+            edge_json["messages"][0]["content"][0]["file"]["filename"],
+            "document.pdf"
+        );
+        assert_eq!(edge_json["messages"][0]["content"][1]["type"], "file");
+        assert!(
+            edge_json["messages"][0]["content"][1]["file"]["file_data"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:application/pdf;base64,")
+        );
     }
 }

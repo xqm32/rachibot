@@ -179,8 +179,11 @@ pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
-    let (first, _) = ctx.split_arg();
-    if !first.is_empty() && !first.starts_with(['/', '#', '$']) && is_english_stopword(first) {
+    let (first, tail) = ctx.split_arg();
+    if !first.is_empty()
+        && !first.starts_with(['/', '#', '$'])
+        && (!tail.trim().is_empty() || is_english_stopword(first))
+    {
         return Ok(SkillOutcome::Pass);
     }
     let key = if first.is_empty() {
@@ -454,8 +457,11 @@ fn exec_history_list(
 
 pub(crate) fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
-    let (first, _) = ctx.split_arg();
-    if !first.is_empty() && !first.starts_with(['/', '#', '$']) && is_english_stopword(first) {
+    let (first, tail) = ctx.split_arg();
+    if !first.is_empty()
+        && !first.starts_with(['/', '#', '$'])
+        && (!tail.trim().is_empty() || is_english_stopword(first))
+    {
         return Ok(SkillOutcome::Pass);
     }
     let key = if first.is_empty() {
@@ -896,5 +902,20 @@ mod tests {
             ls_double_dollar,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("No matching")
         ));
+
+        for pass_cmd in ["get weather in Tokyo", "del old cache files"] {
+            assert_eq!(
+                run_cmd(&rt, pass_cmd, Locale::En).await.unwrap(),
+                SkillOutcome::Pass,
+                "expected Pass for {pass_cmd}"
+            );
+        }
+        run_cmd(&rt, "set /g gemini/gemini-2.5-flash", Locale::En)
+            .await
+            .unwrap();
+        assert_eq!(
+            run_cmd(&rt, "get /g", Locale::En).await.unwrap(),
+            SkillOutcome::Reply(Reply::text("gemini/gemini-2.5-flash"))
+        );
     }
 }

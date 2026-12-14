@@ -529,8 +529,8 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_log_item(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    let (raw_idx, _) = ctx.split_arg();
-    if !raw_idx.is_empty() && raw_idx.parse::<usize>().is_err() {
+    let (raw_idx, tail) = ctx.split_arg();
+    if !tail.trim().is_empty() || (!raw_idx.is_empty() && raw_idx.parse::<usize>().is_err()) {
         return Ok(SkillOutcome::Pass);
     }
     let txt = ctx.text(&TEXT);
@@ -654,6 +654,24 @@ mod tests {
                 &rt,
                 &status_pass,
                 &status_pass.msg,
+                Locale::En,
+                rt.started_at
+            )
+            .await
+            .unwrap(),
+            SkillOutcome::Pass
+        );
+
+        let log_math_pass = parse(Request {
+            msg: "log 2 of 8".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            dispatch_message(
+                &rt,
+                &log_math_pass,
+                &log_math_pass.msg,
                 Locale::En,
                 rt.started_at
             )

@@ -591,15 +591,23 @@ impl DiscordApi {
                 let body_retry = serde_json::from_slice::<serde_json::Value>(&bytes)
                     .ok()
                     .and_then(|v| v.get("retry_after")?.as_f64());
-                let wait = body_retry.or(header_retry).unwrap_or(1.0);
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs_f64(wait.clamp(0.1, 10.0))).await;
+                tokio::time::sleep(sanitize_retry_after_secs(body_retry, header_retry)).await;
                 continue;
             }
 
             return decode_discord_json(status, &bytes);
         }
     }
+}
+
+fn sanitize_retry_after_secs(body_retry: Option<f64>, header_retry: Option<f64>) -> Duration {
+    let wait = body_retry
+        .filter(|v| v.is_finite())
+        .or_else(|| header_retry.filter(|v| v.is_finite()))
+        .unwrap_or(1.0)
+        .clamp(0.1, 10.0);
+    Duration::from_secs_f64(wait)
 }
 
 fn is_allowed_discord_cdn_url(raw: &str) -> bool {
@@ -703,5 +711,29 @@ mod tests {
             "https://cdn.discordapp.com.evil.com/a.png"
         ));
         assert!(!is_allowed_discord_cdn_url("http://169.254.169.254/latest"));
+    }
+
+    #[test]
+    fn sanitize_retry_after_handles_nan_infinity_and_clamping() {
+        assert_eq!(
+            sanitize_retry_after_secs(Some(f64::NAN), Some(f64::NAN)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            sanitize_retry_after_secs(Some(f64::INFINITY), Some(2.5)),
+            Duration::from_secs_f64(2.5)
+        );
+        assert_eq!(
+            sanitize_retry_after_secs(None, Some(f64::NEG_INFINITY)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            sanitize_retry_after_secs(Some(-3.0), None),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            sanitize_retry_after_secs(Some(99.0), None),
+            Duration::from_secs(10)
+        );
     }
 }

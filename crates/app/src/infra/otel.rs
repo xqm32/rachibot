@@ -118,6 +118,7 @@ fn build_tracer_provider(
     let batch_cfg = BatchConfigBuilder::default()
         .with_max_queue_size(BATCH_QUEUE_SIZE)
         .with_max_export_batch_size(BATCH_EXPORT_SIZE)
+        .with_max_export_timeout(OTEL_EXPORT_TIMEOUT)
         .build();
     let processor = BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio)
         .with_batch_config(batch_cfg)

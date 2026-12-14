@@ -290,8 +290,8 @@ pub(crate) fn run_uuid(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let mut count = 1_usize;
     for field in ctx.arg().split_whitespace() {
         match field.to_ascii_lowercase().as_str() {
-            "v4" | "4" => v4 = true,
-            "v7" | "7" => v4 = false,
+            "v4" => v4 = true,
+            "v7" => v4 = false,
             _ => {
                 let Some(n) = field
                     .parse::<usize>()
@@ -421,5 +421,29 @@ mod tests {
             panic!();
         };
         assert!(text.contains("Valid"));
+
+        for (arg, expected_count, expected_ver) in [
+            ("4", 4, '7'),
+            ("7", 7, '7'),
+            ("v7 4", 4, '7'),
+            ("v4 7", 7, '4'),
+        ] {
+            let uctx = SkillContext {
+                trigger: TriggerKind::Command { word: "uuid", arg },
+                ..ctx
+            };
+            let SkillOutcome::Reply(rb_core::Reply::Text { text, .. }) = run_uuid(uctx).unwrap()
+            else {
+                panic!();
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), expected_count, "arg={arg}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.len() == 36 && line.chars().nth(14) == Some(expected_ver)),
+                "unexpected UUID versions for arg={arg}: {text}"
+            );
+        }
     }
 }

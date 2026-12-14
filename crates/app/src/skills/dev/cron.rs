@@ -130,7 +130,10 @@ fn parse_cron_field(
             }
             (va, vb)
         } else {
-            let v = parse_cron_atom(range_s, min_val, max_val, is_month, is_dow)?;
+            let mut v = parse_cron_atom(range_s, min_val, max_val, is_month, is_dow)?;
+            if is_dow && v == 7 {
+                v = 0;
+            }
             (
                 v,
                 if step > 1 || part.contains('/') {
@@ -284,5 +287,15 @@ mod tests {
         let f = parse_cron_field("*/4294967295", 0, 59, false, false).unwrap();
         assert!(f.matches(0));
         assert!(!f.matches(1));
+
+        let dow_every = parse_cron_field("7/1", 0, 6, false, true).unwrap();
+        assert!((0..=6).all(|d| dow_every.matches(d)));
+
+        let dow_even = parse_cron_field("7/2", 0, 6, false, true).unwrap();
+        assert!(dow_even.matches(0));
+        assert!(!dow_even.matches(1));
+        assert!(dow_even.matches(2));
+        assert!(dow_even.matches(4));
+        assert!(dow_even.matches(6));
     }
 }

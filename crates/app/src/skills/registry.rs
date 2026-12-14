@@ -239,13 +239,7 @@ macro_rules! define_skills {
 }
 
 fn match_ascii_or_utf8(raw: &str, f: fn(&str) -> Option<SkillId>) -> Option<SkillId> {
-    if raw.is_empty() {
-        return None;
-    }
-    if !raw.is_ascii() {
-        return f(raw);
-    }
-    if raw.len() > 32 {
+    if raw.is_empty() || raw.len() > 32 {
         return None;
     }
     let mut buf = [0u8; 32];

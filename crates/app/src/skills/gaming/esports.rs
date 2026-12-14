@@ -79,6 +79,18 @@ fn current_shanghai_ymd(now_unix: i64) -> String {
 }
 
 fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
+    let mut tail_words = 0usize;
+    let mut all_dates = true;
+    for w in tail.split_whitespace() {
+        tail_words += 1;
+        if parse_date_ymd(w).is_none() {
+            all_dates = false;
+        }
+    }
+    let tail_is_dates = tail_words <= 2 && all_dates;
+    if first_lower == "all" {
+        return !tail_is_dates;
+    }
     if matches!(
         first_lower,
         "a" | "an"
@@ -87,7 +99,6 @@ fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
             | "that"
             | "these"
             | "those"
-            | "all"
             | "any"
             | "each"
             | "every"
@@ -107,8 +118,7 @@ fn is_non_esports_match_prose(first_lower: &str, tail: &str) -> bool {
     ) {
         return true;
     }
-    let tail_words = tail.split_whitespace().count();
-    tail_words > 1 && !tail.to_ascii_lowercase().starts_with("vs ")
+    !tail_is_dates && tail_words > 1 && !tail.to_ascii_lowercase().starts_with("vs ")
 }
 
 pub(crate) async fn run_match(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -724,5 +734,13 @@ mod tests {
         let null_list: BiliEsportsResp =
             serde_json::from_str(r#"{"code": 0, "message": "0", "data": {"list": null}}"#).unwrap();
         assert!(null_list.data.list.is_empty());
+
+        assert!(!is_non_esports_match_prose("all", ""));
+        assert!(!is_non_esports_match_prose("all", "2026-12-10"));
+        assert!(!is_non_esports_match_prose("all", "2026-12-01 2026-12-10"));
+        assert!(!is_non_esports_match_prose("blg", "2026-12-01 2026-12-10"));
+        assert!(!is_non_esports_match_prose("blg", "vs tes"));
+        assert!(is_non_esports_match_prose("all", "lines with foo"));
+        assert!(is_non_esports_match_prose("the", "following text"));
     }
 }

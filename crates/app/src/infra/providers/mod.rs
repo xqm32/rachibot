@@ -152,7 +152,12 @@ impl Providers {
             }
             Target::Jev { model, .. } => {
                 let mut joined = String::new();
-                for inst in req.instructions {
+                let extra_instructions = if req.jev_rule_yaml.is_some() {
+                    req.instructions.get(1..).unwrap_or(&[])
+                } else {
+                    req.instructions
+                };
+                for inst in extra_instructions {
                     if !inst.trim().is_empty() {
                         if !joined.is_empty() {
                             joined.push_str("\n\n");

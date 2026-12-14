@@ -211,22 +211,25 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
                 }
             } else if bytes[i + 1] == b']' {
                 let mut j = i + 2;
+                let mut matched = false;
                 while j < bytes.len() {
                     if bytes[j] == 0x07 {
                         out.push_str(&s[last_copy..i]);
                         i = j + 1;
                         last_copy = i;
+                        matched = true;
                         break;
                     }
                     if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
                         out.push_str(&s[last_copy..i]);
                         i = j + 2;
                         last_copy = i;
+                        matched = true;
                         break;
                     }
                     j += 1;
                 }
-                if last_copy == i {
+                if matched {
                     continue;
                 }
             }
@@ -365,6 +368,12 @@ mod tests {
         assert_eq!(
             strip_ansi("\x1b[?25l\x1b[38:2:255:0:0mhi\x1b]0;title\x07!"),
             "hi!"
+        );
+        assert_eq!(strip_ansi("\x1b]0;title\x1b\\hi"), "hi");
+        assert_eq!(strip_ansi("\x1b]0;title"), "\x1b]0;title");
+        assert_eq!(
+            strip_ansi("ok\x1b[0m\x1b]unterminated"),
+            "ok\x1b]unterminated"
         );
         assert_eq!(utf16_len("a🎉b"), 4);
         assert_eq!(truncate_utf16("a🎉b", 2), "a");

@@ -848,5 +848,20 @@ mod tests {
                 "expected non-empty error for {msg}"
             );
         }
+
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "j", "jev/openai/gpt-5", "u1", 1)
+            .unwrap();
+        let jev_chain = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "/j".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(jev_chain, Reply::text("/j -> /jev/openai/gpt-5"));
     }
 }

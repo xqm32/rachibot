@@ -200,11 +200,6 @@ async fn prepare_turn_localized(
     let mut instructions = patch.system_notes;
     instructions.extend(load_tag_instructions(rt, &effective_tags, &consumed)?);
 
-    let jev_rule_yaml = validate_target(&target, &instructions)?;
-    for vt in &versus {
-        let _ = validate_target(vt, &instructions)?;
-    }
-
     let mut ref_text = inv.ref_text.clone();
     if !ref_text.is_empty()
         && let Some(prefix) = rt.db.entries().get(EntryKind::Cfg, "prefix")?
@@ -228,6 +223,11 @@ async fn prepare_turn_localized(
         return Ok(TurnPreparation::Immediate(Reply::text(format_alias_chain(
             &resolved.chain,
         ))));
+    }
+
+    let jev_rule_yaml = validate_target(&target, &instructions)?;
+    for vt in &versus {
+        let _ = validate_target(vt, &instructions)?;
     }
 
     let stateless_zero = inv.context.length() == Some(0);
