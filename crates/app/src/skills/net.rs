@@ -119,8 +119,19 @@ pub(crate) async fn post_json<B: Serialize, T: DeserializeOwned>(
     headers: &[(&str, &str)],
     body: Option<&B>,
 ) -> Result<T> {
+    post_json_timeout(client, url, headers, body, SKILL_REQ_TIMEOUT).await
+}
+
+/// Executes a bounded HTTP POST with an explicit request timeout and decodes JSON into `T`.
+pub(crate) async fn post_json_timeout<B: Serialize, T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&B>,
+    timeout: std::time::Duration,
+) -> Result<T> {
     let hdrs = build_header_map(headers)?;
-    let mut req = client.post(url).headers(hdrs).timeout(SKILL_REQ_TIMEOUT);
+    let mut req = client.post(url).headers(hdrs).timeout(timeout);
     if let Some(payload) = body {
         req = req.json(payload);
     }

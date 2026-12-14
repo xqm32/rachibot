@@ -382,6 +382,8 @@ define_skills! {
         "查询七圣召唤热门/推荐卡组", "Browse recommended Genius Invokation TCG decks";
     Guyu         => "guyu",  Gaming, async, gaming::tcg::run_guyu,      ["guyu", "gy"],
         "查询谷雨最新 PR 更新状态", "Inspect latest Guyu repository PRs";
+    Piovision    => "piovision", Gaming, async, gaming::piovision::run, ["piovision", "pv"],
+        "刷新或查看 PioVision 七圣召唤识别资源（支持 force / info / #raw）", "Refresh or inspect PioVision TCG recognition assets (force / info / #raw)";
     Steam        => "steam", Gaming, async, gaming::store::run_steam,   ["steam"],
         "查询 Steam 游戏价格、评分与实时在线人数", "Lookup Steam game pricing, reviews, and players";
     Free         => "free",  Gaming, async, gaming::store::run_free,    ["free", "喜加一"],

@@ -64,6 +64,6 @@
 
 【六、游戏、赛事与 ACG】
 • /x hoyo [游戏] [分类] [天数]（#bp / #banner / #all / #raw）— 米哈游全系游戏活动/大月卡/卡池倒计时日历（/x mhy）
-• /7s <卡牌> / /card <card> · /x decks（/xd）· /x rooms（/xr）· /x guyu（/x gy）— 原神七圣召唤查卡渲染、推荐牌组、在线房间与谷雨 PR
+• /7s <卡牌> / /card <card> · /x decks（/xd）· /x rooms（/xr）· /x guyu（/x gy）· /x pv [force|info] — 原神七圣召唤查卡渲染、推荐牌组、在线房间、谷雨 PR 与 PioVision 资源刷新
 • /x steam <游戏/AppID/链接> · /x free（/x 喜加一）· /x bgm <关键词> — Steam 价格评分在线数、Epic 免费游戏与 Bangumi 条目
 • /x match [lol|cs|val] [日期] · /x lol [筛选] [日期]（#gaming/#last/#news/#detail）· /x lolm / /x csm / /x valm — 赛事赛程与 AI 战报复盘

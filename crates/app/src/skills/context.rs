@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::infra::Runtime;
 use crate::skills::net::{
     MAX_SKILL_RESP_BYTES, fetch_bytes, fetch_json, fetch_public_json, fetch_public_json_limited,
-    github_headers, post_json,
+    github_headers, post_json, post_json_timeout,
 };
 
 /// Optional response post-processor attached by a skill.
@@ -363,5 +363,16 @@ impl<'a> SkillContext<'a> {
         body: Option<&B>,
     ) -> Result<T> {
         post_json(&self.rt.http.trusted, url, headers, body).await
+    }
+
+    /// Bounded POST with an explicit timeout and optional JSON body using the shared trusted HTTP client.
+    pub async fn post_json_timeout<B: Serialize, T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&B>,
+        timeout: std::time::Duration,
+    ) -> Result<T> {
+        post_json_timeout(&self.rt.http.trusted, url, headers, body, timeout).await
     }
 }

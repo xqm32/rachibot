@@ -64,6 +64,6 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 
 [ 6. Gaming, Esports & ACG ]
 • /x hoyo [game] [category] [days] (#bp / #banner / #all / #raw) — HoYoverse event, BP, and banner countdowns (/x mhy)
-• /7s <card> / /card <card> · /x decks (/xd) · /x rooms (/xr) · /x guyu (/x gy) — Genius Invokation TCG card render, decks, rooms, and latest PR
+• /7s <card> / /card <card> · /x decks (/xd) · /x rooms (/xr) · /x guyu (/x gy) · /x pv [force|info] — Genius Invokation TCG card render, decks, rooms, latest PR, and PioVision assets
 • /x steam <game|AppID|url> · /x free · /x bgm <keyword> — Steam pricing/reviews/players, Epic free games, and Bangumi lookup
 • /x match [lol|cs|val] [date] · /x lol [filter] [date] (#gaming/#last/#news/#detail) · /x lolm / /x csm / /x valm — Esports schedules & AI match breakdown
