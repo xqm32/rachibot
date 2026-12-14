@@ -61,7 +61,7 @@ pub struct Engine {
     guards: Arc<Guards>,
     metrics: Arc<Metrics>,
     tasks: TaskTracker,
-    race_timeout: Duration,
+    race_timeout_override: Option<Duration>,
 }
 
 impl Engine {
@@ -73,7 +73,7 @@ impl Engine {
             guards,
             metrics: Arc::new(Metrics::default()),
             tasks: TaskTracker::new(),
-            race_timeout: DEFAULT_RACE_TIMEOUT,
+            race_timeout_override: None,
         }
     }
 
@@ -85,8 +85,31 @@ impl Engine {
 
     /// Overrides the foreground timeout ceiling before detaching to Memos.
     pub const fn with_race_timeout(mut self, timeout: Duration) -> Self {
-        self.race_timeout = timeout;
+        self.race_timeout_override = Some(timeout);
         self
+    }
+
+    pub(crate) fn plan_timeouts(
+        &self,
+        plan: &crate::engine::plan::ResolvedAIPlan,
+    ) -> (Duration, Duration) {
+        Self::resolve_plan_timeouts(&self.rt, self.race_timeout_override, plan)
+    }
+
+    fn resolve_plan_timeouts(
+        rt: &Runtime,
+        override_timeout: Option<Duration>,
+        plan: &crate::engine::plan::ResolvedAIPlan,
+    ) -> (Duration, Duration) {
+        if let Some(timeout) = override_timeout {
+            return (timeout, timeout);
+        }
+        let hard = if plan.uses_opencode() {
+            rt.cfg.providers.opencode_timeout()
+        } else {
+            DEFAULT_RACE_TIMEOUT
+        };
+        (DEFAULT_RACE_TIMEOUT, hard)
     }
 
     pub const fn runtime(&self) -> &Arc<Runtime> {
@@ -203,11 +226,13 @@ impl Engine {
         let res = match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
             Ok(TurnPreparation::Immediate(reply)) => Ok(reply),
             Ok(TurnPreparation::Ai(plan)) => {
+                let (detach_timeout, hard_timeout) = self.plan_timeouts(&plan);
                 race::execute_ai_with_race(
                     Arc::clone(&self.rt),
                     self.tasks.clone(),
                     plan,
-                    self.race_timeout,
+                    detach_timeout,
+                    hard_timeout,
                 )
                 .await
             }
@@ -227,7 +252,7 @@ impl Engine {
         let guards = Arc::clone(&self.guards);
         let metrics = Arc::clone(&self.metrics);
         let tasks = self.tasks.clone();
-        let race_timeout = self.race_timeout;
+        let race_timeout_override = self.race_timeout_override;
         metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
         ChannelStream::spawn_channel(STREAM_CHANNEL_CAPACITY, move |tx| async move {
@@ -237,7 +262,11 @@ impl Engine {
                     let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
                 }
                 Ok(TurnPreparation::Ai(plan)) => {
-                    if race::stream_ai_with_race(rt, tasks, plan, race_timeout, tx).await {
+                    let (detach_timeout, hard_timeout) =
+                        Self::resolve_plan_timeouts(&rt, race_timeout_override, &plan);
+                    if race::stream_ai_with_race(rt, tasks, plan, detach_timeout, hard_timeout, tx)
+                        .await
+                    {
                         metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                     } else {
                         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -502,6 +531,7 @@ mod tests {
             engine.tasks().clone(),
             plan,
             Duration::from_nanos(1),
+            Duration::from_nanos(1),
         )
         .await;
         assert!(res.is_err());
@@ -596,5 +626,207 @@ mod tests {
                 err.user_message()
             );
         }
+    }
+
+    fn dummy_ai_plan(
+        target: Target,
+        versus: Vec<Target>,
+        judge: Option<Target>,
+    ) -> Box<ResolvedAIPlan> {
+        Box::new(ResolvedAIPlan {
+            qq: "u1".to_string(),
+            group: String::new(),
+            locale: Locale::En,
+            target,
+            image_opts: None,
+            jev_rule_yaml: None,
+            versus,
+            judge,
+            effective_tags: TagSet::new(),
+            instructions: Arc::from(Vec::<String>::new()),
+            all_messages: Arc::from(vec![Message {
+                role: Role::User,
+                parts: smallvec![Part::text("hi")],
+            }]),
+            turn_messages: Vec::new(),
+            raw_msg: "hi".to_string(),
+            raw_ref: String::new(),
+            judge_question: String::new(),
+            want_memo: false,
+            skip_context: true,
+            explicit_len: None,
+            post_process: None,
+        })
+    }
+
+    #[test]
+    fn plan_timeouts_defaults_override_and_opencode_routes() {
+        let mut cfg = Config::default();
+        cfg.server.rate_limit_per_min = 60;
+        let db = Db::open_in_memory().unwrap();
+        let engine = Engine::from_config(cfg, db).unwrap();
+
+        let gemini = Target::parse("gemini/gemini-2.5-flash").unwrap();
+        let opencode = Target::parse("opencode/anthropic/claude-sonnet-4").unwrap();
+
+        let gemini_plan = dummy_ai_plan(gemini.clone(), Vec::new(), None);
+        assert!(!gemini_plan.uses_opencode());
+        assert_eq!(
+            engine.plan_timeouts(&gemini_plan),
+            (Duration::from_secs(90), Duration::from_secs(90))
+        );
+
+        let direct_oc = dummy_ai_plan(opencode.clone(), Vec::new(), None);
+        assert!(direct_oc.uses_opencode());
+        assert_eq!(
+            engine.plan_timeouts(&direct_oc),
+            (Duration::from_secs(90), Duration::from_secs(3600))
+        );
+
+        let vs_oc = dummy_ai_plan(gemini.clone(), vec![opencode.clone()], None);
+        assert!(vs_oc.uses_opencode());
+        assert_eq!(
+            engine.plan_timeouts(&vs_oc),
+            (Duration::from_secs(90), Duration::from_secs(3600))
+        );
+
+        let judge_oc = dummy_ai_plan(gemini, Vec::new(), Some(opencode));
+        assert!(judge_oc.uses_opencode());
+        assert_eq!(
+            engine.plan_timeouts(&judge_oc),
+            (Duration::from_secs(90), Duration::from_secs(3600))
+        );
+
+        let mut custom_cfg = Config::default();
+        custom_cfg.providers.opencode_timeout_secs = 7200;
+        let custom_engine = Engine::from_config(custom_cfg, Db::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            custom_engine.plan_timeouts(&direct_oc),
+            (Duration::from_secs(90), Duration::from_secs(7200))
+        );
+
+        let overridden = engine.with_race_timeout(Duration::from_secs(12));
+        assert_eq!(
+            overridden.plan_timeouts(&gemini_plan),
+            (Duration::from_secs(12), Duration::from_secs(12))
+        );
+        assert_eq!(
+            overridden.plan_timeouts(&direct_oc),
+            (Duration::from_secs(12), Duration::from_secs(12))
+        );
+    }
+
+    async fn read_http_req(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = vec![0u8; 4096];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = sock.read(&mut buf[total..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            let raw = String::from_utf8_lossy(&buf[..total]);
+            if let Some(hdr_end) = raw.find("\r\n\r\n") {
+                let content_len = raw[..hdr_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if total >= hdr_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf[..total]).into_owned()
+    }
+
+    async fn write_http_json(sock: &mut tokio::net::TcpStream, body: &str) {
+        use tokio::io::AsyncWriteExt;
+
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn race_functions_honor_hard_timeout_past_detach_timeout_without_memos() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let sid = format!("s_{idx}");
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let _ = read_http_req(&mut s1).await;
+                write_http_json(&mut s1, &format!(r#"{{"id":"{sid}"}}"#)).await;
+
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = read_http_req(&mut s2).await;
+                write_http_json(&mut s2, "{}").await;
+
+                let (mut s3, _) = listener.accept().await.unwrap();
+                let _ = read_http_req(&mut s3).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                write_http_json(&mut s3, "{}").await;
+
+                let (mut s4, _) = listener.accept().await.unwrap();
+                let _ = read_http_req(&mut s4).await;
+                write_http_json(
+                    &mut s4,
+                    r#"{"data":[{"content":[{"type":"text","text":"opencode ok"}]}]}"#,
+                )
+                .await;
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.server.rate_limit_per_min = 60;
+        cfg.providers.opencode_url = format!("http://{addr}");
+        let engine = Engine::from_config(cfg, Db::open_in_memory().unwrap()).unwrap();
+        let target = Target::parse("opencode/anthropic/claude-sonnet-4").unwrap();
+
+        let reply = race::execute_ai_with_race(
+            Arc::clone(engine.runtime()),
+            engine.tasks().clone(),
+            dummy_ai_plan(target.clone(), Vec::new(), None),
+            Duration::from_millis(25),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, Reply::text("opencode ok"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let ok = race::stream_ai_with_race(
+            Arc::clone(engine.runtime()),
+            engine.tasks().clone(),
+            dummy_ai_plan(target, Vec::new(), None),
+            Duration::from_millis(25),
+            Duration::from_secs(3),
+            tx,
+        )
+        .await;
+        assert!(ok);
+        let mut events = Vec::new();
+        while let Some(item) = rx.recv().await {
+            events.push(item.unwrap());
+        }
+        match events.last() {
+            Some(TurnEvent::Done(Reply::Text { text, .. })) => assert_eq!(text, "opencode ok"),
+            other => panic!("unexpected trailing stream event: {other:?}"),
+        }
+
+        server.await.unwrap();
     }
 }

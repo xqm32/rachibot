@@ -50,13 +50,14 @@ fn detached_memo_body(reply: &Reply) -> Cow<'_, str> {
     }
 }
 
-/// Executes an AI plan under `race_timeout`, detaching into a Memos placeholder if it exceeds
-/// the timeout (or aborting with `ErrorKind::Unavailable` when Memos is unconfigured).
+/// Executes an AI plan under `detach_timeout` / `hard_timeout`, detaching into a Memos placeholder
+/// at `detach_timeout` when Memos is configured (and aborting only at `hard_timeout`).
 pub(crate) async fn execute_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
     plan: Box<ResolvedAIPlan>,
-    race_timeout: Duration,
+    detach_timeout: Duration,
+    hard_timeout: Duration,
 ) -> Result<Reply> {
     let loc = plan.locale;
     let want_memo = plan.want_memo;
@@ -95,24 +96,28 @@ pub(crate) async fn execute_ai_with_race(
     );
     let mut abort_guard = AbortOnDrop(Some(handle));
 
-    tokio::select! {
-        recv = &mut done_rx => {
-            abort_guard.disarm();
-            drop(memo_tx);
-            let res = recv.map_err(|_| {
-                DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
-                    .with_locale(loc)
-            })?;
-            finalize_in_time(rt, tasks, want_memo, res).await
-        }
-        () = tokio::time::sleep(race_timeout) => {
-            done_rx.close();
-            if let Ok(res) = done_rx.try_recv() {
+    let start = tokio::time::Instant::now();
+    let hard_at = start + hard_timeout;
+    let detach_at = start + detach_timeout.min(hard_timeout);
+    let mut detach_attempted = !rt.memos.configured();
+    let detach_sleep = tokio::time::sleep_until(detach_at);
+    let hard_sleep = tokio::time::sleep_until(hard_at);
+    tokio::pin!(detach_sleep);
+    tokio::pin!(hard_sleep);
+
+    loop {
+        tokio::select! {
+            recv = &mut done_rx => {
                 abort_guard.disarm();
                 drop(memo_tx);
+                let res = recv.map_err(|_| {
+                    DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
+                        .with_locale(loc)
+                })?;
                 return finalize_in_time(rt, tasks, want_memo, res).await;
             }
-            if rt.memos.configured() {
+            () = &mut detach_sleep, if !detach_attempted => {
+                detach_attempted = true;
                 let placeholder = *MEMO_PENDING.get(loc);
                 if let Ok(Ok(memo_name)) = tokio::time::timeout(
                     MEMO_DETACH_CREATE_TIMEOUT,
@@ -120,29 +125,105 @@ pub(crate) async fn execute_ai_with_race(
                 )
                 .await
                 {
+                    done_rx.close();
+                    if let Ok(res) = done_rx.try_recv() {
+                        abort_guard.disarm();
+                        drop(memo_tx);
+                        let patch_body = match &res {
+                            Ok(reply) => detached_memo_body(reply).into_owned(),
+                            Err(err) => format!("❌ {}", err.render(loc)),
+                        };
+                        let rt_patch = Arc::clone(&rt);
+                        tasks.spawn(
+                            async move {
+                                let _ = patch_memo_with_retry(&rt_patch.memos, &memo_name, &patch_body).await;
+                            }
+                            .in_current_span(),
+                        );
+                        return finalize_in_time(rt, tasks, want_memo, res).await;
+                    }
                     abort_guard.disarm();
                     let _ = memo_tx.send(Some(memo_name.clone()));
                     return Ok(Reply::text(rt.memos.memo_url(&memo_name)));
                 }
+                if tokio::time::Instant::now() < hard_at {
+                    continue;
+                }
+                break;
             }
-            aborted.store(true, Ordering::Release);
-            drop(abort_guard);
-            let _ = memo_tx.send(None);
-            Err(
-                DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
-                    .with_locale(loc),
-            )
+            () = &mut hard_sleep, if detach_attempted => {
+                break;
+            }
         }
     }
+
+    done_rx.close();
+    if let Ok(res) = done_rx.try_recv() {
+        abort_guard.disarm();
+        drop(memo_tx);
+        return finalize_in_time(rt, tasks, want_memo, res).await;
+    }
+    aborted.store(true, Ordering::Release);
+    drop(abort_guard);
+    let _ = memo_tx.send(None);
+    Err(
+        DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
+            .with_locale(loc),
+    )
 }
 
-/// Streams an AI plan under `race_timeout` with `#memo` archival, background Memos archival,
-/// and timeout detach onto a Memos link. Returns `true` if the turn completed or detached cleanly.
+enum StreamDrainOutcome {
+    Pending,
+    Finished(bool),
+    ClientClosed,
+}
+
+async fn drain_ready_stream_events(
+    rt: &Arc<Runtime>,
+    tasks: &TaskTracker,
+    want_memo: bool,
+    inner_rx: &mut mpsc::Receiver<Result<TurnEvent>>,
+    abort_guard: &mut AbortOnDrop,
+    tx: &mpsc::Sender<Result<TurnEvent>>,
+) -> StreamDrainOutcome {
+    while let Ok(ev) = inner_rx.try_recv() {
+        match ev {
+            Ok(TurnEvent::Done(reply)) => {
+                abort_guard.disarm();
+                match finalize_in_time(Arc::clone(rt), tasks.clone(), want_memo, Ok(reply)).await {
+                    Ok(final_reply) => {
+                        let _ = tx.send(Ok(TurnEvent::Done(final_reply))).await;
+                        return StreamDrainOutcome::Finished(true);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return StreamDrainOutcome::Finished(false);
+                    }
+                }
+            }
+            Err(err) => {
+                abort_guard.disarm();
+                let _ = tx.send(Err(err)).await;
+                return StreamDrainOutcome::Finished(false);
+            }
+            other => {
+                if tx.send(other).await.is_err() {
+                    return StreamDrainOutcome::ClientClosed;
+                }
+            }
+        }
+    }
+    StreamDrainOutcome::Pending
+}
+
+/// Streams an AI plan under `detach_timeout` / `hard_timeout` with `#memo` archival,
+/// background Memos archival, and timeout detach onto a Memos link. Returns `true` if the turn completed or detached cleanly.
 pub(crate) async fn stream_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
     plan: Box<ResolvedAIPlan>,
-    race_timeout: Duration,
+    detach_timeout: Duration,
+    hard_timeout: Duration,
     tx: mpsc::Sender<Result<TurnEvent>>,
 ) -> bool {
     let loc = plan.locale;
@@ -157,8 +238,14 @@ pub(crate) async fn stream_ai_with_race(
         .in_current_span(),
     );
     let mut abort_guard = AbortOnDrop(Some(handle));
-    let deadline = tokio::time::sleep(race_timeout);
-    tokio::pin!(deadline);
+    let start = tokio::time::Instant::now();
+    let hard_at = start + hard_timeout;
+    let detach_at = start + detach_timeout.min(hard_timeout);
+    let mut detach_attempted = !rt.memos.configured();
+    let detach_sleep = tokio::time::sleep_until(detach_at);
+    let hard_sleep = tokio::time::sleep_until(hard_at);
+    tokio::pin!(detach_sleep);
+    tokio::pin!(hard_sleep);
 
     loop {
         tokio::select! {
@@ -200,80 +287,73 @@ pub(crate) async fn stream_ai_with_race(
                     }
                 }
             }
-            () = &mut deadline => {
-                while let Ok(ev) = inner_rx.try_recv() {
-                    match ev {
-                        Ok(TurnEvent::Done(reply)) => {
-                            abort_guard.disarm();
-                            match finalize_in_time(Arc::clone(&rt), tasks.clone(), want_memo, Ok(reply)).await {
-                                Ok(final_reply) => {
-                                    let _ = tx.send(Ok(TurnEvent::Done(final_reply))).await;
-                                    return true;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(Err(err)).await;
-                                    return false;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            abort_guard.disarm();
-                            let _ = tx.send(Err(err)).await;
-                            return false;
-                        }
-                        other => {
-                            if tx.send(other).await.is_err() {
-                                drop(abort_guard);
-                                return false;
-                            }
-                        }
+            () = &mut detach_sleep, if !detach_attempted => {
+                detach_attempted = true;
+                match drain_ready_stream_events(&rt, &tasks, want_memo, &mut inner_rx, &mut abort_guard, &tx).await {
+                    StreamDrainOutcome::Finished(ok) => return ok,
+                    StreamDrainOutcome::ClientClosed => {
+                        drop(abort_guard);
+                        return false;
                     }
+                    StreamDrainOutcome::Pending => {}
                 }
-                if rt.memos.configured() {
-                    let placeholder = *MEMO_PENDING.get(loc);
-                    if let Ok(Ok(memo_name)) = tokio::time::timeout(
-                        MEMO_DETACH_CREATE_TIMEOUT,
-                        rt.memos.create(placeholder),
-                    )
-                    .await
-                    {
-                        abort_guard.disarm();
-                        let memo_url = rt.memos.memo_url(&memo_name);
-                        let rt_drain = Arc::clone(&rt);
-                        tasks.spawn(
-                            async move {
-                                while let Some(ev) = inner_rx.recv().await {
-                                    match ev {
-                                        Ok(TurnEvent::Done(reply)) => {
-                                            let body = detached_memo_body(&reply);
-                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &body).await;
-                                            break;
-                                        }
-                                        Err(err) => {
-                                            let err_msg = format!("❌ {}", err.render(loc));
-                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
-                                            break;
-                                        }
-                                        Ok(_) => {}
+                let placeholder = *MEMO_PENDING.get(loc);
+                if let Ok(Ok(memo_name)) = tokio::time::timeout(
+                    MEMO_DETACH_CREATE_TIMEOUT,
+                    rt.memos.create(placeholder),
+                )
+                .await
+                {
+                    abort_guard.disarm();
+                    let memo_url = rt.memos.memo_url(&memo_name);
+                    let rt_drain = Arc::clone(&rt);
+                    tasks.spawn(
+                        async move {
+                            while let Some(ev) = inner_rx.recv().await {
+                                match ev {
+                                    Ok(TurnEvent::Done(reply)) => {
+                                        let body = detached_memo_body(&reply);
+                                        let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &body).await;
+                                        break;
                                     }
+                                    Err(err) => {
+                                        let err_msg = format!("❌ {}", err.render(loc));
+                                        let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
+                                        break;
+                                    }
+                                    Ok(_) => {}
                                 }
                             }
-                            .in_current_span(),
-                        );
-                        return tx.send(Ok(TurnEvent::Detached { memo_url })).await.is_ok();
-                    }
+                        }
+                        .in_current_span(),
+                    );
+                    return tx.send(Ok(TurnEvent::Detached { memo_url })).await.is_ok();
                 }
-                drop(abort_guard);
-                let _ = tx
-                    .send(Err(
-                        DomainError::i18n(ErrorKind::Unavailable, |loc| *TIMEOUT_UNAVAILABLE.get(loc))
-                            .with_locale(loc),
-                    ))
-                    .await;
-                return false;
+                if tokio::time::Instant::now() < hard_at {
+                    continue;
+                }
+                break;
+            }
+            () = &mut hard_sleep, if detach_attempted => {
+                break;
             }
         }
     }
+
+    match drain_ready_stream_events(&rt, &tasks, want_memo, &mut inner_rx, &mut abort_guard, &tx)
+        .await
+    {
+        StreamDrainOutcome::Finished(ok) => return ok,
+        StreamDrainOutcome::ClientClosed | StreamDrainOutcome::Pending => {}
+    }
+    drop(abort_guard);
+    let _ = tx
+        .send(Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
+            *TIMEOUT_UNAVAILABLE.get(loc)
+        })
+        .with_locale(loc)))
+        .await;
+    false
 }
 
 async fn finalize_in_time(

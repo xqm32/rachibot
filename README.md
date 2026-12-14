@@ -101,6 +101,7 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Google AI Studio key (fallback `GEMINI_API_KEY` / `GOOGLE_API_KEY`) | — |
 | `GOOGLE_GENAI_API_VERSION` | Gemini API version | `v1beta` |
 | `OPENCODE_URL` / `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server base URL & Basic auth password | — |
+| `OPENCODE_TIMEOUT_SECS` | Per-task timeout in seconds for OpenCode runs (clamped `10`–`86400`) | `3600` |
 | `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` | — |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check | — |
 | `RATE_LIMIT_PER_MIN` | Per-user GCRA requests/min (`0` = disabled) | `0` |

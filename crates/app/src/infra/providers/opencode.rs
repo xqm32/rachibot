@@ -31,6 +31,9 @@ fn encode_path_segment(s: &str) -> String {
     out
 }
 
+/// Default per-task timeout for `OpenCode` runs (1 hour).
+pub const DEFAULT_OPENCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+const OPENCODE_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_OPENCODE_RESP_BYTES: usize = 10 << 20;
 
 struct OpenCodeText {
@@ -68,6 +71,7 @@ pub struct OpenCodeClient {
     base_url: String,
     auth_header: Option<Secret>,
     http: Client,
+    task_timeout: std::time::Duration,
 }
 
 #[derive(Serialize)]
@@ -148,7 +152,32 @@ impl OpenCodeClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             auth_header,
             http,
+            task_timeout: DEFAULT_OPENCODE_TIMEOUT,
         }
+    }
+
+    /// Sets the per-task timeout budget across session creation, prompt submission,
+    /// wait, and final assistant message retrieval. Zero falls back to the 1-hour default.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.task_timeout = if timeout.as_secs() == 0 && timeout.subsec_nanos() == 0 {
+            DEFAULT_OPENCODE_TIMEOUT
+        } else {
+            timeout
+        };
+        self
+    }
+
+    fn remaining_budget(deadline: tokio::time::Instant) -> Result<std::time::Duration> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(rb_core::DomainError::i18n_tpl(
+                rb_core::ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_timeout,
+                &[("service", "OpenCode")],
+            ));
+        }
+        Ok(deadline.saturating_duration_since(now))
     }
 
     pub fn configured(&self) -> bool {
@@ -166,6 +195,8 @@ impl OpenCodeClient {
             }));
         }
 
+        let deadline = tokio::time::Instant::now() + self.task_timeout;
+        let create_budget = Self::remaining_budget(deadline)?;
         let sess: SessionResponse = self
             .do_json(
                 reqwest::Method::POST,
@@ -178,6 +209,7 @@ impl OpenCodeClient {
                         variant: req.variant,
                     },
                 }),
+                OPENCODE_CONTROL_TIMEOUT.min(create_budget),
             )
             .await?;
 
@@ -200,29 +232,35 @@ impl OpenCodeClient {
 
         let escaped_id = encode_path_segment(&session_id);
         let prompt_path = format!("/api/session/{escaped_id}/prompt");
+        let prompt_budget = Self::remaining_budget(deadline)?;
         let _: serde_json::Value = self
             .do_json(
                 reqwest::Method::POST,
                 &prompt_path,
                 Some(&PromptRequest { text: &prompt_text }),
+                prompt_budget,
             )
             .await?;
 
         let wait_path = format!("/api/experimental/session/{escaped_id}/wait");
+        let wait_budget = Self::remaining_budget(deadline)?;
         self.do_json::<serde_json::Value, serde_json::Value>(
             reqwest::Method::POST,
             &wait_path,
             None,
+            wait_budget,
         )
         .await?;
 
         let msg_path =
             format!("/api/session/{escaped_id}/message?type=assistant&order=desc&limit=1");
+        let msg_budget = Self::remaining_budget(deadline)?;
         let list: MessageListResponse = self
             .do_json::<serde_json::Value, MessageListResponse>(
                 reqwest::Method::GET,
                 &msg_path,
                 None,
+                OPENCODE_CONTROL_TIMEOUT.min(msg_budget),
             )
             .await?;
 
@@ -266,6 +304,7 @@ impl OpenCodeClient {
         method: reqwest::Method,
         path: &str,
         body: Option<&B>,
+        timeout: std::time::Duration,
     ) -> Result<T> {
         let full_url = Url::parse(&format!("{}{path}", self.base_url)).map_err(|e| {
             let err_str = e.to_string();
@@ -276,7 +315,7 @@ impl OpenCodeClient {
                 e,
             )
         })?;
-        let mut req = self.http.request(method, full_url);
+        let mut req = self.http.request(method, full_url).timeout(timeout);
         if let Some(auth) = &self.auth_header {
             req = req.header(reqwest::header::AUTHORIZATION, auth.as_str());
         }
@@ -301,5 +340,165 @@ impl OpenCodeClient {
             return Ok(T::default());
         }
         serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenCode", e))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::Duration;
+
+    use rb_core::i18n::Locale;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::infra::http::HttpClients;
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0u8; 4096];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = sock.read(&mut buf[total..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            let raw = String::from_utf8_lossy(&buf[..total]);
+            if let Some(hdr_end) = raw.find("\r\n\r\n") {
+                let content_len = raw[..hdr_end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if total >= hdr_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf[..total]).into_owned()
+    }
+
+    async fn write_json_response(sock: &mut tokio::net::TcpStream, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opencode_generate_four_step_happy_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. POST /api/session
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_request(&mut s1).await;
+            assert!(req1.starts_with("POST /api/session "));
+            assert!(
+                req1.contains("authorization: Basic ") || req1.contains("Authorization: Basic ")
+            );
+            write_json_response(&mut s1, r#"{"data":{"id":"sess_1"}}"#).await;
+
+            // 2. POST /api/session/sess_1/prompt
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_request(&mut s2).await;
+            assert!(req2.starts_with("POST /api/session/sess_1/prompt "));
+            assert!(req2.contains("hello world"));
+            write_json_response(&mut s2, "{}").await;
+
+            // 3. POST /api/experimental/session/sess_1/wait
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let req3 = read_http_request(&mut s3).await;
+            assert!(req3.starts_with("POST /api/experimental/session/sess_1/wait "));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            write_json_response(&mut s3, "{}").await;
+
+            // 4. GET /api/session/sess_1/message
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let req4 = read_http_request(&mut s4).await;
+            assert!(req4.starts_with("GET /api/session/sess_1/message?type=assistant"));
+            write_json_response(
+                &mut s4,
+                r#"{"data":[{"content":[{"type":"text","text":"\u001b[32mDone\u001b[0m"}]}]}"#,
+            )
+            .await;
+        });
+
+        let http = HttpClients::new().unwrap();
+        let long_http = http
+            .build_long_running_client(Duration::from_secs(5))
+            .unwrap();
+        let client = OpenCodeClient::new(format!("http://{addr}"), "pw", long_http)
+            .with_timeout(Duration::from_secs(5));
+
+        let out = client
+            .generate(OpenCodeRequest {
+                provider: "anthropic",
+                model: "claude-sonnet-4",
+                variant: None,
+                raw_ref: "",
+                raw_msg: "hello world",
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "Done");
+        assert_eq!(out.model_id, "anthropic/claude-sonnet-4");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opencode_generate_enforces_wait_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            write_json_response(&mut s1, r#"{"id":"sess_slow"}"#).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s2).await;
+            write_json_response(&mut s2, "{}").await;
+
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s3).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = s3
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        });
+
+        let http = HttpClients::new().unwrap();
+        let timeout = Duration::from_millis(80);
+        let long_http = http.build_long_running_client(timeout).unwrap();
+        let client =
+            OpenCodeClient::new(format!("http://{addr}"), "", long_http).with_timeout(timeout);
+
+        let err = client
+            .generate(OpenCodeRequest {
+                provider: "openai",
+                model: "gpt-5",
+                variant: None,
+                raw_ref: "",
+                raw_msg: "long job",
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        assert_eq!(err.render(Locale::En), "OpenCode request timed out");
+        assert_eq!(
+            err.with_locale(Locale::Zh).user_message(),
+            "OpenCode 请求超时"
+        );
+
+        server.await.unwrap();
     }
 }

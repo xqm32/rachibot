@@ -193,6 +193,25 @@ impl HttpClients {
         })?;
         Ok(self.public.get(parsed))
     }
+
+    /// Builds a dedicated pooled HTTP client without a per-read idle timeout for long-running
+    /// upstream tasks (e.g., `OpenCode` wait endpoints), reusing the shared TLS configuration.
+    #[allow(clippy::unused_self)]
+    pub fn build_long_running_client(&self, timeout: Duration) -> Result<Client> {
+        Client::builder()
+            .tls_backend_preconfigured(shared_http_tls_config())
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(20))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_adaptive_window(true)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(timeout)
+            .build()
+            .map_err(|e| DomainError::unavailable(format!("build long-running http client: {e}")))
+    }
 }
 
 /// Returns a process-wide `rustls::ClientConfig` populated with `webpki-roots` for TLS inspection
@@ -552,5 +571,45 @@ mod tests {
             resolve_mime_type("image/jpg; charset=utf-8", "", b""),
             "image/jpeg"
         );
+    }
+
+    #[tokio::test]
+    async fn build_long_running_client_enforces_total_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let clients = HttpClients::new().unwrap();
+        let ok_client = clients
+            .build_long_running_client(Duration::from_secs(2))
+            .unwrap();
+        let short_client = clients
+            .build_long_running_client(Duration::from_millis(60))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/slow");
+        let resp = ok_client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+
+        let err = short_client.get(&url).send().await.unwrap_err();
+        assert!(err.is_timeout(), "expected timeout error, got: {err}");
+
+        server.await.unwrap();
     }
 }

@@ -224,6 +224,17 @@ pub fn aggregate_versus_usage(entries: &[ContenderOutput], judge_usage: &Usage) 
     total.add(judge_usage)
 }
 
+impl ResolvedAIPlan {
+    /// Returns `true` if any target in this turn (primary, `#vs` contender, or `#judge`) routes to `OpenCode`.
+    #[must_use]
+    pub fn uses_opencode(&self) -> bool {
+        let is_opencode = |t: &Target| matches!(t, Target::OpenCode { .. });
+        is_opencode(&self.target)
+            || self.versus.iter().any(is_opencode)
+            || self.judge.as_ref().is_some_and(is_opencode)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

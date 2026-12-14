@@ -77,6 +77,11 @@ impl Default for ServerConfig {
     }
 }
 
+/// Default `OpenCode` per-task timeout (1 hour).
+pub const DEFAULT_OPENCODE_TIMEOUT_SECS: u64 = 3600;
+const MIN_OPENCODE_TIMEOUT_SECS: u64 = 10;
+const MAX_OPENCODE_TIMEOUT_SECS: u64 = 86_400;
+
 /// AI provider endpoints and credentials.
 #[derive(Debug, Clone, Default)]
 pub struct ProvidersConfig {
@@ -87,8 +92,26 @@ pub struct ProvidersConfig {
     pub openrouter_base_url: String,
     pub opencode_url: String,
     pub opencode_server_password: Secret,
+    pub opencode_timeout_secs: u64,
     pub deepseek_api_key: Secret,
     pub deepseek_base_url: String,
+}
+
+impl ProvidersConfig {
+    /// Effective per-task timeout for `OpenCode` requests (defaults to 1 hour).
+    #[must_use]
+    pub const fn opencode_timeout(&self) -> std::time::Duration {
+        let secs = if self.opencode_timeout_secs == 0 {
+            DEFAULT_OPENCODE_TIMEOUT_SECS
+        } else if self.opencode_timeout_secs < MIN_OPENCODE_TIMEOUT_SECS {
+            MIN_OPENCODE_TIMEOUT_SECS
+        } else if self.opencode_timeout_secs > MAX_OPENCODE_TIMEOUT_SECS {
+            MAX_OPENCODE_TIMEOUT_SECS
+        } else {
+            self.opencode_timeout_secs
+        };
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 /// S3-compatible object storage configuration.
@@ -395,6 +418,12 @@ impl Config {
                     .to_string(),
                 opencode_url: get("OPENCODE_URL").trim().trim_end_matches('/').to_string(),
                 opencode_server_password: Secret::new(get("OPENCODE_SERVER_PASSWORD").trim()),
+                opencode_timeout_secs: get("OPENCODE_TIMEOUT_SECS")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&secs| secs > 0)
+                    .unwrap_or(DEFAULT_OPENCODE_TIMEOUT_SECS),
                 deepseek_api_key: Secret::new(get("DEEPSEEK_API_KEY").trim()),
                 deepseek_base_url: get("DEEPSEEK_BASE_URL")
                     .trim()
@@ -527,6 +556,62 @@ mod tests {
         assert_eq!(
             base_cfg.providers.openrouter_base_url,
             "http://127.0.0.1:9001"
+        );
+        assert_eq!(
+            base_cfg.providers.opencode_timeout_secs,
+            DEFAULT_OPENCODE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            base_cfg.providers.opencode_timeout(),
+            std::time::Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn opencode_timeout_env_parsing_and_clamping() {
+        let mut env_map = HashMap::from([("OPENCODE_TIMEOUT_SECS", "1800")]);
+        let cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(cfg.providers.opencode_timeout_secs, 1800);
+        assert_eq!(
+            cfg.providers.opencode_timeout(),
+            std::time::Duration::from_mins(30)
+        );
+
+        env_map.insert("OPENCODE_TIMEOUT_SECS", "not-a-number");
+        let invalid = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            invalid.providers.opencode_timeout_secs,
+            DEFAULT_OPENCODE_TIMEOUT_SECS
+        );
+
+        env_map.insert("OPENCODE_TIMEOUT_SECS", "0");
+        let zero = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            zero.providers.opencode_timeout(),
+            std::time::Duration::from_secs(3600)
+        );
+
+        let too_low = ProvidersConfig {
+            opencode_timeout_secs: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            too_low.opencode_timeout(),
+            std::time::Duration::from_secs(10)
+        );
+
+        let too_high = ProvidersConfig {
+            opencode_timeout_secs: 200_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            too_high.opencode_timeout(),
+            std::time::Duration::from_hours(24)
+        );
+
+        assert_eq!(
+            ProvidersConfig::default().opencode_timeout(),
+            std::time::Duration::from_secs(3600)
         );
     }
 

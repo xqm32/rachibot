@@ -72,11 +72,23 @@ impl Providers {
                 http.clone(),
             ),
             openrouter,
-            opencode: OpenCodeClient::new(
-                &cfg.providers.opencode_url,
-                cfg.providers.opencode_server_password.as_str(),
-                http.trusted.clone(),
-            ),
+            opencode: {
+                let timeout = cfg.providers.opencode_timeout();
+                let client = if cfg.providers.opencode_url.is_empty() {
+                    http.trusted.clone()
+                } else {
+                    http.build_long_running_client(timeout).unwrap_or_else(|err| {
+                        tracing::warn!(%err, "failed to build long-running OpenCode HTTP client, falling back to shared client");
+                        http.trusted.clone()
+                    })
+                };
+                OpenCodeClient::new(
+                    &cfg.providers.opencode_url,
+                    cfg.providers.opencode_server_password.as_str(),
+                    client,
+                )
+                .with_timeout(timeout)
+            },
         }
     }
 
