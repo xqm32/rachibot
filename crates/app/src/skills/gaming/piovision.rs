@@ -172,29 +172,43 @@ fn resolve_base_url(ctx: SkillContext<'_>, txt: &PiovisionText) -> Result<String
 struct AssetsInfoResp {
     templates_version: Option<String>,
     templates_bytes: Option<usize>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     endpoint: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     metadata_cached: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     templates_cached: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     images_cached: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     characters: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     actions: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RefreshCardSummaryResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     english_name: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RefreshCardUpdateResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     english_name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     face_changed: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     metadata_changed: bool,
     previous_name: Option<String>,
     previous_english_name: Option<String>,
@@ -204,38 +218,65 @@ struct RefreshCardUpdateResp {
 #[serde(default)]
 #[allow(clippy::struct_field_names)]
 struct RefreshTimingResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     metadata_ms: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     download_ms: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     build_ms: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     total_ms: f64,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RefreshResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     cards: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     templates_version: String,
     previous_templates_version: Option<String>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     templates_bytes: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     forced: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     changed: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     initial_build: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     endpoint: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     characters: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     actions: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     previous_cards: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     previous_characters: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     previous_actions: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     downloaded: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     reused: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     added_count: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     removed_count: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     updated_count: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     face_updated_count: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     metadata_updated_count: usize,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     added: Vec<RefreshCardSummaryResp>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     removed: Vec<RefreshCardSummaryResp>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     updated: Vec<RefreshCardUpdateResp>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     timing: RefreshTimingResp,
 }
 
@@ -565,8 +606,14 @@ fn format_refresh_reply(resp: &RefreshResp, loc: Locale, txt: &PiovisionText) ->
     lines.join("\n")
 }
 
-/// Refreshes or inspects `PioVision` GI-TCG card recognition assets.
-pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+#[derive(Clone, Copy)]
+enum Transport {
+    Public,
+    #[cfg(test)]
+    TrustedLoopback,
+}
+
+async fn run_with_transport(ctx: SkillContext<'_>, transport: Transport) -> Result<SkillOutcome> {
     let Some(mode) = parse_mode(ctx.arg(), ctx.has_tag("force")) else {
         return Ok(SkillOutcome::Pass);
     };
@@ -579,10 +626,18 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         Mode::Info => {
             let url = format!("{base}/v1/assets");
             if raw_mode {
-                let val: serde_json::Value = ctx.get_json_with(&url, &hdrs).await?;
+                let val: serde_json::Value = match transport {
+                    Transport::Public => ctx.get_public_json(&url, &hdrs).await?,
+                    #[cfg(test)]
+                    Transport::TrustedLoopback => ctx.get_json_with(&url, &hdrs).await?,
+                };
                 return ctx.reply_json(val);
             }
-            let info: AssetsInfoResp = ctx.get_json_with(&url, &hdrs).await?;
+            let info: AssetsInfoResp = match transport {
+                Transport::Public => ctx.get_public_json(&url, &hdrs).await?,
+                #[cfg(test)]
+                Transport::TrustedLoopback => ctx.get_json_with(&url, &hdrs).await?,
+            };
             ctx.reply(format_info_reply(&info, txt))
         }
         Mode::Refresh { force } => {
@@ -592,17 +647,38 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 format!("{base}/v1/assets/refresh")
             };
             if raw_mode {
-                let val: serde_json::Value = ctx
-                    .post_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
-                    .await?;
+                let val: serde_json::Value = match transport {
+                    Transport::Public => {
+                        ctx.post_public_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
+                            .await?
+                    }
+                    #[cfg(test)]
+                    Transport::TrustedLoopback => {
+                        ctx.post_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
+                            .await?
+                    }
+                };
                 return ctx.reply_json(val);
             }
-            let resp: RefreshResp = ctx
-                .post_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
-                .await?;
+            let resp: RefreshResp = match transport {
+                Transport::Public => {
+                    ctx.post_public_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
+                        .await?
+                }
+                #[cfg(test)]
+                Transport::TrustedLoopback => {
+                    ctx.post_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
+                        .await?
+                }
+            };
             ctx.reply(format_refresh_reply(&resp, ctx.locale, txt))
         }
     }
+}
+
+/// Refreshes or inspects `PioVision` GI-TCG card recognition assets.
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    run_with_transport(ctx, Transport::Public).await
 }
 
 #[cfg(test)]
@@ -645,6 +721,26 @@ mod tests {
         });
 
         (format!("http://{addr}"), captured, handle)
+    }
+
+    async fn dispatch_local(
+        rt: &crate::infra::Runtime,
+        inv: &rb_core::dsl::Invocation,
+        locale: Locale,
+        now_unix: i64,
+    ) -> Result<SkillOutcome> {
+        let (word, arg) = rb_core::media::split_first_word(&inv.msg);
+        run_with_transport(
+            SkillContext {
+                rt,
+                inv,
+                trigger: crate::skills::TriggerKind::Command { word, arg },
+                locale,
+                now_unix,
+            },
+            Transport::TrustedLoopback,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -775,9 +871,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let zh_out = dispatch_message(&rt, &inv, &inv.msg, Locale::Zh, 1000)
-            .await
-            .unwrap();
+        let zh_out = dispatch_local(&rt, &inv, Locale::Zh, 1000).await.unwrap();
         match zh_out {
             SkillOutcome::Reply(Reply::Text { text, .. }) => {
                 assert!(text.contains("PioVision 资源已更新"), "{text}");
@@ -795,9 +889,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        let en_out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
-            .await
-            .unwrap();
+        let en_out = dispatch_local(&rt, &inv, Locale::En, 1000).await.unwrap();
         match en_out {
             SkillOutcome::Reply(Reply::Text { text, .. }) => {
                 assert!(text.contains("PioVision Assets Updated"), "{text}");
@@ -808,9 +900,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        let noop_out = dispatch_message(&rt, &inv, &inv.msg, Locale::Zh, 1000)
-            .await
-            .unwrap();
+        let noop_out = dispatch_local(&rt, &inv, Locale::Zh, 1000).await.unwrap();
         match noop_out {
             SkillOutcome::Reply(Reply::Text { text, .. }) => {
                 assert!(text.contains("已是最新"), "{text}");
@@ -819,9 +909,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        let initial_out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
-            .await
-            .unwrap();
+        let initial_out = dispatch_local(&rt, &inv, Locale::En, 1000).await.unwrap();
         match initial_out {
             SkillOutcome::Reply(Reply::Text { text, .. }) => {
                 assert!(text.contains("PioVision Assets Initialized"), "{text}");
@@ -913,7 +1001,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let r1 = dispatch_message(&rt, &inv_force_arg, &inv_force_arg.msg, Locale::Zh, 1000)
+        let r1 = dispatch_local(&rt, &inv_force_arg, Locale::Zh, 1000)
             .await
             .unwrap();
         assert!(matches!(
@@ -926,7 +1014,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let r2 = dispatch_message(&rt, &inv_force_tag, &inv_force_tag.msg, Locale::En, 1000)
+        let r2 = dispatch_local(&rt, &inv_force_tag, Locale::En, 1000)
             .await
             .unwrap();
         assert!(matches!(
@@ -939,7 +1027,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let r3 = dispatch_message(&rt, &inv_info, &inv_info.msg, Locale::Zh, 1000)
+        let r3 = dispatch_local(&rt, &inv_info, Locale::Zh, 1000)
             .await
             .unwrap();
         assert!(matches!(
@@ -953,7 +1041,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let r4 = dispatch_message(&rt, &inv_raw_info, &inv_raw_info.msg, Locale::En, 1000)
+        let r4 = dispatch_local(&rt, &inv_raw_info, Locale::En, 1000)
             .await
             .unwrap();
         assert!(matches!(
@@ -966,15 +1054,9 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let r5 = dispatch_message(
-            &rt,
-            &inv_raw_refresh,
-            &inv_raw_refresh.msg,
-            Locale::En,
-            1000,
-        )
-        .await
-        .unwrap();
+        let r5 = dispatch_local(&rt, &inv_raw_refresh, Locale::En, 1000)
+            .await
+            .unwrap();
         assert!(matches!(
             r5,
             SkillOutcome::Reply(Reply::Json(val)) if val["forced"] == true
@@ -1018,5 +1100,31 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn blocks_private_loopback_piovision_url_via_dispatch() {
+        let rt = test_runtime();
+        rt.db
+            .entries()
+            .set(
+                EntryKind::Cfg,
+                "piovision_url",
+                "http://127.0.0.1:9",
+                "u1",
+                1,
+            )
+            .unwrap();
+        for msg in ["pv", "pv info"] {
+            let inv = parse(Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "msg={msg}");
+        }
     }
 }

@@ -4,7 +4,7 @@ use rb_core::Result;
 use rb_core::i18n::{self, Locale, LocaleTable};
 use serde::Deserialize;
 
-use crate::skills::geo::geocode_place;
+use crate::skills::geo::{GeocodedPlace, geocode_place};
 use crate::skills::{SkillContext, SkillOutcome};
 
 const OPEN_METEO_FORECAST_URL: &str = "https://api.open-meteo.com/v1/forecast";
@@ -61,28 +61,40 @@ static WEATHER_TEXT: LocaleTable<WeatherText> = LocaleTable {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ForecastResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     current: ForecastCurrent,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     daily: ForecastDaily,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ForecastCurrent {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     temperature_2m: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     relative_humidity_2m: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     apparent_temperature: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     weather_code: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     wind_speed_10m: f64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ForecastDaily {
-    time: Vec<String>,
-    weather_code: Vec<i64>,
-    temperature_2m_max: Vec<f64>,
-    temperature_2m_min: Vec<f64>,
-    precipitation_probability_max: Vec<i64>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+    time: Vec<Option<String>>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+    weather_code: Vec<Option<i64>>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+    temperature_2m_max: Vec<Option<f64>>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+    temperature_2m_min: Vec<Option<f64>>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+    precipitation_probability_max: Vec<Option<i64>>,
 }
 
 fn wmo_desc(loc: Locale, code: i64) -> (&'static str, String) {
@@ -98,6 +110,51 @@ fn wmo_desc(loc: Locale, code: i64) -> (&'static str, String) {
         95 | 96 | 99 => ("⛈️", txt.thunder.to_string()),
         _ => ("🌡️", format!("WMO {code}")),
     }
+}
+
+fn format_weather_reply(loc: Locale, place: &GeocodedPlace, fc: &ForecastResp) -> String {
+    let txt = WEATHER_TEXT.get(loc);
+    let (emoji, desc) = wmo_desc(loc, fc.current.weather_code);
+    let temp_s = format!("{:.1}", fc.current.temperature_2m);
+    let app_s = format!("{:.1}", fc.current.apparent_temperature);
+    let hum_s = fc.current.relative_humidity_2m.to_string();
+    let wind_s = format!("{:.1}", fc.current.wind_speed_10m);
+
+    let mut lines = vec![
+        i18n::render(
+            txt.current_line,
+            &[
+                ("emoji", emoji),
+                ("place", &place.place),
+                ("desc", &desc),
+                ("temp", &temp_s),
+                ("apparent", &app_s),
+            ],
+        ),
+        i18n::render(txt.humidity_line, &[("hum", &hum_s), ("wind", &wind_s)]),
+    ];
+
+    for (i, date_opt) in fc.daily.time.iter().take(3).enumerate() {
+        let (Some(date), Some(dc), Some(tmax), Some(tmin)) = (
+            date_opt.as_deref().filter(|s| !s.is_empty()),
+            fc.daily.weather_code.get(i).copied().flatten(),
+            fc.daily.temperature_2m_max.get(i).copied().flatten(),
+            fc.daily.temperature_2m_min.get(i).copied().flatten(),
+        ) else {
+            continue;
+        };
+        let (de, dd) = wmo_desc(loc, dc);
+        let prob = fc
+            .daily
+            .precipitation_probability_max
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|&p| p > 0)
+            .map_or_else(String::new, |p| format!(" ☔{p}%"));
+        lines.push(format!("📅 {date} · {de} {dd} {tmin:.0}~{tmax:.0}°C{prob}"));
+    }
+    lines.join("\n")
 }
 
 pub(crate) async fn run_weather(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -138,43 +195,42 @@ pub(crate) async fn run_weather(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }));
     }
 
-    let (emoji, desc) = wmo_desc(ctx.locale, fc.current.weather_code);
-    let temp_s = format!("{:.1}", fc.current.temperature_2m);
-    let app_s = format!("{:.1}", fc.current.apparent_temperature);
-    let hum_s = fc.current.relative_humidity_2m.to_string();
-    let wind_s = format!("{:.1}", fc.current.wind_speed_10m);
+    ctx.reply(format_weather_reply(ctx.locale, &place, &fc))
+}
 
-    let mut lines = vec![
-        i18n::render(
-            txt.current_line,
-            &[
-                ("emoji", emoji),
-                ("place", &place.place),
-                ("desc", &desc),
-                ("temp", &temp_s),
-                ("apparent", &app_s),
-            ],
-        ),
-        i18n::render(txt.humidity_line, &[("hum", &hum_s), ("wind", &wind_s)]),
-    ];
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
 
-    for (i, date) in fc.daily.time.iter().take(3).enumerate() {
-        let (Some(&dc), Some(&tmax), Some(&tmin)) = (
-            fc.daily.weather_code.get(i),
-            fc.daily.temperature_2m_max.get(i),
-            fc.daily.temperature_2m_min.get(i),
-        ) else {
-            break;
+    #[test]
+    fn decodes_and_formats_nullable_open_meteo_arrays() {
+        let raw = r#"{
+            "current": {
+                "temperature_2m": 21.5,
+                "relative_humidity_2m": 55,
+                "apparent_temperature": 21.0,
+                "weather_code": 1,
+                "wind_speed_10m": 8.2
+            },
+            "daily": {
+                "time": ["2026-12-14", "2026-12-15", "2026-12-16"],
+                "weather_code": [1, null, 61],
+                "temperature_2m_max": [23.0, 20.0, 18.0],
+                "temperature_2m_min": [12.0, 11.0, 10.0],
+                "precipitation_probability_max": [null, 20, 80]
+            }
+        }"#;
+        let fc: ForecastResp = serde_json::from_str(raw).unwrap();
+        let place = GeocodedPlace {
+            place: "Tokyo".to_string(),
+            timezone: "Asia/Tokyo".to_string(),
+            latitude: 35.68,
+            longitude: 139.76,
         };
-        let (de, dd) = wmo_desc(ctx.locale, dc);
-        let prob = fc
-            .daily
-            .precipitation_probability_max
-            .get(i)
-            .copied()
-            .filter(|&p| p > 0)
-            .map_or_else(String::new, |p| format!(" ☔{p}%"));
-        lines.push(format!("📅 {date} · {de} {dd} {tmin:.0}~{tmax:.0}°C{prob}"));
+        let rendered = format_weather_reply(Locale::En, &place, &fc);
+        assert!(rendered.contains("2026-12-14"));
+        assert!(!rendered.contains("2026-12-15"));
+        assert!(rendered.contains("2026-12-16") && rendered.contains("☔80%"));
     }
-    ctx.reply(lines.join("\n"))
 }

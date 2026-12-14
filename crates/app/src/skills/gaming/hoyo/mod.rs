@@ -117,8 +117,9 @@ fn parse_hoyo_query(ctx: SkillContext<'_>, txt: &HoyoText) -> Result<HoyoQuery> 
     } else {
         HoyoCategory::All
     };
-    let mut max_days = if let Some(raw_days) = ctx.tag("days") {
-        raw_days
+    let mut max_days = if ctx.has_tag("days") {
+        ctx.tag("days")
+            .unwrap_or("")
             .trim()
             .parse::<i64>()
             .ok()
@@ -361,4 +362,66 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         txt.footer_filtered
     });
     ctx.reply(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rb_core::Request;
+    use rb_core::dsl::parse;
+    use rb_core::i18n::Locale;
+
+    use super::*;
+    use crate::skills::TriggerKind;
+    use crate::testing::test_runtime;
+
+    #[test]
+    fn hoyo_query_rejects_bare_days_tag_and_accepts_case_insensitive_value() {
+        let rt = test_runtime();
+        let txt = HOYO_TEXT.get(Locale::En);
+
+        let inv_bare = parse(Request {
+            msg: "#DAYS hoyo".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = parse_hoyo_query(
+            SkillContext {
+                rt: &rt,
+                inv: &inv_bare,
+                trigger: TriggerKind::Command {
+                    word: "hoyo",
+                    arg: "",
+                },
+                locale: Locale::En,
+                now_unix: 1_796_947_200,
+            },
+            txt,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput);
+
+        let inv_val = parse(Request {
+            msg: "#DAYS:7 hoyo ys".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let q = parse_hoyo_query(
+            SkillContext {
+                rt: &rt,
+                inv: &inv_val,
+                trigger: TriggerKind::Command {
+                    word: "hoyo",
+                    arg: "ys",
+                },
+                locale: Locale::En,
+                now_unix: 1_796_947_200,
+            },
+            txt,
+        )
+        .unwrap();
+        assert_eq!(q.max_days, 7);
+        assert_eq!(q.games, vec![HoyoGame::Ys]);
+    }
 }

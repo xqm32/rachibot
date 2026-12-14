@@ -607,7 +607,11 @@ pub(crate) fn parse_market_query(msg: &str) -> Option<Vec<QuoteQuery>> {
 
 pub(crate) fn price_precision(p: f64) -> usize {
     let abs = p.abs();
-    if abs > 0.0 && abs < 1.0 {
+    if abs > 0.0 && abs < 0.0001 {
+        8
+    } else if abs > 0.0 && abs < 0.01 {
+        6
+    } else if abs > 0.0 && abs < 1.0 {
         4
     } else if (1.0..10.0).contains(&abs) {
         3

@@ -129,8 +129,10 @@ fn parse_help_args(has_raw_tag: bool, raw_arg: &str) -> (bool, String) {
         return (has_raw_tag, String::new());
     }
     let (first, rest) = split_first_word(trimmed);
-    if first.eq_ignore_ascii_case("text") || first.eq_ignore_ascii_case("raw") {
-        (true, rest.trim().to_string())
+    if rest.trim().is_empty()
+        && (first.eq_ignore_ascii_case("text") || first.eq_ignore_ascii_case("raw"))
+    {
+        (true, String::new())
     } else {
         (has_raw_tag, trimmed.to_string())
     }
@@ -144,7 +146,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(txt.doc);
     }
 
-    if question.is_empty() && ctx.inv.name.is_empty() {
+    if question.is_empty() && ctx.inv.ref_text.trim().is_empty() {
         if ctx.has_tag("full") {
             return ctx.reply(txt.doc);
         }
@@ -326,5 +328,64 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(ai_q, SkillOutcome::Prompt(_)));
+
+        let raw_q = SkillId::Help
+            .run(SkillContext {
+                rt: &rt,
+                inv: &inv_en,
+                trigger: TriggerKind::Command {
+                    word: "help",
+                    arg: "raw JSON",
+                },
+                locale: Locale::En,
+                now_unix: 1000,
+            })
+            .await
+            .unwrap();
+        match raw_q {
+            SkillOutcome::Prompt(p) => assert_eq!(p.msg_override.as_deref(), Some("raw JSON")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let raw_only = SkillId::Help
+            .run(SkillContext {
+                rt: &rt,
+                inv: &inv_en,
+                trigger: TriggerKind::Command {
+                    word: "help",
+                    arg: "raw",
+                },
+                locale: Locale::En,
+                now_unix: 1000,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            raw_only,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("rachibot Guide") && text.contains("/x status")
+        ));
+
+        let inv_prefixed = parse(Request {
+            msg: "/g help".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let prefixed_empty = SkillId::Help
+            .run(SkillContext {
+                rt: &rt,
+                inv: &inv_prefixed,
+                trigger: TriggerKind::Command {
+                    word: "help",
+                    arg: "",
+                },
+                locale: Locale::En,
+                now_unix: 1000,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            prefixed_empty,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("rachibot Guide")
+        ));
     }
 }

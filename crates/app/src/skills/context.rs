@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::infra::Runtime;
 use crate::skills::net::{
     MAX_SKILL_RESP_BYTES, fetch_bytes, fetch_json, fetch_public_json, fetch_public_json_limited,
-    github_headers, post_json, post_json_timeout,
+    github_headers, post_json, post_json_timeout, post_public_json_timeout,
 };
 
 /// Optional response post-processor attached by a skill.
@@ -242,14 +242,14 @@ impl<'a> SkillContext<'a> {
         self.inv.surface
     }
 
-    /// Reports whether tag `name` is present on this invocation.
+    /// Reports whether tag `name` is present on this invocation (ASCII case-insensitive).
     pub fn has_tag(self, name: &str) -> bool {
-        self.inv.tags.has(name)
+        self.inv.tags.has_ignore_ascii_case(name)
     }
 
-    /// Returns the first value for tag `name`, if provided.
+    /// Returns the first value for tag `name`, if provided (ASCII case-insensitive).
     pub fn tag(self, name: &str) -> Option<&'a str> {
-        self.inv.tags.first(name)
+        self.inv.tags.first_ignore_ascii_case(name)
     }
 
     /// Short-circuits with a plain text reply.
@@ -374,5 +374,16 @@ impl<'a> SkillContext<'a> {
         timeout: std::time::Duration,
     ) -> Result<T> {
         post_json_timeout(&self.rt.http.trusted, url, headers, body, timeout).await
+    }
+
+    /// Bounded SSRF-validated POST with an explicit timeout and optional JSON body.
+    pub async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&B>,
+        timeout: std::time::Duration,
+    ) -> Result<T> {
+        post_public_json_timeout(&self.rt.http, url, headers, body, timeout).await
     }
 }

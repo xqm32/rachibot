@@ -169,6 +169,7 @@ fn format_zone_clock(unix_secs: i64, offset_secs: i64, abbr: &str) -> String {
 #[serde(default)]
 struct OpenMeteoTzResp {
     utc_offset_seconds: Option<i64>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     timezone_abbreviation: String,
 }
 

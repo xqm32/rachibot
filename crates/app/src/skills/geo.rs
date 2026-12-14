@@ -19,17 +19,24 @@ pub(crate) struct GeocodedPlace {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GeoResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     results: Vec<GeoResult>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GeoResult {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     country: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     admin1: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     timezone: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     latitude: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     longitude: f64,
 }
 

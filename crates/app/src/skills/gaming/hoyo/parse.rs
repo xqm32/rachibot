@@ -142,38 +142,51 @@ impl HoyoEvent {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct AnnResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) retcode: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) message: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: AnnData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AnnData {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     list: Vec<AnnGroup>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pic_list: Vec<PicAnnGroup>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PicAnnGroup {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     type_list: Vec<AnnGroup>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AnnGroup {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     list: Vec<AnnItem>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AnnItem {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     ann_id: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     subtitle: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     start_time: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     end_time: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     tag_label: String,
 }
 
@@ -376,5 +389,18 @@ mod tests {
         let events = extract_hoyo_events(HoyoGame::Ys, resp, 1_796_947_200, false);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].category, HoyoCategory::Bp);
+
+        let null_resp: AnnResp = serde_json::from_str(
+            r#"{"retcode": 0, "message": null, "data": {"list": null, "pic_list": null}}"#,
+        )
+        .unwrap();
+        assert_eq!(null_resp.retcode, 0);
+        assert!(extract_hoyo_events(HoyoGame::Ys, null_resp, 1_796_947_200, false).is_empty());
+
+        let item_null: AnnResp = serde_json::from_str(
+            r#"{"retcode": 0, "message": "ok", "data": {"list": [{"list": [{"ann_id": null, "title": null, "subtitle": null, "start_time": null, "end_time": "2026-12-30 00:00:00", "tag_label": null}]}]}}"#,
+        )
+        .unwrap();
+        assert!(extract_hoyo_events(HoyoGame::Ys, item_null, 1_796_947_200, false).is_empty());
     }
 }

@@ -287,6 +287,9 @@ fn tokenize_calc(txt: &CalcText, src: &str) -> Result<Vec<Tok>> {
                 if let Some(factor) = matched_unit.as_deref().and_then(unit_factor) {
                     val *= factor;
                 }
+                if !val.is_finite() {
+                    return Err(DomainError::bad_input(txt.out_of_range));
+                }
                 push_tok(&mut tokens, Tok::Float(val))?;
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -466,6 +469,9 @@ fn apply_bin_op(txt: &CalcText, op: &Tok, lhs: CalcVal, rhs: CalcVal) -> Result<
                 l.checked_shr(shift)
             }
             .ok_or_else(|| DomainError::bad_input(txt.out_of_range))?;
+            if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&shifted) {
+                return Err(DomainError::bad_input(txt.out_of_range));
+            }
             return Ok(CalcVal::Int(shifted));
         }
         _ => {}
@@ -702,5 +708,12 @@ mod tests {
         assert!(eval("1 << 64").is_err());
         assert!(eval("1 << -1").is_err());
         assert!(eval("3.5 & 1").is_err());
+        assert!(eval("1e500").is_err());
+        assert!(eval("1e308gb").is_err());
+        assert_eq!(
+            eval("1 << 63").unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::text("9223372036854775808"))
+        );
+        assert!(eval("0xffffffffffffffff << 1").is_err());
     }
 }

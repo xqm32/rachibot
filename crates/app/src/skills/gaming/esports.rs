@@ -180,90 +180,82 @@ pub(crate) async fn run_lol(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     run_lol_inner(ctx, ctx.arg()).await
 }
 
-fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
-
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliEsportsResp {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     code: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     message: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     data: BiliEsportsData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliEsportsData {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     list: Vec<BiliMatch>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliMatch {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     game_stage: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     stime: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     etime: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     home_score: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     away_score: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     season: BiliSeason,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     home: BiliSide,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     away: BiliSide,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     home_team: BiliTeam,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     away_team: BiliTeam,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliSeason {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliTeam {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliSide {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     player_grade_detail: Vec<BiliGrade>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliGrade {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     nickname: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     grade_users: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     avg_grade: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     position: String,
 }
 
@@ -360,57 +352,96 @@ async fn run_bili_esports(ctx: SkillContext<'_>, game: &str, rest: &str) -> Resu
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct LolBriefResp {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     msg: LolBriefMsg,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct LolBriefMsg {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     s_game_list: std::collections::BTreeMap<String, Vec<LolGame>>,
 }
 
 #[derive(Deserialize, Clone, Default)]
 #[serde(default)]
 pub(crate) struct LolGame {
-    #[serde(rename = "GameId")]
+    #[serde(
+        rename = "GameId",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     game_id: String,
-    #[serde(rename = "GameName")]
+    #[serde(
+        rename = "GameName",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     game_name: String,
-    #[serde(rename = "sDate")]
+    #[serde(
+        rename = "sDate",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     s_date: String,
-    #[serde(rename = "eDate")]
+    #[serde(
+        rename = "eDate",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     e_date: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct LolMatchListResp {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
     msg: Vec<LolMatch>,
 }
 
 #[derive(Deserialize, Clone, Default)]
 #[serde(default)]
 struct LolMatch {
-    #[serde(rename = "bMatchId")]
+    #[serde(
+        rename = "bMatchId",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     b_match_id: String,
-    #[serde(rename = "bMatchName")]
+    #[serde(
+        rename = "bMatchName",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     b_match_name: String,
-    #[serde(rename = "GameName")]
+    #[serde(
+        rename = "GameName",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     game_name: String,
-    #[serde(rename = "GameModeName")]
+    #[serde(
+        rename = "GameModeName",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     game_mode_name: String,
-    #[serde(rename = "GameTypeName")]
+    #[serde(
+        rename = "GameTypeName",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     game_type_name: String,
-    #[serde(rename = "GameProcName")]
+    #[serde(
+        rename = "GameProcName",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     game_proc_name: String,
-    #[serde(rename = "ScoreA")]
+    #[serde(
+        rename = "ScoreA",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     score_a: String,
-    #[serde(rename = "ScoreB")]
+    #[serde(
+        rename = "ScoreB",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     score_b: String,
-    #[serde(rename = "MatchDate")]
+    #[serde(
+        rename = "MatchDate",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     match_date: String,
 }
 
@@ -438,7 +469,10 @@ struct LolNewsDetail {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct LolNewsTitle {
-    #[serde(rename = "Title")]
+    #[serde(
+        rename = "Title",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     title: String,
 }
 
@@ -453,32 +487,73 @@ pub(crate) fn decode_lol_brief_games(raw: &str) -> Result<Vec<LolGame>> {
     Ok(parsed.msg.s_game_list.into_values().flatten().collect())
 }
 
-async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome> {
-    let txt = ctx.text(&ESPORTS_TEXT);
-    let mut fields = rest.split_whitespace();
-    let filter = fields
-        .next()
-        .map_or_else(String::new, str::to_ascii_lowercase);
-    let has_start;
-    let (start_day_start, end_unix, end_day_end) = if let Some(s) = fields.next() {
-        let Some((s0, s1)) = shanghai_day_bounds(s) else {
+fn looks_like_date_token(tok: &str) -> bool {
+    tok.len() >= 8
+        && tok
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+        && tok.contains('-')
+}
+
+fn parse_lol_query(
+    rest: &str,
+    now_unix: i64,
+    txt: &EsportsText,
+) -> Result<(String, bool, i64, i64, i64)> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let len = tokens.len();
+    let is_date_or_like =
+        |tok: &str| shanghai_day_bounds(tok).is_some() || looks_like_date_token(tok);
+
+    if len >= 2 && is_date_or_like(tokens[len - 2]) && is_date_or_like(tokens[len - 1]) {
+        let Some((s0, _)) = shanghai_day_bounds(tokens[len - 2]) else {
             return Err(DomainError::bad_input(txt.invalid_start_date));
         };
-        has_start = true;
-        if let Some(e) = fields.next() {
-            let Some((_, e1)) = shanghai_day_bounds(e) else {
-                return Err(DomainError::bad_input(txt.invalid_end_date));
-            };
-            (s0, e1, e1)
-        } else {
-            (s0, s1, s1)
+        let Some((_, e1)) = shanghai_day_bounds(tokens[len - 1]) else {
+            return Err(DomainError::bad_input(txt.invalid_end_date));
+        };
+        let filter = tokens[..len - 2].join(" ").to_ascii_lowercase();
+        return Ok((filter, true, s0, e1, e1));
+    }
+
+    if len >= 2 && shanghai_day_bounds(tokens[len - 2]).is_some() {
+        return Err(DomainError::bad_input(txt.invalid_end_date));
+    }
+
+    if len >= 1 && is_date_or_like(tokens[len - 1]) {
+        let Some((s0, s1)) = shanghai_day_bounds(tokens[len - 1]) else {
+            return Err(DomainError::bad_input(txt.invalid_start_date));
+        };
+        let filter = tokens[..len - 1].join(" ").to_ascii_lowercase();
+        return Ok((filter, true, s0, s1, s1));
+    }
+
+    let today = current_shanghai_ymd(now_unix);
+    let (s0, s1) = shanghai_day_bounds(&today).unwrap_or((now_unix, now_unix));
+    let filter = tokens.join(" ").to_ascii_lowercase();
+    Ok((filter, false, s0, now_unix, s1))
+}
+
+fn lol_match_matches_filter(match_name: &str, filter: &str) -> bool {
+    let filter = filter.trim().to_ascii_lowercase();
+    if filter.is_empty() {
+        return true;
+    }
+    let lower = match_name.to_ascii_lowercase();
+    if let Some((a, b)) = filter.split_once(" vs ") {
+        let (a, b) = (a.trim(), b.trim());
+        if !a.is_empty() && !b.is_empty() {
+            return lower.contains(a) && lower.contains(b);
         }
-    } else {
-        has_start = false;
-        let today = current_shanghai_ymd(ctx.now_unix);
-        let (s0, s1) = shanghai_day_bounds(&today).unwrap_or((ctx.now_unix, ctx.now_unix));
-        (s0, ctx.now_unix, s1)
-    };
+    }
+    lower.contains(&filter)
+}
+
+async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome> {
+    let txt = ctx.text(&ESPORTS_TEXT);
+    let (filter, has_start, start_day_start, end_unix, end_day_end) =
+        parse_lol_query(rest, ctx.now_unix, txt)?;
 
     let raw_brief_bytes = ctx
         .get_bytes_limited(LOL_BRIEF_URL, &[], MAX_ESPORTS_BYTES)
@@ -560,7 +635,7 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
 
     let (_, selected) = all_matches
         .into_iter()
-        .filter(|m| m.b_match_name.to_ascii_lowercase().contains(&filter))
+        .filter(|m| lol_match_matches_filter(&m.b_match_name, &filter))
         .filter_map(|m| {
             let ts = parse_datetime_with_default_offset(m.match_date.trim(), SHANGHAI_OFFSET_SECS)?;
             let in_window = if has_start {
@@ -593,8 +668,13 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
             .trim_end_matches(';');
         let detail_obj: LolNewsDetail = serde_json::from_str(trimmed)
             .map_err(|e| DomainError::unavailable(format!("decode lol news wrapper: {e}")))?;
-        let titles: Vec<String> = if let Some(ext) = detail_obj.s_ext4 {
-            let items: Vec<LolNewsTitle> = serde_json::from_str(&ext)
+        let titles: Vec<String> = if let Some(ext) = detail_obj
+            .s_ext4
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let items: Vec<LolNewsTitle> = serde_json::from_str(ext)
                 .map_err(|e| DomainError::unavailable(format!("decode lol news titles: {e}")))?;
             items
                 .into_iter()
@@ -742,5 +822,41 @@ mod tests {
         assert!(!is_non_esports_match_prose("blg", "vs tes"));
         assert!(is_non_esports_match_prose("all", "lines with foo"));
         assert!(is_non_esports_match_prose("the", "following text"));
+    }
+
+    #[test]
+    fn lol_query_handles_multiword_vs_trailing_dates_and_empty_news() {
+        let txt = ESPORTS_TEXT.get(rb_core::i18n::Locale::En);
+        let now = 1_797_163_200;
+
+        let (f1, hs1, _, _, _) = parse_lol_query("blg vs tes", now, txt).unwrap();
+        assert_eq!(f1, "blg vs tes");
+        assert!(!hs1);
+
+        let (f2, hs2, s2, e2, _) = parse_lol_query("blg vs tes 2026-05-01", now, txt).unwrap();
+        assert_eq!(f2, "blg vs tes");
+        assert!(hs2);
+        assert!(e2 > s2);
+
+        let (f3, hs3, s3, e3, _) =
+            parse_lol_query("blg vs tes 2026-05-01 2026-05-03", now, txt).unwrap();
+        assert_eq!(f3, "blg vs tes");
+        assert!(hs3);
+        assert_eq!(e3 - s3, 3 * 86_400 - 1);
+
+        assert!(parse_lol_query("blg 2026-99-99", now, txt).is_err());
+        assert!(parse_lol_query("blg 2026-05-01 bad", now, txt).is_err());
+
+        assert!(lol_match_matches_filter("BLG vs TES", "blg vs tes"));
+        assert!(lol_match_matches_filter("TES vs BLG", "blg vs tes"));
+        assert!(!lol_match_matches_filter("BLG vs JDG", "blg vs tes"));
+
+        let empty_news: LolNewsDetail = serde_json::from_str(r#"{"sExt4": "   "}"#).unwrap();
+        assert!(
+            empty_news
+                .s_ext4
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        );
     }
 }

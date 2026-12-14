@@ -380,6 +380,13 @@ pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
     let (total_credits, total_usage) = ctx.rt.providers.openrouter.get_credits().await?;
     let remaining = total_credits - total_usage;
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "totalCredits": total_credits,
+            "totalUsage": total_usage,
+            "remaining": remaining,
+        }));
+    }
     ctx.reply(format!(
         "💰 ${total_credits:.2}\n💸 ${total_usage:.2}\n🤑 ${remaining:.2}"
     ))
@@ -407,6 +414,7 @@ fn is_valid_logs_env(env: &str) -> bool {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MatchLogDoc {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     m: MatchLogMeta,
 }
 
@@ -414,13 +422,26 @@ struct MatchLogDoc {
 #[serde(default, rename_all = "camelCase")]
 struct MatchLogMeta {
     room_id: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     players: Vec<MatchLogPlayer>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MatchLogPlayer {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+}
+
+fn parse_logs_when(ctx: SkillContext<'_>, txt: &OpsText) -> Result<i64> {
+    if !ctx.has_tag("when") {
+        return Ok(ctx.now_unix);
+    }
+    let trimmed = ctx.tag("when").map_or("", str::trim);
+    if trimmed.is_empty() {
+        return Err(DomainError::bad_input(txt.logs_when_empty));
+    }
+    parse_flexible_utc_secs(trimmed).ok_or_else(|| DomainError::bad_input(txt.logs_when_invalid))
 }
 
 pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
@@ -443,15 +464,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Err(DomainError::bad_input(txt.logs_invalid_env));
     }
 
-    let mut base_ts = ctx.now_unix;
-    if let Some(when) = ctx.tag("when") {
-        let trimmed = when.trim();
-        if trimmed.is_empty() {
-            return Err(DomainError::bad_input(txt.logs_when_empty));
-        }
-        base_ts = parse_flexible_utc_secs(trimmed)
-            .ok_or_else(|| DomainError::bad_input(txt.logs_when_invalid))?;
-    }
+    let base_ts = parse_logs_when(ctx, txt)?;
 
     let today_prefix = format!("{env}/logs/{}/", format_utc_date(base_ts));
     let yest_prefix = format!(
@@ -679,5 +692,33 @@ mod tests {
             .unwrap(),
             SkillOutcome::Pass
         );
+
+        let bare_when_inv = parse(Request {
+            msg: "#WHEN logs prod".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let when_ctx = SkillContext {
+            rt: &rt,
+            inv: &bare_when_inv,
+            trigger: crate::skills::TriggerKind::Command {
+                word: "logs",
+                arg: "prod",
+            },
+            locale: Locale::En,
+            now_unix: 1_700_000_000,
+        };
+        let err = parse_logs_when(when_ctx, when_ctx.text(&TEXT)).unwrap_err();
+        assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput);
+        assert_eq!(err.render(Locale::En), TEXT.en.logs_when_empty);
+
+        let log_doc: MatchLogDoc = serde_json::from_str(
+            r#"{"m":{"roomId":7,"players":[{"name":null},{"name":"Alice"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(log_doc.m.room_id, 7);
+        assert_eq!(log_doc.m.players.len(), 2);
+        assert_eq!(log_doc.m.players[0].name, "");
+        assert_eq!(log_doc.m.players[1].name, "Alice");
     }
 }

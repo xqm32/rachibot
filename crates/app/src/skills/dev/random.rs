@@ -191,6 +191,9 @@ pub(crate) fn run_roll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             1_i64
         };
         let m_str = rest.get(pos + 1..).unwrap_or("");
+        if m_str.is_empty() || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DomainError::bad_input(txt.roll_mod));
+        }
         let m = m_str
             .parse::<i64>()
             .ok()
@@ -314,14 +317,16 @@ mod tests {
     #[tokio::test]
     async fn roll_rejects_negative_and_malformed_modifiers() {
         let rt = test_runtime();
-        let bad_mod = parse(Request {
-            msg: "roll 1d20+-5".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-        let err = dispatch_message(&rt, &bad_mod, &bad_mod.msg, Locale::En, 1000)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput);
+        for msg in ["roll 1d20+-5", "roll 1d6++2", "roll 1d6-+2"] {
+            let bad_mod = parse(Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = dispatch_message(&rt, &bad_mod, &bad_mod.msg, Locale::En, 1000)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput, "msg={msg}");
+        }
     }
 }

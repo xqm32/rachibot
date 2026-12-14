@@ -113,6 +113,7 @@ fn save_quote(
     txt: &QuoteText,
     scope: &str,
     quote_text: &str,
+    from_reply: bool,
 ) -> Result<SkillOutcome> {
     let cleaned = truncate_chars(quote_text.trim(), MAX_QUOTE_CHARS);
     let ns = ctx.ns::<GroupQuote>("quote");
@@ -128,7 +129,11 @@ fn save_quote(
     let q = GroupQuote {
         id: seq,
         text: cleaned.to_string(),
-        author: ctx.inv.ref_author.trim().to_string(),
+        author: if from_reply {
+            ctx.inv.ref_author.trim().to_string()
+        } else {
+            String::new()
+        },
         added_by: ctx.sender_label().to_string(),
         added_at: format_utc_iso8601(ctx.now_unix),
     };
@@ -148,12 +153,13 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let sub_lower = sub.to_ascii_lowercase();
 
     if ctx.arg().trim().is_empty() && !ctx.inv.ref_text.trim().is_empty() {
-        return save_quote(ctx, txt, &scope, ctx.inv.ref_text.trim());
+        return save_quote(ctx, txt, &scope, ctx.inv.ref_text.trim(), true);
     }
 
     match sub_lower.as_str() {
         "add" => {
-            let quote_text = if tail.trim().is_empty() {
+            let from_reply = tail.trim().is_empty();
+            let quote_text = if from_reply {
                 ctx.inv.ref_text.trim()
             } else {
                 tail.trim()
@@ -161,7 +167,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             if quote_text.is_empty() {
                 return Err(ctx.usage(txt.add_syntax, txt.add_example));
             }
-            return save_quote(ctx, txt, &scope, quote_text);
+            return save_quote(ctx, txt, &scope, quote_text, from_reply);
         }
         "rm" | "del" | "remove" => {
             let id_str = tail.trim().trim_start_matches('#');
@@ -272,6 +278,58 @@ mod tests {
                 assert_eq!(arr.len(), 105);
                 assert_eq!(arr[0]["id"], 1);
                 assert_eq!(arr[104]["id"], 105);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_quote_add_does_not_inherit_reply_author() {
+        let rt = test_runtime();
+        let explicit = parse(Request {
+            qq: "u1".to_string(),
+            group: "g_attr".to_string(),
+            msg: "quote add custom wisdom".to_string(),
+            ref_text: "original reply".to_string(),
+            ref_author: "Alice".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        dispatch_message(&rt, &explicit, &explicit.msg, Locale::En, 100)
+            .await
+            .unwrap();
+
+        let from_reply = parse(Request {
+            qq: "u1".to_string(),
+            group: "g_attr".to_string(),
+            msg: "quote add".to_string(),
+            ref_text: "quoted wisdom".to_string(),
+            ref_author: "Alice".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        dispatch_message(&rt, &from_reply, &from_reply.msg, Locale::En, 101)
+            .await
+            .unwrap();
+
+        let list_inv = parse(Request {
+            qq: "u1".to_string(),
+            group: "g_attr".to_string(),
+            msg: "#raw quote list".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = dispatch_message(&rt, &list_inv, &list_inv.msg, Locale::En, 102)
+            .await
+            .unwrap();
+        match out {
+            SkillOutcome::Reply(rb_core::Reply::Json(val)) => {
+                let arr = val.as_array().unwrap();
+                assert_eq!(arr.len(), 2);
+                assert_eq!(arr[0]["text"], "custom wisdom");
+                assert_eq!(arr[0]["author"], serde_json::Value::Null);
+                assert_eq!(arr[1]["text"], "quoted wisdom");
+                assert_eq!(arr[1]["author"], "Alice");
             }
             other => panic!("unexpected outcome: {other:?}"),
         }

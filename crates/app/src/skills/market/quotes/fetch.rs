@@ -31,12 +31,14 @@ pub(crate) struct MarketQuote {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct YahooChartResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     chart: YahooChartBody,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct YahooChartBody {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     result: Vec<YahooChartResult>,
     error: Option<YahooChartErr>,
 }
@@ -44,29 +46,59 @@ struct YahooChartBody {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct YahooChartErr {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     description: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct YahooChartResult {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     meta: YahooMeta,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct YahooMeta {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     symbol: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     currency: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     short_name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     long_name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     regular_market_price: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     previous_close: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     chart_previous_close: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     regular_market_day_high: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     regular_market_day_low: f64,
     pre_market_price: Option<f64>,
     post_market_price: Option<f64>,
+}
+
+fn deserialize_eastmoney_f64<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(val) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(0.0);
+    };
+    Ok(match val {
+        serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0),
+        _ => 0.0,
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -78,13 +110,21 @@ struct EastMoneyResp {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct EastMoneyData {
+    #[serde(deserialize_with = "deserialize_eastmoney_f64")]
     f43: f64,
+    #[serde(deserialize_with = "deserialize_eastmoney_f64")]
     f44: f64,
+    #[serde(deserialize_with = "deserialize_eastmoney_f64")]
     f45: f64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     f57: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     f58: String,
+    #[serde(deserialize_with = "deserialize_eastmoney_f64")]
     f60: f64,
+    #[serde(deserialize_with = "deserialize_eastmoney_f64")]
     f169: f64,
+    #[serde(deserialize_with = "deserialize_eastmoney_f64")]
     f170: f64,
 }
 
@@ -110,7 +150,7 @@ async fn fetch_single_quote(client: &Client, loc: Locale, q: &QuoteQuery) -> Res
             DomainError::not_found(i18n::render(txt.ticker_not_found, &[("sym", &q.symbol)]))
         })?;
         let m = first.meta;
-        if m.regular_market_price == 0.0 && m.chart_previous_close == 0.0 {
+        if !m.regular_market_price.is_finite() || m.regular_market_price <= 0.0 {
             return Err(DomainError::not_found(i18n::render(
                 txt.no_quote,
                 &[("sym", &q.symbol)],
@@ -226,4 +266,34 @@ pub(crate) async fn fetch_quotes(
         return Err(e);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_yahoo_null_result_and_eastmoney_dashes() {
+        let yahoo: YahooChartResp = serde_json::from_str(
+            r#"{"chart":{"result":null,"error":{"description":"Not Found"}}}"#,
+        )
+        .unwrap();
+        assert!(yahoo.chart.result.is_empty());
+        assert_eq!(yahoo.chart.error.unwrap().description, "Not Found");
+
+        let em: EastMoneyResp = serde_json::from_str(
+            r#"{"data":{"f43":150.5,"f44":"-","f45":null,"f57":"00700","f58":"腾讯","f60":"149.0","f169":"-","f170":"-"}}"#,
+        )
+        .unwrap();
+        let d = em.data.unwrap();
+        assert!((d.f43 - 150.5).abs() < f64::EPSILON);
+        assert_eq!(d.f44, 0.0);
+        assert_eq!(d.f45, 0.0);
+        assert!((d.f60 - 149.0).abs() < f64::EPSILON);
+        assert_eq!(d.f169, 0.0);
+        assert_eq!(d.f170, 0.0);
+        assert_eq!(d.f57, "00700");
+        assert_eq!(d.f58, "腾讯");
+    }
 }

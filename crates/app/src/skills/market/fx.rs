@@ -132,8 +132,10 @@ pub(crate) fn parse_fx_query(msg: &str) -> Option<FxQuery> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ErApiResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     time_last_update_utc: String,
-    rates: HashMap<String, f64>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+    rates: HashMap<String, Option<f64>>,
 }
 
 pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOutcome> {
@@ -142,10 +144,12 @@ pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOu
     let payload: ErApiResp = ctx
         .get_json_with(&url, &[("Accept", "application/json")])
         .await?;
-    let Some(&rate) = payload
+    let Some(rate) = payload
         .rates
         .get(&q.to)
-        .filter(|&&r| r.is_finite() && r > 0.0)
+        .copied()
+        .flatten()
+        .filter(|&r| r.is_finite() && r > 0.0)
     else {
         return Err(ctx.not_found(txt.rate_not_found, &[("to", &q.to)]));
     };
@@ -164,15 +168,16 @@ pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOu
         }));
     }
     let prec = price_precision(converted);
+    let rate_prec = price_precision(rate).max(4);
     let line1 = format!("💱 {} {} = {converted:.prec$} {}", q.amount, q.from, q.to);
     let fields: Vec<&str> = payload.time_last_update_utc.split_whitespace().collect();
     let line2 = if fields.len() >= 4 {
         format!(
-            "📈 1 {} = {rate:.4} {} ({} {} {})",
+            "📈 1 {} = {rate:.rate_prec$} {} ({} {} {})",
             q.from, q.to, fields[1], fields[2], fields[3]
         )
     } else {
-        format!("📈 1 {} = {rate:.4} {}", q.from, q.to)
+        format!("📈 1 {} = {rate:.rate_prec$} {}", q.from, q.to)
     };
     ctx.reply(format!("{line1}\n{line2}"))
 }
@@ -215,5 +220,16 @@ mod tests {
                 "expected None for {input:?}"
             );
         }
+
+        let resp: ErApiResp = serde_json::from_str(
+            r#"{"time_last_update_utc": null, "rates": {"USD": 0.00004, "BAD": null}}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.time_last_update_utc, "");
+        let rate = resp.rates.get("USD").copied().flatten().unwrap();
+        let rate_prec = price_precision(rate).max(4);
+        assert_eq!(format!("{rate:.rate_prec$}"), "0.00004000");
+        assert_eq!(price_precision(0.00072), 6);
+        assert_eq!(price_precision(0.1452), 4);
     }
 }

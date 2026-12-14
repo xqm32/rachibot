@@ -177,14 +177,22 @@ pub async fn intercept_turn(
     now_unix: i64,
 ) -> Result<SkillOutcome> {
     let mut patch = crate::skills::PromptPatch::default();
-    let stage1 = if inv.name.is_empty() {
-        dispatch_message(rt, inv, &inv.msg, locale, now_unix).await?
+    let (stage1, stage1_skill) = if inv.name.is_empty() {
+        let s1 = dispatch_message(rt, inv, &inv.msg, locale, now_unix).await?;
+        let executed = if matches!(s1, SkillOutcome::Pass) {
+            None
+        } else {
+            lookup_trigger_for_message(&inv.msg).map(|(s, ..)| s)
+        };
+        (s1, executed)
     } else if let Some((skill, word, arg)) = lookup_trigger_for_message(&inv.msg)
         && skill.supports_prefixed_model()
     {
-        dispatch_resolved(rt, inv, skill, word, arg, locale, now_unix).await?
+        let s1 = dispatch_resolved(rt, inv, skill, word, arg, locale, now_unix).await?;
+        let executed = (!matches!(s1, SkillOutcome::Pass)).then_some(skill);
+        (s1, executed)
     } else {
-        SkillOutcome::Pass
+        (SkillOutcome::Pass, None)
     };
     match stage1 {
         SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
@@ -197,10 +205,23 @@ pub async fn intercept_turn(
         .as_deref()
         .unwrap_or(&inv.msg)
         .to_string();
+    let mut seen_skills = Vec::<SkillId>::new();
+    if let Some(s) = stage1_skill {
+        seen_skills.push(s);
+    }
     let tag_futs: Vec<_> = inv
         .tags
         .keys()
-        .filter(|tag| SkillId::from_tag(tag).is_some())
+        .filter(|tag| {
+            let Some(skill) = SkillId::from_tag(tag) else {
+                return false;
+            };
+            if seen_skills.contains(&skill) {
+                return false;
+            }
+            seen_skills.push(skill);
+            true
+        })
         .map(|tag| dispatch_tag(tag, rt, inv, &base_msg, locale, now_unix))
         .collect();
     if !tag_futs.is_empty() {
@@ -359,5 +380,24 @@ mod tests {
             decode_callback_action("fcmd:log 1"),
             Some(CallbackAction::FollowupCommand("log 1".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn intercept_turn_deduplicates_stage2_skill_tags() {
+        let rt = crate::testing::test_runtime();
+        let inv = rb_core::dsl::parse(rb_core::Request {
+            msg: "#links#LINKS hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = intercept_turn(&rt, &inv, Locale::En, 1_796_947_200)
+            .await
+            .unwrap();
+        match out {
+            SkillOutcome::Prompt(p) => {
+                assert_eq!(p.consumed_tags, vec!["cheerio".to_string()]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }

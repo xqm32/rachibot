@@ -88,7 +88,7 @@ fn format_quote(loc: Locale, q: &MarketQuote) -> String {
     let mut lines = vec![
         format!("{trend} {title}"),
         format!(
-            "💵 {:.prec$} {} · {:+.2} ({:+.2}%)",
+            "💵 {:.prec$} {} · {:+.prec$} ({:+.2}%)",
             q.price, q.currency, q.change, q.change_pct
         ),
     ];
@@ -308,5 +308,23 @@ mod tests {
 
         let parsed = parse_market_query("$NVDA $00700 $600519 $btc").unwrap();
         assert_eq!(parsed.len(), 4);
+
+        let doge = MarketQuote {
+            symbol: "DOGE-USD".to_string(),
+            name: "Dogecoin".to_string(),
+            currency: "USD".to_string(),
+            price: 0.1452,
+            change: 0.0023,
+            change_pct: 1.61,
+            high: 0.1480,
+            low: 0.1410,
+            pre_price: None,
+            post_price: None,
+        };
+        let rendered = format_quote(Locale::En, &doge);
+        assert!(
+            rendered.contains("0.1452 USD · +0.0023 (+1.61%)"),
+            "{rendered}"
+        );
     }
 }

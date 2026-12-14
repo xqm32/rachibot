@@ -89,15 +89,6 @@ pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if lower == "clear" {
         return clear_session_context(ctx);
     }
-    if let Some(enable) = parse_bool_token(&lower) {
-        ctx.db()
-            .prefs()
-            .update(&ctx.inv.qq, ctx.scope().pref_scope(), |p| {
-                p.context_enabled = Some(enable);
-            })?;
-        let tpl = if enable { txt.enabled } else { txt.disabled };
-        return ctx.reply(ctx.render(tpl, &[("feat", "context")]));
-    }
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let max_str = MAX_CONTEXT_LENGTH.to_string();
         let range_err = || ctx.bad_input(txt.len_range, &[("max", &max_str)]);
@@ -113,6 +104,15 @@ pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let n_str = n.to_string();
         return ctx.reply(ctx.render(txt.len_updated, &[("len", &n_str)]));
     }
+    if let Some(enable) = parse_bool_token(&lower) {
+        ctx.db()
+            .prefs()
+            .update(&ctx.inv.qq, ctx.scope().pref_scope(), |p| {
+                p.context_enabled = Some(enable);
+            })?;
+        let tpl = if enable { txt.enabled } else { txt.disabled };
+        return ctx.reply(ctx.render(tpl, &[("feat", "context")]));
+    }
 
     Ok(SkillOutcome::Pass)
 }
@@ -122,7 +122,7 @@ pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) 
     let pref = db.prefs().effective(inv.session())?;
     let limit = usize::from(inv.context.length().or(pref.context_len).unwrap_or(7));
     let msgs = db.sessions().load_context(inv.session(), limit, now)?;
-    if inv.tags.has("raw") {
+    if inv.tags.has_ignore_ascii_case("raw") {
         let json_val = serde_json::to_value(&msgs)
             .map_err(|e| DomainError::internal(format!("encode context json: {e}")))?;
         return Ok(Reply::Json(json_val));
@@ -525,5 +525,45 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        for (len_msg, expected_len) in [("context 0", 0_u8), ("context 1", 1_u8)] {
+            let inv = parse(Request {
+                qq: "u2".to_string(),
+                group: "g2".to_string(),
+                msg: len_msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
+                .await
+                .unwrap();
+            assert!(matches!(
+                out,
+                SkillOutcome::Reply(Reply::Text { text, .. })
+                    if text.contains(&format!("length set to {expected_len}"))
+            ));
+            let pref = rt
+                .db
+                .prefs()
+                .effective(rb_core::SessionKey {
+                    qq: "u2",
+                    group: "g2",
+                })
+                .unwrap();
+            assert_eq!(pref.context_len, Some(expected_len));
+            assert_eq!(pref.context_enabled, None);
+        }
+
+        let raw_inv = parse(Request {
+            qq: "u2".to_string(),
+            group: "g2".to_string(),
+            msg: "#RAW context".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let raw_out = dispatch_message(&rt, &raw_inv, &raw_inv.msg, Locale::En, 1000)
+            .await
+            .unwrap();
+        assert!(matches!(raw_out, SkillOutcome::Reply(Reply::Json(_))));
     }
 }

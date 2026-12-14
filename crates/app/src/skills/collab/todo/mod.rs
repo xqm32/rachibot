@@ -157,6 +157,48 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(nl_out, SkillOutcome::Prompt(_)));
+
+        let inv_ref = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "todo extract tasks".to_string(),
+            ref_text: "unique-ref-body".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ref_out = dispatch_message(&rt, &inv_ref, &inv_ref.msg, Locale::En, 1_796_947_200)
+            .await
+            .unwrap();
+        match ref_out {
+            SkillOutcome::Prompt(p) => {
+                assert_eq!(p.msg_override.as_deref(), Some("extract tasks"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let inv_ref_only = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "todo".to_string(),
+            ref_text: "unique-ref-body".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ref_only_out = dispatch_message(
+            &rt,
+            &inv_ref_only,
+            &inv_ref_only.msg,
+            Locale::En,
+            1_796_947_200,
+        )
+        .await
+        .unwrap();
+        match ref_only_out {
+            SkillOutcome::Prompt(p) => {
+                assert_eq!(p.msg_override.as_deref(), Some(""));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

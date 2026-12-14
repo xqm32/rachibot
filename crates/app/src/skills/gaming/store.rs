@@ -153,26 +153,32 @@ fn parse_steam_query(arg: &str) -> Option<(Option<i64>, &str)> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamSearchResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     items: Vec<SteamSearchItem>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamSearchItem {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamAppDetailEntry {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     success: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: SteamAppData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamAppData {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     is_free: bool,
     price_overview: Option<SteamPrice>,
 }
@@ -180,36 +186,47 @@ struct SteamAppData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamPrice {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     initial_formatted: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     final_formatted: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     discount_percent: i64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamReviewsResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     success: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     query_summary: SteamReviewSummary,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamReviewSummary {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     review_score_desc: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     total_positive: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     total_reviews: i64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamPlayersResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     response: SteamPlayersInner,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamPlayersInner {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     player_count: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     result: i64,
 }
 
@@ -357,34 +374,44 @@ pub(crate) async fn run_steam(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct EpicPayload {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: EpicData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct EpicData {
-    #[serde(rename = "Catalog")]
+    #[serde(
+        rename = "Catalog",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     catalog: EpicCatalog,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicCatalog {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     search_store: EpicSearchStore,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct EpicSearchStore {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     elements: Vec<EpicElement>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicElement {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     product_slug: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     url_slug: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     catalog_ns: EpicCatalogNs,
     promotions: Option<EpicPromotions>,
 }
@@ -392,40 +419,50 @@ struct EpicElement {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct EpicCatalogNs {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     mappings: Vec<EpicMapping>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicMapping {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     page_slug: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     page_type: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicPromotions {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     promotional_offers: Vec<EpicOfferGroup>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     upcoming_promotional_offers: Vec<EpicOfferGroup>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicOfferGroup {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     promotional_offers: Vec<EpicOffer>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicOffer {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     start_date: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     end_date: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     discount_setting: EpicDiscount,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct EpicDiscount {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     discount_percentage: i64,
 }
 
@@ -552,28 +589,42 @@ struct BgmReq<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BgmSearchResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: Vec<BgmSubject>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BgmSubject {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     kind: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name_cn: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     summary: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     date: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     eps: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     rating: BgmRating,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BgmRating {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     rank: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     total: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     score: f64,
 }
 
@@ -744,5 +795,57 @@ mod tests {
         assert!(out.contains("Free Now on Epic"));
         assert!(out.contains("Expired Then Active Game"));
         assert!(out.contains("https://store.epicgames.com/p/expired-then-active"));
+
+        let epic_nulls: EpicPayload = serde_json::from_str(
+            r#"{
+                "data": {
+                    "Catalog": {
+                        "searchStore": {
+                            "elements": [
+                                {
+                                    "title": "Nullable Epic Game",
+                                    "productSlug": null,
+                                    "urlSlug": "nullable-epic",
+                                    "catalogNs": {"mappings": null},
+                                    "promotions": {
+                                        "promotionalOffers": [{
+                                            "promotionalOffers": [{
+                                                "startDate": "2026-12-10T16:00:00.000Z",
+                                                "endDate": "2026-12-17T16:00:00.000Z",
+                                                "discountSetting": {"discountPercentage": 0}
+                                            }]
+                                        }],
+                                        "upcomingPromotionalOffers": null
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let epic_null_out = format_epic_free_games(Locale::En, epic_nulls, now);
+        assert!(epic_null_out.contains("Nullable Epic Game"));
+        assert!(epic_null_out.contains("https://store.epicgames.com/p/nullable-epic"));
+
+        let bgm: BgmSearchResp = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": 42,
+                    "type": 2,
+                    "name": "Test Anime",
+                    "name_cn": null,
+                    "summary": null,
+                    "date": null,
+                    "eps": null,
+                    "rating": null
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(bgm.data.len(), 1);
+        assert_eq!(bgm.data[0].name, "Test Anime");
+        assert_eq!(bgm.data[0].rating.score, 0.0);
     }
 }

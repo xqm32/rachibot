@@ -187,7 +187,7 @@ pub(crate) fn run_cron(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let month_f = parse_cron_field(fields[3], 1, 12, true, false).ok_or_else(invalid)?;
     let weekday_f = parse_cron_field(fields[4], 0, 6, false, true).ok_or_else(invalid)?;
 
-    let mut cur_sh = ((ctx.now_unix.saturating_add(SHANGHAI_OFFSET_SECS)) / 60) * 60 + 60;
+    let mut cur_sh = (ctx.now_unix.saturating_add(SHANGHAI_OFFSET_SECS)).div_euclid(60) * 60 + 60;
     let limit_sh = cur_sh + 4 * 366 * 86_400;
     let mut runs = Vec::with_capacity(5);
     while cur_sh < limit_sh && runs.len() < 5 {
@@ -309,5 +309,26 @@ mod tests {
 
         let stepped_wild = parse_cron_field("*/2", 1, 31, false, false).unwrap();
         assert!(stepped_wild.wild);
+
+        let rt = test_runtime();
+        let inv_neg = parse(Request {
+            msg: "cron */15 * * * *".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let SkillOutcome::Reply(rb_core::Reply::Text { text, .. }) = run_cron(SkillContext {
+            rt: &rt,
+            inv: &inv_neg,
+            trigger: TriggerKind::Command {
+                word: "cron",
+                arg: "*/15 * * * *",
+            },
+            locale: Locale::En,
+            now_unix: -36_000, // 1969-12-31 14:00:00 UTC == 1969-12-31 22:00:00 +08
+        })
+        .unwrap() else {
+            panic!();
+        };
+        assert!(text.contains("1. 1969-12-31 22:15"), "{text}");
     }
 }

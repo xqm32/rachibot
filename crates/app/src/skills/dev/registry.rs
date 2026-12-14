@@ -76,13 +76,19 @@ fn parse_github_repo(raw: &str) -> Option<(String, String)> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GhRepoResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     full_name: String,
     description: Option<String>,
     language: Option<String>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     stargazers_count: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     forks_count: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     open_issues_count: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pushed_at: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     html_url: String,
     license: Option<GhLicense>,
 }
@@ -90,13 +96,16 @@ struct GhRepoResp {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GhLicense {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     spdx_id: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GhReleaseResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     tag_name: String,
 }
 
@@ -231,7 +240,11 @@ struct PkgCard {
 enum NpmLicense {
     Str(String),
     Obj {
-        #[serde(rename = "type", default)]
+        #[serde(
+            rename = "type",
+            default,
+            deserialize_with = "rb_core::deserialize_null_default"
+        )]
         kind: String,
     },
     #[default]
@@ -251,53 +264,76 @@ impl NpmLicense {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct NpmLatestResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     version: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     description: String,
     license: NpmLicense,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     homepage: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PyPiResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     info: PyPiInfo,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PyPiInfo {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     version: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     summary: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     license: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     home_page: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     package_url: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CrateResp {
-    #[serde(rename = "crate")]
+    #[serde(
+        rename = "crate",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     krate: CrateInfo,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CrateInfo {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     max_stable_version: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     newest_version: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     description: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     updated_at: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     homepage: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     repository: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 struct GoProxyResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     version: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     time: String,
 }
 
@@ -614,5 +650,25 @@ mod tests {
             Some((Some("osx"), "pbcopy".to_string()))
         );
         assert_eq!(parse_tldr_cmd("../etc"), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn decodes_nullable_pypi_and_crates_metadata() {
+        let pypi: super::PyPiResp = serde_json::from_str(
+            r#"{"info":{"name":"demo","version":"1.0.0","summary":null,"license":null,"home_page":null,"package_url":"https://pypi.org/project/demo/"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pypi.info.name, "demo");
+        assert_eq!(pypi.info.summary, "");
+        assert_eq!(pypi.info.home_page, "");
+
+        let krate: super::CrateResp = serde_json::from_str(
+            r#"{"crate":{"name":"demo","max_stable_version":null,"newest_version":"0.1.0-alpha.1","description":null,"updated_at":"2026-12-01","homepage":null,"repository":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(krate.krate.name, "demo");
+        assert_eq!(krate.krate.max_stable_version, "");
+        assert_eq!(krate.krate.newest_version, "0.1.0-alpha.1");
     }
 }

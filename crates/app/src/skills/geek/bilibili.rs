@@ -33,36 +33,52 @@ static BV_TEXT: LocaleTable<BvText> = LocaleTable {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     code: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     message: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: BiliVideo,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliVideo {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     bvid: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     tname: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     desc: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     duration: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     owner: BiliOwner,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     stat: BiliStat,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliOwner {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct BiliStat {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     view: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     danmaku: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     favorite: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     coin: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     like: i64,
 }
 
@@ -258,5 +274,11 @@ mod tests {
             extract_bvid_and_prompt("BV1xx411c7mD总结一下 重点", ""),
             Some(("BV1xx411c7mD".to_string(), "总结一下 重点".to_string()))
         );
+
+        let missing: BiliResp =
+            serde_json::from_str(r#"{"code":-404,"message":"啥都木有","data":null}"#).unwrap();
+        assert_eq!(missing.code, -404);
+        assert_eq!(missing.message, "啥都木有");
+        assert_eq!(missing.data.bvid, "");
     }
 }

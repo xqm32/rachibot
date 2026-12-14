@@ -78,9 +78,7 @@ pub(crate) fn run_jwt(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if raw.is_empty() {
         return Err(ctx.usage(txt.jwt_syntax, "/x jwt eyJhbGciOi..."));
     }
-    let tok = raw
-        .strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
+    let tok = rb_core::str_ext::strip_ascii_prefix_ignore_case(raw, "bearer ")
         .unwrap_or(raw)
         .trim();
     if tok.len() > 64 * 1024 {
@@ -445,5 +443,19 @@ mod tests {
                 "unexpected UUID versions for arg={arg}: {text}"
             );
         }
+
+        let bearer_upper = format!("BEARER {jwt_tok}");
+        let jctx_bearer = SkillContext {
+            trigger: TriggerKind::Command {
+                word: "jwt",
+                arg: &bearer_upper,
+            },
+            ..ctx
+        };
+        let SkillOutcome::Reply(rb_core::Reply::Text { text, .. }) = run_jwt(jctx_bearer).unwrap()
+        else {
+            panic!();
+        };
+        assert!(text.contains("alg=HS256") && text.contains("Valid"));
     }
 }

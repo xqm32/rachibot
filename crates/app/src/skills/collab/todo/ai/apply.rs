@@ -5,23 +5,26 @@ use rb_core::time::now_unix_secs;
 use rb_store::Db;
 use serde::Deserialize;
 
-use super::super::{TODO_TEXT, TodoBoard, TodoPriority, load_board, update_board};
+use super::super::{TODO_TEXT, TodoBoard, TodoPriority, format_board, load_board, update_board};
 use super::{TODO_AI_TEXT, TodoAiText};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireAction {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     op: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
     title: Option<String>,
     priority: Option<String>,
     due: Option<String>,
-    tags: Option<Vec<String>>,
+    tags: Option<Vec<Option<String>>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireResponse {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     reply: String,
     actions: Option<Vec<WireAction>>,
 }
@@ -149,6 +152,9 @@ pub(crate) fn apply_todo_ai_response(
             &[("label", label), ("pending", &p_s), ("done", &d_s)],
         ));
     }
+    if sections.is_empty() {
+        return format_board(txt, &board, "pending", group_mode, now);
+    }
     sections.join("\n\n")
 }
 
@@ -170,6 +176,13 @@ fn apply_actions(
                     .as_deref()
                     .and_then(TodoPriority::parse)
                     .unwrap_or_default();
+                let clean_tags: Vec<String> = act
+                    .tags
+                    .as_deref()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_deref().map(str::to_string))
+                    .collect();
                 match board.add(
                     loc,
                     now,
@@ -177,7 +190,7 @@ fn apply_actions(
                         title: act.title.as_deref().unwrap_or(""),
                         prio,
                         due: act.due.as_deref().unwrap_or(""),
-                        tags: act.tags.as_deref().unwrap_or(&[]),
+                        tags: &clean_tags,
                         by: actor,
                     },
                 ) {
@@ -185,7 +198,7 @@ fn apply_actions(
                         changed = true;
                         logs.push(format!("➕ #{} {}", it.id, it.title));
                     }
-                    Err(e) => warnings.push(e.user_message().to_string()),
+                    Err(e) => warnings.push(e.render(loc).into_owned()),
                 }
             }
             "done" | "undone" => {
@@ -218,12 +231,17 @@ fn apply_actions(
                     warnings.push(i18n::render(ai.missing_edit, &[("id", &id_s)]));
                     continue;
                 };
+                let clean_tags: Option<Vec<String>> = act.tags.as_deref().map(|list| {
+                    list.iter()
+                        .filter_map(|t| t.as_deref().map(str::to_string))
+                        .collect()
+                });
                 if let Some(it) = board.edit(
                     act.id,
                     act.title.as_deref().filter(|s| !s.trim().is_empty()),
                     act.priority.as_deref().and_then(TodoPriority::parse),
                     act.due.as_deref(),
-                    act.tags.as_deref(),
+                    clean_tags.as_deref(),
                 ) && (prev.title != it.title
                     || prev.priority != it.priority
                     || prev.due != it.due
@@ -266,7 +284,10 @@ fn apply_actions(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::extract_json_object;
+    use rb_core::i18n::Locale;
+    use rb_store::Db;
+
+    use super::{apply_todo_ai_response, extract_json_object};
 
     #[test]
     fn extract_json_object_handles_prose_trailing_braces_and_fences() {
@@ -284,5 +305,19 @@ mod tests {
         );
 
         assert_eq!(extract_json_object("no json here {nope}"), None);
+    }
+
+    #[test]
+    fn apply_handles_nulls_and_empty_noop_reply() {
+        let db = Db::open_in_memory().unwrap();
+        let raw_nulls = r#"{"reply": null, "actions": [{"op": "add", "id": null, "title": "Clean tags", "tags": ["a", null, "b"]}]}"#;
+        let out = apply_todo_ai_response(&db, "u1", false, false, Locale::En, "u1", raw_nulls);
+        assert!(out.contains("Clean tags"), "{out}");
+
+        let noop_empty = r#"{"reply": "   ", "actions": [{"op": null, "id": null}]}"#;
+        let noop_out =
+            apply_todo_ai_response(&db, "u1", false, false, Locale::En, "u1", noop_empty);
+        assert!(noop_out.contains("Clean tags"), "{noop_out}");
+        assert_ne!(noop_out.trim(), "");
     }
 }

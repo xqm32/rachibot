@@ -93,8 +93,27 @@ pub(crate) async fn fetch_public_json_limited<T: DeserializeOwned>(
     max_bytes: usize,
 ) -> Result<T> {
     let hdrs = build_header_map(headers)?;
-    let req = http.public_get(url)?.headers(hdrs);
+    let req = http
+        .public_get(url)?
+        .headers(hdrs)
+        .timeout(SKILL_REQ_TIMEOUT);
     http_send_json("Upstream URL", req, max_bytes).await
+}
+
+/// Executes an SSRF-validated bounded HTTP POST with an explicit timeout and JSON-decodes `T`.
+pub(crate) async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&B>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    let hdrs = build_header_map(headers)?;
+    let mut req = http.public_post(url)?.headers(hdrs).timeout(timeout);
+    if let Some(payload) = body {
+        req = req.json(payload);
+    }
+    http_send_json("Upstream URL", req, MAX_SKILL_RESP_BYTES).await
 }
 
 /// Executes a bounded HTTP GET and decodes JSON into `T`.

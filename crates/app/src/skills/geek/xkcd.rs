@@ -95,7 +95,13 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let is_random = ctx.has_tag("random");
     let parsed_num = if !is_random && !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit())
     {
-        first.parse::<u64>().ok().filter(|&n| n >= 1)
+        let Some(n) = first.parse::<u64>().ok().filter(|&n| n >= 1) else {
+            return Err(DomainError::not_found(i18n::render(
+                txt.not_found,
+                &[("num", first)],
+            )));
+        };
+        Some(n)
     } else {
         None
     };
@@ -224,5 +230,27 @@ mod tests {
             xkcd_image_mime("https://imgs.xkcd.com/comics/anim.gif"),
             "image/gif"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_and_overflow_comic_ids_return_not_found() {
+        let rt = crate::testing::test_runtime();
+        for num in ["0", "000", "99999999999999999999999999"] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: format!("xkcd {num}"),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1000,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), rb_core::ErrorKind::NotFound, "num={num}");
+        }
     }
 }

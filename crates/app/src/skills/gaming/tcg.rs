@@ -73,20 +73,25 @@ impl<'de> Deserialize<'de> for OrderedPairs {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RoomItem {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     players: Vec<RoomPlayer>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RoomPlayer {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct RegSettings {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     registered_count: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     limit: i64,
 }
 
@@ -124,7 +129,7 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                     Ok(val) => (idx, name, Vec::new(), Some(val), false),
                     Err(e) => (
                         idx,
-                        format!("{name} ({e})"),
+                        format!("{name} ({})", e.render(ctx.locale)),
                         Vec::new(),
                         Some(serde_json::json!([])),
                         true,
@@ -152,7 +157,13 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                         }
                         (idx, label, rooms, None, false)
                     }
-                    Err(e) => (idx, format!("{name} ({e})"), Vec::new(), None, true),
+                    Err(e) => (
+                        idx,
+                        format!("{name} ({})", e.render(ctx.locale)),
+                        Vec::new(),
+                        None,
+                        true,
+                    ),
                 }
             } else {
                 match ctx
@@ -160,7 +171,13 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                     .await
                 {
                     Ok(rooms) => (idx, name, rooms, None, false),
-                    Err(e) => (idx, format!("{name} ({e})"), Vec::new(), None, true),
+                    Err(e) => (
+                        idx,
+                        format!("{name} ({})", e.render(ctx.locale)),
+                        Vec::new(),
+                        None,
+                        true,
+                    ),
                 }
             }
         })
@@ -214,23 +231,31 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DecksResp {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     retcode: i64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     message: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: DecksData,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DecksData {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     list: Vec<DeckItem>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DeckItem {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     nickname: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     tags: Vec<String>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     card_code: String,
 }
 
@@ -272,7 +297,9 @@ pub(crate) async fn run_decks(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PullReq {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     title: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     html_url: String,
 }
 
@@ -304,5 +331,15 @@ mod tests {
                 ("S1".to_string(), "https://a.example.com/rooms".to_string()),
             ]
         );
+
+        let decks: DecksResp =
+            serde_json::from_str(r#"{"retcode": -1, "message": null, "data": null}"#).unwrap();
+        assert_eq!(decks.retcode, -1);
+        assert_eq!(decks.message, "");
+        assert!(decks.data.list.is_empty());
+
+        let room: RoomItem = serde_json::from_str(r#"{"id": 42, "players": null}"#).unwrap();
+        assert_eq!(room.id, 42);
+        assert!(room.players.is_empty());
     }
 }

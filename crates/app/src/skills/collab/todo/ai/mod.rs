@@ -98,14 +98,6 @@ Rules:
     },
 };
 
-fn combine_user_input(primary: &str, ref_text: &str) -> String {
-    match (primary.trim(), ref_text.trim()) {
-        ("", r) => r.to_string(),
-        (p, "") => p.to_string(),
-        (p, r) => format!("{p}\n\n<referenced_text>\n{r}\n</referenced_text>"),
-    }
-}
-
 fn format_board_context(board: &TodoBoard, group_mode: bool, now_unix: i64) -> String {
     const WEEKDAYS: [&str; 7] = [
         "Sunday",
@@ -155,12 +147,13 @@ pub(crate) fn run(
     let board = load_board(ctx.db(), scope, ctx.now_unix)?;
     let preview = ctx.has_tag("preview");
     let has_media = ctx.inv.attachment.is_some() || !ctx.inv.image.is_empty();
+    let has_ref = !ctx.inv.ref_text.trim().is_empty();
+    let trimmed_rest = effective_rest.trim();
 
-    let combined = combine_user_input(effective_rest, &ctx.inv.ref_text);
-    let user_prompt = if combined.is_empty() && !has_media {
+    let user_prompt = if trimmed_rest.is_empty() && !has_ref && !has_media {
         ai.default_prompt.to_string()
     } else {
-        combined
+        trimmed_rest.to_string()
     };
 
     let has_tag_route = if ctx.inv.name.is_empty() {
