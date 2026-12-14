@@ -142,7 +142,7 @@ pub fn message_has_at_mention(msg: &TgMessage) -> bool {
         return false;
     };
     let first_word = rest.split_whitespace().next().unwrap_or("");
-    first_word.contains('@')
+    first_word.split('#').next().unwrap_or("").contains('@')
 }
 
 pub(crate) fn chat_group(chat: &TgChat) -> String {
@@ -179,8 +179,15 @@ fn resolve_cmd_target<'a>(
     strict_group_mention: bool,
     in_group: bool,
 ) -> Option<Cow<'a, str>> {
-    for (at_pos, _) in raw_cmd.rmatch_indices('@') {
-        let after = raw_cmd.get(at_pos + 1..).unwrap_or("");
+    let (mention_zone, tag_suffix) = match raw_cmd.find('#') {
+        Some(idx) => (
+            raw_cmd.get(..idx).unwrap_or(""),
+            raw_cmd.get(idx..).unwrap_or(""),
+        ),
+        None => (raw_cmd, ""),
+    };
+    for (at_pos, _) in mention_zone.rmatch_indices('@') {
+        let after = mention_zone.get(at_pos + 1..).unwrap_or("");
         let mention_end = after
             .find(['/', '#', '>', '<', '$', '\\'])
             .unwrap_or(after.len());
@@ -190,17 +197,17 @@ fn resolve_cmd_target<'a>(
             return None;
         }
         if !bot_username.is_empty() && mention.eq_ignore_ascii_case(bot_username) {
-            let head = raw_cmd.get(..at_pos).unwrap_or("");
-            return Some(Cow::Owned(format!("{head}{trailing_mods}")));
+            let head = mention_zone.get(..at_pos).unwrap_or("");
+            return Some(Cow::Owned(format!("{head}{trailing_mods}{tag_suffix}")));
         }
-        if raw_cmd.contains('/') && !is_tg_bot_username(mention) {
+        if mention_zone.contains('/') && !is_tg_bot_username(mention) {
             continue;
         }
         if !bot_username.is_empty() || (strict_group_mention && in_group) {
             return None;
         }
-        let head = raw_cmd.get(..at_pos).unwrap_or("");
-        return Some(Cow::Owned(format!("{head}{trailing_mods}")));
+        let head = mention_zone.get(..at_pos).unwrap_or("");
+        return Some(Cow::Owned(format!("{head}{trailing_mods}{tag_suffix}")));
     }
     Some(Cow::Borrowed(raw_cmd))
 }
@@ -519,5 +526,74 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        let dm_email = Update {
+            update_id: 3,
+            message: Some(TgMessage {
+                message_id: 12,
+                chat: TgChat {
+                    id: 99,
+                    kind: "private".to_string(),
+                    ..Default::default()
+                },
+                from: Some(TgUser {
+                    id: 99,
+                    first_name: "Bob".to_string(),
+                    ..Default::default()
+                }),
+                text: "/x#email:alice@example.com hello".to_string(),
+                ..Default::default()
+            }),
+            callback_query: None,
+        };
+        for bot in ["", "my_bot"] {
+            match parse_update(&dm_email, bot, true).unwrap() {
+                BotCommand::X { req, .. } => {
+                    assert_eq!(req.msg, "#email:alice@example.com hello");
+                }
+                other => panic!("unexpected dm {other:?}"),
+            }
+            match parse_update(&group_msg("/x#email:alice@example.com hello"), bot, true).unwrap() {
+                BotCommand::X { req, .. } => {
+                    assert_eq!(req.msg, "#email:alice@example.com hello");
+                }
+                other => panic!("unexpected group {other:?}"),
+            }
+        }
+
+        match parse_update(
+            &group_msg("/x@my_bot#email:alice@example.com hello"),
+            "my_bot",
+            true,
+        )
+        .unwrap()
+        {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.msg, "#email:alice@example.com hello");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(
+            &group_msg("/x/g#url:https://user@chatbot/path hello"),
+            "my_bot",
+            true,
+        )
+        .unwrap()
+        {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.msg, "/g#url:https://user@chatbot/path hello");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(
+            parse_update(
+                &group_msg("/help@other_user#url:https://example.com"),
+                "my_bot",
+                true,
+            )
+            .is_none()
+        );
     }
 }

@@ -488,7 +488,7 @@ struct LolNewsDetail {
 #[serde(default)]
 struct LolNewsTitle {
     #[serde(
-        rename = "Title",
+        alias = "Title",
         deserialize_with = "rb_core::deserialize_null_default"
     )]
     title: String,
@@ -692,9 +692,10 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let items: Vec<LolNewsTitle> = serde_json::from_str(ext)
+            let items: Option<Vec<LolNewsTitle>> = serde_json::from_str(ext)
                 .map_err(|e| DomainError::unavailable(format!("decode lol news titles: {e}")))?;
             items
+                .unwrap_or_default()
                 .into_iter()
                 .map(|it| it.title.trim().to_string())
                 .filter(|t| !t.is_empty())
@@ -899,5 +900,20 @@ mod tests {
             .unwrap();
             assert_eq!(out, crate::skills::SkillOutcome::Pass, "msg={msg}");
         }
+
+        let titles: Option<Vec<LolNewsTitle>> = serde_json::from_str(
+            r#"[{"title":"LPL Match"},{"Title":"Legacy Match"},{"title":null}]"#,
+        )
+        .unwrap();
+        let decoded: Vec<String> = titles
+            .unwrap_or_default()
+            .into_iter()
+            .map(|it| it.title.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(decoded, vec!["LPL Match", "Legacy Match"]);
+
+        let null_titles: Option<Vec<LolNewsTitle>> = serde_json::from_str("null").unwrap();
+        assert_eq!(null_titles.unwrap_or_default().len(), 0);
     }
 }

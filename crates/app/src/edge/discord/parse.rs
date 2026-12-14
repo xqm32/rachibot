@@ -164,16 +164,25 @@ fn parse_card_message(msg: &DcMessage, raw: &str) -> Option<DiscordCommand> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum SlashPrefixMode {
+    TagsOnly,
+    RouteIfArgs,
+    All,
+}
+
 fn is_dsl_header_token(tok: &str) -> bool {
     if tok.starts_with(['/', '#']) || tok == ">" {
         return true;
     }
     tok.strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+        })
 }
 
-fn combine_slash_cmd_and_input(cmd: &str, input: &str) -> String {
+fn combine_slash_cmd_and_input(cmd: &str, input: &str, mode: SlashPrefixMode) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return cmd.to_string();
@@ -185,7 +194,14 @@ fn combine_slash_cmd_and_input(cmd: &str, input: &str) -> String {
         ),
         None => (trimmed, ""),
     };
-    if is_dsl_header_token(first) {
+    let should_hoist = first.starts_with('#')
+        || (is_dsl_header_token(first)
+            && match mode {
+                SlashPrefixMode::TagsOnly => false,
+                SlashPrefixMode::RouteIfArgs => !rest.is_empty(),
+                SlashPrefixMode::All => true,
+            });
+    if should_hoist {
         if rest.is_empty() {
             format!("{first} {cmd}")
         } else {
@@ -302,8 +318,21 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
             }
             let arg = match cmd.as_str() {
                 "x" => option_string(inter, "input"),
-                "help" => combine_slash_cmd_and_input("help", &option_string(inter, "topic")),
-                other => combine_slash_cmd_and_input(other, &option_string(inter, "input")),
+                "help" => combine_slash_cmd_and_input(
+                    "help",
+                    &option_string(inter, "topic"),
+                    SlashPrefixMode::RouteIfArgs,
+                ),
+                "vote" => combine_slash_cmd_and_input(
+                    "vote",
+                    &option_string(inter, "input"),
+                    SlashPrefixMode::TagsOnly,
+                ),
+                other => combine_slash_cmd_and_input(
+                    other,
+                    &option_string(inter, "input"),
+                    SlashPrefixMode::All,
+                ),
             };
             Some(DiscordCommand::SlashX {
                 interaction_id: inter.id.clone(),
@@ -601,6 +630,30 @@ mod tests {
                 assert_eq!(query, "可莉");
             }
             other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_interaction(&slash(
+            "vote",
+            "input",
+            "/api/v1 vs /api/v2 | /api/v1 | /api/v2",
+        ))
+        .unwrap()
+        {
+            DiscordCommand::SlashX { req, .. } => {
+                assert_eq!(req.msg, "vote /api/v1 vs /api/v2 | /api/v1 | /api/v2");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        for (topic, expected) in [
+            ("/todo", "help /todo"),
+            ("/g how to use?", "/g help how to use?"),
+            ("#full", "#full help"),
+        ] {
+            match parse_interaction(&slash("help", "topic", topic)).unwrap() {
+                DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, expected),
+                other => panic!("unexpected {other:?}"),
+            }
         }
     }
 }

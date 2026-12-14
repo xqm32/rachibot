@@ -493,6 +493,11 @@ fn find_upcoming_free_window(promos: &EpicPromotions, now_unix: i64) -> Option<(
         .min_by_key(|(st, _)| *st)
 }
 
+fn valid_epic_slug(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty() && trimmed != "[]").then_some(trimmed)
+}
+
 pub(crate) fn format_epic_free_games(loc: Locale, payload: EpicPayload, now_unix: i64) -> String {
     let txt = STORE_TEXT.get(loc);
     let mut current = Vec::new();
@@ -502,24 +507,25 @@ pub(crate) fn format_epic_free_games(loc: Locale, payload: EpicPayload, now_unix
         let Some(promos) = el.promotions else {
             continue;
         };
-        let mut slug = el.product_slug;
+        let mut slug = valid_epic_slug(&el.product_slug).map_or_default(str::to_string);
         for mp in el.catalog_ns.mappings {
-            if !mp.page_slug.is_empty() {
+            if let Some(page_slug) = valid_epic_slug(&mp.page_slug) {
                 let is_home = mp.page_type == "productHome";
-                slug = mp.page_slug;
+                slug = page_slug.to_string();
                 if is_home {
                     break;
                 }
             }
         }
-        if slug.is_empty() {
-            slug = el.url_slug;
+        if slug.is_empty()
+            && let Some(url_slug) = valid_epic_slug(&el.url_slug)
+        {
+            slug = url_slug.to_string();
         }
         let clean_slug = slug.trim_end_matches("/home");
-        let game_url = if clean_slug.is_empty() {
-            "https://store.epicgames.com/free-games".to_string()
-        } else {
-            format!("https://store.epicgames.com/p/{clean_slug}")
+        let game_url = match valid_epic_slug(clean_slug) {
+            None => "https://store.epicgames.com/free-games".to_string(),
+            Some(valid) => format!("https://store.epicgames.com/p/{valid}"),
         };
 
         if let Some(ed) = find_active_free_end(&promos.promotional_offers, now_unix) {
@@ -888,5 +894,64 @@ mod tests {
         assert_eq!(bgm.data.len(), 1);
         assert_eq!(bgm.data[0].name, "Test Anime");
         assert_eq!(bgm.data[0].rating.score, 0.0);
+
+        let now = 1_797_163_200;
+        let epic_bracket_prod: EpicPayload = serde_json::from_str(
+            r#"{
+                "data": {
+                    "Catalog": {
+                        "searchStore": {
+                            "elements": [{
+                                "title": "Mystery Holiday Game",
+                                "productSlug": "[]",
+                                "urlSlug": "holidaysale-mysterygame2-2026",
+                                "promotions": {
+                                    "promotionalOffers": [{
+                                        "promotionalOffers": [{
+                                            "startDate": "2026-12-10T16:00:00.000Z",
+                                            "endDate": "2026-12-17T16:00:00.000Z",
+                                            "discountSetting": {"discountPercentage": 0}
+                                        }]
+                                    }],
+                                    "upcomingPromotionalOffers": []
+                                }
+                            }]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let out_prod = format_epic_free_games(Locale::En, epic_bracket_prod, now);
+        assert!(out_prod.contains("https://store.epicgames.com/p/holidaysale-mysterygame2-2026"));
+
+        let epic_both_brackets: EpicPayload = serde_json::from_str(
+            r#"{
+                "data": {
+                    "Catalog": {
+                        "searchStore": {
+                            "elements": [{
+                                "title": "Placeholder Slug Game",
+                                "productSlug": "[]",
+                                "urlSlug": "[]",
+                                "promotions": {
+                                    "promotionalOffers": [{
+                                        "promotionalOffers": [{
+                                            "startDate": "2026-12-10T16:00:00.000Z",
+                                            "endDate": "2026-12-17T16:00:00.000Z",
+                                            "discountSetting": {"discountPercentage": 0}
+                                        }]
+                                    }],
+                                    "upcomingPromotionalOffers": []
+                                }
+                            }]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let out_both = format_epic_free_games(Locale::En, epic_both_brackets, now);
+        assert!(out_both.contains("https://store.epicgames.com/free-games"));
     }
 }

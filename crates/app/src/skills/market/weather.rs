@@ -157,7 +157,77 @@ fn format_weather_reply(loc: Locale, place: &GeocodedPlace, fc: &ForecastResp) -
     lines.join("\n")
 }
 
+fn is_english_weather_prose(raw: &str) -> bool {
+    let mut words = raw.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if words.next().is_none() {
+        return false;
+    }
+    if raw.split_whitespace().count() > 4 {
+        return true;
+    }
+    if raw.eq_ignore_ascii_case("the hague") {
+        return false;
+    }
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "is" | "was"
+            | "are"
+            | "were"
+            | "in"
+            | "for"
+            | "of"
+            | "on"
+            | "at"
+            | "to"
+            | "the"
+            | "a"
+            | "an"
+            | "my"
+            | "our"
+            | "your"
+            | "this"
+            | "that"
+            | "it"
+            | "how"
+            | "what"
+            | "why"
+            | "when"
+            | "where"
+            | "forecast"
+            | "report"
+            | "today"
+            | "tomorrow"
+            | "tonight"
+            | "vs"
+            | "versus"
+            | "and"
+            | "or"
+            | "like"
+            | "here"
+            | "there"
+            | "looks"
+            | "seems"
+            | "feels"
+            | "has"
+            | "have"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "getting"
+            | "turning"
+    )
+}
+
 pub(crate) async fn run_weather(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let arg_trimmed = ctx.arg().trim();
+    if !arg_trimmed.is_empty() && is_english_weather_prose(arg_trimmed) {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&WEATHER_TEXT);
     let city = ctx.arg_or_ref();
     if city.is_empty() {
@@ -232,5 +302,35 @@ mod tests {
         assert!(rendered.contains("2026-12-14"));
         assert!(!rendered.contains("2026-12-15"));
         assert!(rendered.contains("2026-12-16") && rendered.contains("☔80%"));
+
+        assert!(!is_english_weather_prose("New York"));
+        assert!(!is_english_weather_prose("Ho Chi Minh City"));
+        assert!(!is_english_weather_prose("The Hague"));
+    }
+
+    #[tokio::test]
+    async fn weather_english_prose_passes_through() {
+        let rt = crate::testing::test_runtime();
+        for msg in [
+            "weather is nice today",
+            "weather forecast for the weekend",
+            "weather like in seattle",
+        ] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1_796_947_200,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, crate::skills::SkillOutcome::Pass, "msg={msg}");
+        }
     }
 }

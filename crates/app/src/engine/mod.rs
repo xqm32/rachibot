@@ -1074,6 +1074,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opencode_bare_vs_and_judge_prompt_isolation() {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(
+                EntryKind::Alias,
+                "oc",
+                "opencode/anthropic/claude-sonnet-4",
+                "u1",
+                1,
+            )
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Prompt, "judge", "CUSTOM_JUDGE_PROMPT", "u1", 1)
+            .unwrap();
+
+        let oc_vs = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "/oc#vs help".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match oc_vs {
+            TurnPreparation::Ai(ExecutionPlan::OpenCode(plan)) => {
+                assert_eq!(plan.raw_msg, "help");
+            }
+            other => panic!("expected OpenCode plan for `/oc#vs help`, got {other:?}"),
+        }
+
+        let jev_judge = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "/jev/openai/gpt-5#judge evaluate this".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match jev_judge {
+            TurnPreparation::Ai(ExecutionPlan::Standard(plan)) => {
+                let loaded = plan.instructions.iter().any(|s| s == "CUSTOM_JUDGE_PROMPT")
+                    || plan
+                        .jev_rule_yaml
+                        .as_deref()
+                        .is_some_and(|y| y.contains("CUSTOM_JUDGE_PROMPT"));
+                assert!(loaded, "expected bare #judge prompt to load for /jev");
+            }
+            other => panic!("expected Standard plan for /jev#judge, got {other:?}"),
+        }
+
+        let vs_judge = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "/g#vs:g#judge:g hi".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match vs_judge {
+            TurnPreparation::Ai(ExecutionPlan::Standard(plan)) => {
+                assert!(
+                    !plan.instructions.iter().any(|s| s == "CUSTOM_JUDGE_PROMPT"),
+                    "valued #judge:g must not inject EntryKind::Prompt(\"judge\") into instructions: {:?}",
+                    plan.instructions
+                );
+            }
+            other => panic!("expected Standard plan for /g#vs:g#judge:g, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn race_skips_memos_detach_when_hard_timeout_not_greater_than_detach() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use tokio::net::TcpListener;

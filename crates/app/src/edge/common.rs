@@ -306,7 +306,12 @@ pub fn lower_x_slash_command(cmd: &str, tail: &str) -> Option<String> {
         return Some(tail.to_string());
     }
     if after_x.starts_with(['/', '#', '>', '<', '$', '\\']) {
-        let mut forwarded = after_x.to_string();
+        let mut forwarded = if after_x.starts_with(['>', '<']) && !is_valid_context_header(after_x)
+        {
+            format!("/{after_x}")
+        } else {
+            after_x.to_string()
+        };
         if !tail.is_empty() {
             forwarded.push(' ');
             forwarded.push_str(tail);
@@ -731,5 +736,41 @@ mod tests {
             })
             .is_err()
         );
+
+        for (bad_cmd, expected) in [
+            ("x<abc>", "/<abc>"),
+            ("x>foo", "/>foo"),
+            ("x>>", "/>>"),
+            ("x<5>#en", "/<5>#en"),
+        ] {
+            let Some(lowered) = lower_x_slash_command(bad_cmd, "hi") else {
+                panic!("expected lowered {bad_cmd}");
+            };
+            assert_eq!(lowered, format!("{expected} hi"));
+            assert!(
+                rb_core::dsl::parse(rb_core::Request {
+                    msg: lowered,
+                    ..Default::default()
+                })
+                .is_err(),
+                "expected dsl::parse error for {bad_cmd}"
+            );
+        }
+
+        assert_eq!(lower_x_slash_command("x>", "hi"), Some("> hi".to_string()));
+        assert_eq!(
+            lower_x_slash_command("x<5>", "hi"),
+            Some("<5> hi".to_string())
+        );
+        for valid in ["> hi", "<5> hi"] {
+            assert!(
+                rb_core::dsl::parse(rb_core::Request {
+                    msg: valid.to_string(),
+                    ..Default::default()
+                })
+                .is_ok(),
+                "expected valid dsl::parse for {valid}"
+            );
+        }
     }
 }

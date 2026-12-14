@@ -163,6 +163,14 @@ fn extract_bvid_and_prompt(arg: &str, ref_text: &str) -> Option<(String, String)
 pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&BV_TEXT);
     let Some((bvid, prompt)) = extract_bvid_and_prompt(ctx.arg(), &ctx.inv.ref_text) else {
+        if !ctx.arg().trim().is_empty()
+            && matches!(
+                ctx.trigger.token().to_ascii_lowercase().as_str(),
+                "bili" | "b站"
+            )
+        {
+            return Ok(SkillOutcome::Pass);
+        }
         return Err(ctx.usage(txt.syntax, "/x bv BV1xx411c7mD"));
     };
 
@@ -280,5 +288,45 @@ mod tests {
         assert_eq!(missing.code, -404);
         assert_eq!(missing.message, "啥都木有");
         assert_eq!(missing.data.bvid, "");
+    }
+
+    #[tokio::test]
+    async fn bilibili_prose_passes_while_bare_or_bad_bv_errors() {
+        let rt = crate::testing::test_runtime();
+        for msg in ["B站 怎么下载视频", "bili 会员值不值得买"] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1_796_947_200,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, crate::skills::SkillOutcome::Pass, "msg={msg}");
+        }
+
+        for msg in ["B站", "bv invalid"] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1_796_947_200,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput, "msg={msg}");
+        }
     }
 }

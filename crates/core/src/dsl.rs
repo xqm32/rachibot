@@ -374,16 +374,14 @@ impl ParseErrorCode {
 /// Scans the leading DSL header token in `msg` for an explicit `#zh`, `#en`, or `#lang:<val>`
 /// tag even when `<N>` / `>` context syntax is malformed, so parse errors can be localized.
 pub fn peek_raw_header_locale(msg: &str) -> Option<Locale> {
-    let (mut head, _) = split_header(msg);
+    let (head, _) = split_header(msg);
     if !is_header_token(head) {
         return None;
-    }
-    if let Some((before, _)) = head.split_once(['<', '>']) {
-        head = before;
     }
     let (_, tail) = head.split_once('#')?;
     let mut found = None;
     for seg in tail.split('#') {
+        let seg = seg.split_once(['<', '>']).map_or(seg, |(before, _)| before);
         if let Some(loc) = Locale::from_tag(seg) {
             found = Some(loc);
         } else if let Some((k, v)) = seg.split_once(':')
@@ -699,7 +697,12 @@ fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
                     break;
                 }
             } else if ch == '(' {
-                paren_open += 1;
+                if saw_path_or_query {
+                    paren_open += 1;
+                } else {
+                    end = auth_start + rel;
+                    break;
+                }
             } else if ch == ')' {
                 if paren_open > 0 {
                     paren_open -= 1;
@@ -782,12 +785,24 @@ fn trim_trailing_url_punct(mut raw: &str) -> &str {
                 paren_close -= 1;
                 true
             }
+            '(' if paren_open > paren_close => {
+                paren_open -= 1;
+                true
+            }
             ']' if bracket_close > bracket_open => {
                 bracket_close -= 1;
                 true
             }
+            '[' if bracket_open > bracket_close => {
+                bracket_open -= 1;
+                true
+            }
             '}' if brace_close > brace_open => {
                 brace_close -= 1;
+                true
+            }
+            '{' if brace_open > brace_close => {
+                brace_open -= 1;
                 true
             }
             _ => false,
@@ -1016,6 +1031,35 @@ mod tests {
 
         let merged = after_explicit.tags.merge(&bare.tags);
         assert_eq!(merged.locale(), Some(Locale::En));
+    }
+
+    #[test]
+    fn peek_locale_and_extract_urls_handle_modifiers_and_parens() {
+        assert_eq!(peek_raw_header_locale("/g<10>#en hi"), Some(Locale::En));
+        assert_eq!(peek_raw_header_locale("/g>#en hi"), Some(Locale::En));
+        assert_eq!(
+            peek_raw_header_locale("/g<abc>#lang:en hi"),
+            Some(Locale::En)
+        );
+        assert_eq!(peek_raw_header_locale("/g#zh<10>#en hi"), Some(Locale::En));
+
+        assert_eq!(
+            extract_urls("", "https://example.com(说明)"),
+            vec!["https://example.com"]
+        );
+        assert_eq!(
+            extract_urls("", "https://example.com(note)"),
+            vec!["https://example.com"]
+        );
+        assert_eq!(
+            extract_urls("", "https://a.com(https://b.com)"),
+            vec!["https://a.com", "https://b.com"]
+        );
+        assert_eq!(extract_urls("", "https://("), Vec::<String>::new());
+        assert_eq!(
+            extract_urls("", "https://example.com/path( note)"),
+            vec!["https://example.com/path"]
+        );
     }
 
     proptest! {

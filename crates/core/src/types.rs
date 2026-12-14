@@ -72,21 +72,46 @@ impl Surface {
 /// Incoming bot or HTTP command request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Request {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub qq: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub user_name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub group: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub surface: Surface,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub msg: String,
-    #[serde(rename = "ref", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "ref",
+        default,
+        deserialize_with = "crate::deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub ref_text: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub ref_author: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub image: String,
     #[serde(skip)]
     pub image_data: Option<Bytes>,
@@ -842,6 +867,22 @@ mod tests {
         });
         assert_eq!(added.input_tokens, u64::MAX);
         assert_eq!(added.cost, Some(1.5));
+    }
+
+    #[test]
+    fn request_deserializes_null_fields_to_defaults() {
+        let json = r#"{
+            "qq": null,
+            "user_name": null,
+            "group": null,
+            "surface": null,
+            "msg": null,
+            "ref": null,
+            "ref_author": null,
+            "image": null
+        }"#;
+        let req: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(req, Request::default());
     }
 
     proptest! {

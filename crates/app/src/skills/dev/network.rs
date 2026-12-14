@@ -136,6 +136,9 @@ fn ip_with_code(name: &str, code: &str) -> String {
 }
 
 pub(crate) async fn run_ip(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if ctx.arg().split_whitespace().count() > 1 {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&NET_TEXT);
     let raw = ctx.arg_or_ref();
     let Ok(addr) = raw.parse::<IpAddr>() else {
@@ -402,6 +405,9 @@ impl ServerCertVerifier for InspectCertVerifier {
 }
 
 pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    if ctx.arg().split_whitespace().count() > 1 {
+        return Ok(SkillOutcome::Pass);
+    }
     let txt = ctx.text(&NET_TEXT);
     let raw = ctx.arg_or_ref();
     let Some((host, port)) = parse_tls_target(raw) else {
@@ -812,5 +818,49 @@ mod tests {
 
         let doh_null: DnsGoogleResp = serde_json::from_str(r#"{"Comment":null}"#).unwrap();
         assert_eq!(doh_null.comment, "");
+    }
+
+    #[tokio::test]
+    async fn network_multiword_prose_passes_while_invalid_single_arg_errors() {
+        let rt = crate::testing::test_runtime();
+        for msg in [
+            "ip forwarding on linux",
+            "tls 1.3 handshake explained",
+            "cert rotation with certbot",
+        ] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let out = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1_796_947_200,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, crate::skills::SkillOutcome::Pass, "msg={msg}");
+        }
+
+        for msg in ["ip notanip", "tls https://example.com:0"] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = crate::skills::dispatch_message(
+                &rt,
+                &inv,
+                &inv.msg,
+                rb_core::i18n::Locale::En,
+                1_796_947_200,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput, "msg={msg}");
+        }
     }
 }

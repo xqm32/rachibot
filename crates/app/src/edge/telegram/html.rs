@@ -401,6 +401,8 @@ fn find_delimited_span<'a>(s: &'a str, start: usize, delim: &str) -> SpanScan<'a
     }
     let bytes = s.as_bytes();
     let mut pos = body_start;
+    let mut unmatched_single_star = false;
+    let mut inner_triple = 0usize;
     while pos < bytes.len() {
         if bytes[pos] == b'`' {
             if let Some((_, next)) = find_inline_code_span(s, pos) {
@@ -414,6 +416,66 @@ fn find_delimited_span<'a>(s: &'a str, start: usize, delim: &str) -> SpanScan<'a
             continue;
         }
         let tail = s.get(pos..).unwrap_or("");
+        if delim == "**" && bytes[pos] == b'*' {
+            let run = bytes
+                .get(pos..)
+                .map_or(1, |b| b.iter().take_while(|&&ch| ch == b'*').count());
+            let before_inner = s.get(body_start..pos).unwrap_or("");
+            let after_run = s.get(pos + run..).unwrap_or("");
+            match run {
+                1 => {
+                    if !unmatched_single_star {
+                        if !after_run.is_empty() && !after_run.starts_with(char::is_whitespace) {
+                            unmatched_single_star = true;
+                        }
+                    } else if !before_inner.ends_with(char::is_whitespace) {
+                        unmatched_single_star = false;
+                    }
+                    pos += 1;
+                    continue;
+                }
+                2 => {
+                    if !before_inner.is_empty() && !before_inner.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(before_inner, pos + 2);
+                    }
+                    pos += 2;
+                    continue;
+                }
+                3 => {
+                    if inner_triple > 0 && !before_inner.ends_with(char::is_whitespace) {
+                        inner_triple -= 1;
+                        pos += 3;
+                        continue;
+                    }
+                    if unmatched_single_star
+                        && !before_inner.is_empty()
+                        && !before_inner.ends_with(char::is_whitespace)
+                    {
+                        return SpanScan::Matched(
+                            s.get(body_start..pos + 1).unwrap_or(""),
+                            pos + 3,
+                        );
+                    }
+                    if (before_inner.is_empty() || before_inner.ends_with(char::is_whitespace))
+                        && !after_run.is_empty()
+                        && !after_run.starts_with(char::is_whitespace)
+                    {
+                        inner_triple += 1;
+                        pos += 3;
+                        continue;
+                    }
+                    if !before_inner.is_empty() && !before_inner.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(before_inner, pos + 2);
+                    }
+                    pos += 3;
+                    continue;
+                }
+                _ => {
+                    pos += run;
+                    continue;
+                }
+            }
+        }
         if tail.starts_with(delim) {
             let inner = s.get(body_start..pos).unwrap_or("");
             if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
@@ -436,6 +498,8 @@ fn find_single_star_span(s: &str, start: usize) -> SpanScan<'_> {
     }
     let bytes = s.as_bytes();
     let mut i = body_start;
+    let mut in_inner_bold = false;
+    let mut inner_triple = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
             if let Some((_, next)) = find_inline_code_span(s, i) {
@@ -449,15 +513,49 @@ fn find_single_star_span(s: &str, start: usize) -> SpanScan<'_> {
             continue;
         }
         if bytes[i] == b'*' {
-            if bytes.get(i + 1) == Some(&b'*') {
-                i += 2;
-                continue;
-            }
+            let run = bytes
+                .get(i..)
+                .map_or(1, |b| b.iter().take_while(|&&ch| ch == b'*').count());
             let inner = s.get(body_start..i).unwrap_or("");
-            if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
-                return SpanScan::Matched(inner, i + 1);
+            let after_run = s.get(i + run..).unwrap_or("");
+            match run {
+                1 => {
+                    if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(inner, i + 1);
+                    }
+                    return SpanScan::DeadUntil(i);
+                }
+                2 => {
+                    if !in_inner_bold {
+                        if !after_run.is_empty() && !after_run.starts_with(char::is_whitespace) {
+                            in_inner_bold = true;
+                        }
+                    } else if !inner.ends_with(char::is_whitespace) {
+                        in_inner_bold = false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                3 => {
+                    if inner_triple > 0 && !inner.ends_with(char::is_whitespace) {
+                        inner_triple -= 1;
+                        i += 3;
+                        continue;
+                    }
+                    if in_inner_bold && !inner.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(s.get(body_start..i + 2).unwrap_or(""), i + 3);
+                    }
+                    if !after_run.is_empty() && !after_run.starts_with(char::is_whitespace) {
+                        inner_triple += 1;
+                    }
+                    i += 3;
+                    continue;
+                }
+                _ => {
+                    i += run;
+                    continue;
+                }
             }
-            return SpanScan::DeadUntil(i);
         }
         let ch = s.get(i..).and_then(|t| t.chars().next()).unwrap_or(' ');
         i += ch.len_utf8();
@@ -654,6 +752,26 @@ mod tests {
         assert_eq!(
             markdown_to_telegram_html("````markdown\n```rust\nlet x = 1;\n```\n````"),
             "<pre><code class=\"language-markdown\">```rust\nlet x = 1;\n```</code></pre>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("**Note: *important***"),
+            "<b>Note: <i>important</i></b>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("*a ***b*** c*"),
+            "<i>a <b><i>b</i></b> c</i>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("**a ***b*** c**"),
+            "<b>a <b><i>b</i></b> c</b>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("*hello **world***"),
+            "<i>hello <b>world</b></i>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("**a *b* c**"),
+            "<b>a <i>b</i> c</b>"
         );
     }
 }

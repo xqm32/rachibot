@@ -138,8 +138,7 @@ async fn prepare_turn_localized(
 
     // Pre-extension fast-path for explicit `/opencode/...` or `/alias` routes pointing to OpenCode:
     // bypass all Stage-1/Stage-2 skills, `#prompt` instructions, `$TICKER` enrichment, and history.
-    if !inv.tags.has_builtin(BuiltinTag::Vs)
-        && inv.tags.first_ignore_ascii_case("vs").is_none()
+    if inv.tags.first_ignore_ascii_case("vs").is_none()
         && !inv.name.is_empty()
         && let Ok(resolved) = rt
             .db
@@ -291,6 +290,9 @@ async fn prepare_turn_localized(
 
     let mut consumed = patch.consumed_tags;
     consumed.extend(img_consumed.into_iter().map(str::to_string));
+    if judge.is_some() {
+        consumed.push("judge".to_string());
+    }
 
     let mut instructions = patch.system_notes;
     instructions.extend(load_tag_instructions(rt, &effective_tags, &consumed)?);
@@ -413,12 +415,17 @@ fn load_context_for_plan(
 
 fn load_tag_instructions(rt: &Runtime, tags: &TagSet, consumed: &[String]) -> Result<Vec<String>> {
     let active_keys: Vec<&str> = tags
-        .keys()
-        .filter(|k| {
-            !k.is_empty()
-                && !BuiltinTag::is_reserved_key(k)
-                && !consumed.iter().any(|c| c.eq_ignore_ascii_case(k))
+        .entries()
+        .iter()
+        .filter(|entry| {
+            !entry.key.is_empty()
+                && (!BuiltinTag::is_reserved_key(&entry.key)
+                    || (BuiltinTag::parse(&entry.key) == Some(BuiltinTag::Judge)
+                        && entry.has_bare
+                        && entry.values.is_empty()))
+                && !consumed.iter().any(|c| c.eq_ignore_ascii_case(&entry.key))
         })
+        .map(|entry| entry.key.as_str())
         .collect();
     if active_keys.is_empty() {
         return Ok(Vec::new());

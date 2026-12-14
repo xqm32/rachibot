@@ -408,33 +408,24 @@ pub fn extract_element_text_by_id_reader<R: Read>(reader: R, id: &str) -> std::i
     Ok(state.out)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum MetaAttr {
+    #[default]
     None,
     Property,
     Content,
 }
 
+#[derive(Default)]
 struct OgImageState {
     in_meta: bool,
     cur_attr: MetaAttr,
+    saw_prop: bool,
+    saw_content: bool,
     prop: Vec<u8>,
     content: Vec<u8>,
     result: Option<String>,
     done: bool,
-}
-
-impl Default for OgImageState {
-    fn default() -> Self {
-        Self {
-            in_meta: false,
-            cur_attr: MetaAttr::None,
-            prop: Vec::new(),
-            content: Vec::new(),
-            result: None,
-            done: false,
-        }
-    }
 }
 
 impl OgImageState {
@@ -446,27 +437,39 @@ impl OgImageState {
             CallbackEvent::OpenStartTag { name } => {
                 self.in_meta = name.eq_ignore_ascii_case(b"meta");
                 self.cur_attr = MetaAttr::None;
+                self.saw_prop = false;
+                self.saw_content = false;
                 self.prop.clear();
                 self.content.clear();
             }
             CallbackEvent::AttributeName { name } if self.in_meta => {
                 if name.eq_ignore_ascii_case(b"property") {
-                    self.cur_attr = MetaAttr::Property;
+                    if self.saw_prop {
+                        self.cur_attr = MetaAttr::None;
+                    } else {
+                        self.saw_prop = true;
+                        self.cur_attr = MetaAttr::Property;
+                    }
                 } else if name.eq_ignore_ascii_case(b"content") {
-                    self.cur_attr = MetaAttr::Content;
+                    if self.saw_content {
+                        self.cur_attr = MetaAttr::None;
+                    } else {
+                        self.saw_content = true;
+                        self.cur_attr = MetaAttr::Content;
+                    }
                 } else {
                     self.cur_attr = MetaAttr::None;
                 }
             }
             CallbackEvent::AttributeValue { value } if self.in_meta => {
                 match self.cur_attr {
-                    MetaAttr::Property if self.prop.is_empty() => {
+                    MetaAttr::Property => {
                         self.prop.extend_from_slice(value);
                     }
-                    MetaAttr::Content if self.content.is_empty() => {
+                    MetaAttr::Content => {
                         self.content.extend_from_slice(value);
                     }
-                    _ => {}
+                    MetaAttr::None => {}
                 }
                 self.cur_attr = MetaAttr::None;
             }
@@ -655,6 +658,22 @@ mod tests {
 
         let minified = r"<h1>Heading</h1><p>First.</p><br><p>Second.</p>";
         assert_eq!(extract_text(minified), "Heading\nFirst.\nSecond.");
+    }
+
+    #[test]
+    fn extract_og_image_ignores_duplicate_empty_attrs() {
+        assert_eq!(
+            extract_og_image(
+                r#"<html><head><meta property="" property="og:image" content="https://bad.example/x.png"></head></html>"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_og_image(
+                r#"<html><head><meta property="og:image" content="" content="https://bad.example/x.png"></head></html>"#
+            ),
+            None
+        );
     }
 
     proptest! {

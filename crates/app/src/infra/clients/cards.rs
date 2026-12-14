@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(rendered.url, "");
 
         let version: VersionResponse =
-            serde_json::from_str(r#"{"current_game_version":null}"#).unwrap();
+            serde_json::from_str(r#"{"currentGameVersion":null}"#).unwrap();
         assert_eq!(version.current_game_version, "");
     }
 }
