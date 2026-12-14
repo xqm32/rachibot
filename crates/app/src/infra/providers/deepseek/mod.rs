@@ -250,7 +250,12 @@ impl DeepSeekClient {
                 } else {
                     let mut combined = String::new();
                     for part in &msg.parts {
-                        if let Part::Text(t) = part {
+                        if let Part::Text(t) = part
+                            && !t.is_empty()
+                        {
+                            if !combined.is_empty() {
+                                combined.push_str("\n\n");
+                            }
                             combined.push_str(t);
                         }
                     }
@@ -282,7 +287,12 @@ impl DeepSeekClient {
                 } else {
                     let mut combined = String::new();
                     for part in &msg.parts {
-                        if let Part::Text(t) = part {
+                        if let Part::Text(t) = part
+                            && !t.is_empty()
+                        {
+                            if !combined.is_empty() {
+                                combined.push_str("\n\n");
+                            }
                             combined.push_str(t);
                         }
                     }
@@ -849,6 +859,88 @@ mod tests {
         let bal = client.get_balance().await.unwrap();
         assert!(bal.is_available);
         assert_eq!(bal.balance_infos[0].total_balance, "110.00");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn separates_multi_text_parts_and_handles_null_response_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let raw1 = read_http_request(&mut sock1).await;
+            let body1 = String::from_utf8_lossy(&raw1);
+            assert!(body1.contains("part one\\n\\npart two"), "{body1}");
+            assert!(body1.contains("reply one\\n\\nreply two"), "{body1}");
+            let ok_body =
+                r#"{"model":null,"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock2).await;
+            let sse_body = concat!(
+                "data: {\"model\":null,\"choices\":null}\n\n",
+                "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse_body}",
+                sse_body.len()
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let client = DeepSeekClient::new(
+            "test-ds-key",
+            &format!("http://{addr}"),
+            HttpClients::new().unwrap(),
+        );
+        let msgs = vec![
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::text("part one"), Part::text("part two")],
+            },
+            Message {
+                role: Role::Assistant,
+                parts: smallvec::smallvec![Part::text("reply one"), Part::text("reply two")],
+            },
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::text("follow up")],
+            },
+        ];
+        let out = client
+            .generate(DeepSeekRequest {
+                model: "deepseek-flash",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "ok");
+        assert_eq!(out.model_id, "deepseek-flash");
+
+        let mut st = client
+            .generate_stream(DeepSeekRequest {
+                model: "deepseek-flash",
+                variant: None,
+                instructions: &[],
+                messages: &msgs[..1],
+            })
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(item) = st.next().await {
+            if let ProviderEvent::Delta(d) = item.unwrap() {
+                text.push_str(&d);
+            }
+        }
+        assert_eq!(text, "hi");
         srv.await.unwrap();
     }
 }

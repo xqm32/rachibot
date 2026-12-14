@@ -160,7 +160,12 @@ fn combine_text_parts(parts: &[Part]) -> Cow<'_, str> {
     }
     let mut combined = String::new();
     for p in parts {
-        if let Part::Text(t) = p {
+        if let Part::Text(t) = p
+            && !t.is_empty()
+        {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
             combined.push_str(t);
         }
     }
@@ -175,6 +180,9 @@ fn to_chat_message<'a>(
 ) -> Result<Option<ChatMessageOut<'a>>> {
     if m.role == Role::Assistant {
         let text = combine_text_parts(&m.parts);
+        if text.is_empty() {
+            return Ok(None);
+        }
         *text_est = text_est.saturating_add(text.len());
         return Ok(Some(ChatMessageOut {
             role: "assistant",
@@ -207,25 +215,29 @@ fn to_chat_message<'a>(
                 items.push(ChatContentPartOut::Text { text: t.as_ref() });
             }
             Part::File { url, media_type } if !url.is_empty() => {
-                if strip_data_url_prefix(url).is_some() {
+                let effective_mime = if strip_data_url_prefix(url).is_some() {
                     if *remaining_media == 0 {
                         return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                             HTTP_TEXT.get(loc).media_total_too_large
                         }));
                     }
-                    let (decoded, _) = decode_data_url(url, *remaining_media).map_err(|e| {
-                        if e.user_message().contains("exceeds") {
-                            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                                HTTP_TEXT.get(loc).media_total_too_large
-                            })
-                        } else {
-                            e
-                        }
-                    })?;
+                    let (decoded, declared_mime) =
+                        decode_data_url(url, *remaining_media).map_err(|e| {
+                            if e.user_message().contains("exceeds") {
+                                DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                                    HTTP_TEXT.get(loc).media_total_too_large
+                                })
+                            } else {
+                                e
+                            }
+                        })?;
                     *remaining_media = remaining_media.saturating_sub(decoded.len());
-                }
+                    resolve_mime_type(&declared_mime, media_type, &decoded)
+                } else {
+                    normalize_mime(media_type)
+                };
                 *text_est = text_est.saturating_add(url.len());
-                if normalize_mime(media_type) == "application/pdf" {
+                if effective_mime == "application/pdf" {
                     let fname = resolve_upload_filename(url, "application/pdf");
                     items.push(ChatContentPartOut::File {
                         file: FileDataOut {
@@ -283,8 +295,9 @@ fn to_chat_message<'a>(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ChatCompletionResponse<'a> {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) model: String,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) choices: Vec<ChatChoice<'a>>,
     pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,
@@ -293,7 +306,7 @@ pub(super) struct ChatCompletionResponse<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ChatChoice<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) message: ChatAssistantMessage<'a>,
     pub(super) finish_reason: Option<String>,
 }
@@ -303,29 +316,30 @@ pub(super) struct ChatChoice<'a> {
 pub(super) struct ChatAssistantMessage<'a> {
     pub(super) content: Option<Value>,
     pub(super) refusal: Option<String>,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) images: Vec<ChatImageItem<'a>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ChatImageItem<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) image_url: ChatImageUrl<'a>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ChatImageUrl<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) url: Cow<'a, str>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ChatStreamChunk<'a> {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) model: String,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) choices: Vec<ChatStreamChoice<'a>>,
     pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,
@@ -334,7 +348,7 @@ pub(super) struct ChatStreamChunk<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct ChatStreamChoice<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) delta: ChatStreamDelta<'a>,
     pub(super) finish_reason: Option<String>,
 }
@@ -344,7 +358,7 @@ pub(super) struct ChatStreamChoice<'a> {
 pub(super) struct ChatStreamDelta<'a> {
     pub(super) content: Option<String>,
     pub(super) refusal: Option<String>,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) images: Vec<ChatImageItem<'a>>,
 }
 
@@ -509,6 +523,45 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("data:application/pdf;base64,")
+        );
+
+        let multi_and_empty_msgs = vec![
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::text("[quote]"), Part::text("explain"),],
+            },
+            Message {
+                role: Role::Assistant,
+                parts: smallvec::smallvec![Part::File {
+                    url: "https://example.com/img.png".to_string(),
+                    media_type: "image/png".to_string(),
+                }],
+            },
+            Message {
+                role: Role::User,
+                parts: smallvec::smallvec![Part::File {
+                    url: "data:application/pdf;base64,JVBERi0xLjcK".to_string(),
+                    media_type: String::new(),
+                }],
+            },
+        ];
+        let edge_req2 = OpenRouterRequest {
+            model: "google/gemini-2.5-pro",
+            provider: None,
+            variant: None,
+            agent_mode: false,
+            instructions: &inst,
+            messages: &multi_and_empty_msgs,
+        };
+        let (built2, _) = build_chat_request(&edge_req2, false).unwrap();
+        let json2 = serde_json::to_value(built2).unwrap();
+        assert_eq!(json2["messages"][0]["content"], "[quote]\n\nexplain");
+        // Empty media-only assistant turn omitted; second user turn becomes messages[1]
+        assert_eq!(json2["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(json2["messages"][1]["content"][0]["type"], "file");
+        assert_eq!(
+            json2["messages"][1]["content"][0]["file"]["filename"],
+            "document.pdf"
         );
     }
 }

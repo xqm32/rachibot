@@ -30,9 +30,17 @@ pub struct AliyunCredentials {
 
 #[derive(Deserialize)]
 struct AliyunBalanceResponse {
-    #[serde(rename = "Code", default)]
+    #[serde(
+        rename = "Code",
+        default,
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     code: String,
-    #[serde(rename = "Message", default)]
+    #[serde(
+        rename = "Message",
+        default,
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     message: String,
     #[serde(rename = "Success")]
     success: Option<bool>,
@@ -42,7 +50,11 @@ struct AliyunBalanceResponse {
 
 #[derive(Deserialize)]
 struct AliyunBalanceData {
-    #[serde(rename = "AvailableAmount", default)]
+    #[serde(
+        rename = "AvailableAmount",
+        default,
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     available_amount: String,
 }
 

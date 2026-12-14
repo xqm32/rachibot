@@ -170,7 +170,9 @@ pub(super) fn file_upload_purpose(mime: &str) -> &'static str {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct DeepSeekCompletionResponse {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) model: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) choices: Vec<DeepSeekChoice>,
     pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,
@@ -193,7 +195,9 @@ pub(super) struct DeepSeekAssistantMessage {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct DeepSeekStreamChunk {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) model: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) choices: Vec<DeepSeekStreamChoice>,
     pub(super) usage: Option<CompletionUsage>,
     pub(super) error: Option<Value>,

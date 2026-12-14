@@ -193,6 +193,7 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(s.len());
     let mut last_copy = 0;
     let mut i = first;
+    let mut osc_unterminated = false;
     while i < bytes.len() {
         if bytes[i] == 0x1b && i + 1 < bytes.len() {
             if bytes[i + 1] == b'[' {
@@ -209,7 +210,7 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
                     last_copy = i;
                     continue;
                 }
-            } else if bytes[i + 1] == b']' {
+            } else if !osc_unterminated && bytes[i + 1] == b']' {
                 let mut j = i + 2;
                 let mut matched = false;
                 while j < bytes.len() {
@@ -232,6 +233,7 @@ pub fn strip_ansi(s: &str) -> Cow<'_, str> {
                 if matched {
                     continue;
                 }
+                osc_unterminated = true;
             }
         }
         i += 1;
@@ -382,6 +384,8 @@ mod tests {
             strip_ansi("ok\x1b[0m\x1b]unterminated"),
             "ok\x1b]unterminated"
         );
+        let pathological_osc = "\x1b]".repeat(50_000);
+        assert_eq!(strip_ansi(&pathological_osc), pathological_osc);
         assert_eq!(utf16_len("a🎉b"), 4);
         assert_eq!(truncate_utf16("a🎉b", 2), "a");
         assert_eq!(truncate_utf16("a🎉b", 3), "a🎉");

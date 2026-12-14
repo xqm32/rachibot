@@ -93,23 +93,31 @@ fn resolve_image_items(
 ) -> Result<Vec<StreamImagePayload>> {
     let mut out = Vec::with_capacity(images.len());
     for img in images {
-        if strip_data_url_prefix(&img.image_url.url).is_some() {
+        let url = img.image_url.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        if strip_data_url_prefix(url).is_some() {
             if *remaining_img_bytes == 0 {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     HTTP_TEXT.get(loc).media_total_too_large
                 }));
             }
-            let (raw, declared_mime) = decode_data_url(&img.image_url.url, *remaining_img_bytes)?;
+            let (raw, declared_mime) = decode_data_url(url, *remaining_img_bytes)?;
+            if raw.is_empty() {
+                continue;
+            }
             *remaining_img_bytes = remaining_img_bytes.saturating_sub(raw.len());
             let media_type = resolve_mime_type(&declared_mime, "image", &raw);
+            if !media_type.starts_with("image/") {
+                continue;
+            }
             out.push(StreamImagePayload::Decoded(ImageFile {
                 media_type,
                 data: Bytes::from(raw),
             }));
         } else {
-            out.push(StreamImagePayload::RemoteUrl(
-                img.image_url.url.into_owned(),
-            ));
+            out.push(StreamImagePayload::RemoteUrl(url.to_string()));
         }
     }
     Ok(out)
@@ -156,12 +164,16 @@ async fn emit_openrouter_chunk(
     if let Some(err_obj) = parsed.error {
         return ControlFlow::Break(Some(format_upstream_error_obj("OpenRouter", &err_obj)));
     }
-    if parsed
-        .finish_reason
-        .as_deref()
-        .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"))
-    {
-        guard.record_safety_block(content_filtered_error());
+    if let Some(reason) = parsed.finish_reason.as_deref() {
+        if reason.eq_ignore_ascii_case("content_filter") {
+            guard.record_safety_block(content_filtered_error());
+        } else if reason.eq_ignore_ascii_case("error") {
+            guard.record_safety_block(DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_request_failed,
+                &[("service", "OpenRouter")],
+            ));
+        }
     }
     if let Some(content) = parsed.content
         && !content.is_empty()
@@ -197,6 +209,9 @@ async fn emit_openrouter_chunk(
                         }
                     };
                 *remaining_img_bytes = remaining_img_bytes.saturating_sub(data.len());
+                if !media_type.starts_with("image/") {
+                    continue;
+                }
                 ImageFile { media_type, data }
             }
         };
@@ -297,12 +312,17 @@ impl OpenRouterClient {
                 &[("service", "OpenRouter")],
             ));
         };
-        let is_content_filter = choice
-            .finish_reason
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"));
-        if is_content_filter {
-            return Err(content_filtered_error());
+        if let Some(reason) = choice.finish_reason.as_deref() {
+            if reason.eq_ignore_ascii_case("content_filter") {
+                return Err(content_filtered_error());
+            }
+            if reason.eq_ignore_ascii_case("error") {
+                return Err(DomainError::i18n_tpl(
+                    ErrorKind::Unavailable,
+                    |loc| HTTP_TEXT.get(loc).upstream_request_failed,
+                    &[("service", "OpenRouter")],
+                ));
+            }
         }
         let mut text = extract_assistant_text(choice.message.content.as_ref());
         if text.is_empty()
@@ -334,7 +354,9 @@ impl OpenRouterClient {
                     let (data, media_type) =
                         fetch_media_limited(&self.http, &url, "image", remaining).await?;
                     remaining = remaining.saturating_sub(data.len());
-                    images.push(ImageFile { media_type, data });
+                    if media_type.starts_with("image/") {
+                        images.push(ImageFile { media_type, data });
+                    }
                 }
             }
         }
@@ -449,22 +471,22 @@ impl OpenRouterClient {
         user: &str,
     ) -> Result<GenerateOutput> {
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct DecisionsUsage {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             input_tokens: u64,
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             output_tokens: u64,
             cost: Option<f64>,
         }
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct DecisionsResp {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             model: String,
-            #[serde(default)]
             answers: Value,
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             usage: DecisionsUsage,
-            #[serde(default)]
             error: Option<Value>,
         }
         self.require_ready()?;
@@ -544,22 +566,25 @@ impl OpenRouterClient {
     /// Lists `OpenRouter` models (`/models`).
     pub async fn list_models(&self) -> Result<Vec<CatalogEntry>> {
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct Pricing {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             prompt: String,
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             completion: String,
         }
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct ModelRow {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             id: String,
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             pricing: Pricing,
         }
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct ModelsResp {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             data: Vec<ModelRow>,
         }
         self.require_ready()?;
@@ -640,7 +665,12 @@ impl OpenRouterClient {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use futures_util::StreamExt;
     use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
 
     #[test]
     fn jev_yaml_mapping_roundtrip_via_serde_saphyr() {
@@ -655,5 +685,93 @@ mod tests {
 
         let non_map: Value = serde_saphyr::from_str("- item1\n- item2\n").unwrap();
         assert!(!non_map.is_object());
+    }
+
+    #[tokio::test]
+    async fn handles_null_wire_fields_finish_error_and_empty_images() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let (ctype, body) = match idx {
+                    0 => (
+                        "application/json",
+                        r#"{"data":[{"id":"m1","pricing":{"prompt":null,"completion":"0"}},{"id":"m2","pricing":null}]}"#,
+                    ),
+                    1 => (
+                        "application/json",
+                        r#"{"model":null,"usage":null,"answers":null,"error":{"message":"decision rejected"}}"#,
+                    ),
+                    2 => (
+                        "text/event-stream",
+                        "data: {\"model\":null,\"choices\":[{\"delta\":{\"content\":\"partial\",\"images\":null}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+                    _ => (
+                        "application/json",
+                        r#"{"model":"openai/gpt-5","choices":[{"finish_reason":"stop","message":{"content":"ok","images":[{"image_url":{"url":""}},{"image_url":{"url":"data:image/png;base64,"}},{"image_url":{"url":"data:image/png;base64,AAAA"}}]}}]}"#,
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = OpenRouterClient::new("test-or-key", HttpClients::new().unwrap())
+            .with_base_url(format!("http://{addr}"));
+        let models = client.list_models().await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].completion_price, "0");
+        assert_eq!(models[1].prompt_price, "");
+
+        let dec_err = client
+            .decide("openai/gpt-5", "state", "q:\n  type: string\n", "u1")
+            .await
+            .unwrap_err();
+        assert!(dec_err.user_message().contains("decision rejected"));
+
+        let msgs = vec![Message {
+            role: rb_core::Role::User,
+            parts: smallvec::smallvec![rb_core::Part::text("hi")],
+        }];
+        let mut st = client
+            .generate_stream(OpenRouterRequest {
+                model: "openai/gpt-5",
+                provider: None,
+                variant: None,
+                agent_mode: false,
+                instructions: &[],
+                messages: &msgs,
+            })
+            .await
+            .unwrap();
+        let mut saw_err = None;
+        while let Some(item) = st.next().await {
+            if let Err(e) = item {
+                saw_err = Some(e);
+            }
+        }
+        assert_eq!(saw_err.unwrap().kind(), ErrorKind::Unavailable);
+
+        let out = client
+            .generate(OpenRouterRequest {
+                model: "openai/gpt-5",
+                provider: None,
+                variant: None,
+                agent_mode: false,
+                instructions: &[],
+                messages: &msgs,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "ok");
+        assert_eq!(out.images.len(), 1);
+
+        srv.await.unwrap();
     }
 }

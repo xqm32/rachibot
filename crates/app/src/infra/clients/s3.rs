@@ -21,11 +21,12 @@ use url::Url;
 
 use crate::config::S3Config;
 use crate::infra::http::{
-    map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited, send_bytes,
-    service_not_configured,
+    map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited,
+    read_bytes_prefix, send_bytes, service_not_configured,
 };
 
 const MAX_LIST_OBJECTS: usize = 1000;
+const MAX_LIST_PAGES: usize = 20;
 const MAX_S3_JSON_BYTES: usize = 16 << 20;
 const MAX_S3_XML_BYTES: usize = 4 << 20;
 
@@ -71,6 +72,17 @@ impl S3Client {
         }
     }
 
+    fn is_managed_vhost_base_host(host: &str) -> bool {
+        let lower = host.to_ascii_lowercase();
+        lower == "t3.storageapi.dev"
+            || lower.ends_with(".storageapi.dev")
+            || lower == "t3.storage.dev"
+            || lower.ends_with(".storage.dev")
+            || lower.ends_with(".tigris.dev")
+            || lower.ends_with(".amazonaws.com")
+            || lower.ends_with(".aliyuncs.com")
+    }
+
     fn should_use_path_style(&self, url: &Url, host: &str) -> bool {
         if let Some(forced) = self.cfg.force_path_style {
             return forced;
@@ -87,15 +99,7 @@ impl S3Client {
         {
             return true;
         }
-        let lower = host.to_ascii_lowercase();
-        let is_managed_vhost = lower == "t3.storageapi.dev"
-            || lower.ends_with(".storageapi.dev")
-            || lower == "t3.storage.dev"
-            || lower.ends_with(".storage.dev")
-            || lower.ends_with(".tigris.dev")
-            || lower.ends_with(".amazonaws.com")
-            || lower.ends_with(".aliyuncs.com");
-        !is_managed_vhost
+        !Self::is_managed_vhost_base_host(host)
     }
 
     fn build_base_url(&self) -> Result<(Url, bool)> {
@@ -132,16 +136,21 @@ impl S3Client {
         if self.cfg.force_path_style == Some(true) {
             return Ok((url, true));
         }
+        if self.should_use_path_style(&url, &host) {
+            return Ok((url, true));
+        }
         let bucket_prefix = format!("{}.", self.cfg.bucket);
         if host.len() > bucket_prefix.len()
             && host
                 .get(..bucket_prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(&bucket_prefix))
         {
-            return Ok((url, false));
-        }
-        if self.should_use_path_style(&url, &host) {
-            return Ok((url, true));
+            let suffix = host.get(bucket_prefix.len()..).unwrap_or_default();
+            if Self::is_managed_vhost_base_host(suffix)
+                || (self.cfg.force_path_style == Some(false) && suffix.contains('.'))
+            {
+                return Ok((url, false));
+            }
         }
         let vhost = format!("{}.{host}", self.cfg.bucket);
         url.set_host(Some(&vhost)).map_err(|e| {
@@ -164,6 +173,11 @@ impl S3Client {
         }
         let trimmed_key = key.trim_start_matches('/');
         if !trimmed_key.is_empty() {
+            if trimmed_key.split('/').any(|seg| matches!(seg, "." | "..")) {
+                return Err(DomainError::bad_input(
+                    "s3 object key must not contain '.' or '..' path segments",
+                ));
+            }
             encoded_path.push('/');
             encoded_path.push_str(&aws_uri_encode_bytes(trimmed_key.as_bytes(), false));
         }
@@ -310,8 +324,20 @@ impl S3Client {
         async move {
             let mut out = Vec::new();
             let mut continuation: Option<String> = None;
+            let mut pages = 0usize;
 
             loop {
+                if pages >= MAX_LIST_PAGES {
+                    tracing::warn!(
+                        bucket = %self.cfg.bucket,
+                        prefix,
+                        pages,
+                        "s3 list truncated at max page limit"
+                    );
+                    break;
+                }
+                pages += 1;
+
                 let url = self.list_url(prefix, continuation.as_deref())?;
                 let headers = self.sign_headers("GET", &url, &[], b"")?;
                 let body = send_bytes(
@@ -324,14 +350,15 @@ impl S3Client {
                 )
                 .await?;
                 let parsed = parse_list_objects_xml(&body)?;
-                for item in parsed.contents {
+                let total_in_page = parsed.contents.len();
+                for (idx, item) in parsed.contents.into_iter().enumerate() {
                     out.push(ObjectInfo {
                         key: item.key,
                         last_modified: item.last_modified,
                         size: item.size,
                     });
                     if out.len() >= MAX_LIST_OBJECTS {
-                        if parsed.is_truncated {
+                        if parsed.is_truncated || idx + 1 < total_in_page {
                             tracing::warn!(
                                 bucket = %self.cfg.bucket,
                                 prefix,
@@ -345,10 +372,18 @@ impl S3Client {
                 if !parsed.is_truncated {
                     break;
                 }
-                continuation = parsed.next_continuation_token.filter(|s| !s.is_empty());
-                if continuation.is_none() {
+                let next_tok = parsed.next_continuation_token.filter(|s| !s.is_empty());
+                if next_tok.is_none() || next_tok == continuation {
+                    if next_tok.is_some() {
+                        tracing::warn!(
+                            bucket = %self.cfg.bucket,
+                            prefix,
+                            "s3 list returned repeating continuation token"
+                        );
+                    }
                     break;
                 }
+                continuation = next_tok;
             }
             Ok(out)
         }
@@ -378,9 +413,7 @@ impl S3Client {
                 .map_err(|e| map_transport_error("S3 GetObject", &e))?;
             let status = resp.status();
             if !status.is_success() {
-                let err_body = read_bytes_limited(resp, 64 * 1024)
-                    .await
-                    .unwrap_or_default();
+                let err_body = read_bytes_prefix(resp, 64 * 1024).await;
                 return Err(map_http_status_error(
                     "S3 GetObject",
                     status.as_u16(),
@@ -432,9 +465,7 @@ impl S3Client {
                 .map_err(|e| map_transport_error("S3 PutObject", &e))?;
             let status = resp.status();
             if !status.is_success() {
-                let body = read_bytes_limited(resp, 64 * 1024)
-                    .await
-                    .unwrap_or_default();
+                let body = read_bytes_prefix(resp, 64 * 1024).await;
                 return Err(map_http_status_error(
                     "S3 PutObject",
                     status.as_u16(),
@@ -454,13 +485,13 @@ impl S3Client {
 
     fn presign_get_at(&self, key: &str, expiry: Duration, unix_secs: i64) -> Result<String> {
         self.require_ready()?;
-        let expiry = if expiry.is_zero() {
-            Duration::from_secs(3600)
+        let expiry_secs = if expiry.is_zero() {
+            3600
         } else {
-            expiry
+            expiry.as_secs().clamp(1, 604_800)
         };
         let mut url = self.object_url(key)?;
-        self.presign_url_at(&mut url, expiry, unix_secs)?;
+        self.presign_url_at(&mut url, Duration::from_secs(expiry_secs), unix_secs)?;
         Ok(url.to_string())
     }
 
@@ -941,5 +972,179 @@ mod tests {
             raw_query_pairs(&q_url),
             vec![("k".to_string(), "a+b".to_string())]
         );
+    }
+
+    fn test_s3_client(bucket: &str, endpoint: &str, force_path_style: Option<bool>) -> S3Client {
+        S3Client::new(
+            S3Config {
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                bucket: bucket.to_string(),
+                endpoint: endpoint.to_string(),
+                region: "auto".to_string(),
+                force_path_style,
+            },
+            Client::new(),
+        )
+    }
+
+    #[test]
+    fn object_url_rejects_dot_and_dotdot_segments() {
+        let client = test_s3_client("assets", "http://127.0.0.1:9000", Some(true));
+        for bad in [".", "..", "../other/secret", "./foo", "a/../b", "a/."] {
+            assert!(
+                client.object_url(bad).is_err(),
+                "key {bad:?} should be rejected"
+            );
+        }
+        assert_eq!(
+            client
+                .object_url("dir/.well-known/a..b.txt")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:9000/assets/dir/.well-known/a..b.txt"
+        );
+    }
+
+    #[test]
+    fn object_url_handles_r2_t3_s3_and_minio_hosts() {
+        // Cloudflare R2: custom host always defaults to path-style even if prefixed with bucket name.
+        let r2_base = test_s3_client("mybucket", "https://acct.r2.cloudflarestorage.com", None);
+        assert_eq!(
+            r2_base.object_url("dir/f.png").unwrap().as_str(),
+            "https://acct.r2.cloudflarestorage.com/mybucket/dir/f.png"
+        );
+        let r2_prefixed = test_s3_client(
+            "mybucket",
+            "https://mybucket.r2.cloudflarestorage.com",
+            None,
+        );
+        assert_eq!(
+            r2_prefixed.object_url("dir/f.png").unwrap().as_str(),
+            "https://mybucket.r2.cloudflarestorage.com/mybucket/dir/f.png"
+        );
+        let r2_forced_vhost = test_s3_client(
+            "mybucket",
+            "https://mybucket.r2.cloudflarestorage.com",
+            Some(false),
+        );
+        assert_eq!(
+            r2_forced_vhost.object_url("dir/f.png").unwrap().as_str(),
+            "https://mybucket.r2.cloudflarestorage.com/dir/f.png"
+        );
+
+        // Tigris t3: bucket named "t3" on endpoint t3.storageapi.dev must still prepend bucket label.
+        let t3_bucket = test_s3_client("t3", "https://t3.storageapi.dev", None);
+        assert_eq!(
+            t3_bucket.object_url("dir/f.png").unwrap().as_str(),
+            "https://t3.t3.storageapi.dev/dir/f.png"
+        );
+        let t3_already_vhost =
+            test_s3_client("mybucket", "https://mybucket.t3.storageapi.dev", None);
+        assert_eq!(
+            t3_already_vhost.object_url("dir/f.png").unwrap().as_str(),
+            "https://mybucket.t3.storageapi.dev/dir/f.png"
+        );
+
+        // AWS S3: bucket named "s3" on s3.amazonaws.com prepends bucket; vhost keeps bucket once.
+        let s3_bucket = test_s3_client("s3", "https://s3.amazonaws.com", None);
+        assert_eq!(
+            s3_bucket.object_url("dir/f.png").unwrap().as_str(),
+            "https://s3.s3.amazonaws.com/dir/f.png"
+        );
+        let s3_vhost = test_s3_client(
+            "mybucket",
+            "https://mybucket.s3.us-east-1.amazonaws.com",
+            None,
+        );
+        assert_eq!(
+            s3_vhost.object_url("dir/f.png").unwrap().as_str(),
+            "https://mybucket.s3.us-east-1.amazonaws.com/dir/f.png"
+        );
+
+        // MinIO: IP address and local domain with bucket prefix default to path-style.
+        let minio_ip = test_s3_client("assets", "http://127.0.0.1:9000/s3", None);
+        assert_eq!(
+            minio_ip.object_url("dir/f.png").unwrap().as_str(),
+            "http://127.0.0.1:9000/s3/assets/dir/f.png"
+        );
+        let minio_local = test_s3_client("minio", "https://minio.local:9000", None);
+        assert_eq!(
+            minio_local.object_url("dir/f.png").unwrap().as_str(),
+            "https://minio.local:9000/minio/dir/f.png"
+        );
+    }
+
+    #[test]
+    fn presign_get_at_clamps_non_zero_expiry_to_sigv4_bounds() {
+        let client = test_s3_client("examplebucket", "https://s3.us-east-1.amazonaws.com", None);
+        let zero = client
+            .presign_get_at("obj.png", Duration::ZERO, 1_369_353_600)
+            .unwrap();
+        assert!(zero.contains("X-Amz-Expires=3600"));
+
+        let sub_second = client
+            .presign_get_at("obj.png", Duration::from_millis(500), 1_369_353_600)
+            .unwrap();
+        assert!(sub_second.contains("X-Amz-Expires=1"));
+
+        let over_max = client
+            .presign_get_at("obj.png", Duration::from_secs(800_000), 1_369_353_600)
+            .unwrap();
+        assert!(over_max.contains("X-Amz-Expires=604800"));
+    }
+
+    #[tokio::test]
+    async fn list_stops_on_repeating_continuation_token() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..MAX_LIST_PAGES {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let xml = concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<ListBucketResult><IsTruncated>true</IsTruncated>"#,
+                    r#"<NextContinuationToken>stuck-token</NextContinuationToken>"#,
+                    r#"<Contents><Key>a.txt</Key><LastModified>2026-01-01T00:00:00Z</LastModified><Size>5</Size></Contents>"#,
+                    r#"</ListBucketResult>"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = test_s3_client("assets", &format!("http://{addr}"), Some(true));
+        let items = tokio::time::timeout(Duration::from_secs(2), client.list("a"))
+            .await
+            .unwrap()
+            .unwrap();
+        srv.abort();
+
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(items.len(), 2);
     }
 }

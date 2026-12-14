@@ -387,11 +387,11 @@ pub fn extract_error_message(raw: &str) -> Cow<'_, str> {
         let idx = i + rel;
         probes += 1;
         if let Some(json_slice) = s.get(idx..)
-            && let Some((parsed, trailing_non_empty)) = decode_json_container(json_slice)
+            && let Some((parsed, offset, trailing_non_empty)) = decode_json_container(json_slice)
         {
             let msg = extract_from_json_value(&parsed, 0);
             if msg.is_empty() && (parsed.is_array() || trailing_non_empty) {
-                i = idx + 1;
+                i = idx + offset;
                 continue;
             }
             let prefix = s
@@ -409,7 +409,7 @@ pub fn extract_error_message(raw: &str) -> Cow<'_, str> {
                 if prefix.starts_with("API error occurred") {
                     return Cow::Borrowed("upstream request failed");
                 }
-                i = idx + 1;
+                i = idx + offset;
                 continue;
             }
             return Cow::Borrowed(s);
@@ -421,7 +421,7 @@ pub fn extract_error_message(raw: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)
 }
 
-fn decode_json_container(s: &str) -> Option<(Value, bool)> {
+fn decode_json_container(s: &str) -> Option<(Value, usize, bool)> {
     let mut stream = serde_json::Deserializer::from_str(s).into_iter::<Value>();
     let value = stream.next()?.ok()?;
     if !matches!(value, Value::Object(_) | Value::Array(_)) {
@@ -432,7 +432,7 @@ fn decode_json_container(s: &str) -> Option<(Value, bool)> {
         offset += 1;
     }
     let trailing_non_empty = s.get(offset..).is_some_and(|tail| !tail.trim().is_empty());
-    Some((value, trailing_non_empty))
+    Some((value, offset.max(1), trailing_non_empty))
 }
 
 fn extract_from_json_value(v: &Value, depth: u8) -> String {
@@ -449,7 +449,7 @@ fn extract_from_json_value(v: &Value, depth: u8) -> String {
                 return String::new();
             }
             if (s.starts_with('{') || s.starts_with('['))
-                && let Some((parsed, false)) = decode_json_container(s)
+                && let Some((parsed, _, false)) = decode_json_container(s)
             {
                 let inner = extract_from_json_value(&parsed, depth + 1);
                 if !inner.is_empty() {
@@ -556,6 +556,14 @@ mod tests {
         assert_eq!(
             extract_error_message(r#"invalid tag ["foo"] in field x"#),
             r#"invalid tag ["foo"] in field x"#
+        );
+        assert_eq!(
+            extract_error_message(r#"HTTP 400: {"payload":{"detail":"inner"}}"#),
+            r#"HTTP 400: {"payload":{"detail":"inner"}}"#
+        );
+        assert_eq!(
+            extract_error_message(r#"HTTP 400: {"a":{"status":"ok"}} trailing"#),
+            r#"HTTP 400: {"a":{"status":"ok"}} trailing"#
         );
         assert!(!ErrorKind::Internal.spec().retryable);
         let pathological = "{".repeat(100_000);

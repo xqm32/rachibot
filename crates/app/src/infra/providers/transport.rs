@@ -18,15 +18,13 @@ use url::Url;
 
 pub(crate) use crate::infra::http::{
     HTTP_TEXT, map_decode_error, map_http_status_error, map_transport_error, missing_api_key,
-    read_bytes_limited,
+    read_bytes_prefix,
 };
 
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 pub(crate) async fn read_error_body(resp: reqwest::Response) -> Bytes {
-    read_bytes_limited(resp, MAX_ERROR_BODY_BYTES)
-        .await
-        .unwrap_or_default()
+    read_bytes_prefix(resp, MAX_ERROR_BODY_BYTES).await
 }
 
 pub(crate) fn estimate_base64_json_bytes(raw_bytes: usize) -> usize {
@@ -66,7 +64,7 @@ pub(crate) fn format_upstream_error_obj(service: &'static str, err_obj: &Value) 
 /// Normalizes system instructions and multi-turn conversation messages into clean alternating turns:
 /// - Hoists non-empty `instructions` and any `Role::System` text parts into returned system prompts.
 /// - Drops `Role::Tool` and empty/whitespace-only turns with no valid media.
-/// - Coalesces adjacent same-role (`User + User`, `Assistant + Assistant`) turns, joining adjacent text parts with `"\n\n"`.
+/// - Coalesces adjacent same-role (`User + User`, `Assistant + Assistant`) turns and adjacent text parts, joining them with `"\n\n"`.
 pub(crate) fn normalize_transcript(
     instructions: &[String],
     messages: &[Message],
@@ -96,7 +94,12 @@ pub(crate) fn normalize_transcript(
                     match part {
                         Part::Text(t) => {
                             if !t.trim().is_empty() {
-                                kept.push(Part::Text(std::sync::Arc::clone(t)));
+                                if let Some(Part::Text(prev_t)) = kept.last_mut() {
+                                    let merged = format!("{prev_t}\n\n{t}");
+                                    *prev_t = std::sync::Arc::from(merged);
+                                } else {
+                                    kept.push(Part::Text(std::sync::Arc::clone(t)));
+                                }
                             }
                         }
                         Part::File { url, .. } => {
@@ -287,6 +290,10 @@ impl SseBatchReader {
             if let Some(chunk_res) = self.stream.next().await {
                 let chunk = chunk_res.map_err(|e| map_transport_error(self.service, &e))?;
                 self.sse.for_each_data(&chunk, |raw| parse(raw, batch))?;
+                if self.sse.is_done() {
+                    self.finished = true;
+                    return Ok(!batch.is_empty());
+                }
                 if !batch.is_empty() {
                     return Ok(true);
                 }
@@ -302,28 +309,23 @@ impl SseBatchReader {
 
 /// Incremental SIMD-accelerated SSE `data:` frame extractor operating over raw byte chunks.
 ///
-/// Uses a zero-copy fast path when `buf` is empty, bounds any single SSE frame at `32 MiB`,
-/// and shrinks transient spike buffers back down to `8 KiB` once a large inline-image frame finishes.
+/// Supports UTF-8 BOM stripping on the initial line, multi-line `data:` event accumulation
+/// dispatched on blank lines, immediate `[DONE]` stream termination, zero-copy fast path for
+/// complete single-line events, `32 MiB` frame bounding, and shrinking transient spike buffers.
 #[derive(Debug, Default)]
 pub(crate) struct SseFrameParser {
-    buf: Vec<u8>,
+    line_buf: Vec<u8>,
+    event_buf: Vec<u8>,
+    has_event_data: bool,
+    started: bool,
+    done: bool,
 }
 
 const MAX_SSE_FRAME_BYTES: usize = 32 << 20;
 const MAX_RETAINED_SSE_BUF: usize = 256 * 1024;
 const SHRINK_TO_SSE_BUF: usize = 8 * 1024;
 
-fn emit_sse_line(mut line: &[u8], f: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
-    if let Some(stripped) = line.strip_suffix(b"\r") {
-        line = stripped;
-    }
-    let Some(raw_data) = line.strip_prefix(b"data:") else {
-        return Ok(());
-    };
-    let payload = raw_data.trim_ascii();
-    if payload.is_empty() || payload == b"[DONE]" {
-        return Ok(());
-    }
+fn dispatch_payload(payload: &[u8], f: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
     if let Ok(valid) = std::str::from_utf8(payload) {
         f(valid)
     } else {
@@ -332,12 +334,95 @@ fn emit_sse_line(mut line: &[u8], f: &mut impl FnMut(&str) -> Result<()>) -> Res
     }
 }
 
+fn strip_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
 impl SseFrameParser {
-    fn reset_buf(&mut self) {
-        self.buf.clear();
-        if self.buf.capacity() > MAX_RETAINED_SSE_BUF {
-            self.buf.shrink_to(SHRINK_TO_SSE_BUF);
+    pub(crate) const fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn reset_buf(buf: &mut Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_SSE_BUF {
+            buf.shrink_to(SHRINK_TO_SSE_BUF);
         }
+    }
+
+    fn flush_event(&mut self, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if !self.has_event_data {
+            return Ok(());
+        }
+        let payload = self.event_buf.trim_ascii();
+        let res = if payload == b"[DONE]" {
+            self.done = true;
+            Ok(())
+        } else if payload.is_empty() {
+            Ok(())
+        } else {
+            dispatch_payload(payload, &mut f)
+        };
+        self.has_event_data = false;
+        Self::reset_buf(&mut self.event_buf);
+        res
+    }
+
+    fn process_complete_line(
+        &mut self,
+        raw_line: &[u8],
+        next_is_blank: bool,
+        mut f: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        let mut line = strip_cr(raw_line);
+        if !self.started {
+            self.started = true;
+            if let Some(after_bom) = line.strip_prefix(b"\xef\xbb\xbf") {
+                line = after_bom;
+            }
+        }
+        if line.is_empty() {
+            return self.flush_event(f);
+        }
+        let Some(raw_data) = line.strip_prefix(b"data:") else {
+            return Ok(());
+        };
+        let field_val = raw_data.strip_prefix(b" ").unwrap_or(raw_data);
+        if !self.has_event_data {
+            let trimmed = field_val.trim_ascii();
+            if trimmed == b"[DONE]" {
+                self.done = true;
+                return Ok(());
+            }
+            if next_is_blank {
+                return if trimmed.is_empty() {
+                    Ok(())
+                } else {
+                    dispatch_payload(trimmed, &mut f)
+                };
+            }
+        }
+        let extra = usize::from(self.has_event_data) + field_val.len();
+        if self.event_buf.len().saturating_add(extra) > MAX_SSE_FRAME_BYTES {
+            self.has_event_data = false;
+            Self::reset_buf(&mut self.event_buf);
+            return Err(DomainError::bad_input(format!(
+                "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
+            )));
+        }
+        if self.has_event_data {
+            self.event_buf.push(b'\n');
+        }
+        self.event_buf.extend_from_slice(field_val);
+        self.has_event_data = true;
+        Ok(())
+    }
+
+    fn remaining_starts_with_blank_line(rem: &[u8]) -> bool {
+        rem.starts_with(b"\n") || rem.starts_with(b"\r\n")
     }
 
     fn process_zero_copy(
@@ -346,28 +431,31 @@ impl SseFrameParser {
         mut f: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let mut cursor = 0;
-        while let Some(rel) = memchr::memchr(b'\n', &slice[cursor..]) {
+        while !self.done
+            && let Some(rel) = memchr::memchr(b'\n', &slice[cursor..])
+        {
             let line_end = cursor + rel;
             let line = &slice[cursor..line_end];
             cursor = line_end + 1;
-            if let Err(e) = emit_sse_line(line, &mut f) {
-                if cursor < slice.len() {
+            let next_is_blank = Self::remaining_starts_with_blank_line(&slice[cursor..]);
+            if let Err(e) = self.process_complete_line(line, next_is_blank, &mut f) {
+                if !self.done && cursor < slice.len() {
                     let rem = slice.len() - cursor;
                     if rem <= MAX_SSE_FRAME_BYTES {
-                        self.buf.extend_from_slice(&slice[cursor..]);
+                        self.line_buf.extend_from_slice(&slice[cursor..]);
                     }
                 }
                 return Err(e);
             }
         }
-        if cursor < slice.len() {
+        if !self.done && cursor < slice.len() {
             let tail = &slice[cursor..];
             if tail.len() > MAX_SSE_FRAME_BYTES {
                 return Err(DomainError::bad_input(format!(
                     "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
                 )));
             }
-            self.buf.extend_from_slice(tail);
+            self.line_buf.extend_from_slice(tail);
         }
         Ok(())
     }
@@ -377,46 +465,64 @@ impl SseFrameParser {
         chunk: &[u8],
         mut f: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        if self.buf.is_empty() {
+        if self.done {
+            return Ok(());
+        }
+        if self.line_buf.is_empty() {
             return self.process_zero_copy(chunk, f);
         }
 
         let Some(nl) = memchr::memchr(b'\n', chunk) else {
-            if self.buf.len().saturating_add(chunk.len()) > MAX_SSE_FRAME_BYTES {
-                self.reset_buf();
+            if self.line_buf.len().saturating_add(chunk.len()) > MAX_SSE_FRAME_BYTES {
+                Self::reset_buf(&mut self.line_buf);
                 return Err(DomainError::bad_input(format!(
                     "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
                 )));
             }
-            self.buf.extend_from_slice(chunk);
+            self.line_buf.extend_from_slice(chunk);
             return Ok(());
         };
 
-        if self.buf.len().saturating_add(nl) > MAX_SSE_FRAME_BYTES {
-            self.reset_buf();
+        if self.line_buf.len().saturating_add(nl) > MAX_SSE_FRAME_BYTES {
+            Self::reset_buf(&mut self.line_buf);
             return Err(DomainError::bad_input(format!(
                 "sse frame exceeds {MAX_SSE_FRAME_BYTES} bytes limit"
             )));
         }
 
-        self.buf.extend_from_slice(&chunk[..nl]);
-        let emit_res = emit_sse_line(&self.buf, &mut f);
-        self.reset_buf();
+        self.line_buf.extend_from_slice(&chunk[..nl]);
+        let mut owned_line = std::mem::take(&mut self.line_buf);
+        let next_is_blank = Self::remaining_starts_with_blank_line(&chunk[nl + 1..]);
+        let emit_res = self.process_complete_line(&owned_line, next_is_blank, &mut f);
+        Self::reset_buf(&mut owned_line);
+        self.line_buf = owned_line;
         if let Err(err) = emit_res {
-            if nl + 1 < chunk.len() && (chunk.len() - (nl + 1)) <= MAX_SSE_FRAME_BYTES {
-                self.buf.extend_from_slice(&chunk[nl + 1..]);
+            if !self.done && nl + 1 < chunk.len() && (chunk.len() - (nl + 1)) <= MAX_SSE_FRAME_BYTES
+            {
+                self.line_buf.extend_from_slice(&chunk[nl + 1..]);
             }
             return Err(err);
         }
 
-        if nl + 1 < chunk.len() {
+        if !self.done && nl + 1 < chunk.len() {
             self.process_zero_copy(&chunk[nl + 1..], f)?;
         }
         Ok(())
     }
 
-    pub(crate) fn finish_with(self, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
-        emit_sse_line(self.buf.trim_ascii(), &mut f)
+    pub(crate) fn finish_with(mut self, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        if !self.line_buf.is_empty() {
+            let mut tail_line = std::mem::take(&mut self.line_buf);
+            self.process_complete_line(&tail_line, false, &mut f)?;
+            Self::reset_buf(&mut tail_line);
+        }
+        if !self.done {
+            self.flush_event(f)?;
+        }
+        Ok(())
     }
 }
 
@@ -676,7 +782,7 @@ mod tests {
     #[test]
     fn sse_parser_handles_split_multibyte_utf8_chunks() {
         let mut p = SseFrameParser::default();
-        let line = b"data: {\"text\":\"\xe4\xb8\xad\xe6\x96\x87\"}\n";
+        let line = b"data: {\"text\":\"\xe4\xb8\xad\xe6\x96\x87\"}\n\n";
         let split = 17; // splits inside '中' (\xe4 \xb8 \xad)
         let mut events = Vec::new();
         p.for_each_data(&line[..split], |s| {
@@ -698,19 +804,20 @@ mod tests {
     fn sse_parser_fast_path_and_shrinks_after_large_frame() {
         let mut p = SseFrameParser::default();
         let mut events = Vec::new();
-        p.for_each_data(b"data: one\n\ndata: two\n", |s| {
+        p.for_each_data(b"data: one\n\ndata: two\n\n", |s| {
             events.push(s.to_string());
             Ok(())
         })
         .unwrap();
         assert_eq!(events, vec!["one", "two"]);
-        assert_eq!(p.buf.capacity(), 0);
+        assert_eq!(p.line_buf.capacity(), 0);
+        assert_eq!(p.event_buf.capacity(), 0);
 
         let big_payload = "x".repeat(300 * 1024);
         let half = format!("data: {}", big_payload.get(..160 * 1024).unwrap());
-        let rest = format!("{}\n", big_payload.get(160 * 1024..).unwrap());
+        let rest = format!("{}\n\n", big_payload.get(160 * 1024..).unwrap());
         p.for_each_data(half.as_bytes(), |_| Ok(())).unwrap();
-        assert!(p.buf.capacity() >= 160 * 1024);
+        assert!(p.line_buf.capacity() >= 160 * 1024);
         let mut got = String::new();
         p.for_each_data(rest.as_bytes(), |s| {
             got = s.to_string();
@@ -718,7 +825,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got.len(), 300 * 1024);
-        assert!(p.buf.capacity() <= SHRINK_TO_SSE_BUF);
+        assert!(p.line_buf.capacity() <= SHRINK_TO_SSE_BUF);
+        assert!(p.event_buf.capacity() <= SHRINK_TO_SSE_BUF);
     }
 
     #[test]
@@ -777,5 +885,103 @@ mod tests {
             .unwrap_err();
         assert_eq!(events, vec!["partial"]);
         assert!(err.user_message().contains("exceeds"));
+    }
+
+    #[test]
+    fn sse_parser_strips_utf8_bom_on_first_frame() {
+        let mut p = SseFrameParser::default();
+        let mut events = Vec::new();
+        p.for_each_data(b"\xEF\xBB", |s| {
+            events.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(events, Vec::<String>::new());
+
+        p.for_each_data(b"\xBFdata: first\n\ndata: second\n\n", |s| {
+            events.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(events, vec!["first", "second"]);
+    }
+
+    #[test]
+    fn sse_parser_accumulates_multiline_data_events() {
+        let mut p = SseFrameParser::default();
+        let mut events = Vec::new();
+        p.for_each_data(b"event: message\ndata: line1\ndata: line2\n\n", |s| {
+            events.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        p.for_each_data(b"data: partA\n", |s| {
+            events.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(events, vec!["line1\nline2"]);
+
+        p.for_each_data(b"data: partB\n\n", |s| {
+            events.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(events, vec!["line1\nline2", "partA\npartB"]);
+    }
+
+    #[tokio::test]
+    async fn sse_batch_reader_terminates_immediately_on_done_without_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let payload = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"n\":1}\n\ndata: [DONE]\n\n";
+            sock.write_all(payload).await.unwrap();
+            sock.flush().await.unwrap();
+            // Keep socket open without sending EOF until the client finishes.
+            let _ = done_rx.await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .await
+            .unwrap();
+        let mut reader = SseBatchReader::new("OpenAI", resp);
+        let mut batch = Vec::new();
+        let mut events = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while reader
+                .next_batch(&mut batch, |raw, out| {
+                    out.push(raw.to_string());
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            {
+                events.append(&mut batch);
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = done_tx.send(());
+        srv.await.unwrap();
+        assert_eq!(events, vec![r#"{"n":1}"#]);
     }
 }

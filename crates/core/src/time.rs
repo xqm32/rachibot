@@ -196,9 +196,10 @@ pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> 
         }
         pos += 3;
     }
+    let has_seconds = pos == 8;
 
     let tail = rest.get(pos..)?;
-    let tail = if let Some(frac) = tail.strip_prefix('.') {
+    let tail = if has_seconds && let Some(frac) = tail.strip_prefix('.') {
         let end = frac
             .bytes()
             .position(|b| !b.is_ascii_digit())
@@ -718,5 +719,7 @@ mod tests {
         assert_eq!(parse_flexible_utc_secs("2026-01-01 中文:中文"), None);
         assert_eq!(parse_flexible_utc_secs("2026-01-01 +8:+5:-0"), None);
         assert_eq!(parse_flexible_utc_secs("2026-01-01T00:00:00++8:+0"), None);
+        assert_eq!(parse_flexible_utc_secs("2026-01-01T12:30.5Z"), None);
+        assert_eq!(parse_flexible_utc_secs("2026-01-01 12:30.5"), None);
     }
 }

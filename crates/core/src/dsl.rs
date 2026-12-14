@@ -121,6 +121,10 @@ impl TagSet {
         self.entries.iter().any(|e| e.key == key && e.has_bare)
     }
 
+    pub fn has_ignore_ascii_case(&self, key: &str) -> bool {
+        self.entries.iter().any(|e| e.key.eq_ignore_ascii_case(key))
+    }
+
     pub fn values(&self, key: &str) -> &[String] {
         self.entries
             .iter()
@@ -128,8 +132,19 @@ impl TagSet {
             .map_or(&[], |e| e.values.as_slice())
     }
 
+    pub fn values_ignore_ascii_case<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> {
+        self.entries
+            .iter()
+            .filter(move |e| e.key.eq_ignore_ascii_case(key))
+            .flat_map(|e| e.values.iter().map(String::as_str))
+    }
+
     pub fn first(&self, key: &str) -> Option<&str> {
         self.values(key).first().map(String::as_str)
+    }
+
+    pub fn first_ignore_ascii_case(&self, key: &str) -> Option<&str> {
+        self.values_ignore_ascii_case(key).next()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
@@ -152,7 +167,11 @@ impl TagSet {
         let mut b = TagSetBuilder::new();
         for src in [self, other] {
             for e in &src.entries {
-                let dst = b.ensure_entry(&e.key);
+                let promote = e.has_bare
+                    || (Locale::from_tag(&e.key).is_none()
+                        && (!e.key.eq_ignore_ascii_case("lang")
+                            || e.values.iter().any(|v| Locale::parse(v).is_some())));
+                let dst = b.ensure_entry(&e.key, promote);
                 dst.has_bare = dst.has_bare || e.has_bare;
                 dst.values.extend(e.values.iter().cloned());
             }
@@ -181,8 +200,7 @@ impl TagSet {
             {
                 found = Some(loc);
             } else if entry.key.eq_ignore_ascii_case("lang")
-                && let Some(val) = entry.values.last()
-                && let Some(loc) = Locale::parse(val)
+                && let Some(loc) = entry.values.iter().rev().find_map(|v| Locale::parse(v))
             {
                 found = Some(loc);
             }
@@ -208,14 +226,15 @@ impl TagSetBuilder {
         self.entries.is_empty()
     }
 
-    fn ensure_entry(&mut self, key: &str) -> &mut TagEntry {
+    fn ensure_entry(&mut self, key: &str, promote: bool) -> &mut TagEntry {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            if pos + 1 < self.entries.len() {
+            if promote && pos + 1 < self.entries.len() {
                 let existing = self.entries.remove(pos);
                 self.entries.push(existing);
+                let last = self.entries.len() - 1;
+                return &mut self.entries[last];
             }
-            let last = self.entries.len() - 1;
-            return &mut self.entries[last];
+            return &mut self.entries[pos];
         }
         self.entries.push(TagEntry {
             key: key.to_string(),
@@ -227,14 +246,21 @@ impl TagSetBuilder {
     }
 
     pub fn add_bare(&mut self, key: impl AsRef<str>) -> &mut Self {
-        self.ensure_entry(key.as_ref()).has_bare = true;
+        self.ensure_entry(key.as_ref(), true).has_bare = true;
         self
     }
 
     pub fn add_label(&mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> &mut Self {
-        self.ensure_entry(key.as_ref())
+        let key_s = key.as_ref();
+        let val_s = value.as_ref();
+        let promote = if key_s.eq_ignore_ascii_case("lang") {
+            Locale::parse(val_s).is_some()
+        } else {
+            Locale::from_tag(key_s).is_none()
+        };
+        self.ensure_entry(key_s, promote)
             .values
-            .push(value.as_ref().to_string());
+            .push(val_s.to_string());
         self
     }
 
@@ -347,10 +373,9 @@ pub fn peek_raw_header_locale(msg: &str) -> Option<Locale> {
     if !is_header_token(head) {
         return None;
     }
-    if let Some((before_lt, _)) = head.split_once('<') {
-        head = before_lt;
+    if let Some((before, _)) = head.split_once(['<', '>']) {
+        head = before;
     }
-    head = head.trim_end_matches('>');
     let (_, tail) = head.split_once('#')?;
     let mut found = None;
     for seg in tail.split('#') {
@@ -620,19 +645,19 @@ pub fn extract_urls(ref_text: &str, msg: &str) -> Vec<String> {
 fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
     let mut i = 0;
     while let Some(rest_slice) = src.get(i..) {
-        let Some(rel_http) = rest_slice.find("http") else {
+        let Some(rel_http) = rest_slice.find(['h', 'H']) else {
             break;
         };
         i += rel_http;
         let Some(rest) = src.get(i..) else {
             break;
         };
-        let scheme_len = if rest.starts_with("https://") {
+        let scheme_len = if crate::str_ext::starts_with_ignore_ascii_case(rest, "https://") {
             "https://".len()
-        } else if rest.starts_with("http://") {
+        } else if crate::str_ext::starts_with_ignore_ascii_case(rest, "http://") {
             "http://".len()
         } else {
-            i += "http".len();
+            i += 1;
             continue;
         };
 
@@ -652,7 +677,10 @@ fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
                 let is_bbcode_close = after_scheme
                     .get(rel + 1..)
                     .is_some_and(|after| after.starts_with('/'));
-                if rel == 0 || (saw_path_or_query && !is_bbcode_close) {
+                let after_userinfo = !saw_path_or_query
+                    && rel > 0
+                    && after_scheme.as_bytes().get(rel - 1) == Some(&b'@');
+                if rel == 0 || after_userinfo || (saw_path_or_query && !is_bbcode_close) {
                     bracket_open += 1;
                 } else {
                     end = auth_start + rel;
@@ -678,7 +706,8 @@ fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
                 || is_url_stop_char(ch)
                 || (ch == ','
                     && after_scheme.get(rel + 1..).is_some_and(|after| {
-                        after.starts_with("http://") || after.starts_with("https://")
+                        crate::str_ext::starts_with_ignore_ascii_case(after, "http://")
+                            || crate::str_ext::starts_with_ignore_ascii_case(after, "https://")
                     }))
             {
                 end = auth_start + rel;
@@ -906,6 +935,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!(inv.tags.locale(), Some(Locale::En));
+
+        let inv_bad_lang = parse(Request {
+            msg: "/g#lang:en#lang:bogus hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(inv_bad_lang.tags.locale(), Some(Locale::En));
+
+        let inv_labeled = parse(Request {
+            msg: "/g#en#zh#en:foo hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(inv_labeled.tags.locale(), Some(Locale::Zh));
+        assert_eq!(peek_raw_header_locale("/g#en>foo hi"), Some(Locale::En));
+        assert_eq!(
+            peek_raw_header_locale("/g#en#lang:zh>foo hi"),
+            Some(Locale::Zh)
+        );
+
+        let inv_case = parse(Request {
+            msg: "/g#VS:claude#Judge:gpt5 hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(inv_case.tags.has_ignore_ascii_case("vs"));
+        assert_eq!(
+            inv_case
+                .tags
+                .values_ignore_ascii_case("VS")
+                .collect::<Vec<_>>(),
+            vec!["claude"]
+        );
+        assert_eq!(inv_case.tags.first_ignore_ascii_case("judge"), Some("gpt5"));
+
+        assert_eq!(
+            extract_urls("", "Https://example.com/article"),
+            vec!["Https://example.com/article"]
+        );
+        assert_eq!(
+            extract_urls("", "https://a.com,Https://b.com"),
+            vec!["https://a.com", "Https://b.com"]
+        );
+        assert_eq!(
+            extract_urls("http://user:pass@[::1]:8080/path", ""),
+            vec!["http://user:pass@[::1]:8080/path"]
+        );
     }
 
     proptest! {

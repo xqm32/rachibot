@@ -17,3 +17,12 @@ pub use types::{
     ActionButton, CatalogEntry, ImageFile, ImageOptions, MAX_HISTORY_TEXT_BYTES, Message, Part,
     Reply, Request, Role, Surface, Target, TurnEvent, Usage,
 };
+
+/// Deserializes a field whose JSON value may be omitted or explicitly `null`, falling back to `T::default()`.
+pub fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
+}

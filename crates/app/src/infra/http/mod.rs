@@ -195,6 +195,26 @@ impl HttpClients {
         Ok(self.public.get(parsed))
     }
 
+    /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on [`Self::public`].
+    pub fn public_post(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
+        let parsed = Url::parse(raw_url).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_invalid
+            })
+        })?;
+        self.public_post_url(parsed)
+    }
+
+    /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on [`Self::public`].
+    pub fn public_post_url(&self, parsed: Url) -> Result<reqwest::RequestBuilder> {
+        validate_public_url(&parsed).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_blocked
+            })
+        })?;
+        Ok(self.public.post(parsed))
+    }
+
     /// Builds a dedicated pooled HTTP client without a per-read idle timeout for long-running
     /// upstream tasks (e.g., `OpenCode` wait endpoints), reusing the shared TLS configuration.
     #[allow(clippy::unused_self)]
@@ -242,6 +262,22 @@ fn shared_http_tls_config() -> rustls::ClientConfig {
     cfg
 }
 
+fn sanitize_transport_error_message(raw: &str) -> String {
+    let Some(url_pos) = raw.find(" for url (") else {
+        return raw.to_string();
+    };
+    let prefix = raw.get(..url_pos).unwrap_or("");
+    let after_open = raw.get(url_pos + " for url (".len()..).unwrap_or("");
+    if let Some(sep_idx) = after_open.find("): ") {
+        let tail = after_open.get(sep_idx + 1..).unwrap_or("");
+        return format!("{prefix}{tail}");
+    }
+    if after_open.ends_with(')') {
+        return prefix.to_string();
+    }
+    prefix.to_string()
+}
+
 /// Classifies a `reqwest` transport failure into a deferred-i18n [`DomainError`].
 pub fn map_transport_error(service: &str, err: &reqwest::Error) -> DomainError {
     if err.is_timeout() {
@@ -249,24 +285,37 @@ pub fn map_transport_error(service: &str, err: &reqwest::Error) -> DomainError {
             ErrorKind::Unavailable,
             |loc| HTTP_TEXT.get(loc).upstream_timeout,
             &[("service", service)],
-            std::io::Error::other(err.to_string()),
+            std::io::Error::other(sanitize_transport_error_message(&err.to_string())),
         );
     }
-    let raw_err = err.to_string();
-    let detail = extract_error_message(&raw_err);
+    let sanitized = {
+        let raw_err = err.to_string();
+        let stripped = sanitize_transport_error_message(&raw_err);
+        if let Some(src) = std::error::Error::source(err) {
+            let src_msg = src.to_string();
+            if !src_msg.trim().is_empty() && !src_msg.contains(" for url (") {
+                src_msg
+            } else {
+                stripped
+            }
+        } else {
+            stripped
+        }
+    };
+    let detail = extract_error_message(&sanitized);
     if detail.is_empty() {
         DomainError::i18n_wrap(
             ErrorKind::Unavailable,
             |loc| HTTP_TEXT.get(loc).upstream_request_failed,
             &[("service", service)],
-            std::io::Error::other(raw_err),
+            std::io::Error::other(sanitized),
         )
     } else {
         DomainError::i18n_wrap(
             ErrorKind::Unavailable,
             |loc| HTTP_TEXT.get(loc).upstream_transport,
             &[("service", service), ("err", detail.as_ref())],
-            std::io::Error::other(err.to_string()),
+            std::io::Error::other(sanitized.clone()),
         )
     }
 }
@@ -325,9 +374,7 @@ pub async fn send_bytes(
         .map_err(|e| map_transport_error(service, &e))?;
     let status = resp.status();
     if !status.is_success() {
-        let err_bytes = read_bytes_limited(resp, max_bytes.min(MAX_ERROR_BODY_BYTES))
-            .await
-            .unwrap_or_default();
+        let err_bytes = read_bytes_prefix(resp, max_bytes.min(MAX_ERROR_BODY_BYTES)).await;
         return Err(map_http_status_error(service, status.as_u16(), &err_bytes));
     }
     read_bytes_limited(resp, max_bytes).await
@@ -343,13 +390,40 @@ pub async fn send_json<T: DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|e| map_decode_error(service, e))
 }
 
+/// Streams up to `max_bytes` from `resp`, truncating cleanly instead of discarding large error bodies.
+pub async fn read_bytes_prefix(resp: reqwest::Response, max_bytes: usize) -> Bytes {
+    if max_bytes == 0 {
+        return Bytes::new();
+    }
+    let hinted = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
+    let mut buf = BytesMut::with_capacity(hinted);
+    let mut stream = resp.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        if let Some(slice) = chunk.get(..take) {
+            buf.extend_from_slice(slice);
+        }
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    buf.freeze()
+}
+
 /// Streams a `reqwest::Response` body into `Bytes`, rejecting payloads exceeding `max_bytes`.
 ///
 /// Zero-copy fast path returns single-chunk bodies without extra buffer allocation.
 pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
     let hinted_len = resp.content_length();
     if let Some(len) = hinted_len
-        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
+        && u64::try_from(max_bytes).is_ok_and(|limit| len > limit)
     {
         return Err(DomainError::bad_input(format!(
             "response body exceeds {max_bytes} bytes limit"
@@ -444,6 +518,11 @@ pub async fn fetch_media_limited(
                 })
             }
         })?;
+        if data.is_empty() {
+            return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_data_invalid
+            }));
+        }
         let mime = resolve_mime_type(&declared_mime, fallback_mime, &data);
         return Ok((Bytes::from(data), mime));
     }
@@ -474,7 +553,7 @@ pub async fn fetch_media_limited(
     }
 
     if let Some(len) = resp.content_length()
-        && usize::try_from(len).is_ok_and(|n| n > limit)
+        && u64::try_from(limit).is_ok_and(|max| len > max)
     {
         return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
             HTTP_TEXT.get(loc).media_too_large
@@ -525,13 +604,62 @@ pub fn resolve_mime_type(header_ct: &str, fallback: &str, data: &[u8]) -> String
 }
 
 fn is_usable_mime(ct: &str, fallback: &str) -> bool {
-    if ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+    let Some((major, minor)) = ct.split_once('/') else {
+        return false;
+    };
+    if major.is_empty()
+        || minor.is_empty()
+        || ct == "application/octet-stream"
+        || ct == "binary/octet-stream"
+    {
         return false;
     }
-    if fallback.trim().eq_ignore_ascii_case("image") && !ct.starts_with("image/") {
-        return false;
+    let fb_norm = normalize_mime(fallback);
+    !((fallback.trim().eq_ignore_ascii_case("image") || fb_norm.starts_with("image/"))
+        && !ct.starts_with("image/"))
+}
+
+fn starts_with_ascii_ci(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_svg_magic(data: &[u8]) -> bool {
+    let mut s = data.get(..512).unwrap_or(data);
+    if let Some(after_bom) = s.strip_prefix(b"\xef\xbb\xbf") {
+        s = after_bom;
     }
-    true
+    loop {
+        s = s.trim_ascii_start();
+        if s.starts_with(b"<!--") {
+            let Some(rel) = s
+                .get(4..)
+                .and_then(|t| t.windows(3).position(|w| w == b"-->"))
+            else {
+                return false;
+            };
+            s = s.get(4 + rel + 3..).unwrap_or(b"");
+        } else if s.starts_with(b"<?") {
+            let Some(rel) = s
+                .get(2..)
+                .and_then(|t| t.windows(2).position(|w| w == b"?>"))
+            else {
+                return false;
+            };
+            s = s.get(2 + rel + 2..).unwrap_or(b"");
+        } else if starts_with_ascii_ci(s, b"<!doctype") {
+            let Some(rel) = s.iter().position(|&b| b == b'>') else {
+                return false;
+            };
+            s = s.get(rel + 1..).unwrap_or(b"");
+        } else {
+            break;
+        }
+    }
+    starts_with_ascii_ci(s, b"<svg")
+        && s.get(4)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
 }
 
 /// Lightweight magic-byte sniffer for common media formats.
@@ -546,7 +674,7 @@ pub fn sniff_magic_mime(data: &[u8]) -> &'static str {
         "image/webp"
     } else if data.starts_with(b"%PDF-") {
         "application/pdf"
-    } else if data.starts_with(b"<svg") {
+    } else if is_svg_magic(data) {
         "image/svg+xml"
     } else {
         "application/octet-stream"
@@ -612,5 +740,64 @@ mod tests {
         assert!(err.is_timeout(), "expected timeout error, got: {err}");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mime_resolution_svg_sniffing_url_redaction_and_prefix_reading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert_eq!(
+            resolve_mime_type("unknown", "application/octet-stream", b"\x89PNG\r\n\x1a\n"),
+            "image/png"
+        );
+        assert_eq!(
+            resolve_mime_type("image/", "image", b"\x89PNG\r\n\x1a\n"),
+            "image/png"
+        );
+        assert_eq!(
+            resolve_mime_type("text/plain", "image/png", b"\x89PNG\r\n\x1a\n"),
+            "image/png"
+        );
+        assert_eq!(
+            sniff_magic_mime(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- c --><svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            sanitize_transport_error_message(
+                "error sending request for url (http://admin:secret@10.0.0.5:4096/api/session?tok=1): tcp connect error"
+            ),
+            "error sending request: tcp connect error"
+        );
+
+        let clients = HttpClients::new().unwrap();
+        let err = fetch_media_limited(&clients, "data:image/png;base64,", "image", 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await;
+            let body = "A".repeat(100);
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let resp = clients
+            .trusted
+            .get(format!("http://{addr}/err"))
+            .send()
+            .await
+            .unwrap();
+        let prefix = read_bytes_prefix(resp, 32).await;
+        assert_eq!(prefix.len(), 32);
+        assert!(prefix.iter().all(|&b| b == b'A'));
+        srv.await.unwrap();
     }
 }

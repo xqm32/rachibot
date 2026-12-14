@@ -170,14 +170,19 @@ pub fn init_tracing(
             let otel_layer = tracing_opentelemetry::layer()
                 .with_tracer(provider.tracer("rachibot"))
                 .with_filter(otel_targets);
-            OTEL_ACTIVE.store(true, Ordering::Release);
-            let _ = tracing_subscriber::registry()
-                .with(fmt_layer(use_json))
+            let init_ok = tracing_subscriber::registry()
+                .with(fmt_layer(use_json).with_filter(targets))
                 .with(otel_layer)
-                .with(targets)
-                .try_init();
-            TelemetryGuard {
-                provider: Some(provider),
+                .try_init()
+                .is_ok();
+            if init_ok {
+                OTEL_ACTIVE.store(true, Ordering::Release);
+                TelemetryGuard {
+                    provider: Some(provider),
+                }
+            } else {
+                let _ = provider.shutdown();
+                TelemetryGuard::default()
             }
         }
         Err(err) => {

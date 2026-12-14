@@ -218,7 +218,8 @@ impl OpenCodeClient {
         } else {
             sess.data.id
         };
-        if session_id.is_empty() {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() || trimmed_sid == "." || trimmed_sid == ".." {
             return Err(DomainError::i18n(ErrorKind::Unavailable, |loc| {
                 TEXT.get(loc).empty_session
             }));
@@ -230,7 +231,7 @@ impl OpenCodeClient {
             format!("{}\n---\n{}", req.raw_ref, req.raw_msg)
         };
 
-        let escaped_id = encode_path_segment(&session_id);
+        let escaped_id = encode_path_segment(trimmed_sid);
         let prompt_path = format!("/api/session/{escaped_id}/prompt");
         let prompt_budget = Self::remaining_budget(deadline)?;
         let _: serde_json::Value = self
@@ -281,7 +282,7 @@ impl OpenCodeClient {
                 text.push_str(&part.text);
             }
         }
-        let cleaned = strip_ansi(text.trim()).into_owned();
+        let cleaned = strip_ansi(&text).trim().to_string();
         if cleaned.is_empty() {
             return Err(DomainError::i18n_tpl(
                 ErrorKind::Unavailable,
@@ -335,7 +336,20 @@ impl OpenCodeClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_OPENCODE_RESP_BYTES).await?;
+        let bytes = read_bytes_limited(resp, MAX_OPENCODE_RESP_BYTES)
+            .await
+            .map_err(|err| {
+                let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(&err);
+                while let Some(src) = cur {
+                    if let Some(re) = src.downcast_ref::<reqwest::Error>()
+                        && re.is_timeout()
+                    {
+                        return map_transport_error("OpenCode", re);
+                    }
+                    cur = src.source();
+                }
+                err
+            })?;
         if bytes.is_empty() {
             return Ok(T::default());
         }
@@ -499,6 +513,70 @@ mod tests {
             err.with_locale(Locale::Zh).user_message(),
             "OpenCode 请求超时"
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opencode_rejects_dot_segment_session_id_and_ansi_whitespace_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1) Invalid session_id = ".."
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            write_json_response(&mut s1, r#"{"id":".."}"#).await;
+
+            // 2) ANSI-wrapped whitespace reply
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s2).await;
+            write_json_response(&mut s2, r#"{"id":"sess_ok"}"#).await;
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s3).await;
+            write_json_response(&mut s3, "{}").await;
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s4).await;
+            write_json_response(&mut s4, "{}").await;
+            let (mut s5, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s5).await;
+            write_json_response(
+                &mut s5,
+                r#"{"data":[{"content":[{"type":"text","text":"\u001b[32m   \n\u001b[0m"}]}]}"#,
+            )
+            .await;
+        });
+
+        let client = OpenCodeClient::new(
+            format!("http://{addr}"),
+            "",
+            HttpClients::new().unwrap().trusted,
+        )
+        .with_timeout(Duration::from_secs(5));
+        let err_sid = client
+            .generate(OpenCodeRequest {
+                provider: "openai",
+                model: "gpt-5",
+                variant: None,
+                raw_ref: "",
+                raw_msg: "hi",
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_sid.kind(), ErrorKind::Unavailable);
+
+        let err_blank = client
+            .generate(OpenCodeRequest {
+                provider: "openai",
+                model: "gpt-5",
+                variant: None,
+                raw_ref: "",
+                raw_msg: "hi",
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_blank.kind(), ErrorKind::Unavailable);
+        assert!(err_blank.render(Locale::En).contains("empty response"));
 
         server.await.unwrap();
     }

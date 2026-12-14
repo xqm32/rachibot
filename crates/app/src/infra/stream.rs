@@ -30,8 +30,25 @@ impl<T: Send + 'static> ChannelStream<T> {
         F: FnOnce(mpsc::Sender<Result<T>>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        use futures_util::FutureExt as _;
+        use std::panic::AssertUnwindSafe;
+
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let handle = tokio::spawn(producer(tx).in_current_span());
+        let panic_tx = tx.clone();
+        let fut = producer(tx);
+        let handle = tokio::spawn(
+            async move {
+                if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
+                    tracing::error!("channel stream producer panicked");
+                    let _ = panic_tx
+                        .send(Err(rb_core::DomainError::internal(
+                            "stream producer panicked",
+                        )))
+                        .await;
+                }
+            }
+            .in_current_span(),
+        );
         Self {
             rx,
             abort: Some(handle.abort_handle()),
@@ -67,5 +84,26 @@ impl<T> Drop for ChannelStream<T> {
         if let Some(abort) = self.abort.take() {
             abort.abort();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use futures_util::StreamExt;
+    use rb_core::ErrorKind;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn panicking_producer_emits_internal_error_instead_of_eof() {
+        let mut stream = ChannelStream::spawn_channel(4, |tx| async move {
+            tx.send(Ok("partial")).await.unwrap();
+            panic!("boom");
+        });
+        assert_eq!(stream.next().await.unwrap().unwrap(), "partial");
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(stream.next().await.is_none());
     }
 }
