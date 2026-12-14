@@ -139,6 +139,7 @@ async fn prepare_turn_localized(
     // Pre-extension fast-path for explicit `/opencode/...` or `/alias` routes pointing to OpenCode:
     // bypass all Stage-1/Stage-2 skills, `#prompt` instructions, `$TICKER` enrichment, and history.
     if !inv.tags.has_builtin(BuiltinTag::Vs)
+        && inv.tags.first_ignore_ascii_case("vs").is_none()
         && !inv.name.is_empty()
         && let Ok(resolved) = rt
             .db

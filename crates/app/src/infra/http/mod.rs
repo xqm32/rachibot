@@ -112,6 +112,8 @@ pub struct HttpClients {
     pub trusted: Client,
     /// SSRF-hardened client for user-supplied URLs and untrusted public fetches.
     public: Client,
+    /// SSRF-hardened client without a short idle read timeout for long-running public POST endpoints.
+    public_long: Client,
     /// Limits concurrent large media downloads and S3 uploads to cap peak memory.
     media_sem: Arc<Semaphore>,
 }
@@ -159,9 +161,28 @@ impl HttpClients {
                 )
             })?;
 
+        let public_long = Client::builder()
+            .tls_backend_preconfigured(shared_http_tls_config())
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(15))
+            .no_proxy()
+            .dns_resolver(Arc::new(SafePublicResolver))
+            .redirect(safe_redirect_policy())
+            .build()
+            .map_err(|e| {
+                DomainError::wrap(
+                    ErrorKind::Internal,
+                    format!("build public long http client: {e}"),
+                    e,
+                )
+            })?;
+
         Ok(Self {
             trusted,
             public,
+            public_long,
             media_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA)),
         })
     }
@@ -213,6 +234,36 @@ impl HttpClients {
             })
         })?;
         Ok(self.public.post(parsed))
+    }
+
+    /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on
+    /// [`Self::public_long`] with an explicit request timeout and no short idle read timeout.
+    pub fn public_post_timeout(
+        &self,
+        raw_url: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::RequestBuilder> {
+        let parsed = Url::parse(raw_url).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_invalid
+            })
+        })?;
+        self.public_post_url_timeout(parsed, timeout)
+    }
+
+    /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on
+    /// [`Self::public_long`] with an explicit request timeout and no short idle read timeout.
+    pub fn public_post_url_timeout(
+        &self,
+        parsed: Url,
+        timeout: Duration,
+    ) -> Result<reqwest::RequestBuilder> {
+        validate_public_url(&parsed).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_blocked
+            })
+        })?;
+        Ok(self.public_long.post(parsed).timeout(timeout))
     }
 
     /// Builds a dedicated pooled HTTP client without a per-read idle timeout for long-running
@@ -377,7 +428,7 @@ pub async fn send_bytes(
         let err_bytes = read_bytes_prefix(resp, max_bytes.min(MAX_ERROR_BODY_BYTES)).await;
         return Err(map_http_status_error(service, status.as_u16(), &err_bytes));
     }
-    read_bytes_limited(resp, max_bytes).await
+    read_bytes_limited_for(service, resp, max_bytes).await
 }
 
 /// Executes `req` via [`send_bytes`] and JSON-decodes `T` with unified error localization.
@@ -421,6 +472,16 @@ pub async fn read_bytes_prefix(resp: reqwest::Response, max_bytes: usize) -> Byt
 ///
 /// Zero-copy fast path returns single-chunk bodies without extra buffer allocation.
 pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
+    read_bytes_limited_for("HTTP", resp, max_bytes).await
+}
+
+/// Streams a `reqwest::Response` body into `Bytes` for `service`, rejecting payloads exceeding
+/// `max_bytes` and localizing mid-body transport/timeout errors via [`map_transport_error`].
+pub async fn read_bytes_limited_for(
+    service: &str,
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes> {
     let hinted_len = resp.content_length();
     if let Some(len) = hinted_len
         && u64::try_from(max_bytes).is_ok_and(|limit| len > limit)
@@ -434,13 +495,7 @@ pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Re
     let Some(first_res) = stream.next().await else {
         return Ok(Bytes::new());
     };
-    let first = first_res.map_err(|e| {
-        DomainError::wrap(
-            ErrorKind::Unavailable,
-            format!("read response stream: {e}"),
-            e,
-        )
-    })?;
+    let first = first_res.map_err(|e| map_transport_error(service, &e))?;
     if first.len() > max_bytes {
         return Err(DomainError::bad_input(format!(
             "response body exceeds {max_bytes} bytes limit"
@@ -450,13 +505,7 @@ pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Re
     let Some(second_res) = stream.next().await else {
         return Ok(first);
     };
-    let second = second_res.map_err(|e| {
-        DomainError::wrap(
-            ErrorKind::Unavailable,
-            format!("read response stream: {e}"),
-            e,
-        )
-    })?;
+    let second = second_res.map_err(|e| map_transport_error(service, &e))?;
     if first.len().saturating_add(second.len()) > max_bytes {
         return Err(DomainError::bad_input(format!(
             "response body exceeds {max_bytes} bytes limit"
@@ -471,13 +520,7 @@ pub async fn read_bytes_limited(resp: reqwest::Response, max_bytes: usize) -> Re
     buf.extend_from_slice(&first);
     buf.extend_from_slice(&second);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| {
-            DomainError::wrap(
-                ErrorKind::Unavailable,
-                format!("read response stream: {e}"),
-                e,
-            )
-        })?;
+        let chunk = chunk.map_err(|e| map_transport_error(service, &e))?;
         let new_len = buf.len().saturating_add(chunk.len());
         if new_len > max_bytes {
             return Err(DomainError::bad_input(format!(
@@ -799,5 +842,56 @@ mod tests {
         assert_eq!(prefix.len(), 32);
         assert!(prefix.iter().all(|&b| b == b'A'));
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_post_timeout_enforces_ssrf_and_read_bytes_limited_for_localizes_timeouts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let clients = HttpClients::new().unwrap();
+        let blocked =
+            clients.public_post_timeout("http://127.0.0.1:8080/hook", Duration::from_secs(300));
+        assert_eq!(blocked.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(
+            clients
+                .public_post_timeout("https://example.com/hook", Duration::from_secs(300))
+                .is_ok()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let fast_timeout_client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let resp = fast_timeout_client
+            .get(format!("http://{addr}/slow-body"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bytes_limited_for("DemoSvc", resp, 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        let msg = err.render(rb_core::Locale::En);
+        assert!(msg.contains("DemoSvc"), "unexpected message: {msg}");
+        assert!(
+            !msg.contains("read response stream"),
+            "raw stream error should be mapped: {msg}"
+        );
+        srv.abort();
     }
 }

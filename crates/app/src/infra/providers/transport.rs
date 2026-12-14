@@ -624,8 +624,11 @@ pub(crate) struct StreamOptionsOut {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct CompletionUsage {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     prompt_tokens: u64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     completion_tokens: u64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     total_tokens: u64,
     completion_tokens_details: Option<CompletionTokensDetails>,
     cost: Option<f64>,
@@ -983,5 +986,17 @@ mod tests {
         let _ = done_tx.send(());
         srv.await.unwrap();
         assert_eq!(events, vec![r#"{"n":1}"#]);
+    }
+
+    #[test]
+    fn completion_usage_tolerates_null_fields() {
+        let parsed: CompletionUsage = serde_json::from_str(
+            r#"{"prompt_tokens":null,"completion_tokens":null,"total_tokens":null}"#,
+        )
+        .unwrap();
+        let domain = parsed.into_domain();
+        assert_eq!(domain.input_tokens, 0);
+        assert_eq!(domain.output_tokens, 0);
+        assert_eq!(domain.total_tokens, 0);
     }
 }

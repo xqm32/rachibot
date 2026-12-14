@@ -279,6 +279,7 @@ impl DiscordBot {
                             req.image_mime = Some(mime);
                         }
                         Err(err) => {
+                            lease.commit();
                             let err_msg = err.render(loc);
                             let _ = self
                                 .api

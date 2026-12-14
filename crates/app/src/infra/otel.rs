@@ -128,7 +128,6 @@ fn build_tracer_provider(
         .with_span_processor(processor)
         .with_resource(build_resource())
         .build();
-    opentelemetry::global::set_tracer_provider(provider.clone());
     Ok(provider)
 }
 
@@ -176,12 +175,19 @@ pub fn init_tracing(
                 .try_init()
                 .is_ok();
             if init_ok {
+                opentelemetry::global::set_tracer_provider(provider.clone());
                 OTEL_ACTIVE.store(true, Ordering::Release);
                 TelemetryGuard {
                     provider: Some(provider),
                 }
             } else {
-                let _ = provider.shutdown();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        let _ = provider.shutdown();
+                    });
+                } else {
+                    let _ = provider.shutdown();
+                }
                 TelemetryGuard::default()
             }
         }
@@ -318,5 +324,19 @@ mod tests {
             cx.span().span_context().span_id().to_string(),
             "00f067aa0ba902b7"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn otel_init_failure_on_current_thread_does_not_deadlock() {
+        let _first = init_tracing("info", false, None);
+        let Ok(second) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            init_tracing("info", true, None)
+        })
+        .await
+        else {
+            panic!("init_tracing must not deadlock on current_thread shutdown");
+        };
+        assert!(second.provider.is_none());
+        tokio::task::yield_now().await;
     }
 }

@@ -323,6 +323,9 @@ impl TelegramBot {
                             req.image_mime = Some(mime);
                         }
                         Err(err) => {
+                            if let Some(l) = lease {
+                                l.commit();
+                            }
                             let msg = err.render(loc);
                             let _ = self.api.send_message(target, &msg, false, &[]).await;
                             return;

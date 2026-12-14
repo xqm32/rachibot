@@ -21,7 +21,7 @@ use url::Url;
 
 use crate::config::S3Config;
 use crate::infra::http::{
-    map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited,
+    map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited_for,
     read_bytes_prefix, send_bytes, service_not_configured,
 };
 
@@ -172,15 +172,16 @@ impl S3Client {
             encoded_path.push_str(&aws_uri_encode_bytes(self.cfg.bucket.as_bytes(), true));
         }
         let trimmed_key = key.trim_start_matches('/');
-        if !trimmed_key.is_empty() {
-            if trimmed_key.split('/').any(|seg| matches!(seg, "." | "..")) {
-                return Err(DomainError::bad_input(
-                    "s3 object key must not contain '.' or '..' path segments",
-                ));
-            }
-            encoded_path.push('/');
-            encoded_path.push_str(&aws_uri_encode_bytes(trimmed_key.as_bytes(), false));
+        if trimmed_key.is_empty() {
+            return Err(DomainError::bad_input("s3 object key must not be empty"));
         }
+        if trimmed_key.split('/').any(|seg| matches!(seg, "." | "..")) {
+            return Err(DomainError::bad_input(
+                "s3 object key must not contain '.' or '..' path segments",
+            ));
+        }
+        encoded_path.push('/');
+        encoded_path.push_str(&aws_uri_encode_bytes(trimmed_key.as_bytes(), false));
         if encoded_path.is_empty() {
             encoded_path.push('/');
         }
@@ -420,7 +421,7 @@ impl S3Client {
                     &err_body,
                 ));
             }
-            let body = read_bytes_limited(resp, MAX_S3_JSON_BYTES)
+            let body = read_bytes_limited_for("S3", resp, MAX_S3_JSON_BYTES)
                 .await
                 .map_err(|e| {
                     if e.kind() == ErrorKind::InvalidInput {
@@ -1146,5 +1147,16 @@ mod tests {
 
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn object_url_rejects_empty_and_slash_only_keys() {
+        let client = test_s3_client("assets", "https://s3.example.com", Some(true));
+        for bad in ["", "/", "///"] {
+            assert_eq!(
+                client.object_url(bad).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 }

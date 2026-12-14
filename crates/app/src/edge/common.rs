@@ -130,63 +130,45 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
             break;
         }
 
-        // Reserve space for the closing fence in case a block stays open at chunk end.
-        let budget = max_units
+        let mut cur_budget = max_units
             .saturating_sub(prefix_units)
             .saturating_sub(active_closing_units)
             .max(1)
             .min(max_units.saturating_sub(prefix_units).max(1));
 
-        let mut max_byte = byte_offset_for_units(rem, budget, utf16);
-        if max_byte == 0 {
-            // Single non-BMP scalar exceeds budget=1 UTF-16 unit; emit at least one char to advance.
-            max_byte = rem.chars().next().map_or(rem.len(), char::len_utf8);
-        }
-        let slice = rem.get(..max_byte).unwrap_or(rem);
-        let tail_after_max = rem.get(max_byte..).unwrap_or("");
+        let (head, raw_next_rem, split_on_nl, mut next_fence, append_closing) = loop {
+            let (head, raw_next_rem, split_on_nl) = pick_chunk_split(rem, cur_budget, utf16);
+            let mut next_fence = open_fence.clone();
+            for line in head.split('\n') {
+                update_fence_state(line, &mut next_fence);
+            }
 
-        let (head, raw_next_rem, split_on_nl) = if let Some((raw_before_nl, after_nl)) = slice
-            .rfind('\n')
-            .and_then(|nl| Some((rem.get(..nl)?, rem.get(nl + 1..)?)))
-        {
-            let raw_head = raw_before_nl.trim_end_matches('\n');
-            if raw_head.is_empty() {
-                (slice, tail_after_max, false)
-            } else {
-                (raw_head, after_nl, true)
+            let next_closing_units = next_fence
+                .as_ref()
+                .map_or(0, |f| measure_units(&f.closing, utf16));
+            let append_closing = next_fence.is_some()
+                && prefix_units + measure_units(head, utf16) + next_closing_units <= max_units;
+            if next_fence.is_some()
+                && !append_closing
+                && prefix_units + next_closing_units < max_units
+            {
+                let retry_budget = max_units
+                    .saturating_sub(prefix_units)
+                    .saturating_sub(next_closing_units);
+                if retry_budget >= 1 && retry_budget < cur_budget {
+                    cur_budget = retry_budget;
+                    continue;
+                }
             }
-        } else if let Some((before_ws, after_ws)) = slice
-            .char_indices()
-            .rfind(|(_, c)| c.is_whitespace())
-            .and_then(|(ws, ch)| Some((rem.get(..ws)?, rem.get(ws + ch.len_utf8()..)?)))
-        {
-            if before_ws.trim().is_empty() {
-                (slice, tail_after_max, false)
-            } else {
-                (before_ws, after_ws, false)
-            }
-        } else {
-            (slice, tail_after_max, false)
+            break (head, raw_next_rem, split_on_nl, next_fence, append_closing);
         };
 
-        // Ensure strict forward progress even on degenerate inputs where head is empty.
-        let (head, raw_next_rem, split_on_nl) =
-            if head.is_empty() && raw_next_rem.len() == rem.len() {
-                (slice, tail_after_max, false)
-            } else {
-                (head, raw_next_rem, split_on_nl)
-            };
-
-        let mut next_fence = open_fence.clone();
-        for line in head.split('\n') {
-            update_fence_state(line, &mut next_fence);
-        }
-
-        let closing_str = next_fence.as_ref().map_or("", |f| f.closing.as_str());
-        let next_closing_units = measure_units(closing_str, utf16);
-        let append_closing = next_fence.is_some()
-            && prefix_units + measure_units(head, utf16) + next_closing_units <= max_units;
-        let closing_slice = if append_closing { closing_str } else { "" };
+        let closing_slice = if append_closing {
+            next_fence.as_ref().map_or("", |f| f.closing.as_str())
+        } else {
+            ""
+        };
+        let next_closing_units = measure_units(closing_slice, utf16);
         let mut chunk = String::with_capacity(prefix.len() + head.len() + closing_slice.len());
         chunk.push_str(&prefix);
         chunk.push_str(head);
@@ -212,6 +194,47 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
     chunks
 }
 
+fn pick_chunk_split(rem: &str, budget: usize, utf16: bool) -> (&str, &str, bool) {
+    let mut max_byte = byte_offset_for_units(rem, budget, utf16);
+    if max_byte == 0 {
+        // Single non-BMP scalar exceeds budget=1 UTF-16 unit; emit at least one char to advance.
+        max_byte = rem.chars().next().map_or(rem.len(), char::len_utf8);
+    }
+    let slice = rem.get(..max_byte).unwrap_or(rem);
+    let tail_after_max = rem.get(max_byte..).unwrap_or("");
+
+    let (head, raw_next_rem, split_on_nl) = if let Some((raw_before_nl, after_nl)) = slice
+        .rfind('\n')
+        .and_then(|nl| Some((rem.get(..nl)?, rem.get(nl + 1..)?)))
+    {
+        let raw_head = raw_before_nl.trim_end_matches('\n');
+        if raw_head.is_empty() {
+            (slice, tail_after_max, false)
+        } else {
+            (raw_head, after_nl, true)
+        }
+    } else if let Some((before_ws, after_ws)) = slice
+        .char_indices()
+        .rfind(|(_, c)| c.is_whitespace())
+        .and_then(|(ws, ch)| Some((rem.get(..ws)?, rem.get(ws + ch.len_utf8()..)?)))
+    {
+        if before_ws.trim().is_empty() {
+            (slice, tail_after_max, false)
+        } else {
+            (before_ws, after_ws, false)
+        }
+    } else {
+        (slice, tail_after_max, false)
+    };
+
+    // Ensure strict forward progress even on degenerate inputs where head is empty.
+    if head.is_empty() && raw_next_rem.len() == rem.len() {
+        (slice, tail_after_max, false)
+    } else {
+        (head, raw_next_rem, split_on_nl)
+    }
+}
+
 fn update_fence_state(line: &str, open_fence: &mut Option<OpenFence>) {
     if let Some(fence) = open_fence {
         if is_fence_close(line, fence.ticks) {
@@ -232,10 +255,20 @@ fn update_fence_state(line: &str, open_fence: &mut Option<OpenFence>) {
     }
 }
 
+fn is_valid_context_header(mods: &str) -> bool {
+    mods == ">"
+        || mods
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .is_some_and(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+            })
+}
+
 /// Rewrites `<known_cmd>[<dsl_mods>]` + `tail` into `[<dsl_mods> ]<lower_cmd>[ <tail>]`
 /// when the base command prefix before DSL delimiters (`#`, `>`, `<`) is registered.
 pub fn rewrite_known_command_token(cmd_with_mods: &str, tail: &str) -> Option<String> {
-    if cmd_with_mods.is_empty() || cmd_with_mods.contains('/') {
+    if cmd_with_mods.is_empty() {
         return None;
     }
     let mod_idx = cmd_with_mods.find(['#', '>', '<']);
@@ -246,14 +279,18 @@ pub fn rewrite_known_command_token(cmd_with_mods: &str, tail: &str) -> Option<St
         ),
         None => (cmd_with_mods, ""),
     };
-    if base.is_empty() || !crate::skills::is_known_command(base) {
+    if base.is_empty() || base.contains('/') || !crate::skills::is_known_command(base) {
         return None;
     }
     let lower_base = base.to_ascii_lowercase();
     let mut forwarded = if mods.is_empty() {
         lower_base
-    } else {
+    } else if mods.starts_with('#') || is_valid_context_header(mods) {
         format!("{mods} {lower_base}")
+    } else {
+        // Keep malformed `>` / `<` modifiers in command-header position so `rb_core::dsl::parse`
+        // reports a syntax error instead of treating `<bad>` / `>bad` as plain chat text.
+        format!("/{lower_base}{mods}")
     };
     if !tail.is_empty() {
         forwarded.push(' ');
@@ -646,5 +683,53 @@ mod tests {
         assert!(chunks[0].ends_with("\n````"));
         assert!(chunks[1].starts_with("````markdown\n"));
         assert!(!chunks[0].ends_with("\n```"));
+
+        let boundary_five = "hello!!\n`````rust\nx\n`````";
+        let split_five = split_fenced_chunks(boundary_five, 22);
+        assert_eq!(split_five, vec!["hello!!", "`````rust\nx\n`````"]);
+        assert!(split_five.iter().all(|c| c.chars().count() <= 22));
+
+        assert_eq!(
+            rewrite_known_command_token("m#url:https://example.com", ""),
+            Some("#url:https://example.com m".to_string())
+        );
+        assert_eq!(rewrite_known_command_token("g/flash#en", "hi"), None);
+
+        let Some(bad_ctx) = rewrite_known_command_token("TODO<abc>", "list") else {
+            panic!("expected rewritten TODO<abc>");
+        };
+        assert_eq!(bad_ctx, "/todo<abc> list");
+        assert!(
+            rb_core::dsl::parse(rb_core::Request {
+                msg: bad_ctx,
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        let Some(bad_gt) = rewrite_known_command_token("help>foo", "") else {
+            panic!("expected rewritten help>foo");
+        };
+        assert_eq!(bad_gt, "/help>foo");
+        assert!(
+            rb_core::dsl::parse(rb_core::Request {
+                msg: bad_gt,
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        let Some(overflow_ctx) = rewrite_known_command_token("TODO<99999999999999999999>", "list")
+        else {
+            panic!("expected rewritten TODO<u64_overflow>");
+        };
+        assert_eq!(overflow_ctx, "/todo<99999999999999999999> list");
+        assert!(
+            rb_core::dsl::parse(rb_core::Request {
+                msg: overflow_ctx,
+                ..Default::default()
+            })
+            .is_err()
+        );
     }
 }

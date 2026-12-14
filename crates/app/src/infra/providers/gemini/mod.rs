@@ -16,7 +16,7 @@ use self::wire::{
 };
 use crate::config::Secret;
 use crate::infra::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited_for,
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
@@ -145,7 +145,7 @@ impl GeminiClient {
             let err_bytes = read_error_body(resp).await;
             return Err(map_http_status_error("Gemini", status.as_u16(), &err_bytes));
         }
-        let bytes = read_bytes_limited(resp, MAX_GEMINI_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("Gemini", resp, MAX_GEMINI_RESP_BYTES).await?;
 
         let parsed: GeminiResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
@@ -228,13 +228,16 @@ impl GeminiClient {
 
     /// Lists available Gemini Developer API models (`GET /{version}/models?pageSize=100`).
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct ModelItem {
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             name: String,
         }
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct ModelsResp {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             models: Vec<ModelItem>,
         }
         self.require_ready()?;
@@ -253,17 +256,16 @@ impl GeminiClient {
             let err_bytes = read_error_body(resp).await;
             return Err(map_http_status_error("Gemini", status.as_u16(), &err_bytes));
         }
-        let bytes = read_bytes_limited(resp, 4 << 20).await?;
+        let bytes = read_bytes_limited_for("Gemini", resp, 4 << 20).await?;
         let parsed: ModelsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
         Ok(parsed
             .models
             .into_iter()
-            .map(|m| {
-                m.name
-                    .strip_prefix("models/")
-                    .unwrap_or(&m.name)
-                    .to_string()
+            .filter_map(|m| {
+                let s = m.name.trim();
+                let s = s.strip_prefix("models/").unwrap_or(s);
+                (!s.is_empty()).then(|| s.to_string())
             })
             .collect())
     }

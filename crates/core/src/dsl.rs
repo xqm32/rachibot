@@ -167,10 +167,13 @@ impl TagSet {
         let mut b = TagSetBuilder::new();
         for src in [self, other] {
             for e in &src.entries {
-                let promote = e.has_bare
-                    || (Locale::from_tag(&e.key).is_none()
-                        && (!e.key.eq_ignore_ascii_case("lang")
-                            || e.values.iter().any(|v| Locale::parse(v).is_some())));
+                let promote = if e.key.eq_ignore_ascii_case("lang") {
+                    e.values.iter().any(|v| Locale::parse(v).is_some())
+                } else if Locale::from_tag(&e.key).is_some() {
+                    e.has_bare
+                } else {
+                    true
+                };
                 let dst = b.ensure_entry(&e.key, promote);
                 dst.has_bare = dst.has_bare || e.has_bare;
                 dst.values.extend(e.values.iter().cloned());
@@ -246,7 +249,9 @@ impl TagSetBuilder {
     }
 
     pub fn add_bare(&mut self, key: impl AsRef<str>) -> &mut Self {
-        self.ensure_entry(key.as_ref(), true).has_bare = true;
+        let key_s = key.as_ref();
+        let promote = !key_s.eq_ignore_ascii_case("lang");
+        self.ensure_entry(key_s, promote).has_bare = true;
         self
     }
 
@@ -982,6 +987,35 @@ mod tests {
             extract_urls("http://user:pass@[::1]:8080/path", ""),
             vec!["http://user:pass@[::1]:8080/path"]
         );
+    }
+
+    #[test]
+    fn bare_lang_tag_does_not_promote_or_clobber_locale() {
+        let bare = parse(Request {
+            msg: "/g#lang hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(bare.tags.has("lang"));
+        assert_eq!(bare.tags.locale(), None);
+
+        let after_explicit = parse(Request {
+            msg: "/g#en#lang hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(after_explicit.tags.has("lang"));
+        assert_eq!(after_explicit.tags.locale(), Some(Locale::En));
+
+        let before_explicit = parse(Request {
+            msg: "/g#lang#zh hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(before_explicit.tags.locale(), Some(Locale::Zh));
+
+        let merged = after_explicit.tags.merge(&bare.tags);
+        assert_eq!(merged.locale(), Some(Locale::En));
     }
 
     proptest! {

@@ -12,7 +12,7 @@ use reqwest::multipart::{Form, Part as MultipartPart};
 use serde::de::DeserializeOwned;
 
 use crate::edge::discord::types::{DcSentMessage, GatewayBotResp};
-use crate::infra::{HttpClients, read_bytes_limited, resolve_mime_type};
+use crate::infra::{HttpClients, read_bytes_limited_for, resolve_mime_type};
 
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const DISCORD_UA: &str = "DiscordBot (https://github.com/xqm32/rachibot, 3.0.0)";
@@ -524,17 +524,19 @@ impl DiscordApi {
             )
             .with_http_status(code));
         }
-        let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
-            if err.kind() == ErrorKind::InvalidInput {
-                DomainError::i18n_tpl(
-                    ErrorKind::InvalidInput,
-                    |loc| TEXT.get(loc).file_too_big,
-                    &[("mb", &mb)],
-                )
-            } else {
-                err
-            }
-        })?;
+        let data = read_bytes_limited_for("Discord", resp, max_bytes)
+            .await
+            .map_err(|err| {
+                if err.kind() == ErrorKind::InvalidInput {
+                    DomainError::i18n_tpl(
+                        ErrorKind::InvalidInput,
+                        |loc| TEXT.get(loc).file_too_big,
+                        &[("mb", &mb)],
+                    )
+                } else {
+                    err
+                }
+            })?;
         let fallback = hint_mime.unwrap_or("application/octet-stream");
         let mime = resolve_mime_type("", fallback, &data);
         Ok((data, mime))
@@ -575,7 +577,7 @@ impl DiscordApi {
             )
         })?;
         let status = resp.status();
-        let resp_bytes = read_bytes_limited(resp, MAX_DISCORD_RESP_BYTES).await?;
+        let resp_bytes = read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
         decode_discord_json::<serde_json::Value>(status.as_u16(), &resp_bytes)?;
         Ok(())
     }
@@ -619,7 +621,7 @@ impl DiscordApi {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<f64>().ok());
-            let bytes = read_bytes_limited(resp, MAX_DISCORD_RESP_BYTES).await?;
+            let bytes = read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
 
             if status == 429 && attempt < DISCORD_MAX_RATE_LIMIT_RETRIES {
                 let body_retry = serde_json::from_slice::<serde_json::Value>(&bytes)

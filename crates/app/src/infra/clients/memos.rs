@@ -44,10 +44,11 @@ struct MemoPayload<'a> {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct MemoResponse {
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     content: String,
 }
 

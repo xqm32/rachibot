@@ -109,7 +109,7 @@ pub(crate) async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
     timeout: std::time::Duration,
 ) -> Result<T> {
     let hdrs = build_header_map(headers)?;
-    let mut req = http.public_post(url)?.headers(hdrs).timeout(timeout);
+    let mut req = http.public_post_timeout(url, timeout)?.headers(hdrs);
     if let Some(payload) = body {
         req = req.json(payload);
     }

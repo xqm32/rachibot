@@ -357,7 +357,7 @@ impl DomainError {
 
 /// Extracts a concise plain-text message from a decoded upstream JSON error value.
 pub fn extract_error_message_from_value(v: &Value) -> String {
-    extract_from_json_value(v, 0)
+    extract_from_json_value(v, 1)
 }
 
 /// Extracts a clean plain-text message from raw upstream error text,
@@ -531,6 +531,21 @@ mod tests {
 
         let empty_inner = r#"{"error":"[]"}"#;
         assert_eq!(extract_error_message(empty_inner), "[]");
+
+        let unwrapped_str = r#"{"error":"upstream overloaded"}"#;
+        assert_eq!(extract_error_message(unwrapped_str), "upstream overloaded");
+
+        let unwrapped_arr = r#"{"error":["rate limit hit"]}"#;
+        assert_eq!(extract_error_message(unwrapped_arr), "rate limit hit");
+
+        assert_eq!(
+            extract_error_message_from_value(&serde_json::json!("upstream overloaded")),
+            "upstream overloaded"
+        );
+        assert_eq!(
+            extract_error_message_from_value(&serde_json::json!(["rate limit hit"])),
+            "rate limit hit"
+        );
     }
 
     #[test]

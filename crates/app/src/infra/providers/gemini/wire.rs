@@ -176,12 +176,13 @@ pub(super) struct GeminiThinkingConfig {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, bound(deserialize = "'de: 'a"))]
 pub(super) struct GeminiResponse<'a> {
-    #[serde(borrow)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     candidates: Vec<GeminiCandidate<'a>>,
     prompt_feedback: Option<GeminiPromptFeedback>,
     usage_metadata: Option<GeminiUsageMetadata>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     model_version: String,
     error: Option<GeminiErrorPayload>,
 }
@@ -189,46 +190,52 @@ pub(super) struct GeminiResponse<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct GeminiErrorPayload {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     message: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     status: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct GeminiPromptFeedback {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     block_reason: String,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, bound(deserialize = "'de: 'a"))]
 struct GeminiCandidate<'a> {
     #[serde(borrow)]
     content: Option<GeminiContentIn<'a>>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     finish_reason: String,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, bound(deserialize = "'de: 'a"))]
 struct GeminiContentIn<'a> {
-    #[serde(borrow)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     parts: Vec<GeminiPartIn<'a>>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, bound(deserialize = "'de: 'a"))]
 struct GeminiPartIn<'a> {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     thought: bool,
-    #[serde(borrow)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     text: Cow<'a, str>,
     #[serde(borrow)]
     inline_data: Option<GeminiInlineDataIn<'a>>,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, bound(deserialize = "'de: 'a"))]
 struct GeminiInlineDataIn<'a> {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     mime_type: String,
-    #[serde(borrow)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: Cow<'a, str>,
 }
 
@@ -236,9 +243,13 @@ struct GeminiInlineDataIn<'a> {
 #[serde(rename_all = "camelCase", default)]
 #[allow(clippy::struct_field_names)]
 struct GeminiUsageMetadata {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     prompt_token_count: u64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     candidates_token_count: u64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     thoughts_token_count: u64,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     total_token_count: u64,
 }
 
@@ -554,5 +565,33 @@ mod tests {
         .unwrap();
         let full_err = parse_full_response("gemini-2.5-flash", full, false).unwrap_err();
         assert_eq!(full_err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn gemini_response_tolerates_null_fields() {
+        let parsed: GeminiResponse<'_> = serde_json::from_str(
+            r#"{
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"thought": null, "text": null, "inlineData": {"mimeType": null, "data": null}},
+                            {"text": "ok"}
+                        ]
+                    },
+                    "finishReason": null
+                }],
+                "promptFeedback": {"blockReason": null},
+                "usageMetadata": {
+                    "promptTokenCount": null,
+                    "candidatesTokenCount": null,
+                    "thoughtsTokenCount": null,
+                    "totalTokenCount": null
+                },
+                "modelVersion": null
+            }"#,
+        )
+        .unwrap();
+        let out = parse_full_response("gemini-2.5-flash", parsed, false).unwrap();
+        assert_eq!(out.text, "ok");
     }
 }

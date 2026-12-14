@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::Secret;
-use crate::infra::http::{HTTP_TEXT, read_bytes_limited, service_not_configured};
+use crate::infra::http::{HTTP_TEXT, read_bytes_limited_for, service_not_configured};
 use crate::infra::providers::GenerateOutput;
 use crate::infra::providers::transport::{
     map_decode_error, map_http_status_error, map_transport_error, read_error_body,
@@ -93,13 +93,16 @@ struct SessionModel<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SessionResponse {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: SessionData,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SessionData {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     id: String,
 }
 
@@ -111,6 +114,7 @@ struct PromptRequest<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MessageListResponse {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     data: Vec<AssistantMessage>,
 }
 
@@ -118,20 +122,26 @@ struct MessageListResponse {
 #[serde(default)]
 struct AssistantMessage {
     error: Option<MessageError>,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     content: Vec<MessagePart>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MessageError {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     message: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MessagePart {
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "rb_core::deserialize_null_default"
+    )]
     kind: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     text: String,
 }
 
@@ -336,20 +346,7 @@ impl OpenCodeClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_OPENCODE_RESP_BYTES)
-            .await
-            .map_err(|err| {
-                let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(&err);
-                while let Some(src) = cur {
-                    if let Some(re) = src.downcast_ref::<reqwest::Error>()
-                        && re.is_timeout()
-                    {
-                        return map_transport_error("OpenCode", re);
-                    }
-                    cur = src.source();
-                }
-                err
-            })?;
+        let bytes = read_bytes_limited_for("OpenCode", resp, MAX_OPENCODE_RESP_BYTES).await?;
         if bytes.is_empty() {
             return Ok(T::default());
         }
@@ -579,5 +576,25 @@ mod tests {
         assert!(err_blank.render(Locale::En).contains("empty response"));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn opencode_wire_dtos_tolerate_null_fields() {
+        let sess: SessionResponse =
+            serde_json::from_str(r#"{"id":null,"data":{"id":null}}"#).unwrap();
+        assert_eq!(sess.id, "");
+        assert_eq!(sess.data.id, "");
+
+        let sess_null_data: SessionResponse =
+            serde_json::from_str(r#"{"id":"s1","data":null}"#).unwrap();
+        assert_eq!(sess_null_data.id, "s1");
+        assert_eq!(sess_null_data.data.id, "");
+
+        let msgs: MessageListResponse = serde_json::from_str(
+            r#"{"data":[{"error":{"message":null},"content":[{"type":null,"text":null}]},{"content":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(msgs.data.len(), 2);
+        assert_eq!(msgs.data[1].content.len(), 0);
     }
 }

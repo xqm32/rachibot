@@ -25,7 +25,7 @@ use self::wire::{
 pub use self::wire::{DeepSeekBalance, DeepSeekBalanceInfo};
 use crate::config::Secret;
 use crate::infra::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited_for,
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
@@ -161,7 +161,7 @@ impl DeepSeekClient {
     ) -> Result<String> {
         #[derive(Deserialize, Default)]
         struct UploadedFileResp {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
             id: String,
         }
 
@@ -197,7 +197,7 @@ impl DeepSeekClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
+        let bytes = read_bytes_limited_for("DeepSeek", resp, 1024 * 1024).await?;
 
         let parsed: UploadedFileResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;
@@ -442,7 +442,7 @@ impl DeepSeekClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_DEEPSEEK_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("DeepSeek", resp, MAX_DEEPSEEK_RESP_BYTES).await?;
 
         let parsed: DeepSeekCompletionResponse =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;
@@ -572,12 +572,12 @@ impl DeepSeekClient {
     pub async fn list_models(&self) -> Result<Vec<String>> {
         #[derive(Deserialize, Default)]
         struct ModelRow {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
             id: String,
         }
         #[derive(Deserialize, Default)]
         struct ModelsResp {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "rb_core::deserialize_null_default")]
             data: Vec<ModelRow>,
         }
         self.require_ready()?;
@@ -600,7 +600,7 @@ impl DeepSeekClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_DEEPSEEK_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("DeepSeek", resp, MAX_DEEPSEEK_RESP_BYTES).await?;
         let parsed: ModelsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;
         Ok(parsed.data.into_iter().map(|m| m.id).collect())
@@ -628,7 +628,7 @@ impl DeepSeekClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
+        let bytes = read_bytes_limited_for("DeepSeek", resp, 1024 * 1024).await?;
         serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))
     }
 }

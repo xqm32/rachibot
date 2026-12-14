@@ -36,7 +36,7 @@ use crate::edge::telegram::types::{
     ApiResponse, BotMe, FileInfo, InlineButton, InlineKeyboardMarkup, ReplyTarget, SentMessage,
     Update,
 };
-use crate::infra::{HttpClients, read_bytes_limited, resolve_mime_type};
+use crate::infra::{HttpClients, read_bytes_limited_for, resolve_mime_type};
 
 const MAX_TG_RESP_BYTES: usize = 12 << 20;
 const TG_API_TIMEOUT: Duration = Duration::from_secs(20);
@@ -277,7 +277,7 @@ impl TelegramApi {
                 )
             })?;
         let status = resp.status();
-        let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("Telegram", resp, MAX_TG_RESP_BYTES).await?;
         match decode_tg_response::<serde_json::Value>(status.as_u16(), None, &bytes) {
             TgDecodeOutcome::Ok(_) => Ok(()),
             TgDecodeOutcome::RateLimited(secs) => Err(DomainError::new(
@@ -460,17 +460,19 @@ impl TelegramApi {
             )
             .with_http_status(code));
         }
-        let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
-            if err.kind() == ErrorKind::InvalidInput {
-                DomainError::i18n_tpl(
-                    ErrorKind::InvalidInput,
-                    |loc| TEXT.get(loc).file_too_big,
-                    &[("mb", &mb)],
-                )
-            } else {
-                err
-            }
-        })?;
+        let data = read_bytes_limited_for("Telegram", resp, max_bytes)
+            .await
+            .map_err(|err| {
+                if err.kind() == ErrorKind::InvalidInput {
+                    DomainError::i18n_tpl(
+                        ErrorKind::InvalidInput,
+                        |loc| TEXT.get(loc).file_too_big,
+                        &[("mb", &mb)],
+                    )
+                } else {
+                    err
+                }
+            })?;
 
         let fallback = hint_mime.unwrap_or("application/octet-stream");
         let mime = resolve_mime_type("", fallback, &data);
@@ -517,7 +519,7 @@ impl TelegramApi {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            let bytes = read_bytes_limited(resp, MAX_TG_RESP_BYTES).await?;
+            let bytes = read_bytes_limited_for("Telegram", resp, MAX_TG_RESP_BYTES).await?;
             match decode_tg_response(status, retry_header, &bytes) {
                 TgDecodeOutcome::Ok(v) => return Ok(v),
                 TgDecodeOutcome::RateLimited(wait_secs) if attempt < TG_MAX_RATE_LIMIT_RETRIES => {

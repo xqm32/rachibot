@@ -15,7 +15,7 @@ pub use clients::{
 pub use http::netguard;
 pub use http::{
     DEFAULT_MAX_MEDIA_BYTES, HttpClients, fetch_media_limited, read_bytes_limited,
-    resolve_mime_type,
+    read_bytes_limited_for, resolve_mime_type,
 };
 pub use providers::deepseek::{DeepSeekBalance, DeepSeekBalanceInfo, DeepSeekClient};
 pub use providers::gemini::GeminiClient;

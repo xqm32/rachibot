@@ -58,25 +58,27 @@ struct CardRenderRequest<'a> {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct FuzzyMatchResponse {
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     matched: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     fallback: Vec<Vec<String>>,
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     query: String,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct RenderUrlResponse {
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     url: String,
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct VersionResponse {
-    #[serde(default)]
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     current_game_version: String,
 }
 
@@ -255,4 +257,24 @@ fn map_transport_error_url(service: &str, err: url::ParseError) -> DomainError {
         &[("service", service), ("err", &err_str)],
         err,
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_wire_dtos_tolerate_null_fields() {
+        let matched: FuzzyMatchResponse =
+            serde_json::from_str(r#"{"matched":null,"fallback":null,"query":null}"#).unwrap();
+        let _ = matched;
+
+        let rendered: RenderUrlResponse = serde_json::from_str(r#"{"url":null}"#).unwrap();
+        assert_eq!(rendered.url, "");
+
+        let version: VersionResponse =
+            serde_json::from_str(r#"{"current_game_version":null}"#).unwrap();
+        assert_eq!(version.current_game_version, "");
+    }
 }

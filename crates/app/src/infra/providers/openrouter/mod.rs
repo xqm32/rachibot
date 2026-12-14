@@ -19,7 +19,7 @@ use self::wire::{
 };
 use crate::config::Secret;
 use crate::infra::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited_for,
     resolve_mime_type,
 };
 use crate::infra::providers::transport::{
@@ -298,7 +298,7 @@ impl OpenRouterClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("OpenRouter", resp, MAX_OPENROUTER_RESP_BYTES).await?;
 
         let parsed: ChatCompletionResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
@@ -528,7 +528,7 @@ impl OpenRouterClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("OpenRouter", resp, MAX_OPENROUTER_RESP_BYTES).await?;
 
         let parsed: DecisionsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
@@ -607,7 +607,7 @@ impl OpenRouterClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        let bytes = read_bytes_limited_for("OpenRouter", resp, MAX_OPENROUTER_RESP_BYTES).await?;
         let parsed: ModelsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
         Ok(parsed
@@ -624,15 +624,17 @@ impl OpenRouterClient {
     /// Fetches `OpenRouter` account credits (`total_credits`, `total_usage`).
     pub async fn get_credits(&self) -> Result<(f64, f64)> {
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct CreditsData {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             total_credits: f64,
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             total_usage: f64,
         }
         #[derive(Deserialize, Default)]
+        #[serde(default)]
         struct CreditsResp {
-            #[serde(default)]
+            #[serde(deserialize_with = "rb_core::deserialize_null_default")]
             data: CreditsData,
         }
         self.require_ready()?;
@@ -655,7 +657,7 @@ impl OpenRouterClient {
                 &err_bytes,
             ));
         }
-        let bytes = read_bytes_limited(resp, 1024 * 1024).await?;
+        let bytes = read_bytes_limited_for("OpenRouter", resp, 1024 * 1024).await?;
         let parsed: CreditsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
         Ok((parsed.data.total_credits, parsed.data.total_usage))

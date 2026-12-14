@@ -1034,6 +1034,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opencode_alias_with_vs_value_tag_uses_standard_versus_plan() {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(
+                EntryKind::Alias,
+                "oc",
+                "opencode/anthropic/claude-sonnet-4",
+                "u1",
+                1,
+            )
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
+            .unwrap();
+
+        let prep = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "/oc#vs:g compare rust vs go".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let TurnPreparation::Ai(ExecutionPlan::Standard(plan)) = prep else {
+            panic!("expected Standard versus plan, got non-Standard");
+        };
+        assert_eq!(plan.target.raw_spec(), "opencode/anthropic/claude-sonnet-4");
+        assert_eq!(plan.versus.len(), 1);
+        assert_eq!(plan.versus[0].raw_spec(), "gemini/gemini-2.5-flash");
+    }
+
+    #[tokio::test]
     async fn race_skips_memos_detach_when_hard_timeout_not_greater_than_detach() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use tokio::net::TcpListener;

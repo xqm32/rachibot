@@ -181,6 +181,7 @@ pub(super) struct DeepSeekCompletionResponse {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct DeepSeekChoice {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) message: DeepSeekAssistantMessage,
     pub(super) finish_reason: Option<String>,
 }
@@ -206,6 +207,7 @@ pub(super) struct DeepSeekStreamChunk {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct DeepSeekStreamChoice {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub(super) delta: DeepSeekStreamDelta,
     pub(super) finish_reason: Option<String>,
 }
@@ -221,9 +223,13 @@ pub(super) struct DeepSeekStreamDelta {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DeepSeekBalanceInfo {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub currency: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub total_balance: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub granted_balance: String,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub topped_up_balance: String,
 }
 
@@ -231,7 +237,9 @@ pub struct DeepSeekBalanceInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DeepSeekBalance {
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub is_available: bool,
+    #[serde(deserialize_with = "rb_core::deserialize_null_default")]
     pub balance_infos: Vec<DeepSeekBalanceInfo>,
 }
 
@@ -388,5 +396,32 @@ mod tests {
             resolve_upload_filename("https://example.com/files/report.pdf", "application/pdf"),
             "report.pdf"
         );
+    }
+
+    #[test]
+    fn deepseek_wire_dtos_tolerate_null_fields() {
+        let resp: DeepSeekCompletionResponse = serde_json::from_str(
+            r#"{"choices":[{"message":null,"delta":null,"finish_reason":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.choices.len(), 1);
+        assert!(resp.choices[0].message.content.is_none());
+
+        let chunk: DeepSeekStreamChunk =
+            serde_json::from_str(r#"{"choices":[{"delta":null,"finish_reason":null}]}"#).unwrap();
+        assert_eq!(chunk.choices.len(), 1);
+        assert!(chunk.choices[0].delta.content.is_none());
+
+        let bal: DeepSeekBalance =
+            serde_json::from_str(r#"{"is_available":null,"balance_infos":null}"#).unwrap();
+        assert!(!bal.is_available);
+        assert_eq!(bal.balance_infos.len(), 0);
+
+        let info: DeepSeekBalanceInfo = serde_json::from_str(
+            r#"{"currency":null,"total_balance":null,"granted_balance":null,"topped_up_balance":null}"#,
+        )
+        .unwrap();
+        assert_eq!(info.currency, "");
+        assert_eq!(info.total_balance, "");
     }
 }
