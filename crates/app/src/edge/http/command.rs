@@ -152,7 +152,13 @@ pub async fn handle_command(
     }
 
     let _permit = permit;
-    let reply = state.engine.execute(req).await?;
+    let reply = tokio::select! {
+        biased;
+        () = state.cancel.cancelled() => {
+            return Err(HttpError::service_unavailable("server shutting down"));
+        }
+        res = state.engine.execute(req) => res?,
+    };
     Ok(reply_to_http_response(reply))
 }
 

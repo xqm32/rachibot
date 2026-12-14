@@ -111,8 +111,13 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
+        let payload_text = if parse_html {
+            text
+        } else {
+            rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
+        };
         match self
-            .send_message_once(target, text, parse_html, buttons)
+            .send_message_once(target, payload_text, parse_html, buttons)
             .await
         {
             Ok(id) => Ok(id),
@@ -170,8 +175,13 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
+        let payload_text = if parse_html {
+            text
+        } else {
+            rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
+        };
         match self
-            .edit_message_once(chat_id, message_id, text, parse_html, buttons)
+            .edit_message_once(chat_id, message_id, payload_text, parse_html, buttons)
             .await
         {
             Ok(()) => Ok(()),
@@ -450,12 +460,16 @@ impl TelegramApi {
             )
             .with_http_status(code));
         }
-        let data = read_bytes_limited(resp, max_bytes).await.map_err(|_| {
-            DomainError::i18n_tpl(
-                ErrorKind::InvalidInput,
-                |loc| TEXT.get(loc).file_too_big,
-                &[("mb", &mb)],
-            )
+        let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
+            if err.kind() == ErrorKind::InvalidInput {
+                DomainError::i18n_tpl(
+                    ErrorKind::InvalidInput,
+                    |loc| TEXT.get(loc).file_too_big,
+                    &[("mb", &mb)],
+                )
+            } else {
+                err
+            }
         })?;
 
         let fallback = hint_mime.unwrap_or("application/octet-stream");

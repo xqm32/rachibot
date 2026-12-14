@@ -43,6 +43,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
     let mut out = String::with_capacity(normalized.len() + normalized.len() / 8);
 
     let mut in_fence = false;
+    let mut fence_ticks = 0usize;
     let mut fence_lang = String::new();
     let mut code_buf = String::new();
     let mut in_quote = false;
@@ -50,9 +51,10 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
 
     for line in normalized.split('\n') {
         if !in_fence {
-            if let Some(lang) = crate::edge::common::parse_fence_open(line) {
+            if let Some((ticks, lang)) = crate::edge::common::parse_fence_open(line) {
                 flush_blockquote(&mut out, &mut in_quote, &mut quote_buf);
                 in_fence = true;
+                fence_ticks = ticks;
                 fence_lang = lang.to_string();
                 code_buf.clear();
                 continue;
@@ -79,12 +81,13 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
             continue;
         }
 
-        if crate::edge::common::is_fence_close(line) {
+        if crate::edge::common::is_fence_close(line, fence_ticks) {
             if !out.is_empty() {
                 out.push('\n');
             }
             write_code_block(&mut out, &fence_lang, &code_buf);
             in_fence = false;
+            fence_ticks = 0;
             fence_lang.clear();
             code_buf.clear();
             continue;
@@ -639,6 +642,18 @@ mod tests {
         assert_eq!(
             markdown_to_telegram_html("**Use ``cargo `test` `` now**"),
             "<b>Use <code>cargo `test` </code> now</b>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("```c#\nConsole.WriteLine(1);\n```"),
+            "<pre><code class=\"language-c#\">Console.WriteLine(1);</code></pre>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("```rust,no_run title=\"a.rs\"\nfn main() {}\n```"),
+            "<pre><code class=\"language-rust,no_run\">fn main() {}</code></pre>"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("````markdown\n```rust\nlet x = 1;\n```\n````"),
+            "<pre><code class=\"language-markdown\">```rust\nlet x = 1;\n```</code></pre>"
         );
     }
 }

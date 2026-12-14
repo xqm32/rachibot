@@ -301,10 +301,25 @@ async fn handle_ready(
 /// graceful shutdown controlled by `cancel`.
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
     let port = engine.config().server.port;
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| DomainError::wrap(ErrorKind::Unavailable, format!("bind {addr}: {e}"), e))?
+        .tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    tracing::info!(addr = %bound_addr, "http server listening");
+
     let state = AppState::with_cancel(Arc::clone(&engine), cancel.clone());
     if let Some(bot) = state.bot.clone() {
-        tokio::spawn(async move {
-            bot.register_commands().await;
+        let tg_cancel = cancel.clone();
+        engine.tasks().spawn(async move {
+            tokio::select! {
+                biased;
+                () = tg_cancel.cancelled() => {}
+                () = bot.register_commands() => {}
+            }
         });
     }
     if engine.config().discord.configured() {
@@ -317,16 +332,6 @@ pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()>
         });
     }
     let app = build_router(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| DomainError::wrap(ErrorKind::Unavailable, format!("bind {addr}: {e}"), e))?
-        .tap_io(|tcp_stream| {
-            let _ = tcp_stream.set_nodelay(true);
-        });
-    let bound_addr = listener.local_addr().unwrap_or(addr);
-    tracing::info!(addr = %bound_addr, "http server listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(cancel.cancelled_owned())

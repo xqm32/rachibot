@@ -30,6 +30,23 @@ struct GatewaySession {
     seq: Option<u64>,
 }
 
+impl GatewaySession {
+    fn on_reconnect(&mut self, reset_session: bool, was_healthy: bool) {
+        if reset_session {
+            self.session_id.clear();
+            self.resume_url.clear();
+            self.seq = None;
+        } else if !was_healthy {
+            if self.resume_url.is_empty() {
+                self.session_id.clear();
+                self.seq = None;
+            } else {
+                self.resume_url.clear();
+            }
+        }
+    }
+}
+
 enum LoopExit {
     Reconnect {
         reset_session: bool,
@@ -63,7 +80,7 @@ fn is_fatal_close_code(code: u16) -> Option<&'static str> {
 }
 
 const fn is_reset_session_close_code(code: u16) -> bool {
-    matches!(code, 4007 | 4009)
+    matches!(code, 1000 | 1001 | 4003 | 4005 | 4007 | 4009)
 }
 
 /// Runs the Discord Gateway v10 loop with automatic resume and exponential backoff until `cancel`.
@@ -77,7 +94,12 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
         }
 
         if sess.gateway_url.is_empty() {
-            match bot.api().get_gateway_bot().await {
+            let gateway_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                res = bot.api().get_gateway_bot() => res,
+            };
+            match gateway_res {
                 Ok(url) => {
                     sess.gateway_url = url;
                 }
@@ -108,11 +130,14 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             .max_frame_size(Some(2 << 20))
             .max_message_size(Some(4 << 20));
 
-        let connect_res = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            connect_async_tls_with_config(ws_url, Some(ws_cfg), false, Some(connector)),
-        )
-        .await;
+        let connect_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                connect_async_tls_with_config(ws_url, Some(ws_cfg), false, Some(connector)),
+            ) => res,
+        };
         let ws_stream = match connect_res {
             Ok(Ok((stream, _))) => stream,
             Ok(Err(err)) => {
@@ -151,13 +176,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                 reset_session,
                 was_healthy,
             } => {
-                if reset_session {
-                    sess.session_id.clear();
-                    sess.resume_url.clear();
-                    sess.seq = None;
-                } else if !was_healthy {
-                    sess.resume_url.clear();
-                }
+                sess.on_reconnect(reset_session, was_healthy);
                 if was_healthy {
                     retry_delay = Duration::from_secs(1);
                 }
@@ -429,5 +448,47 @@ mod tests {
         assert_eq!(s, r#"{"op":1,"d":null}"#);
         let s2 = serde_json::to_string(&HeartbeatPayload { op: 1, d: Some(42) }).unwrap();
         assert_eq!(s2, r#"{"op":1,"d":42}"#);
+    }
+
+    #[test]
+    fn reconnect_clears_stale_resume_and_session_and_honors_reset_codes() {
+        for code in [1000, 1001, 4003, 4005, 4007, 4009] {
+            assert!(
+                is_reset_session_close_code(code),
+                "code {code} should reset"
+            );
+        }
+        for code in [4000, 4008] {
+            assert!(
+                !is_reset_session_close_code(code),
+                "code {code} should not reset"
+            );
+        }
+
+        let mut sess = GatewaySession {
+            gateway_url: "wss://gateway.discord.gg".to_string(),
+            resume_url: "wss://resume.discord.gg".to_string(),
+            session_id: "sess-1".to_string(),
+            seq: Some(99),
+        };
+        // First unhealthy reconnect drops resume_url so main gateway is retried.
+        sess.on_reconnect(false, false);
+        assert_eq!(sess.resume_url, "");
+        assert_eq!(sess.session_id, "sess-1");
+        assert_eq!(sess.seq, Some(99));
+
+        // Second unhealthy reconnect without resume_url discards dead session_id + seq.
+        sess.on_reconnect(false, false);
+        assert_eq!(sess.session_id, "");
+        assert_eq!(sess.seq, None);
+
+        // Explicit reset code clears everything immediately.
+        sess.resume_url = "wss://r".to_string();
+        sess.session_id = "s2".to_string();
+        sess.seq = Some(5);
+        sess.on_reconnect(true, true);
+        assert_eq!(sess.resume_url, "");
+        assert_eq!(sess.session_id, "");
+        assert_eq!(sess.seq, None);
     }
 }

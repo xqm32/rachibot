@@ -155,7 +155,11 @@ impl TelegramBot {
         if !self.configured() {
             return Err(rb_core::DomainError::unavailable("BOT_TOKEN is not set"));
         }
-        self.register_commands().await;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = self.register_commands() => {}
+        }
         let mut offset: i64 = 0;
         let mut retry_delay = Duration::from_secs(1);
 
@@ -186,7 +190,11 @@ impl TelegramBot {
                 if upd.update_id >= offset {
                     offset = upd.update_id + 1;
                 }
-                self.handle_update(upd).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(()),
+                    () = self.handle_update(upd) => {}
+                }
             }
         }
     }

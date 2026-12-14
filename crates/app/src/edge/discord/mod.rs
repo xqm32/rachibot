@@ -442,10 +442,17 @@ impl DiscordBot {
             .await
         {
             Ok(CardRenderResult::Image(bytes)) => {
-                let _ = self
+                if let Err(err) = self
                     .api
                     .send_file_bytes(channel_id, Some(reply_to), "card.webp", bytes, "")
-                    .await;
+                    .await
+                {
+                    let msg = err.render(loc);
+                    let _ = self
+                        .api
+                        .send_message(channel_id, Some(reply_to), &msg, &[])
+                        .await;
+                }
             }
             Ok(CardRenderResult::Suggestions { prompt, rows }) => {
                 let _ = self
@@ -476,16 +483,22 @@ impl DiscordBot {
             .render_card_or_suggestions(qq, is_chs, query, loc)
             .await
         {
-            Ok(CardRenderResult::Image(bytes)) => {
-                if self
-                    .api
-                    .send_interaction_file(app_id, token, "card.webp", bytes, "")
-                    .await
-                    .is_ok()
-                {
+            Ok(CardRenderResult::Image(bytes)) => match self
+                .api
+                .send_interaction_file(app_id, token, "card.webp", bytes, "")
+                .await
+            {
+                Ok(()) => {
                     let _ = self.api.delete_interaction_original(app_id, token).await;
                 }
-            }
+                Err(err) => {
+                    let msg = err.render(loc);
+                    let _ = self
+                        .api
+                        .edit_interaction_original(app_id, token, &msg, &[])
+                        .await;
+                }
+            },
             Ok(CardRenderResult::Suggestions { prompt, rows }) => {
                 let _ = self
                     .api

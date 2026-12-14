@@ -525,7 +525,15 @@ impl DiscordApi {
             .with_http_status(code));
         }
         let data = read_bytes_limited(resp, max_bytes).await.map_err(|err| {
-            DomainError::i18n_tpl(err.kind(), |loc| TEXT.get(loc).file_too_big, &[("mb", &mb)])
+            if err.kind() == ErrorKind::InvalidInput {
+                DomainError::i18n_tpl(
+                    ErrorKind::InvalidInput,
+                    |loc| TEXT.get(loc).file_too_big,
+                    &[("mb", &mb)],
+                )
+            } else {
+                err
+            }
         })?;
         let fallback = hint_mime.unwrap_or("application/octet-stream");
         let mime = resolve_mime_type("", fallback, &data);

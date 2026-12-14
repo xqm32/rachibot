@@ -236,7 +236,7 @@ impl Providers {
                 let out = self.generate(req).await?;
                 let mut items = Vec::with_capacity(3 + out.images.len());
                 if !out.text.is_empty() {
-                    items.push(Ok(ProviderEvent::Delta(out.text)));
+                    items.push(Ok(ProviderEvent::CompleteText(out.text)));
                 }
                 for img in out.images {
                     items.push(Ok(ProviderEvent::Image(img)));
@@ -255,6 +255,7 @@ impl Providers {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Delta(String),
+    CompleteText(String),
     Image(ImageFile),
     Usage(Usage),
     ModelId(String),

@@ -31,14 +31,14 @@ enum Command {
     /// Apply embedded SQLite schema migrations (`PRAGMA user_version`) and exit.
     Migrate {
         /// Target SQLite database path.
-        #[arg(long, env = "DB_PATH")]
-        db_path: Option<PathBuf>,
+        #[arg(long)]
+        db_path: Option<String>,
     },
     /// Verify SQLite readiness, schema version, and configured capabilities (never prints secrets).
     Doctor {
         /// Target SQLite database path.
-        #[arg(long, env = "DB_PATH")]
-        db_path: Option<PathBuf>,
+        #[arg(long)]
+        db_path: Option<String>,
         /// Emit structured machine-readable JSON diagnostics.
         #[arg(long)]
         json: bool,
@@ -46,8 +46,8 @@ enum Command {
     /// Execute a single DSL/command invocation locally against SQLite and print the reply.
     Exec {
         /// Target SQLite database path.
-        #[arg(long, env = "DB_PATH")]
-        db_path: Option<PathBuf>,
+        #[arg(long)]
+        db_path: Option<String>,
         /// Caller user identifier.
         #[arg(long, default_value = "cli")]
         qq: String,
@@ -71,6 +71,12 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn resolve_db_path(cli_override: Option<String>, cfg_default: PathBuf) -> PathBuf {
+    cli_override
+        .filter(|s| !s.trim().is_empty())
+        .map_or(cfg_default, PathBuf::from)
+}
+
 fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime> {
     let mut builder = if worker_threads == 0 {
         tokio::runtime::Builder::new_current_thread()
@@ -91,7 +97,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
     match command {
         Command::Migrate { db_path } => {
             let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
-            let path = db_path.unwrap_or(cfg.db_path);
+            let path = resolve_db_path(db_path, cfg.db_path);
             let (_db, report) = Db::open_and_migrate(&path)?;
             tracing::info!(
                 db_path = %path.display(),
@@ -111,7 +117,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
         }
         Command::Doctor { db_path, json } => {
             let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
-            let path = db_path.unwrap_or_else(|| cfg.db_path.clone());
+            let path = resolve_db_path(db_path, cfg.db_path.clone());
             let (db, report) = Db::open_and_migrate(&path)?;
             db.ping()?;
             let schema_ver = db.schema_version()?;
@@ -182,9 +188,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             msg,
         } => {
             let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
-            if let Some(p) = db_path {
-                cfg.db_path = p;
-            }
+            cfg.db_path = resolve_db_path(db_path, cfg.db_path);
             let (db, _) = Db::open_and_migrate(&cfg.db_path)?;
             let rt = build_tokio_runtime(0)?;
             let engine = Arc::new(Engine::from_config(cfg, db)?);
@@ -304,11 +308,31 @@ mod tests {
         assert_eq!(normalize_exec_msg("/x> hi"), "> hi");
         assert_eq!(normalize_exec_msg("/xkcd"), "xkcd");
         assert_eq!(normalize_exec_msg("/xm"), "m");
-        assert_eq!(normalize_exec_msg("/xm#now url"), "m#now url");
+        assert_eq!(normalize_exec_msg("/xm#now url"), "#now m url");
         assert_eq!(normalize_exec_msg("/help"), "help");
-        assert_eq!(normalize_exec_msg("/help#en"), "help#en");
-        assert_eq!(normalize_exec_msg("/models#gemini"), "models#gemini");
+        assert_eq!(normalize_exec_msg("/help#en"), "#en help");
+        assert_eq!(normalize_exec_msg("/models#gemini"), "#gemini models");
         assert_eq!(normalize_exec_msg("/g hi"), "/g hi");
         assert_eq!(normalize_exec_msg("ping"), "ping");
+    }
+
+    #[test]
+    fn cli_db_path_ignores_empty_override() {
+        let default = PathBuf::from("data/rachibot.db");
+        assert_eq!(resolve_db_path(None, default.clone()), default);
+        assert_eq!(
+            resolve_db_path(Some(String::new()), default.clone()),
+            default
+        );
+        assert_eq!(
+            resolve_db_path(Some("   ".to_string()), default.clone()),
+            default
+        );
+        assert_eq!(
+            resolve_db_path(Some("/tmp/custom.db".to_string()), default),
+            PathBuf::from("/tmp/custom.db")
+        );
+        assert!(Cli::try_parse_from(["rachibot", "migrate", "--db-path", ""]).is_ok());
+        assert!(Cli::try_parse_from(["rachibot", "doctor", "--json"]).is_ok());
     }
 }

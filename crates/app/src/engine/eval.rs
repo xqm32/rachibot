@@ -115,7 +115,7 @@ async fn stream_ai_plan_inner(
                     raw_ref: &oc.raw_ref,
                     skip_context: true,
                     explicit_len: None,
-                    post_process: None,
+                    post_process: oc.post_process,
                 },
                 &tx,
             )
@@ -127,36 +127,10 @@ async fn stream_ai_plan_inner(
             if !sp.versus.is_empty() {
                 return match evaluate_versus_and_persist(&rt, sp).await {
                     Ok(reply) => {
-                        match &reply {
-                            Reply::Text { text, .. } => {
-                                if !text.is_empty()
-                                    && tx
-                                        .send(Ok(TurnEvent::Delta(text.clone().into_owned())))
-                                        .await
-                                        .is_err()
-                                {
-                                    return false;
-                                }
-                            }
-                            Reply::Images { urls, text } => {
-                                if !text.is_empty()
-                                    && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err()
-                                {
-                                    return false;
-                                }
-                                for url in urls {
-                                    if tx
-                                        .send(Ok(TurnEvent::ImageUploaded(url.clone())))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return false;
-                                    }
-                                }
-                            }
-                            Reply::Json(val) => {
+                        if let Reply::Images { urls, .. } = &reply {
+                            for url in urls {
                                 if tx
-                                    .send(Ok(TurnEvent::Delta(val.to_string())))
+                                    .send(Ok(TurnEvent::ImageUploaded(url.clone())))
                                     .await
                                     .is_err()
                                 {
@@ -241,6 +215,9 @@ async fn stream_single_target(
                     return false;
                 }
             }
+            Ok(ProviderEvent::CompleteText(chunk)) => {
+                text.push_str(&chunk);
+            }
             Ok(ProviderEvent::Image(img)) => {
                 upload_handles.push(tokio::spawn(upload_single_image(Arc::clone(rt), img)));
             }
@@ -279,9 +256,6 @@ async fn stream_single_target(
                     .await;
                 return false;
             }
-        }
-        if !text.is_empty() && tx.send(Ok(TurnEvent::Delta(text.clone()))).await.is_err() {
-            return false;
         }
     }
 

@@ -884,4 +884,204 @@ mod tests {
             .unwrap();
         assert_eq!(jev_chain, Reply::text("/j -> /jev/openai/gpt-5"));
     }
+
+    #[tokio::test]
+    async fn route_override_respects_tag_route_without_false_cycle() {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "fast", "gemini/gemini-2.5-flash", "u1", 1)
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "help", "fast", "u1", 1)
+            .unwrap();
+
+        let err = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "#fast#en help why did my command fail?".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.user_message().contains("GOOGLE_GENERATIVE_AI_API_KEY"),
+            "expected Gemini execution error rather than cycle error, got: {}",
+            err.user_message()
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_tag_alias_does_not_hijack_stage1_and_preserves_patch_and_rejects_image_only()
+    {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(
+                EntryKind::Alias,
+                "oc",
+                "opencode/anthropic/claude-sonnet-4",
+                "u1",
+                1,
+            )
+            .unwrap();
+
+        // `#oc` tag alias does NOT hijack Stage-1 `#en help`
+        let help_reply = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "#oc#en help".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            help_reply,
+            Reply::Text { ref text, .. } if text.contains("rachibot Guide")
+        ));
+
+        // `/oc` with attachment-only rejects with InvalidInput instead of sending empty text
+        let att_err = engine
+            .execute(Request {
+                qq: "u1".to_string(),
+                msg: "/oc".to_string(),
+                image: "https://example.com/a.png".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(att_err.kind(), rb_core::ErrorKind::InvalidInput);
+
+        // `#oc` + Stage-1 PromptPatch (`help <question>`) forwards reference manual to OpenCodePlan
+        let prep = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "#oc#en help how do I set an alias?".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match prep {
+            TurnPreparation::Ai(ExecutionPlan::OpenCode(plan)) => {
+                assert!(plan.raw_msg.contains("how do I set an alias?"));
+                assert!(plan.raw_msg.contains("<reference>"));
+            }
+            other => panic!("expected OpenCode plan preserving PromptPatch, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn uppercase_vs_judge_and_image_tags_are_recognized() {
+        let engine = test_engine();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(
+                EntryKind::Alias,
+                "img",
+                "gemini/gemini-2.5-flash-image",
+                "u1",
+                1,
+            )
+            .unwrap();
+        engine
+            .db()
+            .entries()
+            .set(EntryKind::Prompt, "RATIO", "SHOULD_BE_CONSUMED", "u1", 1)
+            .unwrap();
+
+        let prep = prepare_turn(
+            engine.runtime(),
+            engine.guards(),
+            &engine.metrics,
+            Request {
+                qq: "u1".to_string(),
+                msg: "/img#en#VS:g#JUDGE:g#RATIO:16:9#SIZE:2k#BG:transparent#SEARCH draw cat"
+                    .to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let TurnPreparation::Ai(ExecutionPlan::Standard(plan)) = prep else {
+            panic!("expected Standard plan");
+        };
+        assert_eq!(plan.versus.len(), 1);
+        assert_eq!(plan.versus[0].raw_spec(), "gemini/gemini-2.5-flash");
+        assert_eq!(
+            plan.judge.as_ref().map(Target::raw_spec),
+            Some("gemini/gemini-2.5-flash")
+        );
+        let opts = plan.image_opts.as_ref().unwrap();
+        assert_eq!(opts.aspect_ratio, "16:9");
+        assert_eq!(opts.image_size, "2K");
+        assert_eq!(opts.background, "transparent");
+        assert!(opts.search);
+        assert!(plan.instructions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn race_skips_memos_detach_when_hard_timeout_not_greater_than_detach() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+
+        let oc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oc_addr = oc_listener.local_addr().unwrap();
+        let oc_srv = tokio::spawn(async move {
+            let Ok((mut s1, _)) = oc_listener.accept().await else {
+                return;
+            };
+            let _ = read_http_req(&mut s1).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+
+        let memos_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let memos_addr = memos_listener.local_addr().unwrap();
+        let memos_hits = Arc::new(AtomicUsize::new(0));
+        let memos_hits_srv = Arc::clone(&memos_hits);
+        let memos_srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = memos_listener.accept().await {
+                memos_hits_srv.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.server.rate_limit_per_min = 60;
+        cfg.providers.opencode_url = format!("http://{oc_addr}");
+        cfg.memos.url = format!("http://{memos_addr}");
+        cfg.memos.token = crate::config::Secret::from("memos-tok");
+        let engine = Engine::from_config(cfg, Db::open_in_memory().unwrap()).unwrap();
+        let target = Target::parse("opencode/anthropic/claude-sonnet-4").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let ok = race::stream_ai_with_race(
+            Arc::clone(engine.runtime()),
+            engine.tasks().clone(),
+            dummy_ai_plan(target, Vec::new(), None),
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            tx,
+        )
+        .await;
+        assert!(!ok);
+        let err = rx.recv().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), rb_core::ErrorKind::Unavailable);
+        assert_eq!(memos_hits.load(AtomicOrdering::Relaxed), 0);
+
+        oc_srv.abort();
+        memos_srv.abort();
+    }
 }

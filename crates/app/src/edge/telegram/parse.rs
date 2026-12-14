@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
 use rb_core::{Request, Surface};
 
@@ -93,15 +92,14 @@ pub fn parse_update(
             return Some(build_x_command(msg, target, forwarded));
         }
 
-        if cmd == "7s" || cmd.eq_ignore_ascii_case("card") {
-            let query = tail.trim();
-            let default_loc = if cmd == "7s" { Locale::Zh } else { Locale::En };
-            let locale = peek_raw_header_locale(query).unwrap_or(default_loc);
+        if let Some((is_chs, locale, query)) =
+            crate::edge::common::parse_card_slash_command(cmd, tail)
+        {
             return Some(BotCommand::Card {
                 target,
                 from_user_id: msg.from.as_ref().map_or(msg.chat.id, |u| u.id),
-                is_chs: cmd == "7s",
-                query: query.to_string(),
+                is_chs,
+                query,
                 locale,
             });
         }
@@ -181,34 +179,30 @@ fn resolve_cmd_target<'a>(
     strict_group_mention: bool,
     in_group: bool,
 ) -> Option<Cow<'a, str>> {
-    let Some(last_at) = raw_cmd.rfind('@') else {
-        return Some(Cow::Borrowed(raw_cmd));
-    };
-    let after = raw_cmd.get(last_at + 1..).unwrap_or("");
-    let mention_end = after
-        .find(['#', '>', '<', '$', '\\'])
-        .unwrap_or(after.len());
-    let mention = after.get(..mention_end).unwrap_or("");
-    let trailing_mods = after.get(mention_end..).unwrap_or("");
-    if mention.is_empty() {
-        return None;
-    }
-
-    if !bot_username.is_empty() && mention.eq_ignore_ascii_case(bot_username) {
-        let head = raw_cmd.get(..last_at).unwrap_or("");
+    for (at_pos, _) in raw_cmd.rmatch_indices('@') {
+        let after = raw_cmd.get(at_pos + 1..).unwrap_or("");
+        let mention_end = after
+            .find(['/', '#', '>', '<', '$', '\\'])
+            .unwrap_or(after.len());
+        let mention = after.get(..mention_end).unwrap_or("");
+        let trailing_mods = after.get(mention_end..).unwrap_or("");
+        if mention.is_empty() {
+            return None;
+        }
+        if !bot_username.is_empty() && mention.eq_ignore_ascii_case(bot_username) {
+            let head = raw_cmd.get(..at_pos).unwrap_or("");
+            return Some(Cow::Owned(format!("{head}{trailing_mods}")));
+        }
+        if raw_cmd.contains('/') && !is_tg_bot_username(mention) {
+            continue;
+        }
+        if !bot_username.is_empty() || (strict_group_mention && in_group) {
+            return None;
+        }
+        let head = raw_cmd.get(..at_pos).unwrap_or("");
         return Some(Cow::Owned(format!("{head}{trailing_mods}")));
     }
-
-    if raw_cmd.contains('/') && !is_tg_bot_username(mention) {
-        return Some(Cow::Borrowed(raw_cmd));
-    }
-
-    if !bot_username.is_empty() || (strict_group_mention && in_group) {
-        return None;
-    }
-
-    let head = raw_cmd.get(..last_at).unwrap_or("");
-    Some(Cow::Owned(format!("{head}{trailing_mods}")))
+    Some(Cow::Borrowed(raw_cmd))
 }
 
 fn message_text(msg: &TgMessage) -> &str {
@@ -426,17 +420,17 @@ mod tests {
         }
 
         match parse_update(&group_msg("/help#en"), "my_bot", true).unwrap() {
-            BotCommand::X { req, .. } => assert_eq!(req.msg, "help#en"),
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "#en help"),
             other => panic!("unexpected {other:?}"),
         }
 
         match parse_update(&group_msg("/xm#now https://example.com"), "my_bot", true).unwrap() {
-            BotCommand::X { req, .. } => assert_eq!(req.msg, "m#now https://example.com"),
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "#now m https://example.com"),
             other => panic!("unexpected {other:?}"),
         }
 
         match parse_update(&group_msg("/models#gemini"), "my_bot", true).unwrap() {
-            BotCommand::X { req, .. } => assert_eq!(req.msg, "models#gemini"),
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "#gemini models"),
             other => panic!("unexpected {other:?}"),
         }
 
@@ -471,7 +465,58 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         match parse_update(&pm("/help#en"), "my_bot", true).unwrap() {
-            BotCommand::X { req, .. } => assert_eq!(req.msg, "help#en"),
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "#en help"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn card_locale_stripping_and_slash_target_resolution_work() {
+        match parse_update(&group_msg("/7s #en 可莉"), "my_bot", true).unwrap() {
+            BotCommand::Card {
+                is_chs,
+                locale,
+                query,
+                ..
+            } => {
+                assert!(is_chs);
+                assert_eq!(locale, Locale::En);
+                assert_eq!(query, "可莉");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(&group_msg("/card#zh Klee"), "my_bot", true).unwrap() {
+            BotCommand::Card {
+                is_chs,
+                locale,
+                query,
+                ..
+            } => {
+                assert!(!is_chs);
+                assert_eq!(locale, Locale::Zh);
+                assert_eq!(query, "Klee");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_update(&group_msg("/x@my_bot/g hi"), "my_bot", true).unwrap() {
+            BotCommand::X { req, .. } => assert_eq!(req.msg, "/g hi"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(parse_update(&group_msg("/x@other_bot/g hi"), "my_bot", true).is_none());
+
+        match parse_update(
+            &group_msg("/x@my_bot/deepseek/deepseek-r1@together hi"),
+            "my_bot",
+            true,
+        )
+        .unwrap()
+        {
+            BotCommand::X { req, .. } => {
+                assert_eq!(req.msg, "/deepseek/deepseek-r1@together hi");
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

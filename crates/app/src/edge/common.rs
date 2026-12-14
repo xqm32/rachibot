@@ -13,36 +13,44 @@ const MAX_FENCE_LANG_CHARS: usize = 32;
 const FENCE_CLOSING: &str = "\n```";
 const MAX_BACKOFF_SHIFT: u32 = 4;
 
+#[derive(Clone)]
+struct OpenFence {
+    ticks: usize,
+    opener: String,
+    closing: String,
+}
+
 /// Strips up to 3 leading ASCII spaces per `CommonMark` block/fence indentation rules.
 pub(crate) fn trim_up_to_3_spaces(s: &str) -> &str {
     let spaces = s.bytes().take(3).take_while(|&b| b == b' ').count();
     s.get(spaces..).unwrap_or("")
 }
 
-/// Parses an opening backtick fence line, returning the info string language token (if valid).
-pub(crate) fn parse_fence_open(line: &str) -> Option<&str> {
-    let rest = trim_up_to_3_spaces(line.trim_end_matches('\r'))
-        .strip_prefix("```")?
-        .trim();
-    if rest.contains('`') {
+/// Parses an opening backtick fence line, returning `(backtick_count, lang_token)`.
+pub(crate) fn parse_fence_open(line: &str) -> Option<(usize, &str)> {
+    let trimmed = trim_up_to_3_spaces(line.trim_end_matches('\r'));
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
         return None;
     }
-    if rest
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '.'))
-    {
-        Some(rest)
-    } else {
-        None
+    let info = trimmed.get(ticks..)?.trim();
+    if info.contains('`') {
+        return None;
     }
+    let lang = info.split_whitespace().next().unwrap_or("");
+    Some((ticks, lang))
 }
 
-/// Reports whether `line` is a closing `CommonMark` backtick fence.
-pub(crate) fn is_fence_close(line: &str) -> bool {
-    let Some(rest) = trim_up_to_3_spaces(line.trim_end_matches('\r')).strip_prefix("```") else {
+/// Reports whether `line` is a closing `CommonMark` backtick fence with at least `min_ticks` backticks.
+pub(crate) fn is_fence_close(line: &str, min_ticks: usize) -> bool {
+    let trimmed = trim_up_to_3_spaces(line.trim_end_matches('\r'));
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < min_ticks.max(3) {
         return false;
-    };
-    rest.bytes().all(|b| matches!(b, b'`' | b' ' | b'\t'))
+    }
+    trimmed
+        .get(ticks..)
+        .is_some_and(|rest| rest.bytes().all(|b| matches!(b, b' ' | b'\t')))
 }
 
 fn measure_units(s: &str, utf16: bool) -> usize {
@@ -91,16 +99,23 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
         return vec![normalized.into_owned()];
     }
 
-    let closing_units = measure_units(FENCE_CLOSING, utf16);
+    let default_closing_units = measure_units(FENCE_CLOSING, utf16);
     let mut chunks = Vec::new();
-    let mut open_fence: Option<String> = None;
+    let mut open_fence: Option<OpenFence> = None;
     let mut rem = normalized.as_ref();
 
     while !rem.is_empty() {
-        let prefix = open_fence
-            .as_deref()
-            .filter(|fence| measure_units(fence, utf16) + 1 + closing_units < max_units)
-            .map_or_else(String::new, |fence| format!("{fence}\n"));
+        let (prefix, active_closing_units) = match open_fence.as_ref() {
+            Some(fence) => {
+                let c_units = measure_units(&fence.closing, utf16);
+                if measure_units(&fence.opener, utf16) + 1 + c_units < max_units {
+                    (format!("{}\n", fence.opener), c_units)
+                } else {
+                    (String::new(), default_closing_units)
+                }
+            }
+            None => (String::new(), default_closing_units),
+        };
         let prefix_units = measure_units(&prefix, utf16);
 
         if prefix_units + measure_units(rem, utf16) <= max_units {
@@ -118,7 +133,7 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
         // Reserve space for the closing fence in case a block stays open at chunk end.
         let budget = max_units
             .saturating_sub(prefix_units)
-            .saturating_sub(closing_units)
+            .saturating_sub(active_closing_units)
             .max(1)
             .min(max_units.saturating_sub(prefix_units).max(1));
 
@@ -167,30 +182,23 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
             update_fence_state(line, &mut next_fence);
         }
 
+        let closing_str = next_fence.as_ref().map_or("", |f| f.closing.as_str());
+        let next_closing_units = measure_units(closing_str, utf16);
         let append_closing = next_fence.is_some()
-            && prefix_units + measure_units(head, utf16) + closing_units <= max_units;
-        if let Some(ref fence) = next_fence
-            && (!append_closing || measure_units(fence, utf16) + 1 + closing_units >= max_units)
-        {
-            next_fence = None;
-        }
-
-        let mut chunk = String::with_capacity(
-            prefix.len()
-                + head.len()
-                + if append_closing {
-                    FENCE_CLOSING.len()
-                } else {
-                    0
-                },
-        );
+            && prefix_units + measure_units(head, utf16) + next_closing_units <= max_units;
+        let closing_slice = if append_closing { closing_str } else { "" };
+        let mut chunk = String::with_capacity(prefix.len() + head.len() + closing_slice.len());
         chunk.push_str(&prefix);
         chunk.push_str(head);
-        if append_closing {
-            chunk.push_str(FENCE_CLOSING);
-        }
+        chunk.push_str(closing_slice);
         if !chunk.is_empty() {
             chunks.push(chunk);
+        }
+        if let Some(ref fence) = next_fence
+            && (!append_closing
+                || measure_units(&fence.opener, utf16) + 1 + next_closing_units >= max_units)
+        {
+            next_fence = None;
         }
 
         rem = if split_on_nl && next_fence.is_none() {
@@ -204,32 +212,33 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
     chunks
 }
 
-fn update_fence_state(line: &str, open_fence: &mut Option<String>) {
-    if open_fence.is_some() {
-        if is_fence_close(line) {
+fn update_fence_state(line: &str, open_fence: &mut Option<OpenFence>) {
+    if let Some(fence) = open_fence {
+        if is_fence_close(line, fence.ticks) {
             *open_fence = None;
         }
         return;
     }
-    if let Some(lang) = parse_fence_open(line) {
-        let token = lang.split_whitespace().next().unwrap_or("");
-        let capped: String = token.chars().take(MAX_FENCE_LANG_CHARS).collect();
-        let fence = if capped.is_empty() {
-            "```".to_string()
-        } else {
-            format!("```{capped}")
-        };
-        *open_fence = Some(fence);
+    if let Some((ticks, lang)) = parse_fence_open(line) {
+        let capped: String = lang.chars().take(MAX_FENCE_LANG_CHARS).collect();
+        let ticks_str = "`".repeat(ticks);
+        let opener = format!("{ticks_str}{capped}");
+        let closing = format!("\n{ticks_str}");
+        *open_fence = Some(OpenFence {
+            ticks,
+            opener,
+            closing,
+        });
     }
 }
 
-/// Rewrites `<known_cmd>[<dsl_mods>]` + `tail` into `<lower_cmd><dsl_mods> [tail]`
-/// when the base command prefix before DSL delimiters (`#`, `>`, `<`, `$`, `\`) is registered.
+/// Rewrites `<known_cmd>[<dsl_mods>]` + `tail` into `[<dsl_mods> ]<lower_cmd>[ <tail>]`
+/// when the base command prefix before DSL delimiters (`#`, `>`, `<`) is registered.
 pub fn rewrite_known_command_token(cmd_with_mods: &str, tail: &str) -> Option<String> {
     if cmd_with_mods.is_empty() || cmd_with_mods.contains('/') {
         return None;
     }
-    let mod_idx = cmd_with_mods.find(['#', '>', '<', '$', '\\']);
+    let mod_idx = cmd_with_mods.find(['#', '>', '<']);
     let (base, mods) = match mod_idx {
         Some(idx) => (
             cmd_with_mods.get(..idx).unwrap_or(""),
@@ -240,8 +249,12 @@ pub fn rewrite_known_command_token(cmd_with_mods: &str, tail: &str) -> Option<St
     if base.is_empty() || !crate::skills::is_known_command(base) {
         return None;
     }
-    let mut forwarded = base.to_ascii_lowercase();
-    forwarded.push_str(mods);
+    let lower_base = base.to_ascii_lowercase();
+    let mut forwarded = if mods.is_empty() {
+        lower_base
+    } else {
+        format!("{mods} {lower_base}")
+    };
     if !tail.is_empty() {
         forwarded.push(' ');
         forwarded.push_str(tail);
@@ -264,6 +277,42 @@ pub fn lower_x_slash_command(cmd: &str, tail: &str) -> Option<String> {
         return Some(forwarded);
     }
     rewrite_known_command_token(cmd, tail).or_else(|| rewrite_known_command_token(after_x, tail))
+}
+
+/// Extracts an optional leading `#en` / `#zh` / `#lang:...` header token from a card query,
+/// returning `(resolved_locale, cleaned_query)`.
+pub fn parse_card_query_locale(raw_query: &str, default_loc: Locale) -> (Locale, String) {
+    let trimmed = raw_query.trim();
+    if let Some(loc) = rb_core::dsl::peek_raw_header_locale(trimmed) {
+        let rest = match trimmed.find(char::is_whitespace) {
+            Some(idx) => trimmed.get(idx..).unwrap_or("").trim(),
+            None => "",
+        };
+        return (loc, rest.to_string());
+    }
+    (default_loc, trimmed.to_string())
+}
+
+/// Parses `/7s[#<loc>] <query>` or `/card[#<loc>] <query>` into `(is_chs, locale, cleaned_query)`.
+pub fn parse_card_slash_command(cmd: &str, tail: &str) -> Option<(bool, Locale, String)> {
+    let (base, mods) = match cmd.find('#') {
+        Some(idx) => (cmd.get(..idx).unwrap_or(""), cmd.get(idx..).unwrap_or("")),
+        None => (cmd, ""),
+    };
+    let (is_chs, mut default_loc) = if base == "7s" {
+        (true, Locale::Zh)
+    } else if base.eq_ignore_ascii_case("card") {
+        (false, Locale::En)
+    } else {
+        return None;
+    };
+    if !mods.is_empty()
+        && let Some(loc) = rb_core::dsl::peek_raw_header_locale(mods)
+    {
+        default_loc = loc;
+    }
+    let (locale, query) = parse_card_query_locale(tail, default_loc);
+    Some((is_chs, locale, query))
 }
 
 /// Cancels the background typing indicator task when dropped.
@@ -538,5 +587,64 @@ mod tests {
         tracker.push_delta("extra text that should not grow buffer");
         assert!(!tracker.ready_to_flush());
         assert_eq!(tracker.buf, "🤖🤖");
+    }
+
+    #[test]
+    fn rewrite_known_command_and_card_locale_helpers_work() {
+        assert_eq!(
+            rewrite_known_command_token("help#en", ""),
+            Some("#en help".to_string())
+        );
+        assert_eq!(
+            rewrite_known_command_token("models#gemini", ""),
+            Some("#gemini models".to_string())
+        );
+        assert_eq!(
+            rewrite_known_command_token("m#now", "https://example.com"),
+            Some("#now m https://example.com".to_string())
+        );
+        assert_eq!(
+            rewrite_known_command_token("TODO<5>", "list"),
+            Some("<5> todo list".to_string())
+        );
+        assert_eq!(rewrite_known_command_token("unknown#en", "x"), None);
+
+        assert_eq!(
+            parse_card_slash_command("7s", "#en 可莉"),
+            Some((true, Locale::En, "可莉".to_string()))
+        );
+        assert_eq!(
+            parse_card_slash_command("7s#en", "可莉"),
+            Some((true, Locale::En, "可莉".to_string()))
+        );
+        assert_eq!(
+            parse_card_slash_command("card#zh", "Klee"),
+            Some((false, Locale::Zh, "Klee".to_string()))
+        );
+        assert_eq!(
+            parse_card_slash_command("7s", "可莉"),
+            Some((true, Locale::Zh, "可莉".to_string()))
+        );
+    }
+
+    #[test]
+    fn commonmark_fences_handle_arbitrary_info_strings_and_four_backticks() {
+        assert_eq!(parse_fence_open("```c#"), Some((3, "c#")));
+        assert_eq!(parse_fence_open("```rust,no_run"), Some((3, "rust,no_run")));
+        assert_eq!(
+            parse_fence_open(r#"```python title="a.py""#),
+            Some((3, "python"))
+        );
+        assert_eq!(parse_fence_open("````markdown"), Some((4, "markdown")));
+        assert_eq!(parse_fence_open("```inline `code`"), None);
+        assert!(!is_fence_close("```", 4));
+        assert!(is_fence_close("````  ", 4));
+
+        let nested = "````markdown\n```rust\nlet x = 1;\n```\nstill inside outer fence\n````";
+        let chunks = split_fenced_chunks(nested, 46);
+        assert!(chunks.len() >= 2);
+        assert!(chunks[0].ends_with("\n````"));
+        assert!(chunks[1].starts_with("````markdown\n"));
+        assert!(!chunks[0].ends_with("\n```"));
     }
 }

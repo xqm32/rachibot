@@ -1,6 +1,5 @@
 //! Pure zero-I/O parser turning Discord messages and interactions into [`DiscordCommand`] ADTs.
 
-use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
 use rb_core::{Request, Surface};
 
@@ -142,6 +141,59 @@ fn parse_slash_command_text(raw: &str) -> Option<String> {
         None => (rest, ""),
     };
     crate::edge::common::lower_x_slash_command(cmd, tail)
+        .or_else(|| crate::edge::common::rewrite_known_command_token(cmd, tail))
+}
+
+fn parse_card_message(msg: &DcMessage, raw: &str) -> Option<DiscordCommand> {
+    let after_slash = raw.trim().strip_prefix('/')?;
+    let (cmd, tail) = match after_slash.find(char::is_whitespace) {
+        Some(idx) => (
+            after_slash.get(..idx).unwrap_or(""),
+            after_slash.get(idx..).unwrap_or("").trim_start(),
+        ),
+        None => (after_slash, ""),
+    };
+    let (is_chs, locale, query) = crate::edge::common::parse_card_slash_command(cmd, tail)?;
+    Some(DiscordCommand::MessageCard {
+        channel_id: msg.channel_id.clone(),
+        message_id: msg.id.clone(),
+        qq: user_qq(&msg.author.id),
+        is_chs,
+        query,
+        locale,
+    })
+}
+
+fn is_dsl_header_token(tok: &str) -> bool {
+    if tok.starts_with(['/', '#']) || tok == ">" {
+        return true;
+    }
+    tok.strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn combine_slash_cmd_and_input(cmd: &str, input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return cmd.to_string();
+    }
+    let (first, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (
+            trimmed.get(..idx).unwrap_or(""),
+            trimmed.get(idx..).unwrap_or("").trim_start(),
+        ),
+        None => (trimmed, ""),
+    };
+    if is_dsl_header_token(first) {
+        if rest.is_empty() {
+            format!("{first} {cmd}")
+        } else {
+            format!("{first} {cmd} {rest}")
+        }
+    } else {
+        format!("{cmd} {trimmed}")
+    }
 }
 
 fn build_msg_x(msg: &DcMessage, forwarded: String) -> DiscordCommand {
@@ -177,26 +229,9 @@ pub fn parse_message(msg: &DcMessage, bot_user_id: &str) -> Option<DiscordComman
     }
 
     let trimmed = msg.content.trim();
-    if let Some(after_slash) = trimmed.strip_prefix('/') {
-        let (cmd, tail) = match after_slash.find(char::is_whitespace) {
-            Some(idx) => (
-                after_slash.get(..idx).unwrap_or(""),
-                after_slash.get(idx..).unwrap_or("").trim_start(),
-            ),
-            None => (after_slash, ""),
-        };
-        if cmd == "7s" || cmd.eq_ignore_ascii_case("card") {
-            let query = tail.trim();
-            let default_loc = if cmd == "7s" { Locale::Zh } else { Locale::En };
-            let locale = peek_raw_header_locale(query).unwrap_or(default_loc);
-            return Some(DiscordCommand::MessageCard {
-                channel_id: msg.channel_id.clone(),
-                message_id: msg.id.clone(),
-                qq: user_qq(&msg.author.id),
-                is_chs: cmd == "7s",
-                query: query.to_string(),
-                locale,
-            });
+    if trimmed.starts_with('/') {
+        if let Some(card) = parse_card_message(msg, trimmed) {
+            return Some(card);
         }
         if let Some(forwarded) = parse_slash_command_text(trimmed) {
             return Some(build_msg_x(msg, forwarded));
@@ -204,6 +239,9 @@ pub fn parse_message(msg: &DcMessage, bot_user_id: &str) -> Option<DiscordComman
     }
 
     if let Some(after_mention) = strip_bot_mention(trimmed, bot_user_id) {
+        if let Some(card) = parse_card_message(msg, after_mention) {
+            return Some(card);
+        }
         let forwarded =
             parse_slash_command_text(after_mention).unwrap_or_else(|| after_mention.to_string());
         return Some(build_msg_x(msg, forwarded));
@@ -249,9 +287,10 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
         2 => {
             let cmd = data.name.to_ascii_lowercase();
             if cmd == "7s" || cmd == "card" {
-                let query = option_string(inter, "query");
+                let raw_query = option_string(inter, "query");
                 let default_loc = if cmd == "7s" { Locale::Zh } else { Locale::En };
-                let locale = peek_raw_header_locale(&query).unwrap_or(default_loc);
+                let (locale, query) =
+                    crate::edge::common::parse_card_query_locale(&raw_query, default_loc);
                 return Some(DiscordCommand::SlashCard {
                     interaction_id: inter.id.clone(),
                     token: inter.token.clone(),
@@ -263,30 +302,8 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
             }
             let arg = match cmd.as_str() {
                 "x" => option_string(inter, "input"),
-                "help" => {
-                    let topic = option_string(inter, "topic");
-                    if topic.is_empty() {
-                        "help".to_string()
-                    } else {
-                        format!("help {topic}")
-                    }
-                }
-                "todo" | "vote" => {
-                    let input = option_string(inter, "input");
-                    if input.is_empty() {
-                        cmd
-                    } else {
-                        format!("{cmd} {input}")
-                    }
-                }
-                other => {
-                    let input = option_string(inter, "input");
-                    if input.is_empty() {
-                        other.to_string()
-                    } else {
-                        format!("{other} {input}")
-                    }
-                }
+                "help" => combine_slash_cmd_and_input("help", &option_string(inter, "topic")),
+                other => combine_slash_cmd_and_input(other, &option_string(inter, "input")),
             };
             Some(DiscordCommand::SlashX {
                 interaction_id: inter.id.clone(),
@@ -485,6 +502,103 @@ mod tests {
             } => {
                 assert_eq!(custom_id, "v:1");
                 assert_eq!(user_name, "bob");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_message_and_interaction_rewrite_cards_known_commands_and_slash_tags() {
+        match parse_message(&channel_msg("/7s #en 可莉"), "bot9").unwrap() {
+            DiscordCommand::MessageCard {
+                is_chs,
+                locale,
+                query,
+                ..
+            } => {
+                assert!(is_chs);
+                assert_eq!(locale, Locale::En);
+                assert_eq!(query, "可莉");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_message(&channel_msg("<@bot9> /7s 可莉"), "bot9").unwrap() {
+            DiscordCommand::MessageCard {
+                is_chs,
+                locale,
+                query,
+                ..
+            } => {
+                assert!(is_chs);
+                assert_eq!(locale, Locale::Zh);
+                assert_eq!(query, "可莉");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_message(&channel_msg("/help#en"), "bot9").unwrap() {
+            DiscordCommand::MessageX { req, .. } => assert_eq!(req.msg, "#en help"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        match parse_message(&channel_msg("<@!bot9> /help#en"), "bot9").unwrap() {
+            DiscordCommand::MessageX { req, .. } => assert_eq!(req.msg, "#en help"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mut dm = channel_msg("/help#en");
+        dm.guild_id = None;
+        match parse_message(&dm, "bot9").unwrap() {
+            DiscordCommand::MessageX { req, .. } => assert_eq!(req.msg, "#en help"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let slash = |name: &str, opt_name: &str, val: &str| DcInteraction {
+            id: "i9".to_string(),
+            kind: 2,
+            application_id: "app1".to_string(),
+            token: "tok9".to_string(),
+            channel_id: Some("ch1".to_string()),
+            guild_id: Some("g1".to_string()),
+            user: Some(DcUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            }),
+            data: Some(DcInteractionData {
+                name: name.to_string(),
+                options: vec![DcCommandOption {
+                    name: opt_name.to_string(),
+                    value: Some(serde_json::Value::String(val.to_string())),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        match parse_interaction(&slash("todo", "input", "#group list")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "#group todo list"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("help", "topic", "#en todo")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "#en help todo"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("vote", "input", "#en A | B")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "#en vote A | B"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("7s", "query", "#en 可莉")).unwrap() {
+            DiscordCommand::SlashCard {
+                is_chs,
+                locale,
+                query,
+                ..
+            } => {
+                assert!(is_chs);
+                assert_eq!(locale, Locale::En);
+                assert_eq!(query, "可莉");
             }
             other => panic!("unexpected {other:?}"),
         }

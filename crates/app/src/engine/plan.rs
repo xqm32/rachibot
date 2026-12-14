@@ -40,7 +40,7 @@ static TEXT: LocaleTable<PlanText> = LocaleTable {
 };
 
 /// Stripped-down execution plan for isolated `OpenCode` turns (no skills, prompts, or session history).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenCodePlan {
     pub qq: String,
     pub group: String,
@@ -49,6 +49,20 @@ pub struct OpenCodePlan {
     pub raw_msg: String,
     pub raw_ref: String,
     pub want_memo: bool,
+    pub post_process: Option<PostProcessor>,
+}
+
+impl std::fmt::Debug for OpenCodePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenCodePlan")
+            .field("qq", &self.qq)
+            .field("group", &self.group)
+            .field("locale", &self.locale)
+            .field("target", &self.target.raw_spec())
+            .field("want_memo", &self.want_memo)
+            .field("has_post_process", &self.post_process.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Full execution IR for standard single-model, multimodal, `Jev`, and `#vs` turns.
@@ -93,7 +107,7 @@ impl std::fmt::Debug for StandardPlan {
 /// Lowered AI execution IR distinguishing isolated `OpenCode` tasks from standard AI turns.
 #[derive(Clone, Debug)]
 pub enum ExecutionPlan {
-    OpenCode(OpenCodePlan),
+    OpenCode(Box<OpenCodePlan>),
     Standard(Box<StandardPlan>),
 }
 
@@ -112,23 +126,23 @@ pub fn extract_image_options(
     let mut consumed = Vec::new();
     let mut opts = ImageOptions::default();
 
-    if let Some(ratio) = tags.first("ratio") {
+    if let Some(ratio) = tags.first_ignore_ascii_case("ratio") {
         opts.aspect_ratio = ratio.to_string();
         consumed.push("ratio");
     }
-    if let Some(size) = tags.first("size") {
+    if let Some(size) = tags.first_ignore_ascii_case("size") {
         opts.image_size = size.to_ascii_uppercase();
         consumed.push("size");
     }
-    if let Some(bg) = tags.first("bg") {
+    if let Some(bg) = tags.first_ignore_ascii_case("bg") {
         opts.background = bg.to_ascii_lowercase();
         consumed.push("bg");
     }
-    if let Some(task) = tags.first("task") {
+    if let Some(task) = tags.first_ignore_ascii_case("task") {
         opts.task = task.to_string();
         consumed.push("task");
     }
-    if tags.has("search") {
+    if tags.has_ignore_ascii_case("search") {
         opts.search = true;
         consumed.push("search");
     }
