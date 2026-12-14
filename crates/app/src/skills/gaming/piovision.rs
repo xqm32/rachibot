@@ -23,7 +23,6 @@ struct PiovisionText {
     title_init: &'static str,
     title_noop: &'static str,
     title_updated: &'static str,
-    title_legacy: &'static str,
     info_ready: &'static str,
     info_warming: &'static str,
     cards_line: &'static str,
@@ -55,7 +54,6 @@ static TEXT: LocaleTable<PiovisionText> = LocaleTable {
         title_init: "🆕 PioVision 资源首次构建完成",
         title_noop: "✅ PioVision 资源已是最新",
         title_updated: "✨ PioVision 资源已更新",
-        title_legacy: "✅ PioVision 资源刷新完成",
         info_ready: "📦 PioVision 资源状态（已就绪）",
         info_warming: "⏳ PioVision 资源状态（预热中 / 未缓存）",
         cards_line: "🃏 卡牌：{total} 张（角色 {chars} · 行动 {actions}）",
@@ -85,7 +83,6 @@ static TEXT: LocaleTable<PiovisionText> = LocaleTable {
         title_init: "🆕 PioVision Assets Initialized",
         title_noop: "✅ PioVision Assets Up to Date",
         title_updated: "✨ PioVision Assets Updated",
-        title_legacy: "✅ PioVision Assets Refreshed",
         info_ready: "📦 PioVision Asset Status (Ready)",
         info_warming: "⏳ PioVision Asset Status (Warming / Uncached)",
         cards_line: "🃏 Cards: {total} ({chars} characters · {actions} actions)",
@@ -216,30 +213,30 @@ struct RefreshTimingResp {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RefreshResp {
-    cards: Option<usize>,
-    templates_version: Option<String>,
+    cards: usize,
+    templates_version: String,
     previous_templates_version: Option<String>,
-    templates_bytes: Option<usize>,
-    forced: Option<bool>,
-    changed: Option<bool>,
-    initial_build: Option<bool>,
+    templates_bytes: usize,
+    forced: bool,
+    changed: bool,
+    initial_build: bool,
     endpoint: String,
     characters: usize,
     actions: usize,
-    previous_cards: Option<usize>,
-    previous_characters: Option<usize>,
-    previous_actions: Option<usize>,
-    downloaded: Option<usize>,
-    reused: Option<usize>,
-    added_count: Option<usize>,
-    removed_count: Option<usize>,
-    updated_count: Option<usize>,
-    face_updated_count: Option<usize>,
-    metadata_updated_count: Option<usize>,
+    previous_cards: usize,
+    previous_characters: usize,
+    previous_actions: usize,
+    downloaded: usize,
+    reused: usize,
+    added_count: usize,
+    removed_count: usize,
+    updated_count: usize,
+    face_updated_count: usize,
+    metadata_updated_count: usize,
     added: Vec<RefreshCardSummaryResp>,
     removed: Vec<RefreshCardSummaryResp>,
     updated: Vec<RefreshCardUpdateResp>,
-    timing: Option<RefreshTimingResp>,
+    timing: RefreshTimingResp,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -456,36 +453,30 @@ fn format_info_reply(info: &AssetsInfoResp, txt: &PiovisionText) -> String {
 }
 
 fn format_refresh_reply(resp: &RefreshResp, loc: Locale, txt: &PiovisionText) -> String {
-    let is_initial = resp.initial_build == Some(true);
-    let title = if resp.forced == Some(true) {
+    let title = if resp.forced {
         txt.title_force
-    } else if is_initial {
+    } else if resp.initial_build {
         txt.title_init
+    } else if resp.changed {
+        txt.title_updated
     } else {
-        match resp.changed {
-            Some(false) => txt.title_noop,
-            Some(true) => txt.title_updated,
-            None => txt.title_legacy,
-        }
+        txt.title_noop
     };
 
     let mut lines = Vec::with_capacity(16);
     lines.push(title.to_string());
 
-    let total_cards = resp
-        .cards
-        .unwrap_or_else(|| resp.characters.saturating_add(resp.actions));
     let total_s = format_with_delta(
-        total_cards,
-        (!is_initial).then_some(resp.previous_cards).flatten(),
+        resp.cards,
+        (!resp.initial_build).then_some(resp.previous_cards),
     );
     let chars_s = format_with_delta(
         resp.characters,
-        (!is_initial).then_some(resp.previous_characters).flatten(),
+        (!resp.initial_build).then_some(resp.previous_characters),
     );
     let actions_s = format_with_delta(
         resp.actions,
-        (!is_initial).then_some(resp.previous_actions).flatten(),
+        (!resp.initial_build).then_some(resp.previous_actions),
     );
     lines.push(i18n::render(
         txt.cards_line,
@@ -497,39 +488,28 @@ fn format_refresh_reply(resp: &RefreshResp, loc: Locale, txt: &PiovisionText) ->
     ));
 
     if let Some(ver_line) = format_version_display(
-        resp.templates_version.as_deref(),
+        Some(resp.templates_version.as_str()),
         resp.previous_templates_version.as_deref(),
-        resp.templates_bytes,
+        Some(resp.templates_bytes),
         txt,
     ) {
         lines.push(ver_line);
     }
 
-    if let (Some(dl), Some(reused)) = (resp.downloaded, resp.reused) {
-        let dl_s = dl.to_string();
-        let reused_s = reused.to_string();
-        lines.push(i18n::render(
-            txt.transfer_line,
-            &[("dl", &dl_s), ("reused", &reused_s)],
-        ));
-    }
+    let dl_s = resp.downloaded.to_string();
+    let reused_s = resp.reused.to_string();
+    lines.push(i18n::render(
+        txt.transfer_line,
+        &[("dl", &dl_s), ("reused", &reused_s)],
+    ));
 
-    let added_count = resp.added_count.unwrap_or(resp.added.len());
-    let updated_count = resp.updated_count.unwrap_or(resp.updated.len());
-    let removed_count = resp.removed_count.unwrap_or(resp.removed.len());
-    let has_diff = added_count > 0 || updated_count > 0 || removed_count > 0;
-    if resp.initial_build != Some(true) && has_diff {
-        let face_cnt = resp
-            .face_updated_count
-            .unwrap_or_else(|| resp.updated.iter().filter(|u| u.face_changed).count());
-        let meta_cnt = resp
-            .metadata_updated_count
-            .unwrap_or_else(|| resp.updated.iter().filter(|u| u.metadata_changed).count());
-        let a_s = added_count.to_string();
-        let u_s = updated_count.to_string();
-        let f_s = face_cnt.to_string();
-        let m_s = meta_cnt.to_string();
-        let r_s = removed_count.to_string();
+    let has_diff = resp.added_count > 0 || resp.updated_count > 0 || resp.removed_count > 0;
+    if !resp.initial_build && has_diff {
+        let a_s = resp.added_count.to_string();
+        let u_s = resp.updated_count.to_string();
+        let f_s = resp.face_updated_count.to_string();
+        let m_s = resp.metadata_updated_count.to_string();
+        let r_s = resp.removed_count.to_string();
         lines.push(i18n::render(
             txt.diff_summary,
             &[
@@ -543,38 +523,37 @@ fn format_refresh_reply(resp: &RefreshResp, loc: Locale, txt: &PiovisionText) ->
         append_summary_list(
             &mut lines,
             txt.added_hdr,
-            added_count,
+            resp.added_count,
             &resp.added,
             loc,
             txt.more_items,
         );
-        append_updated_list(&mut lines, updated_count, &resp.updated, loc, txt);
+        append_updated_list(&mut lines, resp.updated_count, &resp.updated, loc, txt);
         append_summary_list(
             &mut lines,
             txt.removed_hdr,
-            removed_count,
+            resp.removed_count,
             &resp.removed,
             loc,
             txt.more_items,
         );
     }
 
-    if let Some(t) = &resp.timing {
-        let total_t = format_ms(t.total_ms);
-        let parts = format!(
-            "{} {} / {} {} / {} {}",
-            txt.timing_meta,
-            format_ms(t.metadata_ms),
-            txt.timing_dl,
-            format_ms(t.download_ms),
-            txt.timing_build,
-            format_ms(t.build_ms),
-        );
-        lines.push(i18n::render(
-            txt.timing_line,
-            &[("total", &total_t), ("parts", &parts)],
-        ));
-    }
+    let t = &resp.timing;
+    let total_t = format_ms(t.total_ms);
+    let parts = format!(
+        "{} {} / {} {} / {} {}",
+        txt.timing_meta,
+        format_ms(t.metadata_ms),
+        txt.timing_dl,
+        format_ms(t.download_ms),
+        txt.timing_build,
+        format_ms(t.build_ms),
+    );
+    lines.push(i18n::render(
+        txt.timing_line,
+        &[("total", &total_t), ("parts", &parts)],
+    ));
 
     if !resp.endpoint.trim().is_empty() {
         lines.push(i18n::render(
@@ -669,7 +648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detailed_noop_and_legacy_refresh_modes_format_cleanly() {
+    async fn detailed_noop_and_initial_refresh_modes_format_cleanly() {
         let detailed_json = serde_json::json!({
             "ok": true,
             "forced": false,
@@ -748,16 +727,32 @@ mod tests {
         })
         .to_string();
 
-        let legacy_json = serde_json::json!({
+        let initial_json = serde_json::json!({
             "ok": true,
+            "forced": false,
+            "changed": true,
+            "initial_build": true,
             "cards": 642,
-            "templates_version": "9fde69cf163434c1",
-            "endpoint": "https://static-data.piovium.org/api/v5",
-            "metadata_cached": true,
-            "templates_cached": true,
-            "images_cached": 642,
+            "previous_cards": 0,
             "characters": 149,
-            "actions": 493
+            "previous_characters": 0,
+            "actions": 493,
+            "previous_actions": 0,
+            "templates_version": "9fde69cf163434c1",
+            "templates_bytes": 1_200_000,
+            "downloaded": 642,
+            "reused": 0,
+            "added_count": 642,
+            "removed_count": 0,
+            "updated_count": 0,
+            "face_updated_count": 0,
+            "metadata_updated_count": 0,
+            "diff_truncated": false,
+            "added": [],
+            "removed": [],
+            "updated": [],
+            "timing": { "metadata_ms": 100.0, "download_ms": 2100.0, "build_ms": 300.0, "total_ms": 2500.0 },
+            "endpoint": "https://static-data.piovium.org/api/v5"
         })
         .to_string();
 
@@ -765,7 +760,7 @@ mod tests {
             ("200 OK", detailed_json.clone()),
             ("200 OK", detailed_json),
             ("200 OK", noop_json),
-            ("200 OK", legacy_json),
+            ("200 OK", initial_json),
         ])
         .await;
 
@@ -824,14 +819,19 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        let legacy_out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
+        let initial_out = dispatch_message(&rt, &inv, &inv.msg, Locale::En, 1000)
             .await
             .unwrap();
-        match legacy_out {
+        match initial_out {
             SkillOutcome::Reply(Reply::Text { text, .. }) => {
-                assert!(text.contains("PioVision Assets Refreshed"), "{text}");
+                assert!(text.contains("PioVision Assets Initialized"), "{text}");
                 assert!(text.contains("642"), "{text}");
                 assert!(text.contains("9fde69cf163434c1"), "{text}");
+                assert!(text.contains("1.14 MB"), "{text}");
+                assert!(text.contains("Downloaded: 642"), "{text}");
+                assert!(text.contains("2.50s"), "{text}");
+                assert!(!text.contains("(+642)"), "{text}");
+                assert!(!text.contains("Changes:"), "{text}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -864,10 +864,26 @@ mod tests {
             "changed": true,
             "initial_build": false,
             "cards": 642,
-            "templates_version": "9fde69cf163434c1",
-            "endpoint": "https://static-data.piovium.org/api/v5",
+            "previous_cards": 642,
             "characters": 149,
-            "actions": 493
+            "previous_characters": 149,
+            "actions": 493,
+            "previous_actions": 493,
+            "previous_templates_version": "9fde69cf163434c1",
+            "templates_version": "9fde69cf163434c1",
+            "templates_bytes": 1_200_000,
+            "downloaded": 642,
+            "reused": 0,
+            "added_count": 0,
+            "removed_count": 0,
+            "updated_count": 0,
+            "face_updated_count": 0,
+            "metadata_updated_count": 0,
+            "added": [],
+            "removed": [],
+            "updated": [],
+            "timing": { "metadata_ms": 80.0, "download_ms": 1800.0, "build_ms": 220.0, "total_ms": 2100.0 },
+            "endpoint": "https://static-data.piovium.org/api/v5"
         })
         .to_string();
 

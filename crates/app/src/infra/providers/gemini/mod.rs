@@ -146,7 +146,8 @@ impl GeminiClient {
 
         let parsed: GeminiResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("Gemini", e))?;
-        let out = parse_full_response(model, parsed)?;
+        let allow_images = is_gemini_image_model(model);
+        let out = parse_full_response(model, parsed, allow_images)?;
         drop(bytes);
         Ok(out)
     }
@@ -178,11 +179,12 @@ impl GeminiClient {
         }
 
         let model_fallback = model.to_string();
+        let allow_images = is_gemini_image_model(model);
         Ok(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
                 let mut reader = SseBatchReader::new("Gemini", resp);
-                let mut st = SseChunkState::new(model_fallback);
+                let mut st = SseChunkState::new(model_fallback, allow_images);
                 let mut batch = Vec::with_capacity(8);
 
                 loop {
@@ -483,21 +485,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_stream_preserves_text_and_inline_image_and_errors_on_empty_stream() {
+    async fn inline_images_ignored_on_non_image_models_and_preserved_on_image_models() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            for idx in 0..2 {
+            let non_image_payload = r#"{"candidates":[{"content":{"parts":[{"text":"Analyzed crop"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"inlineData":{"mimeType":"image/png","data":"BBBB"}},{"inlineData":{"mimeType":"image/png","data":"CCCC"}}]},"finishReason":"STOP"}]}"#;
+            let image_model_payload = r#"{"candidates":[{"content":{"parts":[{"text":"Image ready"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]},"finishReason":"STOP"}]}"#;
+            for idx in 0..6 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0_u8; 4096];
                 let _ = sock.read(&mut buf).await;
-                let body = if idx == 0 {
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Chart ready\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]},\"finishReason\":\"STOP\"}]}\n\n"
-                } else {
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n"
+                let (ctype, body) = match idx {
+                    0 => (
+                        "text/event-stream",
+                        format!("data: {non_image_payload}\n\n"),
+                    ),
+                    1 => ("application/json", non_image_payload.to_string()),
+                    2 => (
+                        "text/event-stream",
+                        format!("data: {image_model_payload}\n\n"),
+                    ),
+                    3 => ("application/json", image_model_payload.to_string()),
+                    4 => (
+                        "text/event-stream",
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n"
+                            .to_string(),
+                    ),
+                    _ => (
+                        "text/event-stream",
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]},\"finishReason\":\"STOP\"}]}\n\n"
+                            .to_string(),
+                    ),
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -512,9 +533,10 @@ mod tests {
             parts: std::iter::once(Part::Text(std::sync::Arc::from("chart"))).collect(),
         }];
 
-        let mut stream1 = client
+        // 0) Non-image model SSE ignores intermediate codeExecution inlineData images.
+        let mut stream_non_img = client
             .generate_stream(GeminiRequest {
-                model: "gemini-2.5-flash",
+                model: "gemini-4-neon",
                 variant: None,
                 instructions: &[],
                 messages: &msgs,
@@ -523,10 +545,53 @@ mod tests {
             .await
             .unwrap();
         let mut saw_text = false;
-        let mut saw_image = false;
-        while let Some(item) = stream1.next().await {
+        let mut img_count = 0usize;
+        while let Some(item) = stream_non_img.next().await {
             match item.unwrap() {
-                ProviderEvent::Delta(t) if t == "Chart ready" => saw_text = true,
+                ProviderEvent::Delta(t) if t == "Analyzed crop" => saw_text = true,
+                ProviderEvent::Image(_) => img_count += 1,
+                _ => {}
+            }
+        }
+        assert!(saw_text, "expected text delta from non-image model stream");
+        assert_eq!(
+            img_count, 0,
+            "non-image model stream must drop inlineData images"
+        );
+
+        // 1) Non-image model buffered generate also ignores intermediate inlineData images.
+        let out_non_img = client
+            .generate(GeminiRequest {
+                model: "gemini-4-neon",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out_non_img.text, "Analyzed crop");
+        assert!(
+            out_non_img.images.is_empty(),
+            "non-image model buffered generate must drop inlineData images"
+        );
+
+        // 2) Native image model SSE preserves both text and inlineData image.
+        let mut stream_img = client
+            .generate_stream(GeminiRequest {
+                model: "gemini-2.5-flash-image",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        let mut saw_img_text = false;
+        let mut saw_image = false;
+        while let Some(item) = stream_img.next().await {
+            match item.unwrap() {
+                ProviderEvent::Delta(t) if t == "Image ready" => saw_img_text = true,
                 ProviderEvent::Image(img)
                     if img.media_type == "image/png" && img.data.as_ref() == b"\0\0\0" =>
                 {
@@ -535,10 +600,27 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_text, "expected text delta alongside inline chart");
-        assert!(saw_image, "expected inline chart image");
+        assert!(saw_img_text, "expected text delta alongside native image");
+        assert!(saw_image, "expected native image in stream");
 
-        let mut stream2 = client
+        // 3) Native image model buffered generate preserves both text and inlineData image.
+        let out_img = client
+            .generate(GeminiRequest {
+                model: "gemini-2.5-flash-image",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out_img.text, "Image ready");
+        assert_eq!(out_img.images.len(), 1);
+        assert_eq!(out_img.images[0].media_type, "image/png");
+        assert_eq!(out_img.images[0].data.as_ref(), b"\0\0\0");
+
+        // 4) Empty SSE stream yields Unavailable.
+        let mut stream_empty = client
             .generate_stream(GeminiRequest {
                 model: "gemini-2.5-flash",
                 variant: None,
@@ -548,13 +630,33 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut got_err = None;
-        while let Some(item) = stream2.next().await {
+        let mut empty_err = None;
+        while let Some(item) = stream_empty.next().await {
             if let Err(e) = item {
-                got_err = Some(e);
+                empty_err = Some(e);
             }
         }
-        assert_eq!(got_err.unwrap().kind(), ErrorKind::Unavailable);
+        assert_eq!(empty_err.unwrap().kind(), ErrorKind::Unavailable);
+
+        // 5) Non-image stream containing only inlineData and no text also fails as Unavailable.
+        let mut stream_img_only = client
+            .generate_stream(GeminiRequest {
+                model: "gemini-4-neon",
+                variant: None,
+                instructions: &[],
+                messages: &msgs,
+                image_opts: None,
+            })
+            .await
+            .unwrap();
+        let mut img_only_err = None;
+        while let Some(item) = stream_img_only.next().await {
+            if let Err(e) = item {
+                img_only_err = Some(e);
+            }
+        }
+        assert_eq!(img_only_err.unwrap().kind(), ErrorKind::Unavailable);
+
         srv.await.unwrap();
     }
 }

@@ -281,6 +281,7 @@ fn check_gemini_error(err: Option<&GeminiErrorPayload>) -> Result<()> {
 
 pub(super) struct SseChunkState {
     pub(super) model: String,
+    pub(super) allow_images: bool,
     pub(super) saw_candidate: bool,
     pub(super) guard: StreamFinishGuard,
     pub(super) last_usage: Option<Usage>,
@@ -288,9 +289,10 @@ pub(super) struct SseChunkState {
 }
 
 impl SseChunkState {
-    pub(super) fn new(model: String) -> Self {
+    pub(super) fn new(model: String, allow_images: bool) -> Self {
         Self {
             model,
+            allow_images,
             saw_candidate: false,
             guard: StreamFinishGuard::default(),
             last_usage: None,
@@ -324,6 +326,7 @@ impl SseChunkState {
 pub(super) fn parse_full_response(
     req_model: &str,
     resp: GeminiResponse<'_>,
+    allow_images: bool,
 ) -> Result<GenerateOutput> {
     check_gemini_error(resp.error.as_ref())?;
     if let Some(fb) = resp.prompt_feedback.as_ref()
@@ -354,7 +357,8 @@ pub(super) fn parse_full_response(
             if !part.text.is_empty() {
                 text.push_str(&part.text);
             }
-            if let Some(inline) = &part.inline_data
+            if allow_images
+                && let Some(inline) = &part.inline_data
                 && !inline.data.is_empty()
             {
                 let ct = rb_core::media::normalize_mime(&inline.mime_type);
@@ -435,7 +439,8 @@ pub(super) fn parse_sse_chunk(
                     st.guard.record_text(&part.text);
                     events.push(ProviderEvent::Delta(part.text.into_owned()));
                 }
-                if let Some(inline) = part.inline_data
+                if st.allow_images
+                    && let Some(inline) = part.inline_data
                     && !inline.data.is_empty()
                 {
                     let ct = rb_core::media::normalize_mime(&inline.mime_type);
@@ -499,7 +504,7 @@ mod tests {
         assert!(supports_image_search_grounding("gemini-nano-banana-3"));
         assert!(!supports_image_search_grounding("gemini-2.5-flash-image"));
 
-        let mut st = SseChunkState::new("gemini-2.5-pro".to_string());
+        let mut st = SseChunkState::new("gemini-2.5-pro".to_string(), false);
         let mut evs = Vec::new();
         parse_sse_chunk(
             r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"hello!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7},"modelVersion":"gemini-2.5-pro-001"}"#,
@@ -514,7 +519,7 @@ mod tests {
         assert_eq!(st.last_usage.as_ref().unwrap().total_tokens, 7);
         assert!(st.finish().is_ok());
 
-        let mut err_st = SseChunkState::new("gemini-2.5-pro".to_string());
+        let mut err_st = SseChunkState::new("gemini-2.5-pro".to_string(), false);
         let err = parse_sse_chunk(
             r#"{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#,
             &mut err_st,
@@ -526,7 +531,7 @@ mod tests {
 
     #[test]
     fn mid_stream_and_buffered_safety_blocks_override_partial_text() {
-        let mut st = SseChunkState::new("gemini-2.5-flash".to_string());
+        let mut st = SseChunkState::new("gemini-2.5-flash".to_string(), false);
         let mut evs = Vec::new();
         parse_sse_chunk(
             r#"{"candidates":[{"content":{"parts":[{"text":"partial answer "}]}}]}"#,
@@ -547,7 +552,7 @@ mod tests {
             r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"RECITATION"}]}"#,
         )
         .unwrap();
-        let full_err = parse_full_response("gemini-2.5-flash", full).unwrap_err();
+        let full_err = parse_full_response("gemini-2.5-flash", full, false).unwrap_err();
         assert_eq!(full_err.kind(), ErrorKind::InvalidInput);
     }
 }
