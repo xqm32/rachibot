@@ -66,12 +66,17 @@ impl TestApp {
     }
 
     pub fn db(&self) -> &Db {
-        self.engine.db()
+        self.engine.db().sync_db()
     }
 
     /// Builds an Axum [`Router`] backed by this fixture's [`Engine`].
     pub fn router(&self) -> Router {
         build_router(AppState::new(Arc::clone(&self.engine)))
+    }
+
+    /// Builds an Axum [`Router`] sharing `cancel` for testing draining behavior.
+    pub fn router_with_cancel(&self, cancel: tokio_util::sync::CancellationToken) -> Router {
+        build_router(AppState::with_cancel(Arc::clone(&self.engine), cancel))
     }
 
     /// Executes a command/prompt as default test user `"u1"` in DM.

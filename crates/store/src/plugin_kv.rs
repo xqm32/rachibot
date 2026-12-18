@@ -101,12 +101,12 @@ impl<'a> RawNamespace<'a> {
         })
     }
 
-    /// Lists non-expired entries under `scope` ordered by key ascending.
+    /// Lists up to 1,000 non-expired entries under `scope` ordered by key ascending.
     pub fn list_scope(&self, scope: &str, now_unix: i64) -> Result<Vec<PluginEntry>> {
-        self.list_prefix(scope, "", usize::MAX, now_unix)
+        self.list_prefix(scope, "", 1_000, now_unix)
     }
 
-    /// Lists non-expired entries under `(scope, prefix)` ordered by key ascending up to `limit`.
+    /// Lists non-expired entries under `(scope, prefix)` ordered by key ascending up to `limit` (max 10,000).
     pub fn list_prefix(
         &self,
         scope: &str,
@@ -117,7 +117,7 @@ impl<'a> RawNamespace<'a> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let capped = i64::try_from(limit).unwrap_or(i64::MAX);
+        let capped = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
         self.db.with_read_conn(|conn| {
             let mut out = Vec::new();
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PluginEntry> {
@@ -284,7 +284,8 @@ impl ScopeTx<'_, '_> {
                  FROM plugin_kv
                  WHERE ns = ?1 AND scope = ?2
                    AND (expires_at IS NULL OR expires_at > ?3)
-                 ORDER BY key ASC",
+                 ORDER BY key ASC
+                 LIMIT 1000",
             )
             .map_err(sqlite_err("prepare scope_tx list_scope"))?;
         let rows = stmt
@@ -437,7 +438,13 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
                     KvMutation::Set(next) => Some(Some(
                         serde_json::to_string(&next).map_err(|e| encode_err(ns, e))?,
                     )),
-                    KvMutation::Delete => Some(None),
+                    KvMutation::Delete => {
+                        if raw.is_some() {
+                            Some(None)
+                        } else {
+                            None
+                        }
+                    }
                 };
                 Ok((encoded, out))
             })
@@ -461,12 +468,13 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
                 };
                 let out = f(&mut val)?;
                 let serialized = match val {
-                    Some(ref inner) => {
-                        Some(serde_json::to_string(inner).map_err(|e| encode_err(ns, e))?)
-                    }
+                    Some(ref inner) => Some(Some(
+                        serde_json::to_string(inner).map_err(|e| encode_err(ns, e))?,
+                    )),
+                    None if raw.is_some() => Some(None),
                     None => None,
                 };
-                Ok((Some(serialized), out))
+                Ok((serialized, out))
             })
     }
 

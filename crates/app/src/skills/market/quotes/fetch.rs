@@ -1,14 +1,14 @@
 //! Upstream quote fetchers (Yahoo Finance + `EastMoney` fallback for CN/HK equities).
 
+use crate::infra::HttpClients;
 use futures_util::future::join_all;
 use rb_core::i18n::{self, Locale};
 use rb_core::{DomainError, Result};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use super::MARKET_TEXT;
 use super::parse::QuoteQuery;
-use crate::skills::net::{BROWSER_UA, fetch_json, percent_encode_component};
+use crate::skills::net::{BROWSER_UA, fetch_public_json, percent_encode_component};
 
 const YAHOO_CHART_BASE: &str = "https://query1.finance.yahoo.com/v8/finance/chart";
 const EASTMONEY_QUOTE_URL: &str = "https://push2.eastmoney.com/api/qt/stock/get";
@@ -128,14 +128,18 @@ struct EastMoneyData {
     f170: f64,
 }
 
-async fn fetch_single_quote(client: &Client, loc: Locale, q: &QuoteQuery) -> Result<MarketQuote> {
+async fn fetch_single_quote(
+    http: &HttpClients,
+    loc: Locale,
+    q: &QuoteQuery,
+) -> Result<MarketQuote> {
     let txt = MARKET_TEXT.get(loc);
     let url = format!(
         "{YAHOO_CHART_BASE}/{}?interval=1d&range=1d&includePrePost=true",
         percent_encode_component(&q.symbol)
     );
-    let yahoo_res = fetch_json::<YahooChartResp>(
-        client,
+    let yahoo_res = fetch_public_json::<YahooChartResp>(
+        http,
         &url,
         &[("User-Agent", BROWSER_UA), ("Accept", "application/json")],
     )
@@ -199,7 +203,7 @@ async fn fetch_single_quote(client: &Client, loc: Locale, q: &QuoteQuery) -> Res
         percent_encode_component(&q.eastmoney_secid)
     );
     if let Ok(resp) =
-        fetch_json::<EastMoneyResp>(client, &em_url, &[("User-Agent", BROWSER_UA)]).await
+        fetch_public_json::<EastMoneyResp>(http, &em_url, &[("User-Agent", BROWSER_UA)]).await
         && let Some(d) = resp.data
         && d.f43 > 0.0
     {
@@ -242,13 +246,13 @@ async fn fetch_single_quote(client: &Client, loc: Locale, q: &QuoteQuery) -> Res
 }
 
 pub(crate) async fn fetch_quotes(
-    client: &Client,
+    http: &HttpClients,
     loc: Locale,
     queries: &[QuoteQuery],
 ) -> Result<Vec<MarketQuote>> {
     let futs: Vec<_> = queries
         .iter()
-        .map(|q| fetch_single_quote(client, loc, q))
+        .map(|q| fetch_single_quote(http, loc, q))
         .collect();
     let results = join_all(futs).await;
     let mut out = Vec::with_capacity(results.len());

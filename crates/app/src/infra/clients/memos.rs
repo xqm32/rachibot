@@ -120,13 +120,26 @@ impl MemosClient {
         Ok(())
     }
 
-    /// Fetches the content of an existing memo.
+    /// Fetches the content of an existing memo using configured bearer auth.
     pub async fn get_content(&self, name: &str) -> Result<String> {
         self.require_configured()?;
         let clean = validate_memo_name(name)?;
         let path = format!("/api/{clean}");
         let resp: MemoResponse = self
             .do_json(reqwest::Method::GET, &path, None::<&MemoPayload<'_>>)
+            .await?;
+        Ok(resp.content)
+    }
+
+    /// Fetches the content of a public memo without requiring `MEMOS_TOKEN` or sending Bearer auth.
+    pub async fn get_public_content(&self, name: &str) -> Result<String> {
+        if self.base_url.is_empty() {
+            return Err(service_not_configured("Memos"));
+        }
+        let clean = validate_memo_name(name)?;
+        let path = format!("/api/{clean}");
+        let resp: MemoResponse = self
+            .do_json_with_auth(reqwest::Method::GET, &path, None::<&MemoPayload<'_>>, false)
             .await?;
         Ok(resp.content)
     }
@@ -144,12 +157,22 @@ impl MemosClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<T> {
+        self.do_json_with_auth(method, path, body, true).await
+    }
+
+    async fn do_json_with_auth<B: Serialize, T: for<'de> Deserialize<'de> + Default>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&B>,
+        send_auth: bool,
+    ) -> Result<T> {
         let url = format!("{}{path}", self.base_url);
         let mut req = self
             .http
             .request(method.clone(), &url)
             .timeout(std::time::Duration::from_secs(10));
-        if !self.token.is_empty() {
+        if send_auth && !self.token.is_empty() {
             req = req.bearer_auth(self.token.as_str());
         }
         if let Some(payload) = body {
@@ -191,6 +214,8 @@ pub fn validate_memo_name(name: &str) -> Result<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::i18n::Locale;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -209,5 +234,34 @@ mod tests {
         let c = MemosClient::new("https://memos.example.com/", "tok", Client::new());
         assert!(c.configured());
         assert_eq!(c.memo_url("memos/42"), "https://memos.example.com/memos/42");
+    }
+
+    #[tokio::test]
+    async fn get_public_content_omits_auth_and_works_without_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_head = String::from_utf8_lossy(&buf[..n]);
+            assert!(!req_head.to_ascii_lowercase().contains("authorization:"));
+            let body = r#"{"name":"memos/42","content":"public memo"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let c = MemosClient::new(format!("http://{addr}"), "secret-tok", Client::new());
+        assert_eq!(
+            c.get_public_content("memos/42").await.unwrap(),
+            "public memo"
+        );
+        srv.await.unwrap();
+
+        let no_tok = MemosClient::new(format!("http://{addr}"), "", Client::new());
+        assert!(no_tok.get_content("memos/42").await.is_err());
     }
 }

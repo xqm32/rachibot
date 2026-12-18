@@ -10,7 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::edge::http::AppState;
-use crate::edge::http::command::secret_equals;
+use crate::edge::http::command::{NotDraining, secret_equals};
 use crate::edge::http::error::HttpError;
 use crate::edge::telegram::TelegramBot;
 use crate::edge::telegram::types::Update;
@@ -60,6 +60,7 @@ pub fn is_valid_bot_webhook_token(token: &str) -> bool {
 /// Handles Telegram Bot webhook updates (`POST /<bot_token>`).
 pub async fn handle_telegram_webhook(
     _auth: TelegramWebhookAuth,
+    _not_draining: NotDraining,
     State(bot): State<Option<Arc<TelegramBot>>>,
     body: Body,
 ) -> std::result::Result<Response, HttpError> {

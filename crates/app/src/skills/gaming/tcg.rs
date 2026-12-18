@@ -109,8 +109,8 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TCG_TEXT);
     let raw_urls = ctx
         .db()
-        .entries()
-        .get(EntryKind::Cfg, "urls")?
+        .read(|db| db.entries().get(EntryKind::Cfg, "urls"))
+        .await?
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| DomainError::not_found(txt.rooms_not_configured))?;
 
@@ -201,7 +201,11 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     let mut sections = Vec::new();
-    if let Ok(Some(ann)) = ctx.db().entries().get(EntryKind::Prompt, "announcement") {
+    if let Ok(Some(ann)) = ctx
+        .db()
+        .read(|db| db.entries().get(EntryKind::Prompt, "announcement"))
+        .await
+    {
         let trimmed = ann.trim();
         if !trimmed.is_empty() && trimmed != "🈚️" {
             sections.push(trimmed.to_string());

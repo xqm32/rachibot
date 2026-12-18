@@ -1,9 +1,9 @@
 //! Stage-1 command/pattern and Stage-2 tag dispatch for compiled [`SkillId`]s.
 
-use rb_core::Result;
 use rb_core::dsl::Invocation;
-use rb_core::i18n::Locale;
+use rb_core::i18n::{Locale, LocaleTable};
 use rb_core::media::split_first_word;
+use rb_core::{DomainError, ErrorKind, Result};
 use tracing::Instrument as _;
 
 use crate::infra::Runtime;
@@ -13,12 +13,87 @@ use crate::skills::{dev, market};
 
 const PATTERN_COMMAND_PREFIXES: &[&str] = &["fx"];
 
-/// Decoded action from an interactive button callback payload.
+static INVALID_CALLBACK_SIGNATURE: LocaleTable<&'static str> = LocaleTable {
+    zh: &"按钮签名无效或已过期，请重新执行命令后再试",
+    en: &"Invalid or expired action button signature; please re-run the command",
+};
+
+fn is_valid_short_mac(mac: &str) -> bool {
+    mac.len() == 11
+        && mac
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Closed typed action decoded from an interactive button callback payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackAction {
-    Command(String),
-    FollowupCommand(String),
-    TodoComplete { group_mode: bool, id: i64 },
+    VoteCast {
+        option: usize,
+    },
+    VoteStatus,
+    TodoComplete {
+        group_mode: bool,
+        id: i64,
+        mac: String,
+    },
+    TodoList {
+        group_mode: bool,
+    },
+    LogPresign {
+        index: usize,
+    },
+    HistoryRollback {
+        target: String,
+        version: i64,
+        mac: String,
+    },
+}
+
+impl CallbackAction {
+    /// Returns `true` for follow-up callbacks that deliver a separate message rather than editing in-place.
+    #[must_use]
+    pub const fn is_followup(&self) -> bool {
+        matches!(self, Self::LogPresign { .. })
+    }
+
+    /// Verifies any callback HMAC signature and lowers the action into its safe command string,
+    /// returning `Ok(None)` for `TodoComplete` (handled directly by [`complete_todo_callback`]).
+    pub fn into_verified_command(
+        self,
+        rt: &Runtime,
+        qq: &str,
+        group: &str,
+        loc: Locale,
+    ) -> Result<Option<String>> {
+        match self {
+            Self::VoteCast { option } => Ok(Some(format!("vote {option}"))),
+            Self::VoteStatus => Ok(Some("vote status".to_string())),
+            Self::TodoList { group_mode } => Ok(Some(if group_mode {
+                "todo group".to_string()
+            } else {
+                "todo".to_string()
+            })),
+            Self::LogPresign { index } => Ok(Some(format!("log {index}"))),
+            Self::HistoryRollback {
+                target,
+                version,
+                mac,
+            } => {
+                let payload = crate::skills::core::kv::history_rollback_mac_payload(
+                    qq, group, &target, version,
+                );
+                if !rt.verify_callback(&payload, &mac) {
+                    return Err(DomainError::i18n(ErrorKind::Forbidden, |l| {
+                        *INVALID_CALLBACK_SIGNATURE.get(l)
+                    })
+                    .with_locale(loc));
+                }
+                Ok(Some(format!("history {target} rollback {version}")))
+            }
+            Self::TodoComplete { .. } => Ok(None),
+        }
+    }
 }
 
 /// Returns `true` when `word` matches a registered Stage-1 command, Stage-2 tag, or pattern command.
@@ -33,39 +108,59 @@ pub fn is_known_command(word: &str) -> bool {
 /// Decodes interactive button callback payloads into a typed [`CallbackAction`].
 pub fn decode_callback_action(data: &str) -> Option<CallbackAction> {
     if let Some(arg) = data.strip_prefix("v:") {
-        return Some(CallbackAction::Command(format!("vote {arg}")));
+        if arg == "status" {
+            return Some(CallbackAction::VoteStatus);
+        }
+        let option = arg.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        return Some(CallbackAction::VoteCast { option });
     }
     if let Some(rest) = data.strip_prefix("t:") {
-        if let Some(id) = rest
-            .strip_prefix("d:")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|&id| id > 0)
-        {
-            return Some(CallbackAction::TodoComplete {
-                group_mode: false,
-                id,
-            });
+        if rest == "ls" {
+            return Some(CallbackAction::TodoList { group_mode: false });
         }
-        return (rest == "ls").then(|| CallbackAction::Command("todo".to_string()));
+        let (id_str, mac) = rest.strip_prefix("d:")?.split_once(':')?;
+        let id = id_str.parse::<i64>().ok().filter(|&n| n > 0)?;
+        return is_valid_short_mac(mac).then(|| CallbackAction::TodoComplete {
+            group_mode: false,
+            id,
+            mac: mac.to_string(),
+        });
     }
     if let Some(rest) = data.strip_prefix("tg:") {
-        if let Some(id) = rest
-            .strip_prefix("d:")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|&id| id > 0)
-        {
-            return Some(CallbackAction::TodoComplete {
-                group_mode: true,
-                id,
-            });
+        if rest == "ls" {
+            return Some(CallbackAction::TodoList { group_mode: true });
         }
-        return (rest == "ls").then(|| CallbackAction::Command("todo group".to_string()));
+        let (id_str, mac) = rest.strip_prefix("d:")?.split_once(':')?;
+        let id = id_str.parse::<i64>().ok().filter(|&n| n > 0)?;
+        return is_valid_short_mac(mac).then(|| CallbackAction::TodoComplete {
+            group_mode: true,
+            id,
+            mac: mac.to_string(),
+        });
     }
-    if let Some(s) = data.strip_prefix("fcmd:") {
-        return Some(CallbackAction::FollowupCommand(s.to_string()));
+    if let Some(idx_str) = data.strip_prefix("log:") {
+        let index = idx_str.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        return Some(CallbackAction::LogPresign { index });
     }
-    data.strip_prefix("cmd:")
-        .map(|s| CallbackAction::Command(s.to_string()))
+    if let Some(rest) = data.strip_prefix("hr:") {
+        let (ver_str, after_ver) = rest.split_once(':')?;
+        let version = ver_str.parse::<i64>().ok().filter(|&v| v > 0)?;
+        let (mac, raw_key) = after_ver.split_once(':')?;
+        if !is_valid_short_mac(mac)
+            || raw_key.is_empty()
+            || raw_key
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return None;
+        }
+        return Some(CallbackAction::HistoryRollback {
+            target: raw_key.to_string(),
+            version,
+            mac: mac.to_string(),
+        });
+    }
+    None
 }
 
 /// Resolves a Stage-1 command trigger by first word without allocating or touching I/O.
@@ -252,21 +347,20 @@ pub async fn enrich_inline_context(
     let inline_tickers = market::quotes::extract_market_tokens(msg, MAX_ENRICH_TICKERS);
     if !inline_tickers.is_empty()
         && let Some(block) =
-            market::quotes::format_inline_market_context(&rt.http.trusted, locale, &inline_tickers)
-                .await
+            market::quotes::format_inline_market_context(&rt.http, locale, &inline_tickers).await
     {
         patch.extra_parts.push(rb_core::Part::text(block));
     }
 }
 
 /// Extension Host hook rendering the bare `>` context-memory status panel.
-pub fn inspect_bare_context(
+pub async fn inspect_bare_context(
     rt: &Runtime,
     inv: &Invocation,
     locale: Locale,
     now_unix: i64,
 ) -> Result<rb_core::Reply> {
-    crate::skills::core::pref::inspect_context(&rt.db, inv, locale, now_unix)
+    crate::skills::core::pref::inspect_context_async(&rt.db, inv, locale, now_unix).await
 }
 
 /// Extension Host hook completing an interactive Todo button callback without blocking the async reactor.
@@ -276,30 +370,64 @@ pub async fn complete_todo_callback(
     group: String,
     group_mode: bool,
     id: i64,
+    mac: String,
 ) -> Result<rb_core::Reply> {
-    tokio::task::spawn_blocking(move || {
+    let owner = if qq.is_empty() { &group } else { &qq };
+    let group_scope = if group.is_empty() {
+        format!("dm:{qq}")
+    } else {
+        group.clone()
+    };
+    let scope = crate::skills::collab::todo::todo_scope(owner, &group_scope, group_mode);
+    let payload = crate::skills::collab::todo::todo_complete_mac_payload(&scope, id);
+    if !rt.verify_callback(&payload, &mac) {
+        let qq_loc = qq.clone();
+        let group_loc = group.clone();
         let loc = rt
             .db
-            .prefs()
-            .effective(rb_core::SessionKey {
-                qq: &qq,
-                group: &group,
+            .read(move |db| {
+                Ok(db
+                    .prefs()
+                    .effective(rb_core::SessionKey {
+                        qq: &qq_loc,
+                        group: &group_loc,
+                    })
+                    .ok()
+                    .and_then(|p| p.lang)
+                    .unwrap_or_default())
             })
-            .ok()
-            .and_then(|p| p.lang)
+            .await
             .unwrap_or_default();
-        crate::skills::collab::todo::complete_from_button(
-            &rt.db,
-            &qq,
-            &group,
-            group_mode,
-            id,
-            loc,
-            rb_core::time::now_unix_secs(),
-        )
-    })
-    .await
-    .map_err(|e| rb_core::DomainError::internal(format!("todo callback task failed: {e}")))?
+        return Err(DomainError::i18n(ErrorKind::Forbidden, |l| {
+            *INVALID_CALLBACK_SIGNATURE.get(l)
+        })
+        .with_locale(loc));
+    }
+
+    let rt_for_btn = std::sync::Arc::clone(&rt);
+    rt.db
+        .write(move |db| {
+            let loc = db
+                .prefs()
+                .effective(rb_core::SessionKey {
+                    qq: &qq,
+                    group: &group,
+                })
+                .ok()
+                .and_then(|p| p.lang)
+                .unwrap_or_default();
+            crate::skills::collab::todo::complete_from_button(
+                &rt_for_btn,
+                db,
+                &qq,
+                &group,
+                group_mode,
+                id,
+                loc,
+                rb_core::time::now_unix_secs(),
+            )
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -361,25 +489,41 @@ mod tests {
         assert_eq!(lookup_trigger_for_message("list models llama"), None);
         assert_eq!(lookup_trigger_for_message("你好"), None);
         assert_eq!(SkillId::from_trigger("nonexistent"), None);
+        assert_eq!(decode_callback_action("t:d:3"), None);
         assert_eq!(
-            decode_callback_action("t:d:3"),
+            decode_callback_action("t:d:3:AAAAAAAAAAA"),
             Some(CallbackAction::TodoComplete {
                 group_mode: false,
                 id: 3,
+                mac: "AAAAAAAAAAA".to_string(),
             })
         );
         assert_eq!(
             decode_callback_action("tg:ls"),
-            Some(CallbackAction::Command("todo group".to_string()))
+            Some(CallbackAction::TodoList { group_mode: true })
         );
         assert_eq!(
             decode_callback_action("v:2"),
-            Some(CallbackAction::Command("vote 2".to_string()))
+            Some(CallbackAction::VoteCast { option: 2 })
         );
         assert_eq!(
-            decode_callback_action("fcmd:log 1"),
-            Some(CallbackAction::FollowupCommand("log 1".to_string()))
+            decode_callback_action("v:status"),
+            Some(CallbackAction::VoteStatus)
         );
+        assert_eq!(
+            decode_callback_action("log:1"),
+            Some(CallbackAction::LogPresign { index: 1 })
+        );
+        assert_eq!(
+            decode_callback_action("hr:1:AAAAAAAAAAA:#sys"),
+            Some(CallbackAction::HistoryRollback {
+                target: "#sys".to_string(),
+                version: 1,
+                mac: "AAAAAAAAAAA".to_string(),
+            })
+        );
+        assert_eq!(decode_callback_action("cmd:set /x /g"), None);
+        assert_eq!(decode_callback_action("fcmd:log 1"), None);
     }
 
     #[tokio::test]

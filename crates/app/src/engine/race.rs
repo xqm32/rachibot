@@ -53,18 +53,25 @@ fn detached_memo_body(reply: &Reply) -> Cow<'_, str> {
     }
 }
 
+/// Effective foreground, detach, and detached-background execution ceilings for an AI turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnDeadlines {
+    pub detach_timeout: Duration,
+    pub foreground_hard: Duration,
+    pub background_hard: Duration,
+}
+
 /// Executes an AI plan through the unified [`stream_ai_with_race`] pipeline, collecting
 /// terminal [`TurnEvent::Done`] or [`TurnEvent::Detached`] into a buffered [`Reply`].
 pub(crate) async fn execute_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
     plan: ExecutionPlan,
-    detach_timeout: Duration,
-    hard_timeout: Duration,
+    deadlines: TurnDeadlines,
 ) -> Result<Reply> {
     let loc = plan.locale();
     let (tx, mut rx) = mpsc::channel::<Result<TurnEvent>>(STREAM_CHANNEL_CAPACITY);
-    let drive = stream_ai_with_race(rt, tasks, plan, detach_timeout, hard_timeout, tx);
+    let drive = stream_ai_with_race(rt, tasks, plan, deadlines, tx);
     let collect = async {
         while let Some(item) = rx.recv().await {
             match item {
@@ -142,14 +149,13 @@ async fn drain_ready_stream_events(
     }
 }
 
-/// Streams an AI plan under `detach_timeout` / `hard_timeout` with `#memo` archival,
-/// background Memos archival, and timeout detach onto a Memos link. Returns `true` if the turn completed or detached cleanly.
+/// Streams an AI plan under [`TurnDeadlines`] with `#memo` archival, background Memos
+/// archival, and timeout detach onto a Memos link. Returns `true` if completed or detached cleanly.
 pub(crate) async fn stream_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
     plan: ExecutionPlan,
-    detach_timeout: Duration,
-    hard_timeout: Duration,
+    deadlines: TurnDeadlines,
     tx: mpsc::Sender<Result<TurnEvent>>,
 ) -> bool {
     let loc = plan.locale();
@@ -177,13 +183,15 @@ pub(crate) async fn stream_ai_with_race(
     );
     let mut abort_guard = AbortOnDrop(Some(handle));
     let start = tokio::time::Instant::now();
-    let hard_at = start + hard_timeout;
-    let detach_at = start + detach_timeout.min(hard_timeout);
-    let mut detach_attempted = !rt.memos.configured() || hard_timeout <= detach_timeout;
+    let fg_hard_at = start + deadlines.foreground_hard;
+    let bg_hard_at = start + deadlines.background_hard;
+    let detach_at = start + deadlines.detach_timeout.min(deadlines.foreground_hard);
+    let mut detach_attempted =
+        !rt.memos.configured() || deadlines.foreground_hard <= deadlines.detach_timeout;
     let detach_sleep = tokio::time::sleep_until(detach_at);
-    let hard_sleep = tokio::time::sleep_until(hard_at);
+    let fg_hard_sleep = tokio::time::sleep_until(fg_hard_at);
     tokio::pin!(detach_sleep);
-    tokio::pin!(hard_sleep);
+    tokio::pin!(fg_hard_sleep);
 
     loop {
         tokio::select! {
@@ -235,81 +243,91 @@ pub(crate) async fn stream_ai_with_race(
                     }
                     StreamDrainOutcome::Pending => {}
                 }
-                let placeholder = *MEMO_PENDING.get(loc);
-                if let Ok(Ok(memo_name)) = tokio::time::timeout(
-                    MEMO_DETACH_CREATE_TIMEOUT,
-                    rt.memos.create(placeholder),
-                )
-                .await
-                {
-                    let mut bg_guard = AbortOnDrop(abort_guard.0.take());
-                    let bg_deadline = hard_at;
-                    let memo_url = rt.memos.memo_url(&memo_name);
-                    let rt_drain = Arc::clone(&rt);
-                    tasks.spawn(
-                        async move {
-                            loop {
-                                match tokio::time::timeout_at(bg_deadline, inner_rx.recv()).await {
-                                    Ok(Some(Ok(TurnEvent::Done(reply)))) => {
-                                        bg_guard.disarm();
-                                        let body = detached_memo_body(&reply);
-                                        let _ = patch_memo_with_retry(
-                                            &rt_drain.memos,
-                                            &memo_name,
-                                            &body,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    Ok(Some(Err(err))) => {
-                                        bg_guard.disarm();
-                                        let err_msg = format!("❌ {}", err.render(loc));
-                                        let _ = patch_memo_with_retry(
-                                            &rt_drain.memos,
-                                            &memo_name,
-                                            &err_msg,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    Ok(Some(Ok(_))) => {}
-                                    Ok(None) => {
-                                        bg_guard.disarm();
-                                        let err_msg =
-                                            format!("❌ {}", *TIMEOUT_UNAVAILABLE.get(loc));
-                                        let _ = patch_memo_with_retry(
-                                            &rt_drain.memos,
-                                            &memo_name,
-                                            &err_msg,
-                                        )
-                                        .await;
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        drop(bg_guard);
-                                        let err_msg =
-                                            format!("❌ {}", *TIMEOUT_UNAVAILABLE.get(loc));
-                                        let _ = patch_memo_with_retry(
-                                            &rt_drain.memos,
-                                            &memo_name,
-                                            &err_msg,
-                                        )
-                                        .await;
-                                        break;
+                if let Some(memo_guard) = rt.active_memo_jobs.acquire() {
+                    let placeholder = *MEMO_PENDING.get(loc);
+                    if let Ok(Ok(memo_name)) = tokio::time::timeout(
+                        MEMO_DETACH_CREATE_TIMEOUT,
+                        rt.memos.create(placeholder),
+                    )
+                    .await
+                    {
+                        rt.record_bot_memo(&memo_name).await;
+                        let mut bg_guard = AbortOnDrop(abort_guard.0.take());
+                        let memo_url = rt.memos.memo_url(&memo_name);
+                        let rt_drain = Arc::clone(&rt);
+                        tasks.spawn(
+                            AssertUnwindSafe(async move {
+                                let _memo_guard = memo_guard;
+                                loop {
+                                    match tokio::time::timeout_at(bg_hard_at, inner_rx.recv()).await {
+                                        Ok(Some(Ok(TurnEvent::Done(reply)))) => {
+                                            bg_guard.disarm();
+                                            let body = detached_memo_body(&reply);
+                                            let _ = patch_memo_with_retry(
+                                                &rt_drain.memos,
+                                                &memo_name,
+                                                &body,
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                        Ok(Some(Err(err))) => {
+                                            bg_guard.disarm();
+                                            let err_msg = format!("❌ {}", err.render(loc));
+                                            let _ = patch_memo_with_retry(
+                                                &rt_drain.memos,
+                                                &memo_name,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                        Ok(Some(Ok(_))) => {}
+                                        Ok(None) => {
+                                            bg_guard.disarm();
+                                            let err_msg =
+                                                format!("❌ {}", *TIMEOUT_UNAVAILABLE.get(loc));
+                                            let _ = patch_memo_with_retry(
+                                                &rt_drain.memos,
+                                                &memo_name,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            drop(bg_guard);
+                                            let err_msg =
+                                                format!("❌ {}", *TIMEOUT_UNAVAILABLE.get(loc));
+                                            let _ = patch_memo_with_retry(
+                                                &rt_drain.memos,
+                                                &memo_name,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                        }
-                        .in_current_span(),
-                    );
-                    return tx.send(Ok(TurnEvent::Detached { memo_url })).await.is_ok();
+                            })
+                            .catch_unwind()
+                            .map(|res| {
+                                if res.is_err() {
+                                    tracing::error!("detached memo background task panicked");
+                                }
+                            })
+                            .in_current_span(),
+                        );
+                        return tx.send(Ok(TurnEvent::Detached { memo_url })).await.is_ok();
+                    }
+                    drop(memo_guard);
                 }
-                if tokio::time::Instant::now() < hard_at {
+                if tokio::time::Instant::now() < fg_hard_at {
                     continue;
                 }
                 break;
             }
-            () = &mut hard_sleep, if detach_attempted => {
+            () = &mut fg_hard_sleep, if detach_attempted => {
                 break;
             }
         }
@@ -354,15 +372,22 @@ async fn finalize_in_time(
         return Ok(reply);
     }
     if want_memo {
-        if let Some(memo_name) = create_memo_with_retry(&rt.memos, &memo_body).await {
+        if let Some(memo_name) = create_memo_once(&rt, &memo_body).await {
             let prefix = format!("📝 {}", rt.memos.memo_url(&memo_name));
             reply = prepend_memo_prefix(reply, &prefix);
         }
-    } else {
+    } else if let Some(memo_guard) = rt.active_memo_jobs.acquire() {
         tasks.spawn(
-            async move {
-                let _ = create_memo_with_retry(&rt.memos, &memo_body).await;
-            }
+            AssertUnwindSafe(async move {
+                let _memo_guard = memo_guard;
+                let _ = create_memo_once(&rt, &memo_body).await;
+            })
+            .catch_unwind()
+            .map(|res| {
+                if res.is_err() {
+                    tracing::error!("archive memo background task panicked");
+                }
+            })
             .in_current_span(),
         );
     }
@@ -394,38 +419,42 @@ fn prepend_memo_prefix(reply: Reply, prefix: &str) -> Reply {
     }
 }
 
-async fn retry_memo_op<T, F, Fut>(mut op: F) -> Result<T>
+async fn retry_memo_patch<F, Fut>(mut op: F) -> Result<()>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    Fut: std::future::Future<Output = Result<()>>,
 {
-    const DELAYS_MS: [u64; 2] = [200, 600];
-    let mut delays = DELAYS_MS.iter().copied();
+    const MAX_RETRIES: u32 = 2;
+    let mut attempt = 0u32;
     loop {
         match op().await {
-            Ok(val) => return Ok(val),
+            Ok(()) => return Ok(()),
             Err(err) => {
-                let Some(ms) = delays.next() else {
-                    return Err(err);
-                };
-                if !err.spec().retryable {
+                if attempt >= MAX_RETRIES || !err.spec().retryable {
                     return Err(err);
                 }
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+                let delay = crate::infra::http::retry_backoff_with_jitter(
+                    Duration::from_millis(200),
+                    attempt,
+                    Duration::from_secs(2),
+                );
+                attempt += 1;
+                tokio::time::sleep(delay).await;
             }
         }
     }
 }
 
-async fn create_memo_with_retry(memos: &MemosClient, content: &str) -> Option<String> {
-    let Ok(res) =
-        tokio::time::timeout(MEMO_OP_TIMEOUT, retry_memo_op(|| memos.create(content))).await
-    else {
+async fn create_memo_once(rt: &Runtime, content: &str) -> Option<String> {
+    let Ok(res) = tokio::time::timeout(MEMO_OP_TIMEOUT, rt.memos.create(content)).await else {
         tracing::warn!("create archive memo timed out");
         return None;
     };
     match res {
-        Ok(name) => Some(name),
+        Ok(name) => {
+            rt.record_bot_memo(&name).await;
+            Some(name)
+        }
         Err(err) => {
             tracing::warn!(%err, "create archive memo failed");
             None
@@ -436,7 +465,7 @@ async fn create_memo_with_retry(memos: &MemosClient, content: &str) -> Option<St
 async fn patch_memo_with_retry(memos: &MemosClient, memo_name: &str, content: &str) -> bool {
     let Ok(res) = tokio::time::timeout(
         MEMO_OP_TIMEOUT,
-        retry_memo_op(|| memos.patch_content(memo_name, content)),
+        retry_memo_patch(|| memos.patch_content(memo_name, content)),
     )
     .await
     else {
@@ -480,5 +509,15 @@ mod tests {
         assert!(matches!(outcome, StreamDrainOutcome::Finished(false)));
         let err = out_rx.recv().await.unwrap().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn race_skips_detach_when_active_memo_jobs_is_draining() {
+        let mut cfg = Config::default();
+        cfg.memos.url = "http://127.0.0.1:9".to_string();
+        cfg.memos.token = crate::config::Secret::from("tok");
+        let rt = Runtime::new(cfg, Db::open_in_memory().unwrap()).unwrap();
+        rt.active_memo_jobs.begin_drain();
+        assert!(rt.active_memo_jobs.acquire().is_none());
     }
 }

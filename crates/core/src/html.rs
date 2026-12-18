@@ -7,29 +7,53 @@ use html5gum::emitters::callback::{CallbackEmitter, CallbackEvent};
 use html5gum::{IoReader, Span, Tokenizer};
 use smallvec::SmallVec;
 
-const MAX_HTML_STACK_DEPTH: usize = 256;
-const MAX_HTML_OVERFLOW_DEPTH: usize = 1024;
+const MAX_HTML_STACK_DEPTH: usize = 64;
+const MAX_HTML_OVERFLOW_DEPTH: usize = 64;
+const MAX_HTML_TAG_BYTES: usize = 64;
+const MAX_HTML_OUT_BYTES: usize = 1 << 20;
+const MAX_OG_PROP_BYTES: usize = 64;
+const MAX_OG_CONTENT_BYTES: usize = 8192;
+const MAX_OG_HEADER_TOKENS: usize = 4096;
 type TagName = SmallVec<[u8; 16]>;
 
 fn push_utf8_lossy(out: &mut String, bytes: &[u8]) {
+    let avail = MAX_HTML_OUT_BYTES.saturating_sub(out.len());
+    if avail == 0 {
+        return;
+    }
     if let Ok(s) = std::str::from_utf8(bytes) {
-        out.push_str(s);
+        let cap = s.floor_char_boundary(avail);
+        out.push_str(s.get(..cap).unwrap_or(""));
     } else {
-        out.push_str(&String::from_utf8_lossy(bytes));
+        let lossy = String::from_utf8_lossy(bytes);
+        let cap = lossy.floor_char_boundary(avail);
+        out.push_str(lossy.get(..cap).unwrap_or(""));
     }
 }
 
 fn push_compact_utf8_lossy(out: &mut String, bytes: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        for ch in s.chars() {
-            if !ch.is_whitespace() {
-                out.push(ch);
+    if out.len() >= MAX_HTML_OUT_BYTES {
+        return;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => {
+            for ch in s.chars() {
+                if !ch.is_whitespace() {
+                    if out.len() + ch.len_utf8() > MAX_HTML_OUT_BYTES {
+                        break;
+                    }
+                    out.push(ch);
+                }
             }
         }
-    } else {
-        for ch in String::from_utf8_lossy(bytes).chars() {
-            if !ch.is_whitespace() {
-                out.push(ch);
+        Err(_) => {
+            for ch in String::from_utf8_lossy(bytes).chars() {
+                if !ch.is_whitespace() {
+                    if out.len() + ch.len_utf8() > MAX_HTML_OUT_BYTES {
+                        break;
+                    }
+                    out.push(ch);
+                }
             }
         }
     }
@@ -54,9 +78,23 @@ fn is_non_visible_start_tag(tag: &[u8], self_closing: bool) -> bool {
     is_raw_state_non_visible_tag(tag) || (!self_closing && is_data_state_non_visible_tag(tag))
 }
 
+fn copy_bounded_tag(dst: &mut TagName, src: &[u8]) -> bool {
+    dst.clear();
+    let cap = src.len().min(MAX_HTML_TAG_BYTES);
+    dst.extend_from_slice(src.get(..cap).unwrap_or(src));
+    src.len() > MAX_HTML_TAG_BYTES
+}
+
 fn is_block_break_tag(tag: &[u8]) -> bool {
+    let mut lower = [0u8; 10];
+    if tag.len() > lower.len() {
+        return false;
+    }
+    for (dst, &src) in lower.iter_mut().zip(tag) {
+        *dst = src.to_ascii_lowercase();
+    }
     matches!(
-        tag.to_ascii_lowercase().as_slice(),
+        lower.get(..tag.len()).unwrap_or(&[]),
         b"br"
             | b"hr"
             | b"p"
@@ -71,6 +109,7 @@ fn is_block_break_tag(tag: &[u8]) -> bool {
             | b"h4"
             | b"h5"
             | b"h6"
+            | b"title"
             | b"section"
             | b"article"
             | b"blockquote"
@@ -92,6 +131,7 @@ fn is_block_break_tag(tag: &[u8]) -> bool {
 struct TextExtractState {
     out: String,
     cur_tag: TagName,
+    tag_overflow: bool,
     skip_tag: Option<TagName>,
     skip_depth: usize,
     pending_break: bool,
@@ -102,27 +142,34 @@ impl TextExtractState {
     fn handle_event(&mut self, event: &CallbackEvent<'_>) {
         match event {
             CallbackEvent::OpenStartTag { name } => {
-                self.cur_tag.clear();
-                self.cur_tag.extend_from_slice(name);
+                self.tag_overflow = copy_bounded_tag(&mut self.cur_tag, name);
             }
             CallbackEvent::CloseStartTag { self_closing } => {
                 // `html5gum` (`naive_next_state`) enters ScriptData/RawText/PlainText even on self-closing raw tags,
                 // while `<template />` / `<noframes />` stays in `State::Data`.
                 if let Some(active) = &self.skip_tag {
-                    if !*self_closing && active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
+                    if !*self_closing
+                        && !self.tag_overflow
+                        && active.as_slice().eq_ignore_ascii_case(&self.cur_tag)
+                    {
                         self.skip_depth += 1;
                     }
-                } else if is_non_visible_start_tag(&self.cur_tag, *self_closing) {
+                } else if !self.tag_overflow
+                    && is_non_visible_start_tag(&self.cur_tag, *self_closing)
+                {
                     self.skip_tag = Some(self.cur_tag.clone());
                     self.skip_depth = 1;
-                } else if !self.compact && is_block_break_tag(&self.cur_tag) {
+                } else if !self.compact && !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
                     self.pending_break = true;
                 }
                 self.cur_tag.clear();
+                self.tag_overflow = false;
             }
             CallbackEvent::EndTag { name } => {
                 if let Some(active) = &self.skip_tag {
-                    if active.as_slice().eq_ignore_ascii_case(name) {
+                    if name.len() <= MAX_HTML_TAG_BYTES
+                        && active.as_slice().eq_ignore_ascii_case(name)
+                    {
                         self.skip_depth = self.skip_depth.saturating_sub(1);
                         if self.skip_depth == 0 {
                             self.skip_tag = None;
@@ -133,6 +180,9 @@ impl TextExtractState {
                 }
             }
             CallbackEvent::String { value } if self.skip_tag.is_none() => {
+                if self.out.len() >= MAX_HTML_OUT_BYTES {
+                    return;
+                }
                 if self.compact {
                     push_compact_utf8_lossy(&mut self.out, value);
                 } else {
@@ -142,6 +192,7 @@ impl TextExtractState {
                         if !starts_ws
                             && !self.out.is_empty()
                             && !self.out.ends_with(char::is_whitespace)
+                            && self.out.len() < MAX_HTML_OUT_BYTES
                         {
                             self.out.push('\n');
                         }
@@ -229,6 +280,7 @@ struct ByIdState<'a> {
     overflow: Vec<TagName>,
     overflow_depth: usize,
     cur_tag: TagName,
+    tag_overflow: bool,
     skip_tag: Option<TagName>,
     skip_depth: usize,
     reading_start_tag: bool,
@@ -245,8 +297,7 @@ impl ByIdState<'_> {
         }
         match event {
             CallbackEvent::OpenStartTag { name } => {
-                self.cur_tag.clear();
-                self.cur_tag.extend_from_slice(name);
+                self.tag_overflow = copy_bounded_tag(&mut self.cur_tag, name);
                 self.reading_start_tag = true;
                 self.attr_is_id = false;
                 self.saw_id_attr = false;
@@ -272,19 +323,23 @@ impl ByIdState<'_> {
                 self.reading_start_tag = false;
                 self.attr_is_id = false;
                 if let Some(active) = &self.skip_tag {
-                    if !*self_closing && active.as_slice().eq_ignore_ascii_case(&self.cur_tag) {
+                    if !*self_closing
+                        && !self.tag_overflow
+                        && active.as_slice().eq_ignore_ascii_case(&self.cur_tag)
+                    {
                         self.skip_depth += 1;
                     }
                     return;
                 }
-                if is_non_visible_start_tag(&self.cur_tag, *self_closing) {
+                if !self.tag_overflow && is_non_visible_start_tag(&self.cur_tag, *self_closing) {
                     self.skip_tag = Some(self.cur_tag.clone());
                     self.skip_depth = 1;
                     return;
                 }
                 if self.stack.is_empty() {
                     if self.matched_id {
-                        if *self_closing || is_void_html_tag(&self.cur_tag) {
+                        if *self_closing || (!self.tag_overflow && is_void_html_tag(&self.cur_tag))
+                        {
                             self.done = true;
                         } else {
                             self.stack.push(self.cur_tag.clone());
@@ -292,12 +347,14 @@ impl ByIdState<'_> {
                     }
                     return;
                 }
-                if self.overflow_depth == 0
+                if !self.tag_overflow
+                    && self.overflow_depth == 0
                     && let Some(top) = self.overflow.last()
                     && should_implicit_close(top, &self.cur_tag)
                 {
                     self.overflow.pop();
-                } else if self.overflow_depth == 0
+                } else if !self.tag_overflow
+                    && self.overflow_depth == 0
                     && self.overflow.is_empty()
                     && let Some(top) = self.stack.last()
                     && should_implicit_close(top, &self.cur_tag)
@@ -310,11 +367,11 @@ impl ByIdState<'_> {
                     self.stack.pop();
                 }
 
-                if *self_closing || is_void_html_tag(&self.cur_tag) {
+                if *self_closing || (!self.tag_overflow && is_void_html_tag(&self.cur_tag)) {
                     return;
                 }
                 if self.overflow_depth > 0 {
-                    self.overflow_depth += 1;
+                    self.overflow_depth = self.overflow_depth.saturating_add(1);
                     return;
                 }
 
@@ -323,13 +380,15 @@ impl ByIdState<'_> {
                 } else if self.overflow.len() < MAX_HTML_OVERFLOW_DEPTH {
                     self.overflow.push(self.cur_tag.clone());
                 } else {
-                    self.overflow_depth += 1;
+                    self.overflow_depth = self.overflow_depth.saturating_add(1);
                 }
             }
             CallbackEvent::EndTag { name } => {
                 self.reading_start_tag = false;
                 if let Some(active) = &self.skip_tag {
-                    if active.as_slice().eq_ignore_ascii_case(name) {
+                    if name.len() <= MAX_HTML_TAG_BYTES
+                        && active.as_slice().eq_ignore_ascii_case(name)
+                    {
                         self.skip_depth = self.skip_depth.saturating_sub(1);
                         if self.skip_depth == 0 {
                             self.skip_tag = None;
@@ -337,18 +396,27 @@ impl ByIdState<'_> {
                     }
                     return;
                 }
-                if self.stack.is_empty() || is_void_html_tag(name) {
+                if self.stack.is_empty()
+                    || (name.len() <= MAX_HTML_TAG_BYTES && is_void_html_tag(name))
+                {
                     return;
                 }
                 if self.overflow_depth > 0 {
                     self.overflow_depth -= 1;
                     return;
                 }
-                if let Some(idx) = self.overflow.iter().rposition(|t| t.as_slice() == *name) {
+                let match_name = name
+                    .get(..name.len().min(MAX_HTML_TAG_BYTES))
+                    .unwrap_or(name);
+                if let Some(idx) = self
+                    .overflow
+                    .iter()
+                    .rposition(|t| t.as_slice() == match_name)
+                {
                     self.overflow.truncate(idx);
                     return;
                 }
-                if let Some(idx) = self.stack.iter().rposition(|t| t.as_slice() == *name) {
+                if let Some(idx) = self.stack.iter().rposition(|t| t.as_slice() == match_name) {
                     self.stack.truncate(idx);
                     self.overflow.clear();
                     if self.stack.is_empty() {
@@ -360,6 +428,9 @@ impl ByIdState<'_> {
                 if !self.stack.is_empty() && self.skip_tag.is_none() =>
             {
                 push_utf8_lossy(&mut self.out, value);
+                if self.out.len() >= MAX_HTML_OUT_BYTES {
+                    self.done = true;
+                }
             }
             _ => {}
         }
@@ -413,6 +484,7 @@ enum MetaAttr {
     #[default]
     None,
     Property,
+    Name,
     Content,
 }
 
@@ -421,9 +493,15 @@ struct OgImageState {
     in_meta: bool,
     cur_attr: MetaAttr,
     saw_prop: bool,
+    saw_name: bool,
     saw_content: bool,
+    prop_overflow: bool,
+    name_overflow: bool,
+    content_overflow: bool,
     prop: Vec<u8>,
+    name: Vec<u8>,
     content: Vec<u8>,
+    tokens: usize,
     result: Option<String>,
     done: bool,
 }
@@ -435,11 +513,21 @@ impl OgImageState {
         }
         match event {
             CallbackEvent::OpenStartTag { name } => {
+                self.tokens += 1;
+                if self.tokens > MAX_OG_HEADER_TOKENS {
+                    self.done = true;
+                    return;
+                }
                 self.in_meta = name.eq_ignore_ascii_case(b"meta");
                 self.cur_attr = MetaAttr::None;
                 self.saw_prop = false;
+                self.saw_name = false;
                 self.saw_content = false;
+                self.prop_overflow = false;
+                self.name_overflow = false;
+                self.content_overflow = false;
                 self.prop.clear();
+                self.name.clear();
                 self.content.clear();
             }
             CallbackEvent::AttributeName { name } if self.in_meta => {
@@ -449,6 +537,13 @@ impl OgImageState {
                     } else {
                         self.saw_prop = true;
                         self.cur_attr = MetaAttr::Property;
+                    }
+                } else if name.eq_ignore_ascii_case(b"name") {
+                    if self.saw_name {
+                        self.cur_attr = MetaAttr::None;
+                    } else {
+                        self.saw_name = true;
+                        self.cur_attr = MetaAttr::Name;
                     }
                 } else if name.eq_ignore_ascii_case(b"content") {
                     if self.saw_content {
@@ -464,17 +559,41 @@ impl OgImageState {
             CallbackEvent::AttributeValue { value } if self.in_meta => {
                 match self.cur_attr {
                     MetaAttr::Property => {
-                        self.prop.extend_from_slice(value);
+                        let avail = MAX_OG_PROP_BYTES.saturating_sub(self.prop.len());
+                        if value.len() > avail {
+                            self.prop_overflow = true;
+                        } else if !self.prop_overflow {
+                            self.prop.extend_from_slice(value);
+                        }
+                    }
+                    MetaAttr::Name => {
+                        let avail = MAX_OG_PROP_BYTES.saturating_sub(self.name.len());
+                        if value.len() > avail {
+                            self.name_overflow = true;
+                        } else if !self.name_overflow {
+                            self.name.extend_from_slice(value);
+                        }
                     }
                     MetaAttr::Content => {
-                        self.content.extend_from_slice(value);
+                        let avail = MAX_OG_CONTENT_BYTES.saturating_sub(self.content.len());
+                        if value.len() > avail {
+                            self.content_overflow = true;
+                        } else if !self.content_overflow {
+                            self.content.extend_from_slice(value);
+                        }
                     }
                     MetaAttr::None => {}
                 }
                 self.cur_attr = MetaAttr::None;
             }
             CallbackEvent::CloseStartTag { .. } => {
-                if self.in_meta && self.prop == b"og:image" && !self.content.is_empty() {
+                let matched_prop = !self.prop_overflow && self.prop == b"og:image";
+                let matched_name = !self.name_overflow && self.name == b"og:image";
+                if self.in_meta
+                    && (matched_prop || matched_name)
+                    && !self.content_overflow
+                    && !self.content.is_empty()
+                {
                     self.result = Some(String::from_utf8_lossy(&self.content).into_owned());
                     self.done = true;
                 }
@@ -483,6 +602,12 @@ impl OgImageState {
             }
             CallbackEvent::EndTag { name } if name.eq_ignore_ascii_case(b"head") => {
                 self.done = true;
+            }
+            CallbackEvent::EndTag { .. } => {
+                self.tokens += 1;
+                if self.tokens > MAX_OG_HEADER_TOKENS {
+                    self.done = true;
+                }
             }
             _ => {}
         }
@@ -658,6 +783,10 @@ mod tests {
 
         let minified = r"<h1>Heading</h1><p>First.</p><br><p>Second.</p>";
         assert_eq!(extract_text(minified), "Heading\nFirst.\nSecond.");
+
+        let with_title =
+            r"<html><head><title>Page Title</title></head><body><p>Body</p></body></html>";
+        assert_eq!(extract_text(with_title), "Page Title\nBody");
     }
 
     #[test]
@@ -674,6 +803,34 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            extract_og_image(
+                r#"<html><head><meta name="og:image" content="https://example.com/name-og.png"></head></html>"#
+            )
+            .as_deref(),
+            Some("https://example.com/name-og.png")
+        );
+    }
+
+    #[test]
+    fn html_extractors_enforce_nesting_tag_and_output_bounds() {
+        let mut deep = String::from("<div id=\"root\">");
+        for _ in 0..200 {
+            deep.push_str("<span>");
+        }
+        deep.push_str("hello");
+        for _ in 0..200 {
+            deep.push_str("</span>");
+        }
+        deep.push_str("</div>");
+        assert_eq!(extract_element_text_by_id(&deep, "root"), "hello");
+
+        let giant_tag = format!("<{} id=\"x\">safe</{}>", "a".repeat(256), "a".repeat(256));
+        assert_eq!(extract_element_text_by_id(&giant_tag, "x"), "safe");
+
+        let huge_html = format!("<p>{}</p>", "x".repeat(MAX_HTML_OUT_BYTES + 4096));
+        let extracted = extract_text(&huge_html);
+        assert_eq!(extracted.len(), MAX_HTML_OUT_BYTES);
     }
 
     proptest! {

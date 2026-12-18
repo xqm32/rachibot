@@ -4,6 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rb_core::i18n::LocaleTable;
 use rb_core::media::strip_ansi;
+use rb_core::str_ext::percent_encode_path_segment;
 use rb_core::{DomainError, ErrorKind, Result, Usage};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -15,21 +16,6 @@ use crate::infra::providers::GenerateOutput;
 use crate::infra::providers::transport::{
     map_decode_error, map_http_status_error, map_transport_error, read_error_body,
 };
-
-fn encode_path_segment(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[(b >> 4) as usize]));
-            out.push(char::from(HEX[(b & 0x0f) as usize]));
-        }
-    }
-    out
-}
 
 /// Default per-task timeout for `OpenCode` runs (1 hour).
 pub const DEFAULT_OPENCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -241,7 +227,7 @@ impl OpenCodeClient {
             format!("{}\n---\n{}", req.raw_ref, req.raw_msg)
         };
 
-        let escaped_id = encode_path_segment(trimmed_sid);
+        let escaped_id = percent_encode_path_segment(trimmed_sid);
         let prompt_path = format!("/api/session/{escaped_id}/prompt");
         let prompt_budget = Self::remaining_budget(deadline)?;
         let _: serde_json::Value = self

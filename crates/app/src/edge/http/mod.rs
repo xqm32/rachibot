@@ -4,9 +4,10 @@ pub mod command;
 pub mod error;
 pub mod webhooks;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRef, State};
@@ -14,10 +15,14 @@ use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::serve::{Listener, ListenerExt};
 use futures_util::FutureExt as _;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use hyper_util::server::graceful::GracefulShutdown;
 use rb_core::{DomainError, ErrorKind, Result};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
@@ -282,9 +287,12 @@ async fn handle_health() -> impl IntoResponse {
 }
 
 async fn handle_ready(
-    State(engine): State<Arc<Engine>>,
+    State(state): State<AppState>,
 ) -> std::result::Result<impl IntoResponse, HttpError> {
-    match engine.ready() {
+    if state.cancel.is_cancelled() {
+        return Err(HttpError::service_unavailable("server shutting down"));
+    }
+    match state.engine.ready().await {
         Ok(()) => Ok((
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -297,18 +305,80 @@ async fn handle_ready(
     }
 }
 
-/// Starts the Axum HTTP server on `0.0.0.0:<PORT>` (plus Discord Gateway when configured) with
-/// graceful shutdown controlled by `cancel`.
-pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
-    let port = engine.config().server.port;
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| DomainError::wrap(ErrorKind::Unavailable, format!("bind {addr}: {e}"), e))?
-        .tap_io(|tcp_stream| {
-            let _ = tcp_stream.set_nodelay(true);
+fn bind_socket_addr(
+    addr: SocketAddr,
+    dual_stack: bool,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    let _ = sock.set_reuse_address(true);
+    if addr.is_ipv6() && dual_stack {
+        let _ = sock.set_only_v6(false);
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&SockAddr::from(addr))?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    tokio::net::TcpListener::from_std(std_listener)
+}
+
+fn parse_bind_target(raw: &str, default_port: u16) -> std::result::Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    Err(format!("invalid BIND_ADDR `{trimmed}`"))
+}
+
+fn bind_listener(bind_addr: Option<&str>, port: u16) -> Result<tokio::net::TcpListener> {
+    if let Some(raw) = bind_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        let addr = parse_bind_target(raw, port)
+            .map_err(|msg| DomainError::new(ErrorKind::InvalidInput, msg))?;
+        let dual_stack = addr.is_ipv6() && addr.ip().is_unspecified();
+        return bind_socket_addr(addr, dual_stack).map_err(|e| {
+            DomainError::wrap(ErrorKind::Unavailable, format!("bind {addr}: {e}"), e)
         });
-    let bound_addr = listener.local_addr().unwrap_or(addr);
+    }
+    let v6_any = SocketAddr::from(([0u16; 8], port));
+    match bind_socket_addr(v6_any, true) {
+        Ok(listener) => Ok(listener),
+        Err(v6_err) => {
+            let v4_any = SocketAddr::from(([0, 0, 0, 0], port));
+            bind_socket_addr(v4_any, false).map_err(|v4_err| {
+                DomainError::wrap(
+                    ErrorKind::Unavailable,
+                    format!("bind {v6_any} ({v6_err}) / {v4_any} ({v4_err})"),
+                    v4_err,
+                )
+            })
+        }
+    }
+}
+
+/// Starts the Axum HTTP server on `BIND_ADDR` or dual-stack `[::]:<PORT>` (plus Discord Gateway
+/// when configured) with graceful shutdown controlled by `cancel`.
+pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
+    let (drain_budget, _) = engine.config().server.effective_shutdown_budget();
+    serve_with_drain_budget(engine, cancel, drain_budget).await
+}
+
+/// Starts the Axum HTTP server with an explicit HTTP connection graceful-drain budget.
+pub async fn serve_with_drain_budget(
+    engine: Arc<Engine>,
+    cancel: CancellationToken,
+    drain_budget: Duration,
+) -> Result<()> {
+    let srv_cfg = &engine.config().server;
+    let listener = bind_listener(srv_cfg.bind_addr.as_deref(), srv_cfg.port)?;
+    let fallback_addr = SocketAddr::from(([0, 0, 0, 0], srv_cfg.port));
+    let bound_addr = listener.local_addr().unwrap_or(fallback_addr);
     tracing::info!(addr = %bound_addr, "http server listening");
 
     let state = AppState::with_cancel(Arc::clone(&engine), cancel.clone());
@@ -333,10 +403,60 @@ pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()>
     }
     let app = build_router(state);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(cancel.cancelled_owned())
-        .await
-        .map_err(|e| DomainError::wrap(ErrorKind::Internal, format!("axum serve: {e}"), e))
+    let mut conn_builder = AutoConnBuilder::new(TokioExecutor::new());
+    conn_builder
+        .http1()
+        .header_read_timeout(Duration::from_secs(65));
+    conn_builder
+        .http2()
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(20));
+
+    let graceful = GracefulShutdown::new();
+    let mut conns = JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+        let accepted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            res = listener.accept() => res,
+        };
+        match accepted {
+            Ok((tcp, _)) => {
+                let _ = tcp.set_nodelay(true);
+                let svc_app = app.clone();
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        tower::ServiceExt::oneshot(svc_app.clone(), req.map(axum::body::Body::new))
+                    },
+                );
+                let conn = conn_builder.serve_connection_with_upgrades(TokioIo::new(tcp), svc);
+                let fut = graceful.watch(conn.into_owned());
+                conns.spawn(async move {
+                    if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
+                        tracing::error!("http connection task panicked");
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "http accept error");
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        }
+    }
+
+    drop(listener);
+    if !drain_budget.is_zero() {
+        let _ = tokio::time::timeout(drain_budget, graceful.shutdown()).await;
+    }
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
+    Ok(())
 }
 
 #[cfg(test)]
@@ -620,5 +740,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(empty_body.as_ref(), b"fallback plain caption");
+    }
+
+    #[tokio::test]
+    async fn internal_errors_redact_readyz_drains_and_telegram_webhook_checks_secret() {
+        let http_err = HttpError::from(DomainError::internal("sqlite /secret/path/db failed"));
+        let err_resp = http_err.into_response();
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let err_body = to_bytes(err_resp.into_body(), 4096).await.unwrap();
+        let err_text = std::str::from_utf8(&err_body).unwrap();
+        assert_eq!(err_text, "internal server error");
+        assert!(!err_text.contains("/secret/path"));
+
+        let cancel = CancellationToken::new();
+        let app_fixture = TestApp::with_config(|cfg| {
+            cfg.telegram.bot_token = Secret::from("999:TG_BOT");
+            cfg.telegram.webhook_secret = Secret::from("hook-secret-42");
+        });
+        let router = app_fixture.router_with_cancel(cancel.clone());
+
+        let missing_sec = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/999:TG_BOT")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"update_id":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_sec.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_sec = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/999:TG_BOT")
+                    .header("X-Telegram-Bot-Api-Secret-Token", "wrong-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"update_id":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_sec.status(), StatusCode::UNAUTHORIZED);
+
+        let good_sec = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/999:TG_BOT")
+                    .header("X-Telegram-Bot-Api-Secret-Token", "hook-secret-42")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"update_id":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_sec.status(), StatusCode::OK);
+
+        cancel.cancel();
+        let draining_ready = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(draining_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let draining_cmd = router
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"qq":"u1","msg":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(draining_cmd.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

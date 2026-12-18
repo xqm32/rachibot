@@ -2,8 +2,10 @@
 //! streaming preview throttling, and card suggestion layout).
 
 use std::borrow::Cow;
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt as _;
 use rb_core::ActionButton;
 use rb_core::i18n::Locale;
 use rb_core::media::{truncate_chars, truncate_utf16, utf16_len};
@@ -458,7 +460,7 @@ pub fn parse_card_slash_command(cmd: &str, tail: &str) -> Option<(bool, Locale, 
         Some(idx) => (cmd.get(..idx).unwrap_or(""), cmd.get(idx..).unwrap_or("")),
         None => (cmd, ""),
     };
-    let (is_chs, mut default_loc) = if base == "7s" {
+    let (is_chs, mut default_loc) = if base.eq_ignore_ascii_case("7s") {
         (true, Locale::Zh)
     } else if base.eq_ignore_ascii_case("card") {
         (false, Locale::En)
@@ -474,13 +476,16 @@ pub fn parse_card_slash_command(cmd: &str, tail: &str) -> Option<(bool, Locale, 
     Some((is_chs, locale, query))
 }
 
+const MAX_TYPING_DURATION: Duration = Duration::from_mins(15);
+
 /// Cancels the background typing indicator task when dropped.
 pub(crate) struct TypingHeartbeat {
     cancel: CancellationToken,
 }
 
 impl TypingHeartbeat {
-    /// Spawns a background task invoking `tick` on `period` with delayed missed-tick handling.
+    /// Spawns a background task invoking `tick` on `period` with delayed missed-tick handling,
+    /// panic containment, and a 15-minute ceiling so orphaned heartbeats self-terminate.
     pub(crate) fn spawn<F, Fut>(period: Duration, mut tick: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,
@@ -491,12 +496,18 @@ impl TypingHeartbeat {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let deadline = tokio::time::sleep(MAX_TYPING_DURATION);
+            tokio::pin!(deadline);
             loop {
                 tokio::select! {
                     biased;
                     () = child.cancelled() => break,
+                    () = &mut deadline => break,
                     _ = interval.tick() => {
-                        tick().await;
+                        if AssertUnwindSafe(tick()).catch_unwind().await.is_err() {
+                            tracing::warn!("typing heartbeat tick panicked");
+                            break;
+                        }
                     }
                 }
             }
@@ -774,6 +785,10 @@ mod tests {
         );
         assert_eq!(
             parse_card_slash_command("7s#en", "可莉"),
+            Some((true, Locale::En, "可莉".to_string()))
+        );
+        assert_eq!(
+            parse_card_slash_command("7S#en", "可莉"),
             Some((true, Locale::En, "可莉".to_string()))
         );
         assert_eq!(

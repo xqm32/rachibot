@@ -450,7 +450,14 @@ pub(crate) fn format_board(
     lines.join("\n")
 }
 
+/// Builds the canonical HMAC-signed payload for `t:d:` / `tg:d:` completion callback buttons.
+pub(crate) fn todo_complete_mac_payload(scope: &str, id: i64) -> String {
+    format!("todo:{scope}:{id}")
+}
+
 pub(crate) fn board_buttons(
+    rt: &crate::infra::Runtime,
+    scope: &str,
     txt: &TodoText,
     board: &TodoBoard,
     group_mode: bool,
@@ -460,9 +467,12 @@ pub(crate) fn board_buttons(
         .into_iter()
         .filter(|it| !it.done)
         .take(4)
-        .map(|it| ActionButton {
-            label: format!("✅ #{} {}", it.id, truncate_chars(&it.title, 12)),
-            data: format!("{prefix}d:{}", it.id),
+        .map(|it| {
+            let mac = rt.sign_callback(&todo_complete_mac_payload(scope, it.id));
+            ActionButton {
+                label: format!("✅ #{} {}", it.id, truncate_chars(&it.title, 12)),
+                data: format!("{prefix}d:{}:{mac}", it.id),
+            }
         })
         .collect();
     let mut rows = rb_core::ui::pack_button_rows(items, 2);

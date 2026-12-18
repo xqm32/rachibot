@@ -1,7 +1,7 @@
 //! SSRF-safe network diagnostic skills: `ip` (`#z`), `resolve` (`#raw`), and `tls`/`cert`.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rb_core::i18n::{self, LocaleTable};
@@ -15,7 +15,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::infra::http::netguard::{is_blocked_ip, resolve_public_socket_addrs};
+use crate::infra::http::netguard::{
+    is_blocked_ip, resolve_public_socket_addrs, validate_public_port,
+};
 use crate::skills::net::percent_encode_component;
 use crate::skills::{SkillContext, SkillOutcome};
 
@@ -404,6 +406,28 @@ impl ServerCertVerifier for InspectCertVerifier {
     }
 }
 
+struct SharedTlsMaterial {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    webpki: Arc<WebPkiServerVerifier>,
+}
+
+fn shared_tls_material() -> std::result::Result<&'static SharedTlsMaterial, &'static str> {
+    static TLS_MAT: OnceLock<std::result::Result<SharedTlsMaterial, String>> = OnceLock::new();
+    TLS_MAT
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let webpki =
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                    .build()
+                    .map_err(|e| format!("tls verifier init: {e}"))?;
+            Ok(SharedTlsMaterial { provider, webpki })
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
 pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if ctx.arg().split_whitespace().count() > 1 {
         return Ok(SkillOutcome::Pass);
@@ -413,6 +437,7 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some((host, port)) = parse_tls_target(raw) else {
         return Err(ctx.usage(txt.tls_syntax, "/x tls example.com"));
     };
+    validate_public_port(port)?;
 
     if let Ok(ip) = host.parse::<IpAddr>()
         && is_blocked_ip(ip)
@@ -426,19 +451,13 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             &[("err", "invalid server name")],
         ))
     })?;
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let webpki =
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-            .build()
-            .map_err(|e| DomainError::internal(format!("tls verifier init: {e}")))?;
+    let tls_mat = shared_tls_material().map_err(DomainError::internal)?;
     let trust_error = Arc::new(Mutex::new(None));
     let verifier = Arc::new(InspectCertVerifier {
-        inner: webpki,
+        inner: Arc::clone(&tls_mat.webpki),
         trust_error: Arc::clone(&trust_error),
     });
-    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&tls_mat.provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| DomainError::internal(format!("tls protocol versions: {e}")))?
         .dangerous()
@@ -862,5 +881,13 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), rb_core::ErrorKind::InvalidInput, "msg={msg}");
         }
+    }
+
+    #[test]
+    fn tls_port_policy_and_cached_verifier_init() {
+        assert!(validate_public_port(22).is_err());
+        assert!(validate_public_port(3306).is_err());
+        assert!(validate_public_port(443).is_ok());
+        assert!(shared_tls_material().is_ok());
     }
 }

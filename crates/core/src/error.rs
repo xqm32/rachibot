@@ -86,28 +86,34 @@ impl ErrorKind {
             429 => Self::RateLimited.spec(),
             408 => ErrorSpec {
                 kind: Self::Unavailable,
-                http_status: 408,
-                is_client: true,
+                http_status: 504,
+                is_client: false,
                 retryable: true,
             },
             400 => Self::InvalidInput.spec(),
             401 | 403 => ErrorSpec {
                 kind: Self::Forbidden,
-                http_status: code,
-                is_client: true,
+                http_status: 502,
+                is_client: false,
                 retryable: false,
             },
             404 => Self::NotFound.spec(),
             422 => Self::Unprocessable.spec(),
             401..=499 => ErrorSpec {
                 kind: Self::InvalidInput,
-                http_status: code,
+                http_status: 400,
                 is_client: true,
+                retryable: false,
+            },
+            501 | 505 => ErrorSpec {
+                kind: Self::Unavailable,
+                http_status: 502,
+                is_client: false,
                 retryable: false,
             },
             500..=599 => ErrorSpec {
                 kind: Self::Unavailable,
-                http_status: code,
+                http_status: 502,
                 is_client: false,
                 retryable: true,
             },
@@ -164,7 +170,7 @@ struct DomainErrorInner {
     kind: ErrorKind,
     message: ErrorMessage,
     locale: Locale,
-    http_status: Option<u16>,
+    upstream_status: Option<u16>,
     source: Option<BoxError>,
 }
 
@@ -199,7 +205,7 @@ impl DomainError {
             kind,
             message: ErrorMessage::Raw(message.into().into_boxed_str()),
             locale: Locale::default(),
-            http_status: None,
+            upstream_status: None,
             source: None,
         }))
     }
@@ -213,7 +219,7 @@ impl DomainError {
             kind,
             message: ErrorMessage::Raw(message.into().into_boxed_str()),
             locale: Locale::default(),
-            http_status: None,
+            upstream_status: None,
             source: Some(Box::new(source)),
         }))
     }
@@ -224,7 +230,7 @@ impl DomainError {
             kind,
             message: ErrorMessage::Static(select),
             locale: Locale::default(),
-            http_status: None,
+            upstream_status: None,
             source: None,
         }))
     }
@@ -240,7 +246,7 @@ impl DomainError {
             kind,
             message: ErrorMessage::Template(select, boxed),
             locale: Locale::default(),
-            http_status: None,
+            upstream_status: None,
             source: None,
         }))
     }
@@ -264,7 +270,7 @@ impl DomainError {
             kind,
             message: ErrorMessage::Template(select, boxed),
             locale: Locale::default(),
-            http_status: None,
+            upstream_status: None,
             source: Some(Box::new(source)),
         }))
     }
@@ -303,19 +309,29 @@ impl DomainError {
         Self::new(ErrorKind::Internal, msg)
     }
 
+    /// Records an upstream HTTP status code on this error for retry classification and diagnostics.
     pub fn with_http_status(mut self, status: u16) -> Self {
-        self.0.http_status = Some(status);
+        self.0.upstream_status = Some(status);
         self
+    }
+
+    /// Returns the raw upstream HTTP status code if recorded.
+    pub fn upstream_status(&self) -> Option<u16> {
+        self.0.upstream_status
     }
 
     /// Returns the transport [`ErrorSpec`] for this error.
     pub fn spec(&self) -> ErrorSpec {
-        if let Some(status) = self.0.http_status {
-            let mut spec = ErrorKind::from_http_status(status);
-            spec.kind = self.0.kind;
-            return spec;
+        let mut spec = self.0.kind.spec();
+        if let Some(status) = self.0.upstream_status {
+            let upstream = ErrorKind::from_http_status(status);
+            spec.retryable = upstream.retryable;
+            if matches!(status, 401 | 403 | 408 | 500..=599) {
+                spec.http_status = upstream.http_status;
+                spec.is_client = false;
+            }
         }
-        self.0.kind.spec()
+        spec
     }
 
     /// Renders a clean plain-text message localized to `loc` (never raw JSON).
@@ -595,6 +611,23 @@ mod tests {
         assert!(ErrorKind::from_http_status(429).retryable);
         assert!(!ErrorKind::from_http_status(400).retryable);
         assert!(ErrorKind::from_http_status(502).retryable);
+        assert!(!ErrorKind::from_http_status(501).retryable);
+        assert!(!ErrorKind::from_http_status(505).retryable);
+        assert_eq!(ErrorKind::from_http_status(408).http_status, 504);
+        assert!(ErrorKind::from_http_status(408).retryable);
+
+        let err_401 =
+            DomainError::new(ErrorKind::Forbidden, "bad upstream key").with_http_status(401);
+        assert_eq!(err_401.upstream_status(), Some(401));
+        assert_eq!(err_401.spec().http_status, 502);
+        assert!(!err_401.spec().is_client);
+        assert!(!err_401.spec().retryable);
+
+        let err_501 =
+            DomainError::new(ErrorKind::Unavailable, "not implemented").with_http_status(501);
+        assert_eq!(err_501.upstream_status(), Some(501));
+        assert_eq!(err_501.spec().http_status, 502);
+        assert!(!err_501.spec().retryable);
     }
 
     #[test]

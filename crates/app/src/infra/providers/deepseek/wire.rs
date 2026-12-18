@@ -119,10 +119,7 @@ pub(super) struct DeepSeekImageUrlOut<'a> {
 }
 
 pub(super) fn is_deepseek_image_mime(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-    )
+    rb_core::media::is_safe_raster_mime(mime)
 }
 
 pub(super) fn has_image_extension(raw_url: &str) -> bool {

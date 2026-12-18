@@ -371,11 +371,12 @@ pub(super) fn parse_full_response(
             if allow_images
                 && let Some(inline) = &part.inline_data
                 && !inline.data.is_empty()
+                && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
+                && !decoded.is_empty()
             {
-                let ct = rb_core::media::normalize_mime(&inline.mime_type);
-                if ct.starts_with("image/")
-                    && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
-                {
+                let ct =
+                    crate::infra::http::resolve_mime_type(&inline.mime_type, "image", &decoded);
+                if rb_core::media::is_safe_raster_mime(&ct) {
                     images.push(ImageFile {
                         media_type: ct,
                         data: Bytes::from(decoded),
@@ -453,11 +454,12 @@ pub(super) fn parse_sse_chunk(
                 if st.allow_images
                     && let Some(inline) = part.inline_data
                     && !inline.data.is_empty()
+                    && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
+                    && !decoded.is_empty()
                 {
-                    let ct = rb_core::media::normalize_mime(&inline.mime_type);
-                    if ct.starts_with("image/")
-                        && let Ok(decoded) = STANDARD.decode(inline.data.as_bytes())
-                    {
+                    let ct =
+                        crate::infra::http::resolve_mime_type(&inline.mime_type, "image", &decoded);
+                    if rb_core::media::is_safe_raster_mime(&ct) {
                         st.guard.record_image();
                         events.push(ProviderEvent::Image(ImageFile {
                             media_type: ct,

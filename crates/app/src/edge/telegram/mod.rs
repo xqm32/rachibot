@@ -162,7 +162,18 @@ impl TelegramBot {
             () = cancel.cancelled() => return Ok(()),
             () = self.register_commands() => {}
         }
-        let mut offset: i64 = 0;
+        let mut offset: i64 = self
+            .engine
+            .db()
+            .read(|db| {
+                db.namespace::<i64>("_sys")
+                    .get("telegram", "polling_offset", 0)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            .max(0);
         let mut retry_delay = Duration::from_secs(1);
 
         loop {
@@ -177,8 +188,9 @@ impl TelegramBot {
                     }
                     Err(err) => {
                         tracing::error!(%err, "telegram getUpdates failed");
+                        let wait = rb_core::media::jitter_duration(retry_delay / 2, retry_delay);
                         tokio::select! {
-                            () = tokio::time::sleep(retry_delay) => {}
+                            () = tokio::time::sleep(wait) => {}
                             () = cancel.cancelled() => return Ok(()),
                         }
                         retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -188,17 +200,59 @@ impl TelegramBot {
                 () = cancel.cancelled() => return Ok(()),
             };
 
+            let batch_start = offset;
+            let mut cancelled = false;
             for upd in updates {
-                if upd.update_id >= offset {
-                    offset = upd.update_id + 1;
-                }
+                let next_off = upd.update_id.saturating_add(1);
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => return Ok(()),
-                    () = self.handle_update(upd) => {}
+                    () = cancel.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    () = self.handle_update(upd) => {
+                        if next_off > offset {
+                            offset = next_off;
+                        }
+                    }
                 }
             }
+            if offset > batch_start
+                && let Err(err) = self
+                    .engine
+                    .db()
+                    .write(move |db| {
+                        db.namespace::<i64>("_sys")
+                            .set("telegram", "polling_offset", &offset, 0)
+                    })
+                    .await
+            {
+                tracing::warn!(%err, "failed to persist telegram polling offset");
+            }
+            if cancelled {
+                return Ok(());
+            }
         }
+    }
+
+    async fn effective_locale(&self, qq: &str, group: &str, msg: &str) -> Locale {
+        if let Some(loc) = rb_core::dsl::peek_raw_header_locale(msg) {
+            return loc;
+        }
+        let qq_owned = qq.to_string();
+        let group_owned = group.to_string();
+        self.engine
+            .db()
+            .read(move |db| {
+                db.prefs().effective(rb_core::SessionKey {
+                    qq: &qq_owned,
+                    group: &group_owned,
+                })
+            })
+            .await
+            .ok()
+            .and_then(|p| p.lang)
+            .unwrap_or_default()
     }
 
     async fn resolve_bot_username(&self, upd: &Update) -> String {
@@ -266,17 +320,7 @@ impl TelegramBot {
                 } else {
                     String::new()
                 };
-                let loc = self
-                    .engine
-                    .db()
-                    .prefs()
-                    .effective(rb_core::SessionKey {
-                        qq: &qq,
-                        group: &group,
-                    })
-                    .ok()
-                    .and_then(|p| p.lang)
-                    .unwrap_or_default();
+                let loc = self.effective_locale(&qq, &group, "").await;
                 let welcome = TEXT.get(loc).welcome;
                 if let Err(err) = self.api.send_message(target, welcome, false, &[]).await {
                     tracing::error!(chat_id = target.chat_id, %err, "send welcome failed");
@@ -303,18 +347,7 @@ impl TelegramBot {
                 file_mime,
             } => {
                 if let Some(fid) = file_id {
-                    let loc = rb_core::dsl::peek_raw_header_locale(&req.msg).unwrap_or_else(|| {
-                        self.engine
-                            .db()
-                            .prefs()
-                            .effective(rb_core::SessionKey {
-                                qq: &req.qq,
-                                group: &req.group,
-                            })
-                            .ok()
-                            .and_then(|p| p.lang)
-                            .unwrap_or_default()
-                    });
+                    let loc = self.effective_locale(&req.qq, &req.group, &req.msg).await;
                     match self
                         .api
                         .download_file(&fid, file_mime.as_deref(), MAX_TELEGRAM_FILE_BYTES)
@@ -437,37 +470,46 @@ impl TelegramBot {
             return;
         };
 
-        let is_followup = matches!(action, CallbackAction::FollowupCommand(_));
-        let is_command = matches!(
-            action,
-            CallbackAction::Command(_) | CallbackAction::FollowupCommand(_)
-        );
-        if is_command {
+        let is_followup = action.is_followup();
+        let is_todo_complete = matches!(action, CallbackAction::TodoComplete { .. });
+        if !is_todo_complete {
             let _ = self.api.answer_callback_query(&query_id, "").await;
         }
 
         let res = match action {
-            CallbackAction::TodoComplete { group_mode, id } => {
+            CallbackAction::TodoComplete {
+                group_mode,
+                id,
+                mac,
+            } => {
                 crate::skills::complete_todo_callback(
                     Arc::clone(self.engine.runtime()),
                     qq,
                     group,
                     group_mode,
                     id,
+                    mac,
                 )
                 .await
             }
-            CallbackAction::Command(cmd_text) | CallbackAction::FollowupCommand(cmd_text) => {
-                self.engine
-                    .execute(Request {
-                        qq,
-                        user_name: from_user_name,
-                        group,
-                        surface: Surface::Telegram,
-                        msg: cmd_text,
-                        ..Default::default()
-                    })
-                    .await
+            other => {
+                let loc = self.effective_locale(&qq, &group, "").await;
+                match other.into_verified_command(self.engine.runtime(), &qq, &group, loc) {
+                    Ok(Some(cmd_text)) => {
+                        self.engine
+                            .execute(Request {
+                                qq,
+                                user_name: from_user_name,
+                                group,
+                                surface: Surface::Telegram,
+                                msg: cmd_text,
+                                ..Default::default()
+                            })
+                            .await
+                    }
+                    Ok(None) => return,
+                    Err(err) => Err(err),
+                }
             }
         };
 
@@ -494,22 +536,22 @@ impl TelegramBot {
                     .api
                     .edit_message_text(target.chat_id, target.message_id, body, is_html, &buttons)
                     .await;
-                if !is_command {
+                if is_todo_complete {
                     let _ = self.api.answer_callback_query(&query_id, "✅").await;
                 }
             }
             Err(err) => {
-                if is_command {
+                if is_todo_complete {
+                    let _ = self
+                        .api
+                        .answer_callback_query(&query_id, &err.user_message())
+                        .await;
+                } else {
                     let raw = err.user_message();
                     let msg = truncate_utf16(raw.as_ref(), MAX_TELEGRAM_CHARS);
                     let _ = self
                         .api
                         .send_message(target.without_reply(), msg, false, &[])
-                        .await;
-                } else {
-                    let _ = self
-                        .api
-                        .answer_callback_query(&query_id, &err.user_message())
                         .await;
                 }
             }

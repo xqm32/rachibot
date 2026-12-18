@@ -563,38 +563,106 @@ fn find_single_star_span(s: &str, start: usize) -> SpanScan<'_> {
     SpanScan::DeadUntil(s.len())
 }
 
+fn unescape_html_entity(s: &str) -> Option<(char, usize)> {
+    if s.starts_with("&lt;") {
+        Some(('<', 4))
+    } else if s.starts_with("&gt;") {
+        Some(('>', 4))
+    } else if s.starts_with("&quot;") {
+        Some(('"', 6))
+    } else if s.starts_with("&amp;") {
+        Some(('&', 5))
+    } else {
+        None
+    }
+}
+
+fn unescape_html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = s.get(i..).unwrap_or("");
+        if bytes[i] == b'&'
+            && let Some((ch, len)) = unescape_html_entity(rest)
+        {
+            out.push(ch);
+            i += len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_anchor_href(tag: &str) -> Option<String> {
+    let mut i = 2;
+    while i + 5 < tag.len() {
+        let prev_is_ws = tag
+            .get(..i)
+            .and_then(|s| s.chars().next_back())
+            .is_some_and(char::is_whitespace);
+        let rest = tag.get(i..).unwrap_or("");
+        if prev_is_ws
+            && rest
+                .get(..4)
+                .is_some_and(|k| k.eq_ignore_ascii_case("href"))
+            && rest.as_bytes().get(4) == Some(&b'=')
+            && let Some(&quote) = rest.as_bytes().get(5)
+            && (quote == b'"' || quote == b'\'')
+        {
+            let val_start = i + 6;
+            if let Some(after_q) = tag.get(val_start..)
+                && let Some(end_rel) = after_q.find(char::from(quote))
+            {
+                return Some(unescape_html_entities(after_q.get(..end_rel).unwrap_or("")));
+            }
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    None
+}
+
 /// Converts Telegram Bot API HTML subset back into readable plain text for plaintext fallbacks.
 pub fn telegram_html_to_plain(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let bytes = html.as_bytes();
     let mut i = 0;
+    let mut active_anchor: Option<(usize, String)> = None;
     while i < bytes.len() {
         let rest = html.get(i..).unwrap_or("");
-        if bytes[i] == b'&' {
-            if rest.starts_with("&lt;") {
-                out.push('<');
-                i += 4;
-                continue;
-            }
-            if rest.starts_with("&gt;") {
-                out.push('>');
-                i += 4;
-                continue;
-            }
-            if rest.starts_with("&quot;") {
-                out.push('"');
-                i += 6;
-                continue;
-            }
-            if rest.starts_with("&amp;") {
-                out.push('&');
-                i += 5;
-                continue;
-            }
+        if bytes[i] == b'&'
+            && let Some((ch, len)) = unescape_html_entity(rest)
+        {
+            out.push(ch);
+            i += len;
+            continue;
         }
         if bytes[i] == b'<'
             && let Some(tag_len) = match_telegram_html_tag(rest)
         {
+            let tag = rest.get(..tag_len).unwrap_or("");
+            if tag == "</a>" {
+                if let Some((start, href)) = active_anchor.take()
+                    && !href.is_empty()
+                {
+                    let label = out.get(start..).unwrap_or("");
+                    if label.trim().is_empty() {
+                        out.push_str(&href);
+                    } else if !label.contains(&href) {
+                        out.push_str(" (");
+                        out.push_str(&href);
+                        out.push(')');
+                    }
+                }
+            } else if tag.starts_with("<a ") {
+                let inner = tag.strip_suffix('>').unwrap_or(tag);
+                let href = extract_anchor_href(inner).unwrap_or_default();
+                active_anchor = Some((out.len(), href));
+            }
             i += tag_len;
             continue;
         }
@@ -673,7 +741,7 @@ mod tests {
         assert!(html.contains("<pre><code class=\"language-rust\">let x = a &lt; b;</code></pre>"));
         assert_eq!(
             telegram_html_to_plain(&html),
-            "Title\nQuoted boldnote\nsecond line\nLook at foo_bar and bold + italic + del + snake_case_var\nlink\nlet x = a < b;"
+            "Title\nQuoted boldnote\nsecond line\nLook at foo_bar and bold + italic + del + snake_case_var\nlink (https://example.com/a?x=1&y=2)\nlet x = a < b;"
                 .replace("boldnote", "note")
         );
     }
@@ -777,6 +845,26 @@ mod tests {
         assert_eq!(
             markdown_to_telegram_html("**a *b* c**"),
             "<b>a <i>b</i> c</b>"
+        );
+    }
+
+    #[test]
+    fn telegram_html_to_plain_preserves_anchor_urls_cleanly() {
+        assert_eq!(
+            telegram_html_to_plain(
+                r#"Check <a href="https://example.com/search?a=1&amp;b=2">Search &amp; Docs</a> now"#
+            ),
+            "Check Search & Docs (https://example.com/search?a=1&b=2) now"
+        );
+        assert_eq!(
+            telegram_html_to_plain(
+                r#"<a href="https://example.com/path?x=1&amp;y=2">https://example.com/path?x=1&amp;y=2</a>"#
+            ),
+            "https://example.com/path?x=1&y=2"
+        );
+        assert_eq!(
+            telegram_html_to_plain(r#"<a href="https://example.com"></a>"#),
+            "https://example.com"
         );
     }
 }

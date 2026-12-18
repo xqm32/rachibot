@@ -110,6 +110,11 @@ impl<'a> SessionsRepo<'a> {
         })
     }
 
+    /// Returns the monotonic clear-fence epoch for `session` to prevent in-flight turns resurrecting cleared sessions.
+    pub fn clear_epoch(&self, session: SessionKey<'_>) -> u64 {
+        self.db.current_clear_epoch(session)
+    }
+
     /// Clears conversation context for `session` (`ON DELETE CASCADE` removes child turns).
     /// Returns `true` when an active/stored session existed and was deleted.
     pub fn clear_context(&self, session: SessionKey<'_>) -> Result<bool> {
@@ -122,6 +127,7 @@ impl<'a> SessionsRepo<'a> {
             let deleted = stmt
                 .execute(params![session.qq, session.group])
                 .map_err(sqlite_err("clear_context"))?;
+            let _ = self.db.record_clear_fence(session);
             Ok(deleted > 0)
         })
     }
@@ -174,6 +180,46 @@ impl<'a> SessionsRepo<'a> {
             tx.commit()
                 .map_err(sqlite_err("commit persist_turn_state"))?;
             Ok(())
+        })
+    }
+
+    /// Atomically persists turn state only if `session` was not cleared since `expected_clear_epoch`.
+    /// Usage metrics are always recorded even if history resurrection was skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_turn_state_json_guarded(
+        &self,
+        session: SessionKey<'_>,
+        expected_clear_epoch: u64,
+        explicit_len: Option<u8>,
+        serialized_turn: Option<&str>,
+        context_expires_at: i64,
+        model_id: &str,
+        usage: &Usage,
+        usage_expires_at: i64,
+        now_unix: i64,
+    ) -> Result<bool> {
+        self.db.with_conn(|conn| {
+            let stale = self.db.current_clear_epoch(session) != expected_clear_epoch;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err("begin persist_turn_state_guarded"))?;
+            if !stale {
+                if let Some(len) = explicit_len {
+                    crate::prefs::upsert_context_len_tx(
+                        &tx,
+                        session.qq,
+                        session.pref_scope(),
+                        len,
+                    )?;
+                }
+                if let Some(messages_json) = serialized_turn {
+                    append_turn_tx(&tx, session, messages_json, context_expires_at, now_unix)?;
+                }
+            }
+            record_usage_conn(&tx, session, model_id, usage, usage_expires_at, now_unix)?;
+            tx.commit()
+                .map_err(sqlite_err("commit persist_turn_state_guarded"))?;
+            Ok(!stale)
         })
     }
 
@@ -335,7 +381,9 @@ fn record_usage_conn(
     let last_out = to_i64_saturating(usage.output_tokens);
     let last_reasoning = to_i64_saturating(usage.reasoning_tokens);
     let last_total = to_i64_saturating(usage.effective_total());
-    let last_cost = usage.cost.filter(|c| c.is_finite() && *c >= 0.0);
+    let last_cost = usage
+        .cost
+        .filter(|c| c.is_finite() && *c >= 0.0 && *c <= 1e12);
     let cost_delta = last_cost.unwrap_or(0.0);
 
     let mut stmt = conn

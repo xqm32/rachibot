@@ -64,6 +64,11 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
     }
 
     let data = if is_base64 {
+        if max_bytes > 0 && payload.len() > max_bytes.saturating_mul(2).saturating_add(4096) {
+            return Err(DomainError::bad_input(format!(
+                "data url exceeds {max_bytes} bytes"
+            )));
+        }
         let has_ws = payload
             .as_bytes()
             .iter()
@@ -119,8 +124,10 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
                 )
             })?
     } else {
-        if max_bytes > 0 {
-            if payload.len().div_ceil(3) > max_bytes {
+        let cap_hint = if max_bytes > 0 {
+            if payload.len() > max_bytes.saturating_mul(3).saturating_add(4096)
+                || payload.len().div_ceil(3) > max_bytes
+            {
                 return Err(DomainError::bad_input(format!(
                     "data url exceeds {max_bytes} bytes"
                 )));
@@ -144,8 +151,11 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
                     "data url exceeds {max_bytes} bytes"
                 )));
             }
-        }
-        percent_decode(payload)
+            decoded_est.min(max_bytes)
+        } else {
+            payload.len()
+        };
+        percent_decode_with_cap(payload, cap_hint)
     };
 
     if max_bytes > 0 && data.len() > max_bytes {
@@ -156,9 +166,9 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
     Ok((data, declared_mime))
 }
 
-fn percent_decode(input: &str) -> Vec<u8> {
+fn percent_decode_with_cap(input: &str, cap_hint: usize) -> Vec<u8> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(cap_hint.min(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
@@ -300,6 +310,35 @@ pub fn random_u128() -> u128 {
     uuid::Uuid::new_v4().as_u128()
 }
 
+/// Generates a random 64-bit unsigned integer via `UUIDv4` entropy.
+#[allow(clippy::cast_possible_truncation)]
+pub fn random_u64() -> u64 {
+    random_u128() as u64
+}
+
+/// Returns a random [`std::time::Duration`] uniformly distributed in `[min, max]`.
+pub fn jitter_duration(min: std::time::Duration, max: std::time::Duration) -> std::time::Duration {
+    if max <= min {
+        return min;
+    }
+    let span_ms = max.as_millis().saturating_sub(min.as_millis());
+    if span_ms == 0 {
+        return min;
+    }
+    let extra_ms = random_u128() % span_ms.saturating_add(1);
+    min.saturating_add(std::time::Duration::from_millis(
+        u64::try_from(extra_ms).unwrap_or(u64::MAX),
+    ))
+}
+
+/// Returns `true` only for safe static/animated raster image MIME types (`svg+xml` / active docs rejected).
+pub fn is_safe_raster_mime(mime: &str) -> bool {
+    matches!(
+        normalize_mime(mime).as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/avif"
+    )
+}
+
 /// Generates a random index in `0..bound` (returns `0` when `bound == 0`).
 #[allow(clippy::cast_possible_truncation)]
 pub fn random_usize(bound: usize) -> usize {
@@ -365,6 +404,10 @@ mod tests {
     fn mime_and_truncation() {
         assert_eq!(normalize_mime("IMAGE/JPG; charset=utf-8"), "image/jpeg");
         assert_eq!(normalize_mime("image/x-png"), "image/png");
+        assert!(is_safe_raster_mime("IMAGE/PNG; charset=utf-8"));
+        assert!(is_safe_raster_mime("image/jpg"));
+        assert!(!is_safe_raster_mime("image/svg+xml"));
+        assert!(!is_safe_raster_mime("text/html"));
         assert_eq!(truncate_chars("你好世界", 2), "你好");
         assert_eq!(truncate_bytes_utf8("你好世界", 4), "你");
         assert_eq!(truncate_bytes_utf8("你好", 10), "你好");
@@ -406,6 +449,10 @@ mod tests {
         assert_eq!(mime3, "");
 
         assert!(decode_data_url("data:image/png;base64,aGVsbG8=", 3).is_err());
+        let oversized_ws = format!("data:image/png;base64, {}", "A".repeat(16_384));
+        assert!(decode_data_url(&oversized_ws, 64).is_err());
+        let oversized_pct = format!("data:text/plain,{}", "%41".repeat(8_192));
+        assert!(decode_data_url(&oversized_pct, 64).is_err());
         assert_eq!(strip_data_url_prefix("未找到图片"), None);
         assert!(decode_data_url("未找到图片", 1024).is_err());
         assert_eq!(
@@ -415,6 +462,12 @@ mod tests {
         assert_eq!(uuid_v4().len(), 36);
         assert_eq!(uuid_v7().len(), 36);
         assert!(random_u128() != 0 || random_u128() != 0);
+        assert!(random_u64() != 0 || random_u64() != 0);
+        let lo = std::time::Duration::from_millis(10);
+        let hi = std::time::Duration::from_millis(50);
+        let j = jitter_duration(lo, hi);
+        assert!((lo..=hi).contains(&j));
+        assert_eq!(jitter_duration(hi, lo), hi);
         assert_eq!(random_usize(0), 0);
         assert!(random_usize(5) < 5);
         assert_eq!(encode_hex_lower(&[0x0f, 0xa5]), "0fa5");
@@ -439,6 +492,11 @@ mod tests {
             prop_assert!(t_bytes.len() <= cap);
 
             let _ = decode_data_url(&s, cap);
+        }
+
+        #[test]
+        fn strip_ansi_never_panics_with_escape_bytes(s in "[a-z0-9\x1b\x07\\[\\];m\u{4e2d}]{0,128}") {
+            let _ = strip_ansi(&s);
         }
     }
 }

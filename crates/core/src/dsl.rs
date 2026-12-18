@@ -12,16 +12,22 @@ use crate::i18n::{Locale, LocaleTable};
 struct DslText {
     context_format: &'static str,
     context_range: &'static str,
+    header_too_long: &'static str,
+    too_many_tags: &'static str,
 }
 
 static TEXT: LocaleTable<DslText> = LocaleTable {
     zh: &DslText {
         context_format: "上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下",
         context_range: "上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下",
+        header_too_long: "指令头过长（最多 4096 字节）\n示例：/x/g<10> 总结一下",
+        too_many_tags: "指令标签过多（最多 64 个）\n示例：/x/g<10> 总结一下",
     },
     en: &DslText {
         context_format: "Invalid context length format; use <N> (0-42)\nExample: /x/g<10> summarize",
         context_range: "Context length must be between 0 and 42\nExample: /x/g<10> summarize",
+        header_too_long: "Command header is too long (max 4096 bytes)\nExample: /x/g<10> summarize",
+        too_many_tags: "Too many directive tags (max 64)\nExample: /x/g<10> summarize",
     },
 };
 use crate::media::{normalize_mime, strip_data_url_prefix};
@@ -29,6 +35,12 @@ use crate::types::{Part, Request};
 
 /// Maximum persisted conversation turns `[0, 42]`.
 pub const MAX_CONTEXT_LENGTH: u8 = 42;
+/// Maximum byte length allowed for a parsed DSL header token.
+pub const MAX_DSL_HEADER_BYTES: usize = 4096;
+/// Maximum total tag segments/values allowed in a single DSL header.
+pub const MAX_DSL_TAGS: usize = 64;
+/// Maximum number of label values stored under a single tag key.
+pub const MAX_TAG_VALUES_PER_KEY: usize = 16;
 
 /// Canonical built-in DSL tags consumed by routing, locale resolution, arena mode, or context control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -229,6 +241,13 @@ impl TagSetBuilder {
         self.entries.is_empty()
     }
 
+    fn total_tags(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| usize::from(e.has_bare) + e.values.len())
+            .sum()
+    }
+
     fn ensure_entry(&mut self, key: &str, promote: bool) -> &mut TagEntry {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             if promote && pos + 1 < self.entries.len() {
@@ -255,6 +274,20 @@ impl TagSetBuilder {
         self
     }
 
+    /// Inserts a bare flag tag while enforcing [`MAX_DSL_TAGS`].
+    pub fn try_add_bare(
+        &mut self,
+        key: impl AsRef<str>,
+    ) -> std::result::Result<(), ParseErrorCode> {
+        let key_s = key.as_ref();
+        let already_bare = self.entries.iter().any(|e| e.key == key_s && e.has_bare);
+        if !already_bare && self.total_tags() >= MAX_DSL_TAGS {
+            return Err(ParseErrorCode::TooManyTags);
+        }
+        self.add_bare(key_s);
+        Ok(())
+    }
+
     pub fn add_label(&mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> &mut Self {
         let key_s = key.as_ref();
         let val_s = value.as_ref();
@@ -267,6 +300,28 @@ impl TagSetBuilder {
             .values
             .push(val_s.to_string());
         self
+    }
+
+    /// Inserts a `key:value` tag while enforcing [`MAX_DSL_TAGS`] and [`MAX_TAG_VALUES_PER_KEY`].
+    pub fn try_add_label(
+        &mut self,
+        key: impl AsRef<str>,
+        value: impl AsRef<str>,
+    ) -> std::result::Result<(), ParseErrorCode> {
+        let key_s = key.as_ref();
+        if self.total_tags() >= MAX_DSL_TAGS {
+            return Err(ParseErrorCode::TooManyTags);
+        }
+        if self
+            .entries
+            .iter()
+            .find(|e| e.key == key_s)
+            .is_some_and(|e| e.values.len() >= MAX_TAG_VALUES_PER_KEY)
+        {
+            return Err(ParseErrorCode::TooManyTags);
+        }
+        self.add_label(key_s, value);
+        Ok(())
     }
 
     pub fn build(self) -> TagSet {
@@ -320,6 +375,7 @@ pub struct Invocation {
     pub tags: TagSet,
     pub context: ContextDirective,
     pub escaped: bool,
+    pub trusted_cli: bool,
 }
 
 /// Lightweight value object unifying `(qq, group)` preference and board scoping.
@@ -355,6 +411,8 @@ impl Invocation {
 pub enum ParseErrorCode {
     ContextFormat,
     ContextRange,
+    HeaderTooLong,
+    TooManyTags,
 }
 
 impl ParseErrorCode {
@@ -367,6 +425,12 @@ impl ParseErrorCode {
             Self::ContextRange => {
                 DomainError::i18n(ErrorKind::InvalidInput, |loc| TEXT.get(loc).context_range)
             }
+            Self::HeaderTooLong => {
+                DomainError::i18n(ErrorKind::InvalidInput, |loc| TEXT.get(loc).header_too_long)
+            }
+            Self::TooManyTags => {
+                DomainError::i18n(ErrorKind::InvalidInput, |loc| TEXT.get(loc).too_many_tags)
+            }
         }
     }
 }
@@ -375,12 +439,12 @@ impl ParseErrorCode {
 /// tag even when `<N>` / `>` context syntax is malformed, so parse errors can be localized.
 pub fn peek_raw_header_locale(msg: &str) -> Option<Locale> {
     let (head, _) = split_header(msg);
-    if !is_header_token(head) {
+    if !is_header_token(head) || head.len() > MAX_DSL_HEADER_BYTES {
         return None;
     }
     let (_, tail) = head.split_once('#')?;
     let mut found = None;
-    for seg in tail.split('#') {
+    for seg in tail.split('#').take(MAX_DSL_TAGS) {
         let seg = seg.split_once(['<', '>']).map_or(seg, |(before, _)| before);
         if let Some(loc) = Locale::from_tag(seg) {
             found = Some(loc);
@@ -418,6 +482,7 @@ pub fn parse(req: Request) -> Result<Invocation> {
         tags: TagSet::new(),
         context: ContextDirective::Off,
         escaped: false,
+        trusted_cli: req.trusted_cli,
     };
     if raw_msg.is_empty() {
         return Ok(inv);
@@ -428,6 +493,9 @@ pub fn parse(req: Request) -> Result<Invocation> {
         inv.raw_msg.clone_from(&raw_msg);
         inv.msg = raw_msg;
         return Ok(inv);
+    }
+    if head.len() > MAX_DSL_HEADER_BYTES {
+        return Err(ParseErrorCode::HeaderTooLong.into_domain_error());
     }
 
     if let Some(stripped_gt) = head.strip_suffix('>') {
@@ -463,11 +531,17 @@ pub fn parse(req: Request) -> Result<Invocation> {
         }
         if let Some(tags_str) = tags_part {
             let mut tb = TagSetBuilder::new();
-            for seg in tags_str.split('#') {
-                if let Some((k, v)) = seg.split_once(':') {
-                    tb.add_label(k, v);
+            for (seg_idx, seg) in tags_str.split('#').enumerate() {
+                if seg_idx >= MAX_DSL_TAGS {
+                    return Err(ParseErrorCode::TooManyTags.into_domain_error());
+                }
+                let res = if let Some((k, v)) = seg.split_once(':') {
+                    tb.try_add_label(k, v)
                 } else {
-                    tb.add_bare(seg);
+                    tb.try_add_bare(seg)
+                };
+                if let Err(code) = res {
+                    return Err(code.into_domain_error());
                 }
             }
             inv.tags = tb.build();
@@ -1060,6 +1134,63 @@ mod tests {
             extract_urls("", "https://example.com/path( note)"),
             vec!["https://example.com/path"]
         );
+    }
+
+    #[test]
+    fn dsl_header_and_tag_bounds() {
+        // Oversized plain messages (non-DSL head) must pass without HeaderTooLong error.
+        let huge_plain = "hello ".repeat(2000);
+        let plain_inv = parse(Request {
+            msg: huge_plain.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(plain_inv.msg, huge_plain);
+
+        // Oversized DSL header must return InvalidInput.
+        let huge_hdr = format!("/{}", "a".repeat(MAX_DSL_HEADER_BYTES));
+        assert_eq!(peek_raw_header_locale(&huge_hdr), None);
+        let err_hdr = parse(Request {
+            msg: huge_hdr,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err_hdr.kind(), ErrorKind::InvalidInput);
+
+        // Excessive tags must return InvalidInput.
+        let mut many_tags = String::from("/cmd");
+        for i in 0..=100 {
+            let _ = write!(many_tags, "#{i}");
+        }
+        let err_tags = parse(Request {
+            msg: many_tags,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err_tags.kind(), ErrorKind::InvalidInput);
+
+        // Excess label values under a single key must return InvalidInput.
+        let mut many_vals = String::from("/cmd");
+        for i in 0..=MAX_TAG_VALUES_PER_KEY {
+            let _ = write!(many_vals, "#k:{i}");
+        }
+        assert_eq!(
+            parse(Request {
+                msg: many_vals,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let cli_inv = parse(Request {
+            msg: "/ping".to_string(),
+            trusted_cli: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cli_inv.trusted_cli);
     }
 
     proptest! {

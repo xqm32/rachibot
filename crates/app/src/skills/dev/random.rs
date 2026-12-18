@@ -126,18 +126,23 @@ fn is_pick_prose(raw: &str) -> bool {
         && STOPWORDS.iter().any(|sw| first.eq_ignore_ascii_case(sw))
 }
 
-pub(crate) fn run_pick(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_pick(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if is_pick_prose(ctx.arg()) {
         return Ok(SkillOutcome::Pass);
     }
     let txt = ctx.text(&RANDOM_TEXT);
     let mut candidates = split_pick_candidates(ctx.arg());
-    if candidates.len() == 1
-        && let Ok(Some(stored)) = ctx.db().entries().get(EntryKind::Kv, &candidates[0])
-    {
-        let from_kv = split_pick_candidates(&stored);
-        if !from_kv.is_empty() {
-            candidates = from_kv;
+    if candidates.len() == 1 {
+        let key = candidates[0].clone();
+        if let Ok(Some(stored)) = ctx
+            .db()
+            .read(move |db| db.entries().get(EntryKind::Kv, &key))
+            .await
+        {
+            let from_kv = split_pick_candidates(&stored);
+            if !from_kv.is_empty() {
+                candidates = from_kv;
+            }
         }
     }
     if candidates.is_empty() && !ctx.inv.ref_text.is_empty() {

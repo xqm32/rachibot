@@ -117,6 +117,8 @@ pub struct Request {
     pub image_data: Option<Bytes>,
     #[serde(skip)]
     pub image_mime: Option<String>,
+    #[serde(skip)]
+    pub trusted_cli: bool,
 }
 
 /// Interactive inline action button attached to a Telegram or Discord reply.
@@ -529,7 +531,7 @@ impl Target {
                     TEXT.get(loc).gemini_model_empty
                 }));
             };
-            if !is_valid_segment(m) {
+            if !is_valid_segment(m) || m.contains('/') {
                 return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                     TEXT.get(loc).gemini_model_empty
                 }));
@@ -673,7 +675,12 @@ impl Target {
 
 fn is_valid_segment(s: &str) -> bool {
     let trimmed = s.trim();
-    !trimmed.is_empty() && !trimmed.ends_with('/') && !trimmed.starts_with('$')
+    !trimmed.is_empty()
+        && !trimmed.ends_with('/')
+        && !trimmed.starts_with('$')
+        && !trimmed.contains(['?', '#', '\\'])
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !trimmed.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 fn is_known_reasoning_variant(s: &str) -> bool {
@@ -851,6 +858,12 @@ mod tests {
         assert!(Target::parse("jev/$high").is_err());
         assert!(Target::parse("openrouter/").is_err());
         assert!(Target::parse("opencode/onlyprov").is_err());
+        assert!(Target::parse("gemini/a/b").is_err());
+        assert!(Target::parse("openrouter/openai/gpt?x=1").is_err());
+        assert!(Target::parse("openrouter/openai/gpt#frag").is_err());
+        assert!(Target::parse("openrouter/../secret").is_err());
+        assert!(Target::parse("openrouter/openai/gpt 5").is_err());
+        assert!(Target::parse("openrouter/openai/gpt\n5").is_err());
 
         let u_max = Usage {
             input_tokens: u64::MAX,
@@ -882,6 +895,7 @@ mod tests {
             "image": null
         }"#;
         let req: Request = serde_json::from_str(json).unwrap();
+        assert!(!req.trusted_cli);
         assert_eq!(req, Request::default());
     }
 

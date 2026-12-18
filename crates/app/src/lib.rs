@@ -219,6 +219,43 @@ mod architecture_tests {
                 }
             }
         }
+
+        let mut skills_files = Vec::new();
+        collect_rs_files(&src_dir.join("skills"), &mut skills_files);
+        for file in &skills_files {
+            let text = fs::read_to_string(file).unwrap();
+            let rel = file
+                .strip_prefix(&src_dir)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel != "skills/context.rs" {
+                for line in prod_lines(&text) {
+                    assert!(
+                        !line.contains("http.trusted"),
+                        "trusted client boundary violation in {rel}: `{}`",
+                        line.trim()
+                    );
+                }
+            }
+        }
+
+        let forbidden_cmd = concat!('"', "cmd:");
+        let forbidden_followup_cmd = concat!('"', "fcmd:");
+        let mut edge_files = Vec::new();
+        collect_rs_files(&src_dir.join("edge"), &mut edge_files);
+        for file in skills_files.iter().chain(edge_files.iter()) {
+            let text = fs::read_to_string(file).unwrap();
+            let rel = file.strip_prefix(&src_dir).unwrap_or(file);
+            for line in prod_lines(&text) {
+                assert!(
+                    !line.contains(forbidden_cmd) && !line.contains(forbidden_followup_cmd),
+                    "untyped callback command string violation in {}: `{}`",
+                    rel.display(),
+                    line.trim()
+                );
+            }
+        }
     }
 
     #[test]
@@ -729,7 +766,7 @@ mod regression_and_fuzz_tests {
         let mut cfg = Config::default();
         cfg.providers.opencode_url = format!("http://{addr}");
         let engine = Engine::from_config(cfg, Db::open_in_memory().unwrap()).unwrap();
-        let db = engine.db();
+        let db = engine.db().sync_db();
         db.entries()
             .set(
                 EntryKind::Alias,
@@ -866,7 +903,7 @@ mod regression_and_fuzz_tests {
         cfg.providers.deepseek_base_url = format!("http://{addr}");
         cfg.providers.deepseek_api_key = Secret::new("sk-test");
         let engine = Engine::from_config(cfg, Db::open_in_memory().unwrap()).unwrap();
-        let db = engine.db();
+        let db = engine.db().sync_db();
         db.prefs()
             .update("u_ctx", "", |p| {
                 p.context_enabled = Some(false);
@@ -922,5 +959,57 @@ mod regression_and_fuzz_tests {
             "#context failed to re-enable session history: {}",
             bodies[1]
         );
+    }
+
+    #[tokio::test]
+    async fn closed_callbacks_and_admin_user_ids_enforce_boundaries() {
+        assert_eq!(decode_callback_action("cmd:set a b"), None);
+        assert_eq!(decode_callback_action("fcmd:log 1"), None);
+
+        let rt = test_runtime();
+        let forged = crate::skills::CallbackAction::HistoryRollback {
+            target: "prompt_a".to_string(),
+            version: 1,
+            mac: "00000000000".to_string(),
+        };
+        let err = forged
+            .into_verified_command(&rt, "u1", "", Locale::En)
+            .unwrap_err();
+        assert_eq!(err.kind(), rb_core::ErrorKind::Forbidden);
+
+        let mut cfg = Config::default();
+        cfg.server.admin_user_ids = vec!["admin1".to_string()];
+        let engine = Engine::from_config(cfg, Db::open_in_memory().unwrap()).unwrap();
+
+        let non_admin_err = engine
+            .execute(Request {
+                qq: "user1".to_string(),
+                msg: "set evil gemini/gemini-2.5-flash".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(non_admin_err.kind(), rb_core::ErrorKind::Forbidden);
+
+        let admin_ok = engine
+            .execute(Request {
+                qq: "admin1".to_string(),
+                msg: "set g gemini/gemini-2.5-flash".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(admin_ok, Reply::Text { .. }));
+
+        let trusted_cli_ok = engine
+            .execute(Request {
+                qq: "user1".to_string(),
+                trusted_cli: true,
+                msg: "set cli_alias gemini/gemini-2.5-flash".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(trusted_cli_ok, Reply::Text { .. }));
     }
 }

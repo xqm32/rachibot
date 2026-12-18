@@ -14,25 +14,40 @@ pub fn now_unix_secs() -> i64 {
 
 /// Converts `(year, month, day)` in the proleptic Gregorian calendar to days since `1970-01-01`.
 ///
-/// Uses Howard Hinnant's `days_from_civil` algorithm.
+/// Uses Howard Hinnant's `days_from_civil` algorithm with saturating bounds on extreme years.
 pub const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400).cast_unsigned(); // [0, 399]
+    let month = if month < 1 {
+        1
+    } else if month > 12 {
+        12
+    } else {
+        month
+    };
+    let day = if day < 1 { 1 } else { day };
+    let y = if month <= 2 {
+        year.saturating_sub(1)
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400).cast_unsigned(); // [0, 399]
     let m = month as u64;
     let d = day as u64;
     let mp = if m > 2 { m - 3 } else { m + 9 }; // [0, 11]
     let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     #[allow(clippy::cast_possible_wrap)]
-    let out = era * 146_097 + (doe as i64) - 719_468;
+    let out = era
+        .saturating_mul(146_097)
+        .saturating_add(doe as i64)
+        .saturating_sub(719_468);
     out
 }
 
 /// Returns `(0 = Sunday .. 6 = Saturday)` for Unix `days` since `1970-01-01` (Thursday = 4).
 pub const fn weekday_from_days(days: i64) -> u32 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let wd = (days + 4).rem_euclid(7) as u32;
+    let wd = (days.rem_euclid(7) + 4).rem_euclid(7) as u32;
     wd
 }
 
@@ -67,39 +82,50 @@ pub const fn unix_secs_to_utc_parts(unix_secs: i64) -> (i64, u32, u32, u32, u32,
     };
 
     // Shift epoch from 1970-01-01 to 0000-03-01 (proleptic Gregorian).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097).cast_unsigned(); // [0, 146096]
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097).cast_unsigned(); // [0, 146096]
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
     #[allow(clippy::cast_possible_wrap)]
-    let y = (yoe as i64) + era * 400;
+    let y = (yoe as i64).saturating_add(era.saturating_mul(400));
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = y + if m <= 2 { 1 } else { 0 };
+    let year = y.saturating_add(if m <= 2 { 1 } else { 0 });
 
     #[allow(clippy::cast_possible_truncation)]
     (year, m as u32, d as u32, hour, minute, second)
 }
 
+fn format_year_4(year: i64) -> String {
+    if year < 0 {
+        format!("-{:04}", year.unsigned_abs())
+    } else {
+        format!("{year:04}")
+    }
+}
+
 /// Formats `unix_secs` as an ISO-8601 UTC timestamp (`"YYYY-MM-DDTHH:MM:SSZ"`).
 pub fn format_utc_iso8601(unix_secs: i64) -> String {
     let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(unix_secs);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    let y = format_year_4(year);
+    format!("{y}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Formats `unix_secs` as `"YYYY-MM-DD"` in UTC.
 pub fn format_utc_date(unix_secs: i64) -> String {
     let (year, month, day, ..) = unix_secs_to_utc_parts(unix_secs);
-    format!("{year:04}-{month:02}-{day:02}")
+    let y = format_year_4(year);
+    format!("{y}-{month:02}-{day:02}")
 }
 
 /// Formats `unix_secs` as `"YYYY-MM-DD HH:MM:SS"` in UTC+`offset_secs`.
 pub fn format_offset_datetime(unix_secs: i64, offset_secs: i64) -> String {
     let adjusted = unix_secs.saturating_add(offset_secs);
     let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(adjusted);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+    let y = format_year_4(year);
+    format!("{y}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
 /// Formats `unix_secs` as `"YYYY-MM-DD HH:MM:SS"` in `Asia/Shanghai` (UTC+8).
@@ -111,7 +137,8 @@ pub fn format_shanghai_datetime(unix_secs: i64) -> String {
 pub fn format_shanghai_date(unix_secs: i64) -> String {
     let (year, month, day, ..) =
         unix_secs_to_utc_parts(unix_secs.saturating_add(SHANGHAI_OFFSET_SECS));
-    format!("{year:04}-{month:02}-{day:02}")
+    let y = format_year_4(year);
+    format!("{y}-{month:02}-{day:02}")
 }
 
 /// Formats `unix_secs` as `"MM-DD HH:MM"` in `Asia/Shanghai` (UTC+8).
@@ -125,7 +152,8 @@ pub fn format_shanghai_short(unix_secs: i64) -> String {
 /// `("YYYYMMDDTHHMMSSZ", "YYYYMMDD")`.
 pub fn format_sigv4_timestamps(unix_secs: i64) -> (String, String) {
     let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(unix_secs);
-    let date_stamp = format!("{year:04}{month:02}{day:02}");
+    let y = format_year_4(year);
+    let date_stamp = format!("{y}{month:02}{day:02}");
     let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
     (amz_date, date_stamp)
 }
@@ -157,7 +185,7 @@ pub fn parse_date_ymd(s: &str) -> Option<(i64, u32, u32)> {
     Some((year, month, day))
 }
 
-/// Parses RFC3339 (with `Z` or `±HH:MM`, optional fractional seconds) or `"YYYY-MM-DD[ HH:MM[:SS]]"`
+/// Parses RFC3339 (with `Z`, `±HH:MM`, or `±HHMM`, optional fractional seconds) or `"YYYY-MM-DD[ HH:MM[:SS]]"`
 /// into Unix UTC seconds. When no timezone offset is present, `default_offset_secs` is subtracted.
 pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> Option<i64> {
     let s = s.trim();
@@ -191,7 +219,7 @@ pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> 
     if matches!(rest.as_bytes().get(pos), Some(b':')) {
         let sec_str = rest.get(pos + 1..pos + 3)?;
         second = parse_ascii_digits(sec_str)?;
-        if !(0..=59).contains(&second) {
+        if !(0..=60).contains(&second) {
             return None;
         }
         pos += 3;
@@ -231,16 +259,25 @@ pub fn parse_datetime_with_default_offset(s: &str, default_offset_secs: i64) -> 
 
 fn parse_rfc3339_offset(tail: &str) -> Option<i64> {
     let bytes = tail.as_bytes();
-    if !tail.is_ascii() || bytes.len() != 6 || bytes[3] != b':' {
+    if !tail.is_ascii() {
         return None;
     }
-    let sign = match bytes[0] {
+    let sign = match *bytes.first()? {
         b'+' => 1_i64,
         b'-' => -1_i64,
         _ => return None,
     };
-    let h: i64 = parse_ascii_digits(tail.get(1..3)?)?;
-    let m: i64 = parse_ascii_digits(tail.get(4..6)?)?;
+    let (h, m): (i64, i64) = match bytes.len() {
+        6 if bytes[3] == b':' => (
+            parse_ascii_digits(tail.get(1..3)?)?,
+            parse_ascii_digits(tail.get(4..6)?)?,
+        ),
+        5 => (
+            parse_ascii_digits(tail.get(1..3)?)?,
+            parse_ascii_digits(tail.get(3..5)?)?,
+        ),
+        _ => return None,
+    };
     if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
         return None;
     }
@@ -261,7 +298,7 @@ const fn nth_sunday_day(year: i64, month: u32, nth: u32) -> u32 {
 const fn last_sunday_day(year: i64, month: u32) -> u32 {
     let dim = days_in_month(year, month);
     let last_wd = weekday_from_days(days_from_civil(year, month, dim));
-    dim - last_wd
+    dim.saturating_sub(last_wd)
 }
 
 #[derive(Clone, Copy)]
@@ -485,34 +522,49 @@ static WORLD_ZONES: &[ZoneEntry] = &[
 
 fn eval_zone_entry(entry: &ZoneEntry, unix_secs: i64) -> (i64, &'static str) {
     let (year, ..) = unix_secs_to_utc_parts(unix_secs);
-    let dst_secs = entry.std_secs + 3_600;
+    let dst_secs = entry.std_secs.saturating_add(3_600);
     let is_dst = match entry.rule {
         DstRule::Fixed => false,
         DstRule::NorthAmerica => {
-            let start = days_from_civil(year, 3, nth_sunday_day(year, 3, 2)) * 86_400 + 2 * 3_600
-                - entry.std_secs;
-            let end = days_from_civil(year, 11, nth_sunday_day(year, 11, 1)) * 86_400 + 2 * 3_600
-                - dst_secs;
+            let start = days_from_civil(year, 3, nth_sunday_day(year, 3, 2))
+                .saturating_mul(86_400)
+                .saturating_add(2 * 3_600)
+                .saturating_sub(entry.std_secs);
+            let end = days_from_civil(year, 11, nth_sunday_day(year, 11, 1))
+                .saturating_mul(86_400)
+                .saturating_add(2 * 3_600)
+                .saturating_sub(dst_secs);
             unix_secs >= start && unix_secs < end
         }
         DstRule::Europe => {
-            let start = days_from_civil(year, 3, last_sunday_day(year, 3)) * 86_400 + 3_600;
-            let end = days_from_civil(year, 10, last_sunday_day(year, 10)) * 86_400 + 3_600;
+            let start = days_from_civil(year, 3, last_sunday_day(year, 3))
+                .saturating_mul(86_400)
+                .saturating_add(3_600);
+            let end = days_from_civil(year, 10, last_sunday_day(year, 10))
+                .saturating_mul(86_400)
+                .saturating_add(3_600);
             unix_secs >= start && unix_secs < end
         }
         DstRule::AustraliaSouth => {
-            let apr_end = days_from_civil(year, 4, nth_sunday_day(year, 4, 1)) * 86_400 + 3 * 3_600
-                - dst_secs;
-            let oct_start = days_from_civil(year, 10, nth_sunday_day(year, 10, 1)) * 86_400
-                + 2 * 3_600
-                - entry.std_secs;
+            let apr_end = days_from_civil(year, 4, nth_sunday_day(year, 4, 1))
+                .saturating_mul(86_400)
+                .saturating_add(3 * 3_600)
+                .saturating_sub(dst_secs);
+            let oct_start = days_from_civil(year, 10, nth_sunday_day(year, 10, 1))
+                .saturating_mul(86_400)
+                .saturating_add(2 * 3_600)
+                .saturating_sub(entry.std_secs);
             unix_secs < apr_end || unix_secs >= oct_start
         }
         DstRule::NewZealand => {
-            let apr_end = days_from_civil(year, 4, nth_sunday_day(year, 4, 1)) * 86_400 + 3 * 3_600
-                - dst_secs;
-            let sep_start = days_from_civil(year, 9, last_sunday_day(year, 9)) * 86_400 + 2 * 3_600
-                - entry.std_secs;
+            let apr_end = days_from_civil(year, 4, nth_sunday_day(year, 4, 1))
+                .saturating_mul(86_400)
+                .saturating_add(3 * 3_600)
+                .saturating_sub(dst_secs);
+            let sep_start = days_from_civil(year, 9, last_sunday_day(year, 9))
+                .saturating_mul(86_400)
+                .saturating_add(2 * 3_600)
+                .saturating_sub(entry.std_secs);
             unix_secs < apr_end || unix_secs >= sep_start
         }
     };
@@ -721,5 +773,26 @@ mod tests {
         assert_eq!(parse_flexible_utc_secs("2026-01-01T00:00:00++8:+0"), None);
         assert_eq!(parse_flexible_utc_secs("2026-01-01T12:30.5Z"), None);
         assert_eq!(parse_flexible_utc_secs("2026-01-01 12:30.5"), None);
+
+        // Numeric ±HHMM offset and leap second 60 support
+        assert_eq!(
+            parse_flexible_utc_secs("2026-12-11T08:00:00+0800"),
+            Some(1_796_947_200)
+        );
+        assert!(parse_flexible_utc_secs("2016-12-31T23:59:60Z").is_some());
+        assert_eq!(
+            format_utc_iso8601(days_from_civil(-5, 1, 1) * 86_400),
+            "-0005-01-01T00:00:00Z"
+        );
+
+        // Saturating extreme i64 inputs must never overflow/panic
+        let _ = days_from_civil(i64::MIN, 1, 1);
+        let _ = days_from_civil(i64::MAX, 12, 31);
+        let _ = weekday_from_days(i64::MIN);
+        let _ = weekday_from_days(i64::MAX);
+        let _ = format_utc_iso8601(i64::MIN);
+        let _ = format_utc_iso8601(i64::MAX);
+        let _ = city_utc_offset_secs("America/New_York", i64::MIN);
+        let _ = city_utc_offset_secs("America/New_York", i64::MAX);
     }
 }

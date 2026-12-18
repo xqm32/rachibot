@@ -5,9 +5,9 @@ mod parse;
 
 use std::collections::HashSet;
 
+use crate::infra::HttpClients;
 use rb_core::i18n::{self, Locale, LocaleTable};
 use rb_core::{DomainError, Result};
-use reqwest::Client;
 
 use crate::skills::{SkillContext, SkillOutcome};
 use fetch::{MarketQuote, fetch_quotes};
@@ -130,7 +130,7 @@ pub(crate) async fn run_quotes(
     ctx: SkillContext<'_>,
     queries: &[QuoteQuery],
 ) -> Result<SkillOutcome> {
-    let quotes = fetch_quotes(&ctx.rt.http.trusted, ctx.locale, queries).await?;
+    let quotes = fetch_quotes(&ctx.rt.http, ctx.locale, queries).await?;
     if ctx.has_tag("raw") {
         let raw_json = serde_json::to_value(&quotes)
             .map_err(|e| DomainError::internal(format!("encode quotes json: {e}")))?;
@@ -141,7 +141,7 @@ pub(crate) async fn run_quotes(
 }
 
 pub(crate) async fn format_inline_market_context(
-    client: &Client,
+    http: &HttpClients,
     loc: Locale,
     queries: &[QuoteQuery],
 ) -> Option<String> {
@@ -150,7 +150,7 @@ pub(crate) async fn format_inline_market_context(
     }
     let quotes = tokio::time::timeout(
         std::time::Duration::from_secs(4),
-        fetch_quotes(client, loc, queries),
+        fetch_quotes(http, loc, queries),
     )
     .await
     .ok()?
@@ -193,13 +193,21 @@ fn normalize_watch_inputs(raw: &str) -> Vec<String> {
 pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&MARKET_TEXT);
     let owner = ctx.owner();
-    let ns = ctx.ns::<Vec<String>>("watch");
     let (sub, tail) = ctx.split_arg();
     let sub_lower = sub.to_ascii_lowercase();
+    let now = ctx.now_unix;
 
     match sub_lower.as_str() {
         "" => {
-            let list = ns.get(owner, "symbols", ctx.now_unix)?.unwrap_or_default();
+            let owner_owned = owner.to_string();
+            let list = ctx
+                .db()
+                .read(move |db| {
+                    db.namespace::<Vec<String>>("watch")
+                        .get(&owner_owned, "symbols", now)
+                })
+                .await?
+                .unwrap_or_default();
             if list.is_empty() {
                 return ctx.reply(txt.watch_empty_hint);
             }
@@ -212,7 +220,15 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             if !tail.trim().is_empty() {
                 return Ok(SkillOutcome::Pass);
             }
-            let list = ns.get(owner, "symbols", ctx.now_unix)?.unwrap_or_default();
+            let owner_owned = owner.to_string();
+            let list = ctx
+                .db()
+                .read(move |db| {
+                    db.namespace::<Vec<String>>("watch")
+                        .get(&owner_owned, "symbols", now)
+                })
+                .await?
+                .unwrap_or_default();
             if ctx.has_tag("raw") {
                 return ctx.reply_json(serde_json::json!(list));
             }
@@ -226,7 +242,15 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             if !tail.trim().is_empty() {
                 return Ok(SkillOutcome::Pass);
             }
-            let _ = ns.delete(owner, "symbols")?;
+            let owner_owned = owner.to_string();
+            ctx.db()
+                .write(move |db| {
+                    let _ = db
+                        .namespace::<Vec<String>>("watch")
+                        .delete(&owner_owned, "symbols")?;
+                    Ok(())
+                })
+                .await?;
             ctx.reply(txt.watch_cleared)
         }
         "add" => {
@@ -235,26 +259,37 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 return Err(ctx.usage(txt.watch_add_syntax, "/x watch add NVDA 600519 btc"));
             }
             let max_s = MAX_WATCH_TICKERS.to_string();
-            let updated = ns.update(owner, "symbols", ctx.now_unix, None, |slot| {
-                let mut list = slot.take().unwrap_or_default();
-                let mut seen: HashSet<String> = list.iter().map(|s| watch_entry_key(s)).collect();
-                for tok in &tokens {
-                    let key = watch_entry_key(tok);
-                    if !seen.insert(key) {
-                        continue;
-                    }
-                    if list.len() >= MAX_WATCH_TICKERS {
-                        return Err(DomainError::bad_input(i18n::render(
-                            txt.watch_full,
-                            &[("max", &max_s)],
-                        )));
-                    }
-                    list.push(tok.clone());
-                }
-                let ret = list.clone();
-                *slot = Some(list);
-                Ok(ret)
-            })?;
+            let watch_full_msg = i18n::render(txt.watch_full, &[("max", &max_s)]);
+            let owner_owned = owner.to_string();
+            let updated = ctx
+                .db()
+                .write(move |db| {
+                    db.namespace::<Vec<String>>("watch").update(
+                        &owner_owned,
+                        "symbols",
+                        now,
+                        None,
+                        |slot| {
+                            let mut list = slot.take().unwrap_or_default();
+                            let mut seen: HashSet<String> =
+                                list.iter().map(|s| watch_entry_key(s)).collect();
+                            for tok in &tokens {
+                                let key = watch_entry_key(tok);
+                                if !seen.insert(key) {
+                                    continue;
+                                }
+                                if list.len() >= MAX_WATCH_TICKERS {
+                                    return Err(DomainError::bad_input(watch_full_msg.clone()));
+                                }
+                                list.push(tok.clone());
+                            }
+                            let ret = list.clone();
+                            *slot = Some(list);
+                            Ok(ret)
+                        },
+                    )
+                })
+                .await?;
             ctx.reply(ctx.render(txt.watch_updated, &[("list", &updated.join(" "))]))
         }
         "rm" | "del" | "remove" => {
@@ -263,13 +298,25 @@ pub(crate) async fn run_watch(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 return Err(ctx.usage(txt.watch_rm_syntax, "/x watch rm btc"));
             }
             let drop_set: HashSet<String> = tokens.iter().map(|s| watch_entry_key(s)).collect();
-            let kept = ns.update(owner, "symbols", ctx.now_unix, None, |slot| {
-                let mut list = slot.take().unwrap_or_default();
-                list.retain(|s| !drop_set.contains(&watch_entry_key(s)));
-                let ret = list.clone();
-                *slot = (!list.is_empty()).then_some(list);
-                Ok(ret)
-            })?;
+            let owner_owned = owner.to_string();
+            let kept = ctx
+                .db()
+                .write(move |db| {
+                    db.namespace::<Vec<String>>("watch").update(
+                        &owner_owned,
+                        "symbols",
+                        now,
+                        None,
+                        |slot| {
+                            let mut list = slot.take().unwrap_or_default();
+                            list.retain(|s| !drop_set.contains(&watch_entry_key(s)));
+                            let ret = list.clone();
+                            *slot = (!list.is_empty()).then_some(list);
+                            Ok(ret)
+                        },
+                    )
+                })
+                .await?;
             if kept.is_empty() {
                 return ctx.reply(txt.watch_cleared);
             }

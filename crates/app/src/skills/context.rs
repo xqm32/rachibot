@@ -1,25 +1,35 @@
 //! Execution context, trigger descriptors, and unified reply/prompt outcomes for skills.
 
 use std::borrow::Cow;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use rb_core::dsl::{Invocation, TagSet};
 use rb_core::i18n::{self, Locale, LocaleTable};
 use rb_core::media::split_first_word;
-use rb_core::{ActionButton, DomainError, Part, Reply, Result, SessionKey};
-use rb_store::{Db, Namespace, RawNamespace};
+use rb_core::{ActionButton, DomainError, ErrorKind, Part, Reply, Result, SessionKey};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::infra::Runtime;
+use crate::infra::{AsyncDb, Runtime};
 use crate::skills::net::{
-    MAX_SKILL_RESP_BYTES, fetch_bytes, fetch_json, fetch_public_json, fetch_public_json_limited,
-    github_headers, post_json, post_json_timeout, post_public_json_timeout,
+    MAX_SKILL_RESP_BYTES, fetch_json, fetch_public_bytes_limited, fetch_public_json,
+    fetch_public_json_limited, github_headers, post_json_timeout, post_public_json,
+    post_public_json_timeout,
 };
 
-/// Optional response post-processor attached by a skill.
-pub type PostProcessor = Arc<dyn Fn(String) -> String + Send + Sync>;
+static ADMIN_REQUIRED: LocaleTable<&'static str> = LocaleTable {
+    zh: &"需要管理员权限才能执行该操作",
+    en: &"Administrator privileges are required for this operation",
+};
+
+/// Boxed async future returned by a skill [`PostProcessor`].
+pub type PostProcessorFuture = Pin<Box<dyn Future<Output = String> + Send>>;
+
+/// Optional async response post-processor attached by a skill.
+pub type PostProcessor = Arc<dyn Fn(String) -> PostProcessorFuture + Send + Sync>;
 
 /// Typed dispatch cause passed into `SkillId::run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +100,14 @@ impl PromptPatch {
         self.skip_context |= other.skip_context;
         if let Some(next_pp) = other.post_process {
             self.post_process = Some(match self.post_process.take() {
-                Some(prev_pp) => Arc::new(move |s| next_pp(prev_pp(s))),
+                Some(prev_pp) => Arc::new(move |s| {
+                    let prev_pp = Arc::clone(&prev_pp);
+                    let next_pp = Arc::clone(&next_pp);
+                    Box::pin(async move {
+                        let mid = prev_pp(s).await;
+                        next_pp(mid).await
+                    })
+                }),
                 None => next_pp,
             });
         }
@@ -173,19 +190,26 @@ impl<'a> SkillContext<'a> {
         DomainError::bad_input(rb_core::ui::usage(self.locale, syntax, example, &[]))
     }
 
-    /// Returns a direct borrow of the embedded SQLite repository.
-    pub fn db(self) -> &'a Db {
+    /// Returns a borrow of the non-blocking async SQLite adapter.
+    pub const fn db(self) -> &'a AsyncDb {
         &self.rt.db
     }
 
-    /// Opens a typed JSON repository view inside SQLite `plugin_kv`.
-    pub fn ns<T: Serialize + DeserializeOwned>(self, ns: &'static str) -> Namespace<'a, T> {
-        self.rt.db.namespace(ns)
+    /// Returns `true` if this caller is trusted local CLI or an explicit `ADMIN_USER_IDS` admin.
+    pub fn is_admin(self) -> bool {
+        self.rt.is_admin_inv(self.inv)
     }
 
-    /// Opens a raw string repository view inside SQLite `plugin_kv`.
-    pub fn raw_ns(self, ns: &'static str) -> RawNamespace<'a> {
-        self.rt.db.raw_namespace(ns)
+    /// Enforces admin authorization for mutating/ops commands when `ADMIN_USER_IDS` is configured.
+    pub fn require_admin_if_configured(self) -> Result<()> {
+        if self.rt.can_admin_mutate(self.inv) {
+            Ok(())
+        } else {
+            Err(
+                DomainError::i18n(ErrorKind::Forbidden, |l| *ADMIN_REQUIRED.get(l))
+                    .with_locale(self.locale),
+            )
+        }
     }
 
     /// Returns the trimmed argument or message tail from the triggering command/tag.
@@ -292,27 +316,20 @@ impl<'a> SkillContext<'a> {
         Ok(SkillOutcome::prompt(patch))
     }
 
-    /// Bounded GET request using the shared trusted HTTP client (`4 MiB` cap).
+    /// Bounded SSRF-validated GET using the public HTTP client (`4 MiB` cap).
     pub async fn get_bytes(self, url: &str, headers: &[(&str, &str)]) -> Result<Bytes> {
         self.get_bytes_limited(url, headers, MAX_SKILL_RESP_BYTES)
             .await
     }
 
-    /// Bounded GET request with explicit `max_bytes` using the shared trusted HTTP client.
+    /// Bounded SSRF-validated GET with explicit `max_bytes` using the public HTTP client.
     pub async fn get_bytes_limited(
         self,
         url: &str,
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<Bytes> {
-        fetch_bytes(
-            &self.rt.http.trusted,
-            reqwest::Method::GET,
-            url,
-            headers,
-            max_bytes,
-        )
-        .await
+        fetch_public_bytes_limited(&self.rt.http, url, headers, max_bytes).await
     }
 
     /// Bounded SSRF-validated GET + JSON decode using the public HTTP client (`4 MiB` cap).
@@ -334,38 +351,38 @@ impl<'a> SkillContext<'a> {
         fetch_public_json_limited(&self.rt.http, url, headers, max_bytes).await
     }
 
-    /// Bounded GET + JSON decode using the shared trusted HTTP client.
+    /// Bounded SSRF-validated GET + JSON decode using the public HTTP client.
     pub async fn get_json<T: DeserializeOwned>(self, url: &str) -> Result<T> {
-        fetch_json(&self.rt.http.trusted, url, &[]).await
+        fetch_public_json(&self.rt.http, url, &[]).await
     }
 
-    /// Bounded GET with custom headers + JSON decode using the shared trusted HTTP client.
+    /// Bounded SSRF-validated GET with custom headers + JSON decode using the public HTTP client.
     pub async fn get_json_with<T: DeserializeOwned>(
         self,
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<T> {
-        fetch_json(&self.rt.http.trusted, url, headers).await
+        fetch_public_json(&self.rt.http, url, headers).await
     }
 
-    /// Bounded GET against the GitHub REST API with shared headers and optional `GITHUB_TOKEN`.
+    /// Bounded GET against the GitHub REST API with same-origin redirect pinning and optional `GITHUB_TOKEN`.
     pub async fn get_github_json<T: DeserializeOwned>(self, url: &str) -> Result<T> {
         let owned_hdrs = github_headers(self.rt.cfg.integrations.github_token.as_str());
         let hdrs: Vec<(&str, &str)> = owned_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        self.get_json_with(url, &hdrs).await
+        fetch_json(&self.rt.http.github_api, url, &hdrs).await
     }
 
-    /// Bounded POST (with optional JSON body) + JSON decode using the shared trusted HTTP client.
+    /// Bounded SSRF-validated POST (with optional JSON body) + JSON decode using the public HTTP client.
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         self,
         url: &str,
         headers: &[(&str, &str)],
         body: Option<&B>,
     ) -> Result<T> {
-        post_json(&self.rt.http.trusted, url, headers, body).await
+        post_public_json(&self.rt.http, url, headers, body).await
     }
 
-    /// Bounded POST with an explicit timeout and optional JSON body using the shared trusted HTTP client.
+    /// Bounded SSRF-validated POST with an explicit timeout and optional JSON body using the public HTTP client.
     pub async fn post_json_timeout<B: Serialize, T: DeserializeOwned>(
         self,
         url: &str,
@@ -373,7 +390,7 @@ impl<'a> SkillContext<'a> {
         body: Option<&B>,
         timeout: std::time::Duration,
     ) -> Result<T> {
-        post_json_timeout(&self.rt.http.trusted, url, headers, body, timeout).await
+        post_public_json_timeout(&self.rt.http, url, headers, body, timeout).await
     }
 
     /// Bounded SSRF-validated POST with an explicit timeout and optional JSON body.
@@ -385,5 +402,34 @@ impl<'a> SkillContext<'a> {
         timeout: std::time::Duration,
     ) -> Result<T> {
         post_public_json_timeout(&self.rt.http, url, headers, body, timeout).await
+    }
+
+    /// Bounded GET with custom headers using the trusted operator-configured client (e.g., loopback/custom endpoints).
+    pub async fn get_trusted_json_with<T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        fetch_json(&self.rt.http.trusted, url, headers).await
+    }
+
+    /// Bounded POST with an explicit timeout using the trusted operator-configured client (e.g., loopback/custom endpoints).
+    pub async fn post_trusted_json_timeout<B: Serialize, T: DeserializeOwned>(
+        self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&B>,
+        timeout: std::time::Duration,
+    ) -> Result<T> {
+        post_json_timeout(&self.rt.http.trusted, url, headers, body, timeout).await
+    }
+
+    /// Queries Alibaba Cloud BSS balance using the trusted HTTP pool and configured credentials.
+    pub async fn query_aliyun_balance(self) -> Result<String> {
+        crate::infra::aliyun::query_account_balance(
+            &self.rt.http.trusted,
+            &self.rt.aliyun_credentials(),
+        )
+        .await
     }
 }

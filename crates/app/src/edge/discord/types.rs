@@ -33,8 +33,19 @@ pub struct GatewayHeader {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct SessionStartLimit {
+    pub total: u32,
+    pub remaining: u32,
+    pub reset_after: u64,
+    pub max_concurrency: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct GatewayBotResp {
     pub url: String,
+    #[serde(default)]
+    pub session_start_limit: Option<SessionStartLimit>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

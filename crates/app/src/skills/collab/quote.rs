@@ -56,11 +56,17 @@ struct GroupQuote {
     added_at: String,
 }
 
-fn load_group_quotes(ctx: SkillContext<'_>, scope: &str) -> Result<Vec<GroupQuote>> {
+async fn load_group_quotes(ctx: SkillContext<'_>, scope: &str) -> Result<Vec<GroupQuote>> {
+    let scope_owned = scope.to_string();
+    let now = ctx.now_unix;
     let entries = ctx
-        .ns::<GroupQuote>("quote")
-        .raw()
-        .list_scope(scope, ctx.now_unix)?;
+        .db()
+        .read(move |db| {
+            db.namespace::<GroupQuote>("quote")
+                .raw()
+                .list_scope(&scope_owned, now)
+        })
+        .await?;
     let mut quotes = Vec::with_capacity(entries.len());
     for entry in entries {
         if entry.key == "_seq" {
@@ -108,7 +114,7 @@ fn format_single_quote(q: &GroupQuote) -> String {
 
 const MAX_QUOTE_CHARS: usize = 1000;
 
-fn save_quote(
+async fn save_quote(
     ctx: SkillContext<'_>,
     txt: &QuoteText,
     scope: &str,
@@ -116,44 +122,54 @@ fn save_quote(
     from_reply: bool,
 ) -> Result<SkillOutcome> {
     let cleaned = truncate_chars(quote_text.trim(), MAX_QUOTE_CHARS);
-    let ns = ctx.ns::<GroupQuote>("quote");
-    let seq = ns
-        .raw()
-        .update_raw(scope, "_seq", ctx.now_unix, None, |cur| {
-            let next = cur
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(0)
-                .saturating_add(1);
-            Ok((Some(Some(next.to_string())), next))
-        })?;
-    let q = GroupQuote {
-        id: seq,
-        text: cleaned.to_string(),
-        author: if from_reply {
-            ctx.inv.ref_author.trim().to_string()
-        } else {
-            String::new()
-        },
-        added_by: ctx.sender_label().to_string(),
-        added_at: format_utc_iso8601(ctx.now_unix),
-    };
-    ns.set(scope, &format!("{seq:06}"), &q, ctx.now_unix)?;
-
     let single_line = collapse_whitespace(cleaned);
-    let preview = truncate_chars(&single_line, 80);
+    let preview = truncate_chars(&single_line, 80).to_string();
+    let scope_owned = scope.to_string();
+    let now = ctx.now_unix;
+    let q_text = cleaned.to_string();
+    let author = if from_reply {
+        ctx.inv.ref_author.trim().to_string()
+    } else {
+        String::new()
+    };
+    let added_by = ctx.sender_label().to_string();
+    let seq = ctx
+        .db()
+        .write(move |db| {
+            let ns = db.namespace::<GroupQuote>("quote");
+            let seq = ns
+                .raw()
+                .update_raw(&scope_owned, "_seq", now, None, |cur| {
+                    let next = cur
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    Ok((Some(Some(next.to_string())), next))
+                })?;
+            let q = GroupQuote {
+                id: seq,
+                text: q_text,
+                author,
+                added_by,
+                added_at: format_utc_iso8601(now),
+            };
+            ns.set(&scope_owned, &format!("{seq:06}"), &q, now)?;
+            Ok(seq)
+        })
+        .await?;
+
     let id_s = seq.to_string();
-    ctx.reply(ctx.render(txt.saved, &[("id", &id_s), ("preview", preview)]))
+    ctx.reply(ctx.render(txt.saved, &[("id", &id_s), ("preview", &preview)]))
 }
 
-pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&QUOTE_TEXT);
     let scope = ctx.group_scope();
-    let ns = ctx.ns::<GroupQuote>("quote");
     let (sub, tail) = ctx.split_arg();
     let sub_lower = sub.to_ascii_lowercase();
 
     if ctx.arg().trim().is_empty() && !ctx.inv.ref_text.trim().is_empty() {
-        return save_quote(ctx, txt, &scope, ctx.inv.ref_text.trim(), true);
+        return save_quote(ctx, txt, &scope, ctx.inv.ref_text.trim(), true).await;
     }
 
     match sub_lower.as_str() {
@@ -167,15 +183,22 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             if quote_text.is_empty() {
                 return Err(ctx.usage(txt.add_syntax, txt.add_example));
             }
-            return save_quote(ctx, txt, &scope, quote_text, from_reply);
+            return save_quote(ctx, txt, &scope, quote_text, from_reply).await;
         }
         "rm" | "del" | "remove" => {
             let id_str = tail.trim().trim_start_matches('#');
             let Ok(id) = id_str.parse::<i64>() else {
                 return Err(ctx.usage(txt.rm_syntax, "/x quote rm 3"));
             };
-            let deleted =
-                ns.delete(&scope, &format!("{id:06}"))? || ns.delete(&scope, &id.to_string())?;
+            let scope_owned = scope.clone();
+            let deleted = ctx
+                .db()
+                .write(move |db| {
+                    let ns = db.namespace::<GroupQuote>("quote");
+                    Ok(ns.delete(&scope_owned, &format!("{id:06}"))?
+                        || ns.delete(&scope_owned, &id.to_string())?)
+                })
+                .await?;
             let id_s = id.to_string();
             if !deleted {
                 return Err(ctx.not_found(txt.not_found, &[("id", &id_s)]));
@@ -193,7 +216,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Ok(SkillOutcome::Pass);
     }
 
-    let quotes = load_group_quotes(ctx, &scope)?;
+    let quotes = load_group_quotes(ctx, &scope).await?;
     if quotes.is_empty() {
         return Err(DomainError::not_found(txt.empty));
     }

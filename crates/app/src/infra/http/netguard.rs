@@ -1,22 +1,59 @@
 //! SSRF guard: IPv4/IPv6 CIDR filtering, URL validation, redirect policy, and DNS resolver.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use url::Url;
 
-const MAX_SAFE_REDIRECTS: usize = 10;
-const PUBLIC_DNS_CONCURRENCY: usize = 2;
+const MAX_SAFE_REDIRECTS: usize = 5;
+const PUBLIC_DNS_CONCURRENCY: usize = 6;
 const PUBLIC_DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+const BLOCKED_DB_ADMIN_PORTS: &[u16] = &[
+    1433, 1521, 2375, 2376, 3306, 5432, 6379, 6380, 9200, 11211, 27017,
+];
 
 fn public_dns_sem() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(PUBLIC_DNS_CONCURRENCY)))
+}
+
+#[derive(Debug, Clone)]
+enum DnsResolveError {
+    Blocked(String),
+    Timeout(String),
+    Unavailable(String),
+}
+
+impl DnsResolveError {
+    fn to_domain_error(&self) -> DomainError {
+        match self {
+            Self::Blocked(msg) => DomainError::bad_input(msg.clone()),
+            Self::Timeout(msg) | Self::Unavailable(msg) => DomainError::unavailable(msg.clone()),
+        }
+    }
+}
+
+type DnsOutcome = std::result::Result<Arc<[IpAddr]>, DnsResolveError>;
+type DnsCacheMap = Mutex<HashMap<String, (Arc<[IpAddr]>, Instant)>>;
+type InFlightMap = Mutex<HashMap<String, watch::Receiver<Option<DnsOutcome>>>>;
+
+fn dns_cache() -> &'static DnsCacheMap {
+    static CACHE: OnceLock<DnsCacheMap> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dns_in_flight() -> &'static InFlightMap {
+    static IN_FLIGHT: OnceLock<InFlightMap> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Reports whether `ip` targets loopback, private, link-local, CGNAT, NAT64, multicast,
@@ -63,6 +100,10 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
     if a == 192 && b == 0 && c == 2 {
         return true;
     }
+    // 192.88.99.0/24 (Deprecated 6to4 relay anycast)
+    if a == 192 && b == 88 && c == 99 {
+        return true;
+    }
     // 198.18.0.0/15 (Benchmarking)
     if a == 198 && (b == 18 || b == 19) {
         return true;
@@ -92,6 +133,12 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return true;
     }
     let segs = ip.segments();
+    // NAT64: 64:ff9b::/96 and 64:ff9b:1::/48, plus Discard-Only 100::/64
+    if (segs[0] == 0x0064 && segs[1] == 0xff9b)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+    {
+        return true;
+    }
     // Strict allowlist: only global unicast 2000::/3 is eligible.
     if (segs[0] & 0xe000) != 0x2000 {
         return true;
@@ -119,8 +166,26 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
     false
 }
 
+/// Validates that an untrusted public fetch or TLS diagnostic port is allowed
+/// (`80`, `443`, or non-DB/admin port `>= 1024`).
+pub fn validate_public_port(port: u16) -> Result<()> {
+    let port_ok = match port {
+        0 => false,
+        80 | 443 => true,
+        p if p < 1024 => false,
+        p => !BLOCKED_DB_ADMIN_PORTS.contains(&p),
+    };
+    if !port_ok {
+        return Err(DomainError::bad_input(format!(
+            "disallowed URL port {port}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates that `u` uses `http`/`https`, has a host, carries no embedded credentials,
-/// and does not directly reference a blocked literal IP address.
+/// targets a permitted port (`80`, `443`, or non-DB/admin `>= 1024`), and does not directly
+/// reference a blocked literal IP address.
 pub fn validate_public_url(u: &Url) -> Result<()> {
     if !matches!(u.scheme(), "http" | "https") {
         return Err(DomainError::bad_input(format!(
@@ -130,6 +195,9 @@ pub fn validate_public_url(u: &Url) -> Result<()> {
     }
     if !u.username().is_empty() || u.password().is_some() {
         return Err(DomainError::bad_input("disallowed URL with credentials"));
+    }
+    if let Some(port) = u.port() {
+        validate_public_port(port)?;
     }
     let Some(host) = u.host_str().filter(|h| !h.is_empty()) else {
         return Err(DomainError::bad_input("disallowed URL with empty host"));
@@ -145,7 +213,7 @@ pub fn validate_public_url(u: &Url) -> Result<()> {
     Ok(())
 }
 
-/// Builds a bounded redirect [`Policy`] (`<= 10` hops) enforcing [`validate_public_url`] on every hop.
+/// Builds a bounded redirect [`Policy`] (`<= 5` hops) enforcing [`validate_public_url`] on every hop.
 pub fn safe_redirect_policy() -> Policy {
     Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_SAFE_REDIRECTS {
@@ -158,8 +226,23 @@ pub fn safe_redirect_policy() -> Policy {
     })
 }
 
-/// Resolves `(host, port)` and rejects the entire lookup if no public addresses exist or any IP is blocked.
-pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+struct InFlightGuard {
+    key: String,
+    tx: Option<watch::Sender<Option<DnsOutcome>>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        dns_in_flight().lock().remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err(DnsResolveError::Unavailable(
+                "dns lookup cancelled".to_string(),
+            ))));
+        }
+    }
+}
+
+async fn perform_dns_lookup(normalized_host: String) -> DnsOutcome {
     let deadline = Instant::now() + PUBLIC_DNS_TIMEOUT;
     let permit = tokio::time::timeout(
         PUBLIC_DNS_TIMEOUT,
@@ -167,56 +250,136 @@ pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> Result<Vec<So
     )
     .await
     .map_err(|_| {
-        DomainError::unavailable(format!(
+        DnsResolveError::Timeout(format!(
             "dns lookup timed out after {}s",
             PUBLIC_DNS_TIMEOUT.as_secs()
         ))
     })?
-    .map_err(|e| {
-        DomainError::wrap(
-            ErrorKind::Unavailable,
-            format!("dns semaphore closed: {e}"),
-            e,
-        )
-    })?;
-    let host_owned = host.to_string();
+    .map_err(|e| DnsResolveError::Unavailable(format!("dns semaphore closed: {e}")))?;
+
+    let host_lookup = normalized_host.clone();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let join_res = tokio::time::timeout(
         remaining,
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            (host_owned.as_str(), port)
+            (host_lookup.as_str(), 0)
                 .to_socket_addrs()
-                .map(Vec::from_iter)
+                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
         }),
     )
+    .await
+    .map_err(|_| {
+        DnsResolveError::Timeout(format!(
+            "dns lookup timed out after {}s",
+            PUBLIC_DNS_TIMEOUT.as_secs()
+        ))
+    })?;
+
+    let ips = join_res
+        .map_err(|e| DnsResolveError::Unavailable(format!("dns task failed: {e}")))?
+        .map_err(|e| DnsResolveError::Unavailable(format!("dns lookup failed: {e}")))?;
+
+    if ips.is_empty() {
+        return Err(DnsResolveError::Unavailable(format!(
+            "dns returned no addresses for {normalized_host}"
+        )));
+    }
+    for &ip in &ips {
+        if is_blocked_ip(ip) {
+            return Err(DnsResolveError::Blocked(format!(
+                "ssrf blocked: target ip {ip} is not allowed"
+            )));
+        }
+    }
+    let arc_ips: Arc<[IpAddr]> = Arc::from(ips);
+    let now = Instant::now();
+    {
+        let mut cache = dns_cache().lock();
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            cache.retain(|_, (_, exp)| *exp > now);
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(normalized_host, (Arc::clone(&arc_ips), now + DNS_CACHE_TTL));
+    }
+    Ok(arc_ips)
+}
+
+/// Resolves `(host, port)` with singleflight + short TTL IP caching, rejecting any blocked IPs.
+pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let key = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if key.is_empty() {
+        return Err(DomainError::bad_input("disallowed empty host"));
+    }
+
+    if let Ok(ip) = key.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(DomainError::bad_input(format!(
+                "ssrf blocked: target ip {ip} is not allowed"
+            )));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let now = Instant::now();
+    {
+        let cache = dns_cache().lock();
+        if let Some((ips, exp)) = cache.get(&key)
+            && *exp > now
+        {
+            return Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
+        }
+    }
+
+    let mut rx = {
+        let mut in_flight = dns_in_flight().lock();
+        if let Some(existing_rx) = in_flight.get(&key) {
+            existing_rx.clone()
+        } else {
+            let (tx, rx) = watch::channel(None);
+            in_flight.insert(key.clone(), rx.clone());
+            let task_key = key.clone();
+            tokio::spawn(async move {
+                let mut guard = InFlightGuard {
+                    key: task_key.clone(),
+                    tx: Some(tx),
+                };
+                let outcome = perform_dns_lookup(task_key).await;
+                if let Some(sender) = guard.tx.take() {
+                    let _ = sender.send(Some(outcome));
+                }
+            });
+            rx
+        }
+    };
+
+    let outcome = tokio::time::timeout(PUBLIC_DNS_TIMEOUT, async move {
+        loop {
+            if let Some(res) = rx.borrow_and_update().clone() {
+                return Ok::<DnsOutcome, DomainError>(res);
+            }
+            if rx.changed().await.is_err() {
+                return Err(DomainError::unavailable("dns lookup task dropped"));
+            }
+        }
+    })
     .await
     .map_err(|_| {
         DomainError::unavailable(format!(
             "dns lookup timed out after {}s",
             PUBLIC_DNS_TIMEOUT.as_secs()
         ))
-    })?;
-    let addrs = join_res
-        .map_err(|e| DomainError::wrap(ErrorKind::Unavailable, format!("dns task failed: {e}"), e))?
-        .map_err(|e| {
-            DomainError::wrap(ErrorKind::Unavailable, format!("dns lookup failed: {e}"), e)
-        })?;
+    })??;
 
-    if addrs.is_empty() {
-        return Err(DomainError::unavailable(format!(
-            "dns returned no addresses for {host}"
-        )));
-    }
-    for addr in &addrs {
-        if is_blocked_ip(addr.ip()) {
-            return Err(DomainError::bad_input(format!(
-                "ssrf blocked: target ip {} is not allowed",
-                addr.ip()
-            )));
-        }
-    }
-    Ok(addrs)
+    let ips = outcome.map_err(|e| e.to_domain_error())?;
+    Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
 }
 
 /// DNS resolver for untrusted public fetches that rejects any hostname resolving to a blocked IP.
@@ -268,6 +431,7 @@ mod tests {
             "169.254.169.254",
             "100.64.0.1",
             "0.0.0.0",
+            "192.88.99.1",
             "198.18.0.1",
             "240.0.0.1",
             "::1",
@@ -275,6 +439,7 @@ mod tests {
             "fc00::1",
             "::ffff:127.0.0.1",
             "64:ff9b::1",
+            "64:ff9b:1::1",
             "100::1",
             "2001:db8::1",
             "2001:2::1",
@@ -299,8 +464,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_urls() {
+    fn validate_urls_and_ports() {
         assert!(validate_public_url(&Url::parse("https://example.com/a").unwrap()).is_ok());
+        assert!(validate_public_url(&Url::parse("http://example.com:8080/a").unwrap()).is_ok());
+        assert!(validate_public_url(&Url::parse("https://example.com:8443/a").unwrap()).is_ok());
+        assert!(validate_public_url(&Url::parse("http://example.com:22/").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("http://example.com:6379/").unwrap()).is_err());
+        assert!(validate_public_url(&Url::parse("http://example.com:5432/").unwrap()).is_err());
         assert!(validate_public_url(&Url::parse("http://127.0.0.1/").unwrap()).is_err());
         assert!(
             validate_public_url(&Url::parse("http://[::ffff:169.254.169.254]/").unwrap()).is_err()

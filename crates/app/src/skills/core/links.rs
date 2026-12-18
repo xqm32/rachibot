@@ -141,21 +141,33 @@ async fn fetch_links_parallel(
     ctx: SkillContext<'_>,
     urls: &[String],
 ) -> Result<Vec<(String, Part)>> {
-    let custom_ua = ctx
+    let qq = ctx.inv.qq.clone();
+    let group = ctx.inv.group.clone();
+    let (custom_ua, pref) = ctx
         .db()
-        .entries()
-        .get(EntryKind::Cfg, "user-agent")?
-        .filter(|s| !s.trim().is_empty());
-    let pref = ctx.db().prefs().effective(ctx.scope())?;
+        .read(move |db| {
+            let custom_ua = db
+                .entries()
+                .get(EntryKind::Cfg, "user-agent")?
+                .filter(|s| !s.trim().is_empty());
+            let pref = db.prefs().effective(rb_core::SessionKey {
+                qq: &qq,
+                group: &group,
+            })?;
+            Ok((custom_ua, pref))
+        })
+        .await?;
     let use_cheerio = pref.cheerio_enabled.unwrap_or(false) || ctx.has_tag("cheerio");
 
     let rt = ctx.rt;
+    let inv = ctx.inv;
     let indexed_results: Vec<(usize, String, Result<Option<Part>>)> =
         stream::iter(urls.iter().cloned().enumerate())
             .map(|(idx, raw_url)| {
                 let ua = custom_ua.clone();
                 async move {
-                    let res = fetch_single_link(rt, &raw_url, ua.as_deref(), use_cheerio).await;
+                    let res =
+                        fetch_single_link(rt, inv, &raw_url, ua.as_deref(), use_cheerio).await;
                     (idx, raw_url, res)
                 }
             })
@@ -172,6 +184,7 @@ async fn fetch_links_parallel(
 
 async fn fetch_single_link(
     rt: &Runtime,
+    inv: &rb_core::dsl::Invocation,
     raw_url: &str,
     custom_ua: Option<&str>,
     use_cheerio: bool,
@@ -190,13 +203,14 @@ async fn fetch_single_link(
         && let Some(memo_name) =
             crate::skills::core::memo::parse_memo_ref_path(raw_url, rt.memos.base_url())
     {
-        let content = rt.memos.get_content(&memo_name).await?;
+        let content =
+            crate::skills::core::memo::fetch_memo_content_tiered(rt, inv, &memo_name).await?;
         return Ok(Some(Part::text(content)));
     }
     let is_wechat = host.eq_ignore_ascii_case("mp.weixin.qq.com");
 
     let mut req = rt.http.public_get_url(parsed)?;
-    let _permit = rt.http.acquire_media_permit().await?;
+    let _permit = rt.http.acquire_link_permit().await?;
     if let Some(ua) = custom_ua {
         req = req.header(USER_AGENT, ua);
     }

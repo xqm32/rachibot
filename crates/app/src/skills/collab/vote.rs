@@ -190,11 +190,17 @@ fn poll_from_entries(entries: &[rb_store::PluginEntry]) -> Result<Option<GroupPo
     Ok(Some(poll))
 }
 
-fn load_poll_with_votes(ctx: SkillContext<'_>, scope: &str) -> Result<Option<GroupPoll>> {
+async fn load_poll_with_votes(ctx: SkillContext<'_>, scope: &str) -> Result<Option<GroupPoll>> {
+    let scope_owned = scope.to_string();
+    let now = ctx.now_unix;
     let entries = ctx
-        .ns::<GroupPoll>("vote")
-        .raw()
-        .list_scope(scope, ctx.now_unix)?;
+        .db()
+        .read(move |db| {
+            db.namespace::<GroupPoll>("vote")
+                .raw()
+                .list_scope(&scope_owned, now)
+        })
+        .await?;
     poll_from_entries(&entries)
 }
 
@@ -377,17 +383,18 @@ fn poll_raw_json(poll: &GroupPoll) -> Result<serde_json::Value> {
     }))
 }
 
-pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&VOTE_TEXT);
     let scope = ctx.group_scope();
     let trimmed = ctx.arg().trim();
     let lower = trimmed.to_ascii_lowercase();
-    let ns = ctx.ns::<GroupPoll>("vote");
     let show_detail = ctx.has_tag("detail");
     let surface = ctx.surface();
+    let now = ctx.now_unix;
+    let owner = ctx.owner().to_string();
 
     if trimmed.is_empty() || lower == "status" {
-        let Some(poll) = load_poll_with_votes(ctx, &scope)? else {
+        let Some(poll) = load_poll_with_votes(ctx, &scope).await? else {
             return ctx.reply(txt.none_active);
         };
         if ctx.has_tag("raw") {
@@ -399,21 +406,33 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         );
     }
 
+    let admin_check = ctx.require_admin_if_configured();
     if matches!(lower.as_str(), "close" | "clear" | "end") {
-        let poll = ns.raw().with_scope_tx(&scope, ctx.now_unix, |tx| {
-            let entries = tx.list_scope()?;
-            let Some(poll) = poll_from_entries(&entries)? else {
-                return Err(DomainError::not_found(txt.none_active_start));
-            };
-            if !poll.created_by.is_empty()
-                && poll.created_by != ctx.owner()
-                && !ctx.has_tag("force")
-            {
-                return Err(DomainError::new(ErrorKind::Forbidden, txt.close_forbidden));
-            }
-            tx.delete_scope()?;
-            Ok(poll)
-        })?;
+        let force = ctx.has_tag("force");
+        let poll = ctx
+            .db()
+            .write(move |db| {
+                db.namespace::<GroupPoll>("vote")
+                    .raw()
+                    .with_scope_tx(&scope, now, |tx| {
+                        let entries = tx.list_scope()?;
+                        let Some(poll) = poll_from_entries(&entries)? else {
+                            return Err(DomainError::not_found(txt.none_active_start));
+                        };
+                        if !poll.created_by.is_empty() && poll.created_by != owner {
+                            if !force {
+                                return Err(DomainError::new(
+                                    ErrorKind::Forbidden,
+                                    txt.close_forbidden,
+                                ));
+                            }
+                            admin_check?;
+                        }
+                        tx.delete_scope()?;
+                        Ok(poll)
+                    })
+            })
+            .await?;
         return ctx.reply(format_poll_result(
             ctx.locale,
             &poll,
@@ -430,51 +449,71 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let force = ctx.has_tag("force");
         let anon = ctx.has_tag("anon");
         let multi = ctx.has_tag("multi");
-        let exp = Some(ctx.now_unix.saturating_add(VOTE_TTL_SECS));
-        let poll = ns.raw().with_scope_tx(&scope, ctx.now_unix, |tx| {
-            if !force {
-                let entries = tx.list_scope()?;
-                if let Some(existing) = poll_from_entries(&entries)? {
-                    return Err(ctx.bad_input(txt.already_active, &[("topic", &existing.topic)]));
-                }
-            }
-            let poll = GroupPoll {
-                id: rb_core::media::uuid_v7(),
-                topic,
-                options,
-                anon,
-                multi,
-                votes: HashMap::new(),
-                voter_names: HashMap::new(),
-                created_by: ctx.owner().to_string(),
-                created_at: format_utc_iso8601(ctx.now_unix),
-            };
-            let encoded = serde_json::to_string(&poll)
-                .map_err(|e| DomainError::internal(format!("encode poll json: {e}")))?;
-            tx.delete_scope()?;
-            tx.set("meta", &encoded, exp)?;
-            Ok(poll)
-        })?;
+        let exp = Some(now.saturating_add(VOTE_TTL_SECS));
+        let poll = ctx
+            .db()
+            .write(move |db| {
+                db.namespace::<GroupPoll>("vote")
+                    .raw()
+                    .with_scope_tx(&scope, now, |tx| {
+                        let entries = tx.list_scope()?;
+                        if let Some(existing) = poll_from_entries(&entries)? {
+                            if !force {
+                                return Err(DomainError::bad_input(i18n::render(
+                                    txt.already_active,
+                                    &[("topic", &existing.topic)],
+                                )));
+                            }
+                            if !existing.created_by.is_empty() && existing.created_by != owner {
+                                admin_check?;
+                            }
+                        }
+                        let poll = GroupPoll {
+                            id: rb_core::media::uuid_v7(),
+                            topic,
+                            options,
+                            anon,
+                            multi,
+                            votes: HashMap::new(),
+                            voter_names: HashMap::new(),
+                            created_by: owner,
+                            created_at: format_utc_iso8601(now),
+                        };
+                        let encoded = serde_json::to_string(&poll)
+                            .map_err(|e| DomainError::internal(format!("encode poll json: {e}")))?;
+                        tx.delete_scope()?;
+                        tx.set("meta", &encoded, exp)?;
+                        Ok(poll)
+                    })
+            })
+            .await?;
         return ctx.reply_buttons(
             format_poll_result(ctx.locale, &poll, false, show_detail, surface),
             poll_buttons(txt, &poll),
         );
     }
 
-    let ballot_key = format!("ballot:{}", ctx.owner());
-    let name_key = format!("name:{}", ctx.owner());
+    let ballot_key = format!("ballot:{owner}");
+    let name_key = format!("name:{owner}");
     if matches!(lower.as_str(), "0" | "cancel" | "unvote") {
-        let updated = ns.raw().with_scope_tx(&scope, ctx.now_unix, |tx| {
-            let entries = tx.list_scope()?;
-            let Some(mut poll) = poll_from_entries(&entries)? else {
-                return Err(DomainError::not_found(txt.none_active_start));
-            };
-            let _ = tx.delete(&ballot_key)?;
-            let _ = tx.delete(&name_key)?;
-            poll.votes.remove(ctx.owner());
-            poll.voter_names.remove(ctx.owner());
-            Ok(poll)
-        })?;
+        let updated = ctx
+            .db()
+            .write(move |db| {
+                db.namespace::<GroupPoll>("vote")
+                    .raw()
+                    .with_scope_tx(&scope, now, |tx| {
+                        let entries = tx.list_scope()?;
+                        let Some(mut poll) = poll_from_entries(&entries)? else {
+                            return Err(DomainError::not_found(txt.none_active_start));
+                        };
+                        let _ = tx.delete(&ballot_key)?;
+                        let _ = tx.delete(&name_key)?;
+                        poll.votes.remove(&owner);
+                        poll.voter_names.remove(&owner);
+                        Ok(poll)
+                    })
+            })
+            .await?;
         return ctx.reply_buttons(
             format_poll_result(ctx.locale, &updated, false, show_detail, surface),
             poll_buttons(txt, &updated),
@@ -490,64 +529,71 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         _ => return Ok(SkillOutcome::Pass),
     };
 
-    let exp = Some(ctx.now_unix.saturating_add(VOTE_TTL_SECS));
-    let updated = ns.raw().with_scope_tx(&scope, ctx.now_unix, |tx| {
-        let entries = tx.list_scope()?;
-        let Some(mut poll) = poll_from_entries(&entries)? else {
-            return Err(DomainError::not_found(txt.none_active_start));
-        };
-        if !poll.multi && picks.len() > 1 {
-            return Err(DomainError::bad_input(txt.single_choice_only));
-        }
-        let max_s = poll.options.len().to_string();
-        for &choice in &picks {
-            if choice == 0 || choice > poll.options.len() {
-                return Err(ctx.bad_input(txt.option_range, &[("max", &max_s)]));
-            }
-        }
+    let exp = Some(now.saturating_add(VOTE_TTL_SECS));
+    let sender_label = ctx.sender_label().trim().to_string();
+    let updated = ctx
+        .db()
+        .write(move |db| {
+            db.namespace::<GroupPoll>("vote")
+                .raw()
+                .with_scope_tx(&scope, now, |tx| {
+                    let entries = tx.list_scope()?;
+                    let Some(mut poll) = poll_from_entries(&entries)? else {
+                        return Err(DomainError::not_found(txt.none_active_start));
+                    };
+                    if !poll.multi && picks.len() > 1 {
+                        return Err(DomainError::bad_input(txt.single_choice_only));
+                    }
+                    let max_s = poll.options.len().to_string();
+                    for &choice in &picks {
+                        if choice == 0 || choice > poll.options.len() {
+                            return Err(DomainError::bad_input(i18n::render(
+                                txt.option_range,
+                                &[("max", &max_s)],
+                            )));
+                        }
+                    }
 
-        let next_choices = if poll.multi {
-            let mut current = poll.votes.get(ctx.owner()).cloned().unwrap_or_default();
-            for &choice in &picks {
-                let zero_idx = choice - 1;
-                if let Some(pos) = current.iter().position(|&c| c == zero_idx) {
-                    current.remove(pos);
-                } else {
-                    current.push(zero_idx);
-                }
-            }
-            current.sort_unstable();
-            current.dedup();
-            current
-        } else {
-            let zero_idx = picks[0] - 1;
-            let current = poll.votes.get(ctx.owner()).map_or(&[][..], Vec::as_slice);
-            if current == [zero_idx] {
-                Vec::new()
-            } else {
-                vec![zero_idx]
-            }
-        };
+                    let next_choices = if poll.multi {
+                        let mut current = poll.votes.get(&owner).cloned().unwrap_or_default();
+                        for &choice in &picks {
+                            let zero_idx = choice - 1;
+                            if let Some(pos) = current.iter().position(|&c| c == zero_idx) {
+                                current.remove(pos);
+                            } else {
+                                current.push(zero_idx);
+                            }
+                        }
+                        current.sort_unstable();
+                        current.dedup();
+                        current
+                    } else {
+                        let zero_idx = picks[0] - 1;
+                        let current = poll.votes.get(&owner).map_or(&[][..], Vec::as_slice);
+                        if current == [zero_idx] {
+                            Vec::new()
+                        } else {
+                            vec![zero_idx]
+                        }
+                    };
 
-        if next_choices.is_empty() {
-            let _ = tx.delete(&ballot_key)?;
-            let _ = tx.delete(&name_key)?;
-            poll.votes.remove(ctx.owner());
-            poll.voter_names.remove(ctx.owner());
-        } else {
-            tx.set(&ballot_key, &encode_poll_vote(&poll.id, &next_choices), exp)?;
-            poll.votes.insert(ctx.owner().to_string(), next_choices);
-            if !poll.anon {
-                let label = ctx.sender_label().trim();
-                if !label.is_empty() {
-                    tx.set(&name_key, label, exp)?;
-                    poll.voter_names
-                        .insert(ctx.owner().to_string(), label.to_string());
-                }
-            }
-        }
-        Ok(poll)
-    })?;
+                    if next_choices.is_empty() {
+                        let _ = tx.delete(&ballot_key)?;
+                        let _ = tx.delete(&name_key)?;
+                        poll.votes.remove(&owner);
+                        poll.voter_names.remove(&owner);
+                    } else {
+                        tx.set(&ballot_key, &encode_poll_vote(&poll.id, &next_choices), exp)?;
+                        poll.votes.insert(owner.clone(), next_choices);
+                        if !poll.anon && !sender_label.is_empty() {
+                            tx.set(&name_key, &sender_label, exp)?;
+                            poll.voter_names.insert(owner, sender_label);
+                        }
+                    }
+                    Ok(poll)
+                })
+        })
+        .await?;
     ctx.reply_buttons(
         format_poll_result(ctx.locale, &updated, false, show_detail, surface),
         poll_buttons(txt, &updated),
@@ -679,7 +725,7 @@ mod tests {
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("(0 voters)")
         ));
 
-        // `#force` replaces or closes even when called by another user.
+        // `#force` replaces or closes even when called by another user when ADMIN_USER_IDS is unset.
         let forced = run_vote(&rt, "u3", "#force vote New?\nA\nB").await.unwrap();
         assert!(matches!(
             forced,
@@ -737,6 +783,37 @@ mod tests {
         assert!(matches!(
             anon_raw,
             SkillOutcome::Reply(Reply::Json(val)) if val.get("voterNames").is_none()
+        ));
+    }
+
+    #[tokio::test]
+    async fn vote_force_requires_admin_when_configured_for_other_users_polls() {
+        let mut cfg = crate::config::Config::default();
+        cfg.server.admin_user_ids = vec!["admin1".to_string()];
+        let rt = Runtime::with_http(
+            cfg,
+            rb_store::Db::open_in_memory().unwrap(),
+            crate::testing::shared_http(),
+        );
+
+        run_vote(&rt, "u1", "vote First?\nA\nB").await.unwrap();
+
+        let close_denied = run_vote(&rt, "u2", "#force vote close").await.unwrap_err();
+        assert_eq!(close_denied.kind(), rb_core::ErrorKind::Forbidden);
+
+        let replace_denied = run_vote(&rt, "u2", "#force vote Hijack?\nC\nD")
+            .await
+            .unwrap_err();
+        assert_eq!(replace_denied.kind(), rb_core::ErrorKind::Forbidden);
+
+        // Creator can still #force-replace their own poll, and admin1 can #force-close anyone's.
+        run_vote(&rt, "u1", "#force vote Updated?\nA\nB")
+            .await
+            .unwrap();
+        let admin_closed = run_vote(&rt, "admin1", "#force vote close").await.unwrap();
+        assert!(matches!(
+            admin_closed,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("Updated?")
         ));
     }
 }

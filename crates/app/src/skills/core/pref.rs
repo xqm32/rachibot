@@ -2,9 +2,10 @@
 
 use rb_core::dsl::{Invocation, MAX_CONTEXT_LENGTH};
 use rb_core::i18n::{self, Locale, LocaleTable};
-use rb_core::{DomainError, Part, Reply, Result, Role};
-use rb_store::{Db, UserPref};
+use rb_core::{DomainError, Part, Reply, Result, Role, SessionKey};
+use rb_store::UserPref;
 
+use crate::infra::AsyncDb;
 use crate::skills::{SkillContext, SkillOutcome};
 
 struct PrefText {
@@ -53,9 +54,19 @@ static TEXT: LocaleTable<PrefText> = LocaleTable {
     },
 };
 
-fn clear_session_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+async fn clear_session_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
-    let cleared = ctx.db().sessions().clear_context(ctx.scope())?;
+    let qq = ctx.inv.qq.clone();
+    let group = ctx.inv.group.clone();
+    let cleared = ctx
+        .db()
+        .write(move |db| {
+            db.sessions().clear_context(SessionKey {
+                qq: &qq,
+                group: &group,
+            })
+        })
+        .await?;
     ctx.reply(if cleared {
         txt.clear_done
     } else {
@@ -63,22 +74,19 @@ fn clear_session_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     })
 }
 
-pub(crate) fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
     }
-    clear_session_context(ctx)
+    clear_session_context(ctx).await
 }
 
-pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let trimmed = ctx.arg().trim();
     if trimmed.is_empty() {
-        return Ok(SkillOutcome::Reply(inspect_context(
-            ctx.db(),
-            ctx.inv,
-            ctx.locale,
-            ctx.now_unix,
-        )?));
+        return Ok(SkillOutcome::Reply(
+            inspect_context_async(ctx.db(), ctx.inv, ctx.locale, ctx.now_unix).await?,
+        ));
     }
     if trimmed.split_whitespace().count() > 1 {
         return Ok(SkillOutcome::Pass);
@@ -87,8 +95,10 @@ pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let lower = trimmed.to_ascii_lowercase();
     if lower == "clear" {
-        return clear_session_context(ctx);
+        return clear_session_context(ctx).await;
     }
+    let qq = ctx.inv.qq.clone();
+    let pref_scope = ctx.scope().pref_scope().to_string();
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let max_str = MAX_CONTEXT_LENGTH.to_string();
         let range_err = || ctx.bad_input(txt.len_range, &[("max", &max_str)]);
@@ -97,19 +107,23 @@ pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             return Err(range_err());
         }
         ctx.db()
-            .prefs()
-            .update(&ctx.inv.qq, ctx.scope().pref_scope(), |p| {
-                p.context_len = Some(n);
-            })?;
+            .write(move |db| {
+                db.prefs().update(&qq, &pref_scope, |p| {
+                    p.context_len = Some(n);
+                })
+            })
+            .await?;
         let n_str = n.to_string();
         return ctx.reply(ctx.render(txt.len_updated, &[("len", &n_str)]));
     }
     if let Some(enable) = parse_bool_token(&lower) {
         ctx.db()
-            .prefs()
-            .update(&ctx.inv.qq, ctx.scope().pref_scope(), |p| {
-                p.context_enabled = Some(enable);
-            })?;
+            .write(move |db| {
+                db.prefs().update(&qq, &pref_scope, |p| {
+                    p.context_enabled = Some(enable);
+                })
+            })
+            .await?;
         let tpl = if enable { txt.enabled } else { txt.disabled };
         return ctx.reply(ctx.render(tpl, &[("feat", "context")]));
     }
@@ -117,17 +131,50 @@ pub(crate) fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     Ok(SkillOutcome::Pass)
 }
 
-pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) -> Result<Reply> {
+pub(crate) async fn inspect_context_async(
+    async_db: &AsyncDb,
+    inv: &Invocation,
+    loc: Locale,
+    now: i64,
+) -> Result<Reply> {
+    let qq = inv.qq.clone();
+    let group = inv.group.clone();
+    let explicit_len = inv.context.length();
+    let inv_enabled = inv.context.enabled();
+    let is_raw = inv.tags.has_ignore_ascii_case("raw");
+
+    let (pref, msgs) = async_db
+        .read(move |db| {
+            let sk = SessionKey {
+                qq: &qq,
+                group: &group,
+            };
+            let pref = db.prefs().effective(sk)?;
+            let limit = usize::from(explicit_len.or(pref.context_len).unwrap_or(7));
+            let msgs = db.sessions().load_context(sk, limit, now)?;
+            Ok((pref, msgs))
+        })
+        .await?;
+
+    render_context_panel(&pref, inv_enabled, explicit_len, is_raw, loc, msgs)
+}
+
+fn render_context_panel(
+    pref: &UserPref,
+    inv_enabled: bool,
+    explicit_len: Option<u8>,
+    is_raw: bool,
+    loc: Locale,
+    msgs: Vec<rb_core::Message>,
+) -> Result<Reply> {
     let txt = TEXT.get(loc);
-    let pref = db.prefs().effective(inv.session())?;
-    let limit = usize::from(inv.context.length().or(pref.context_len).unwrap_or(7));
-    let msgs = db.sessions().load_context(inv.session(), limit, now)?;
-    if inv.tags.has_ignore_ascii_case("raw") {
+    let limit = usize::from(explicit_len.or(pref.context_len).unwrap_or(7));
+    if is_raw {
         let json_val = serde_json::to_value(&msgs)
             .map_err(|e| DomainError::internal(format!("encode context json: {e}")))?;
         return Ok(Reply::Json(json_val));
     }
-    let state = if inv.context.enabled() || pref.context_enabled.unwrap_or(false) {
+    let state = if inv_enabled || pref.context_enabled.unwrap_or(false) {
         txt.context_on
     } else {
         txt.context_off
@@ -160,16 +207,20 @@ pub(crate) fn inspect_context(db: &Db, inv: &Invocation, loc: Locale, now: i64) 
     Ok(Reply::text(lines.join("\n")))
 }
 
-pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
-    let scope = ctx.scope().pref_scope();
+    let pref_scope = ctx.scope().pref_scope().to_string();
+    let qq = ctx.inv.qq.clone();
+    let group = ctx.inv.group.clone();
     let arg = ctx.arg();
 
     if ctx.has_tag("reset")
         || arg.trim().eq_ignore_ascii_case("reset")
         || arg.trim().eq_ignore_ascii_case("clear")
     {
-        ctx.db().prefs().reset(&ctx.inv.qq, scope)?;
+        ctx.db()
+            .write(move |db| db.prefs().reset(&qq, &pref_scope))
+            .await?;
         return ctx.reply(txt.reset);
     }
 
@@ -177,13 +228,29 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !sub.is_empty() {
         let key_lower = sub.to_ascii_lowercase();
         if !val_raw.trim().is_empty() {
-            return handle_pref_update(ctx, txt, scope, &key_lower, val_raw.trim());
+            return handle_pref_update(ctx, txt, pref_scope, &key_lower, val_raw.trim()).await;
         }
-        let pref = ctx.db().prefs().effective(ctx.scope())?;
+        let pref = ctx
+            .db()
+            .read(move |db| {
+                db.prefs().effective(SessionKey {
+                    qq: &qq,
+                    group: &group,
+                })
+            })
+            .await?;
         return inspect_single_pref(ctx, &pref, &key_lower);
     }
 
-    let pref = ctx.db().prefs().effective(ctx.scope())?;
+    let pref = ctx
+        .db()
+        .read(move |db| {
+            db.prefs().effective(SessionKey {
+                qq: &qq,
+                group: &group,
+            })
+        })
+        .await?;
     if ctx.has_tag("raw") {
         return ctx.reply_json(pref_to_json(&pref));
     }
@@ -239,33 +306,40 @@ fn inspect_single_pref(ctx: SkillContext<'_>, pref: &UserPref, key: &str) -> Res
     ctx.reply(line)
 }
 
-fn handle_pref_update(
+async fn handle_pref_update(
     ctx: SkillContext<'_>,
     txt: &PrefText,
-    scope: &str,
+    scope: String,
     key: &str,
     val: &str,
 ) -> Result<SkillOutcome> {
+    let qq = ctx.inv.qq.clone();
     let updated = match key {
         "context" => {
             let b = parse_bool_token(val)
                 .ok_or_else(|| ctx.usage("/x pref context <on|off>", "/x pref context on"))?;
-            ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                p.context_enabled = Some(b);
-            })?
+            ctx.db()
+                .write(move |db| {
+                    db.prefs().update(&qq, &scope, |p| {
+                        p.context_enabled = Some(b);
+                    })
+                })
+                .await?
         }
         "cheerio" => {
             let b = parse_bool_token(val)
                 .ok_or_else(|| ctx.usage("/x pref cheerio <on|off>", "/x pref cheerio on"))?;
-            ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                p.cheerio_enabled = Some(b);
-            })?
+            ctx.db()
+                .write(move |db| {
+                    db.prefs().update(&qq, &scope, |p| {
+                        p.cheerio_enabled = Some(b);
+                    })
+                })
+                .await?
         }
         "length" | "context_len" | "len" => {
-            if val.eq_ignore_ascii_case("reset") {
-                ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                    p.context_len = None;
-                })?
+            let new_len = if val.eq_ignore_ascii_case("reset") {
+                None
             } else {
                 let max_str = MAX_CONTEXT_LENGTH.to_string();
                 let range_err = || ctx.bad_input(txt.len_range, &[("max", &max_str)]);
@@ -273,26 +347,34 @@ fn handle_pref_update(
                 if n > MAX_CONTEXT_LENGTH {
                     return Err(range_err());
                 }
-                ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                    p.context_len = Some(n);
-                })?
-            }
+                Some(n)
+            };
+            ctx.db()
+                .write(move |db| {
+                    db.prefs().update(&qq, &scope, |p| {
+                        p.context_len = new_len;
+                    })
+                })
+                .await?
         }
         "lang" => {
-            if val.eq_ignore_ascii_case("reset") {
-                ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                    p.lang = None;
-                })?
+            let new_loc = if val.eq_ignore_ascii_case("reset") {
+                None
             } else {
                 let loc = Locale::parse(val).ok_or_else(|| {
                     let langs: Vec<&str> = Locale::ALL.iter().map(|l| l.as_str()).collect();
                     let syntax = format!("/x pref lang <{}|reset>", langs.join("|"));
                     ctx.usage(&syntax, "/x pref lang en")
                 })?;
-                ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-                    p.lang = Some(loc);
-                })?
-            }
+                Some(loc)
+            };
+            ctx.db()
+                .write(move |db| {
+                    db.prefs().update(&qq, &scope, |p| {
+                        p.lang = new_loc;
+                    })
+                })
+                .await?
         }
         _ => {
             return Err(ctx.usage(
@@ -492,6 +574,7 @@ mod tests {
         ));
         let eff = rt
             .db
+            .sync_db()
             .prefs()
             .effective(rb_core::SessionKey {
                 qq: "u1",
@@ -544,6 +627,7 @@ mod tests {
             ));
             let pref = rt
                 .db
+                .sync_db()
                 .prefs()
                 .effective(rb_core::SessionKey {
                     qq: "u2",

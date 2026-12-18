@@ -5,14 +5,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 
 const DEFAULT_MAX_ENTRIES: usize = 1024;
 const SHRINK_MIN_CAPACITY: usize = 64;
 const DEFAULT_DEDUP_TTL: Duration = Duration::from_secs(600);
 
+fn hash_key(key: &str) -> [u8; 32] {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 #[derive(Debug)]
 struct GcraNode {
-    key: Arc<str>,
+    key: [u8; 32],
     tat: Instant,
     prev: Option<usize>,
     next: Option<usize>,
@@ -23,7 +31,7 @@ struct GcraInner {
     interval: Duration,
     delay_variation: Duration,
     max_entries: usize,
-    index: HashMap<Arc<str>, usize>,
+    index: HashMap<[u8; 32], usize>,
     nodes: Vec<Option<GcraNode>>,
     free: Vec<usize>,
     head: Option<usize>,
@@ -118,7 +126,8 @@ impl GcraInner {
             return true;
         }
         let norm_key = if key.is_empty() { "_anonymous" } else { key };
-        if let Some(&idx) = self.index.get(norm_key) {
+        let hashed = hash_key(norm_key);
+        if let Some(&idx) = self.index.get(&hashed) {
             self.move_to_front(idx);
             let Some(Some(node)) = self.nodes.get_mut(idx) else {
                 return true;
@@ -137,6 +146,9 @@ impl GcraInner {
             return true;
         }
 
+        if self.index.len() >= self.max_entries {
+            self.prune(now);
+        }
         while self.index.len() >= self.max_entries {
             let Some(tail_idx) = self.tail else {
                 break;
@@ -144,9 +156,8 @@ impl GcraInner {
             self.evict_slot(tail_idx);
         }
 
-        let arc_key: Arc<str> = Arc::from(norm_key);
         let node = GcraNode {
-            key: Arc::clone(&arc_key),
+            key: hashed,
             tat: now + self.interval,
             prev: None,
             next: None,
@@ -159,7 +170,7 @@ impl GcraInner {
             self.nodes.push(Some(node));
             next_idx
         };
-        self.index.insert(arc_key, idx);
+        self.index.insert(hashed, idx);
         self.push_front(idx);
         true
     }
@@ -239,11 +250,12 @@ impl RateLimiter {
 struct DedupSlot {
     expires: Instant,
     generation: u64,
+    in_flight: bool,
 }
 
 #[derive(Debug)]
 struct DedupNode {
-    key: Arc<str>,
+    key: [u8; 32],
     expires: Instant,
     generation: u64,
 }
@@ -253,23 +265,28 @@ struct DedupInner {
     ttl: Duration,
     max_entries: usize,
     next_gen: u64,
-    entries: HashMap<Arc<str>, DedupSlot>,
+    entries: HashMap<[u8; 32], DedupSlot>,
     queue: VecDeque<DedupNode>,
 }
 
 impl DedupInner {
     fn purge_expired(&mut self, now: Instant) {
         while let Some(front) = self.queue.front() {
-            let live = self
-                .entries
-                .get(&front.key)
-                .is_some_and(|s| s.generation == front.generation);
-            if !live {
+            let Some(slot) = self.entries.get(&front.key) else {
+                self.queue.pop_front();
+                continue;
+            };
+            if slot.generation != front.generation {
                 self.queue.pop_front();
                 continue;
             }
             if front.expires > now {
                 break;
+            }
+            if slot.in_flight {
+                // Active in-flight leases stay protected past TTL until committed or dropped.
+                self.queue.pop_front();
+                continue;
             }
             self.entries.remove(&front.key);
             self.queue.pop_front();
@@ -297,7 +314,7 @@ impl DedupInner {
         }
     }
 
-    fn claim(&mut self, key: &str, now: Instant) -> Option<(Arc<str>, u64)> {
+    fn claim(&mut self, key: &str, now: Instant) -> Option<([u8; 32], u64)> {
         self.purge_expired(now);
         if self.queue.len() > self.max_entries.saturating_mul(2) {
             self.queue.retain(|node| {
@@ -306,47 +323,75 @@ impl DedupInner {
                     .is_some_and(|s| s.generation == node.generation)
             });
         }
-        if self.entries.get(key).is_some_and(|slot| slot.expires > now) {
+        let hashed = hash_key(key);
+        if self
+            .entries
+            .get(&hashed)
+            .is_some_and(|slot| slot.in_flight || slot.expires > now)
+        {
             return None;
         }
-        while self.entries.len() >= self.max_entries {
+        let mut skipped_in_flight = 0usize;
+        let scan_limit = self.queue.len();
+        while self.entries.len() >= self.max_entries && skipped_in_flight < scan_limit {
             let Some(oldest) = self.queue.pop_front() else {
                 break;
             };
-            if self
-                .entries
-                .get(&oldest.key)
-                .is_some_and(|s| s.generation == oldest.generation)
+            if let Some(slot) = self.entries.get(&oldest.key)
+                && slot.generation == oldest.generation
             {
-                self.entries.remove(&oldest.key);
+                if slot.in_flight {
+                    self.queue.push_back(oldest);
+                    skipped_in_flight += 1;
+                } else {
+                    self.entries.remove(&oldest.key);
+                }
             }
         }
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let generation = self.next_gen;
         let expires = now + self.ttl;
-        let arc_key: Arc<str> = Arc::from(key);
         self.entries.insert(
-            Arc::clone(&arc_key),
+            hashed,
             DedupSlot {
                 expires,
                 generation,
+                in_flight: true,
             },
         );
         self.queue.push_back(DedupNode {
-            key: Arc::clone(&arc_key),
+            key: hashed,
             expires,
             generation,
         });
-        Some((arc_key, generation))
+        Some((hashed, generation))
     }
 
-    fn release(&mut self, key: &str, generation: u64) {
+    fn commit(&mut self, key: [u8; 32], generation: u64, now: Instant) {
+        if let Some(slot) = self.entries.get_mut(&key)
+            && slot.generation == generation
+        {
+            self.next_gen = self.next_gen.wrapping_add(1).max(1);
+            let next_gen = self.next_gen;
+            let expires = now + self.ttl;
+            slot.in_flight = false;
+            slot.expires = expires;
+            slot.generation = next_gen;
+            self.queue.push_back(DedupNode {
+                key,
+                expires,
+                generation: next_gen,
+            });
+        }
+    }
+
+    fn release(&mut self, key: [u8; 32], generation: u64) {
         if self
             .entries
-            .get(key)
+            .get(&key)
             .is_some_and(|s| s.generation == generation)
         {
-            self.entries.remove(key);
+            self.entries.remove(&key);
         }
     }
 }
@@ -358,15 +403,19 @@ impl DedupInner {
 #[derive(Debug)]
 pub struct ClaimLease {
     inner: Option<Arc<Mutex<DedupInner>>>,
-    key: Option<Arc<str>>,
+    key: Option<[u8; 32]>,
     generation: u64,
 }
 
 impl ClaimLease {
     /// Marks the deduplicated work as completed so the key remains claimed through its TTL.
     pub fn commit(mut self) {
-        self.inner = None;
-        self.key = None;
+        if let Some(inner) = self.inner.take()
+            && let Some(key) = self.key.take()
+            && self.generation != 0
+        {
+            inner.lock().commit(key, self.generation, Instant::now());
+        }
     }
 }
 
@@ -376,7 +425,7 @@ impl Drop for ClaimLease {
             && let Some(key) = self.key.take()
             && self.generation != 0
         {
-            inner.lock().release(&key, self.generation);
+            inner.lock().release(key, self.generation);
         }
     }
 }
@@ -420,10 +469,10 @@ impl RequestDedup {
                 generation: 0,
             });
         }
-        let (arc_key, generation) = self.inner.lock().claim(key, Instant::now())?;
+        let (hashed, generation) = self.inner.lock().claim(key, Instant::now())?;
         Some(ClaimLease {
             inner: Some(Arc::clone(&self.inner)),
-            key: Some(arc_key),
+            key: Some(hashed),
             generation,
         })
     }
@@ -473,9 +522,9 @@ mod tests {
         assert!(inner.allow_at("u1", t0));
         assert!(inner.allow_at("u3", t0));
         assert_eq!(inner.index.len(), 2);
-        assert!(inner.index.contains_key("u1"));
-        assert!(!inner.index.contains_key("u2"));
-        assert!(inner.index.contains_key("u3"));
+        assert!(inner.index.contains_key(&hash_key("u1")));
+        assert!(!inner.index.contains_key(&hash_key("u2")));
+        assert!(inner.index.contains_key(&hash_key("u3")));
 
         // Burst exhaustion test: 60 req/min => 1s interval, burst=15
         let mut tight = GcraInner::new(12, 16);
@@ -483,6 +532,23 @@ mod tests {
         assert!(tight.allow_at("flood", t0));
         assert!(tight.allow_at("flood", t0));
         assert!(!tight.allow_at("flood", t0));
+    }
+
+    #[test]
+    fn gcra_prunes_expired_before_evicting_active_entries() {
+        let mut inner = GcraInner::new(60, 2);
+        let t0 = Instant::now();
+        // Make `active` accumulate a long TAT (t0 + 10s), while `stale` only reaches t0 + 1s.
+        for _ in 0..10 {
+            assert!(inner.allow_at("active", t0));
+        }
+        assert!(inner.allow_at("stale", t0));
+        // At t0 + 2s, `stale` is expired while `active` is still live. Inserting `fresh`
+        // should prune `stale` instead of evicting `active`.
+        assert!(inner.allow_at("fresh", t0 + Duration::from_secs(2)));
+        assert!(inner.index.contains_key(&hash_key("active")));
+        assert!(!inner.index.contains_key(&hash_key("stale")));
+        assert!(inner.index.contains_key(&hash_key("fresh")));
     }
 
     #[test]
@@ -497,6 +563,39 @@ mod tests {
         lease2.commit();
         // Committed -> remains claimed until TTL expires
         assert!(dedup.claim("msg-1").is_none());
+    }
+
+    #[test]
+    fn dedup_in_flight_survives_ttl_purge_and_expires_after_commit() {
+        let mut inner = DedupInner {
+            ttl: Duration::from_secs(60),
+            max_entries: 16,
+            next_gen: 0,
+            entries: HashMap::new(),
+            queue: VecDeque::new(),
+        };
+        let t0 = Instant::now();
+        let (key, lease_gen) = inner.claim("long-opencode", t0).unwrap();
+
+        // Even well past TTL, an active in-flight lease must NOT be purged or re-claimed.
+        let t_past_ttl = t0 + Duration::from_secs(70);
+        inner.purge_expired(t_past_ttl);
+        assert!(inner.claim("long-opencode", t_past_ttl).is_none());
+
+        // After commit at t_past_ttl, it remains deduped for another full TTL, then expires.
+        inner.commit(key, lease_gen, t_past_ttl);
+        inner.purge_expired(t_past_ttl + Duration::from_secs(30));
+        assert!(
+            inner
+                .claim("long-opencode", t_past_ttl + Duration::from_secs(30))
+                .is_none()
+        );
+        inner.purge_expired(t_past_ttl + Duration::from_secs(61));
+        assert!(
+            inner
+                .claim("long-opencode", t_past_ttl + Duration::from_secs(61))
+                .is_some()
+        );
     }
 
     #[test]
@@ -550,6 +649,11 @@ mod tests {
             let key = format!("msg-{i}");
             assert!(dedup.claim(&key, t0).is_some());
         }
+        for i in 0..256 {
+            let hashed = hash_key(&format!("msg-{i}"));
+            let lease_gen = dedup.entries.get(&hashed).unwrap().generation;
+            dedup.commit(hashed, lease_gen, t0);
+        }
         assert!(dedup.entries.capacity() >= 256);
         assert!(dedup.queue.capacity() >= 256);
 
@@ -572,7 +676,7 @@ mod tests {
         // Touch `heavy` earlier? Actually after `allow_at("light", t0)`, `heavy` is at tail and
         // `light` is at head (`light.tat = t0 + 1s`, `heavy.tat = t0 + 10s`).
         gcra.prune(t0 + Duration::from_secs(2));
-        assert!(gcra.index.contains_key("heavy"));
-        assert!(!gcra.index.contains_key("light"));
+        assert!(gcra.index.contains_key(&hash_key("heavy")));
+        assert!(!gcra.index.contains_key(&hash_key("light")));
     }
 }

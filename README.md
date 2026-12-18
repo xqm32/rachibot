@@ -13,7 +13,7 @@ Designed for single-container cloud deployment with embedded SQLite (WAL, 1.5 Mi
 ```bash
 mise install
 
-# Inspect SQLite readiness, schema version, and configured capabilities (never prints secrets)
+# Inspect read-only SQLite readiness, schema version, and configured capabilities (never creates or mutates DB, never prints secrets)
 cargo run -p rachibot -- doctor
 cargo run -p rachibot -- doctor --json
 
@@ -32,17 +32,17 @@ BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
 
 1. Attach a persistent Volume mounted at `/data`.
 2. Set `DB_PATH=/data/rachibot.db` (defaults to `./data/rachibot.db`).
-3. Deploy from the [Dockerfile](Dockerfile) (`FROM scratch` minimal image containing the static `musl` binary `/rachibot` + CA bundle, default `serve` on `$PORT` `3000`, zero shell wrapper).
+3. Deploy from the [Dockerfile](Dockerfile) (`FROM scratch` minimal image containing the static `musl` binary `/rachibot` + CA bundle, default `serve` binding dual-stack `[::]:$PORT` (`3000`) for Railway IPv4/IPv6 compatibility, zero shell wrapper). Pass `--build-arg CARGO_PROFILE=dist` for full fat-LTO binary size minimization.
 
 ### Database & Schema Migrations
 
-Every `rachibot serve`, `rachibot bot`, `rachibot migrate`, and `rachibot doctor` startup automatically runs embedded `PRAGMA user_version` schema migrations before handling requests.
+`rachibot serve`, `rachibot bot`, `rachibot migrate`, and `rachibot exec` automatically run forward-only embedded `PRAGMA user_version` schema migrations before handling requests; `rachibot doctor` inspects the database strictly read-only.
 
 ```bash
 # Run SQLite schema migrations only
 /rachibot migrate --db-path /data/rachibot.db
 
-# Verify DB + runtime capability matrix in container
+# Verify DB + runtime capability matrix in container (read-only)
 /rachibot doctor --db-path /data/rachibot.db
 ```
 
@@ -73,10 +73,10 @@ crates/
 ├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, dual WAL read/write connections, incremental `auto_vacuum`, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
 └── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
     ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
-    ├── infra/                   Locale-free pooled HTTP + SSRF/DNS guard + shared rustls config, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `deepseek/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
+    ├── infra/                   `AsyncDb` spawn_blocking SQLite bridge, locale-free pooled HTTP (`public`/`trusted`/`github_api`) + SSRF/DNS guard + shared rustls config, callback HMAC keys, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `deepseek/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
     ├── skills/                  Compact single-line `registry.rs` (`define_skills!`), `dispatch.rs`, `context.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
-    ├── engine/                  Modular prepare, spawn_blocking persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
-    ├── edge/                    Axum HTTP/SSE (redacted webhook tracing) + Telegram webhook + Telegram long polling & Discord Gateway/REST + callbacks
+    ├── engine/                  Modular prepare, `AsyncDb` persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
+    ├── edge/                    Axum + Hyper HTTP/SSE with dual-stack `[::]` bind & bounded graceful drain, Telegram webhook/polling & Discord Gateway/REST + HMAC callbacks
     └── testing.rs               In-memory TestApp & shared TLS/HTTP test fixture (#[cfg(test)])
 ```
 
@@ -91,6 +91,7 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | Variable | Description | Default |
 |---|---|---|
 | `PORT` | HTTP server listen port | `3000` |
+| `BIND_ADDR` | Optional explicit bind IP or `IP:PORT` override | dual-stack `[::]:$PORT` |
 | `DB_PATH` | SQLite database file path | `./data/rachibot.db` |
 | `LOG_LEVEL` | Tracing log filter (`debug`, `info`, `warn`, `error`) | `info` |
 | `LOG_FORMAT` | Log format (`auto` = compact on TTY / JSON when piped, or force `pretty`/`json`) | `auto` |
@@ -103,7 +104,10 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 | `OPENCODE_URL` / `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server base URL & Basic auth password | — |
 | `OPENCODE_TIMEOUT_SECS` | Per-task timeout in seconds for OpenCode runs (clamped `10`–`86400`) | `3600` |
 | `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` | — |
+| `ADMIN_USER_IDS` | Comma-separated user IDs allowed to run admin mutations (`set`/`del`/rollback, `balance`/`logs`, cross-user `vote #force`) | open when unset |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check | — |
+| `SHUTDOWN_TIMEOUT_SECS` | Default graceful drain budget in seconds on `SIGINT`/`SIGTERM` | `8` |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | Railway platform draining window override (`0` skips HTTP grace period) | — |
 | `RATE_LIMIT_PER_MIN` | Per-user GCRA requests/min (`0` = disabled) | `0` |
 | `BOT_TOKEN` | Telegram Bot token | — |
 | `DISCORD_BOT_TOKEN` | Discord Bot token (Gateway + REST) | — |
@@ -120,8 +124,11 @@ Every crate and module owns its own co-located user-facing copy using `LocaleTab
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-cargo deny check
-cargo build --workspace --release
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo test --doc --workspace --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo deny check --locked
+cargo build --release --locked -p rachibot
+cargo build --profile dist --locked -p rachibot
 ```

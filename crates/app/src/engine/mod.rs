@@ -6,10 +6,12 @@ pub mod plan;
 mod prepare;
 pub mod race;
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use rb_core::i18n::Locale;
 use rb_core::time::now_unix_secs;
 use rb_core::{Reply, Request, Result, TurnEvent};
@@ -23,8 +25,8 @@ use prepare::{TurnPreparation, prepare_turn};
 use crate::config::Config;
 use crate::engine::guards::Guards;
 use crate::engine::plan::ExecutionPlan;
-use crate::engine::race::{DEFAULT_AI_TIMEOUT, DEFAULT_RACE_TIMEOUT};
-use crate::infra::{ChannelStream, Runtime, STREAM_CHANNEL_CAPACITY};
+use crate::engine::race::{DEFAULT_AI_TIMEOUT, DEFAULT_RACE_TIMEOUT, TurnDeadlines};
+use crate::infra::{AsyncDb, ChannelStream, Runtime, STREAM_CHANNEL_CAPACITY};
 
 const JANITOR_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -90,7 +92,7 @@ impl Engine {
         self
     }
 
-    pub(crate) fn plan_timeouts(&self, plan: &ExecutionPlan) -> (Duration, Duration) {
+    pub(crate) fn plan_timeouts(&self, plan: &ExecutionPlan) -> TurnDeadlines {
         Self::resolve_plan_timeouts(&self.rt, self.race_timeout_override, plan, None)
     }
 
@@ -99,8 +101,8 @@ impl Engine {
         override_timeout: Option<Duration>,
         plan: &ExecutionPlan,
         max_hard_timeout: Option<Duration>,
-    ) -> (Duration, Duration) {
-        let (mut detach, mut hard) = if let Some(timeout) = override_timeout {
+    ) -> TurnDeadlines {
+        let (detach, hard) = if let Some(timeout) = override_timeout {
             (timeout, timeout)
         } else {
             let hard = if plan.uses_opencode() {
@@ -110,11 +112,21 @@ impl Engine {
             };
             (DEFAULT_RACE_TIMEOUT, hard)
         };
-        if let Some(cap) = max_hard_timeout {
-            hard = hard.min(cap);
-            detach = detach.min(hard);
+        let foreground_hard = match max_hard_timeout {
+            Some(cap) => hard.min(cap),
+            None => hard,
+        };
+        let detach_timeout = detach.min(foreground_hard);
+        let background_hard = if rt.memos.configured() {
+            hard
+        } else {
+            foreground_hard
+        };
+        TurnDeadlines {
+            detach_timeout,
+            foreground_hard,
+            background_hard,
         }
-        (detach, hard)
     }
 
     pub const fn runtime(&self) -> &Arc<Runtime> {
@@ -125,7 +137,7 @@ impl Engine {
         &self.rt.cfg
     }
 
-    pub fn db(&self) -> &Db {
+    pub fn db(&self) -> &AsyncDb {
         &self.rt.db
     }
 
@@ -178,17 +190,18 @@ impl Engine {
     }
 
     /// Verifies SQLite readiness for health probes.
-    pub fn ready(&self) -> Result<()> {
-        self.rt.db.ping()
+    pub async fn ready(&self) -> Result<()> {
+        self.rt.db.read(Db::ping).await
     }
 
     /// Resolves an alias chain against SQLite and stamps errors with `loc`.
-    pub fn resolve_alias(&self, alias: &str, loc: Locale) -> Result<String> {
+    pub async fn resolve_alias(&self, alias: &str, loc: Locale) -> Result<String> {
+        let alias_owned = alias.to_string();
         let resolved = self
             .rt
             .db
-            .entries()
-            .resolve_alias(&[alias.to_string()], 42)
+            .read(move |db| db.entries().resolve_alias(&[alias_owned], 42))
+            .await
             .map_err(|e| e.with_locale(loc))?;
         Ok(resolved.target_spec)
     }
@@ -204,21 +217,24 @@ impl Engine {
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        let now = now_unix_secs();
-                        let db = rt.db.clone();
-                        match tokio::task::spawn_blocking(move || db.purge_expired(now)).await {
-                            Ok(Ok(purged)) if purged > 0 => {
-                                tracing::debug!(purged, "janitor purged expired sqlite rows");
+                        let res = AssertUnwindSafe(async {
+                            let now = now_unix_secs();
+                            match rt.db.write(move |db| db.purge_expired(now)).await {
+                                Ok(purged) if purged > 0 => {
+                                    tracing::debug!(purged, "janitor purged expired sqlite rows");
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(%err, "janitor purge_expired failed");
+                                }
                             }
-                            Ok(Ok(_)) => {}
-                            Ok(Err(err)) => {
-                                tracing::warn!(%err, "janitor purge_expired failed");
-                            }
-                            Err(err) => {
-                                tracing::warn!(%err, "janitor blocking task failed");
-                            }
+                            guards.prune();
+                        })
+                        .catch_unwind()
+                        .await;
+                        if res.is_err() {
+                            tracing::error!("janitor tick panicked");
                         }
-                        guards.prune();
                     }
                 }
             }
@@ -231,13 +247,12 @@ impl Engine {
         let res = match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
             Ok(TurnPreparation::Immediate(reply)) => Ok(reply),
             Ok(TurnPreparation::Ai(plan)) => {
-                let (detach_timeout, hard_timeout) = self.plan_timeouts(&plan);
+                let deadlines = self.plan_timeouts(&plan);
                 race::execute_ai_with_race(
                     Arc::clone(&self.rt),
                     self.tasks.clone(),
                     plan,
-                    detach_timeout,
-                    hard_timeout,
+                    deadlines,
                 )
                 .await
             }
@@ -276,15 +291,13 @@ impl Engine {
                     let _ = tx.send(Ok(TurnEvent::Done(reply))).await;
                 }
                 Ok(TurnPreparation::Ai(plan)) => {
-                    let (detach_timeout, hard_timeout) = Self::resolve_plan_timeouts(
+                    let deadlines = Self::resolve_plan_timeouts(
                         &rt,
                         race_timeout_override,
                         &plan,
                         max_hard_timeout,
                     );
-                    if race::stream_ai_with_race(rt, tasks, plan, detach_timeout, hard_timeout, tx)
-                        .await
-                    {
+                    if race::stream_ai_with_race(rt, tasks, plan, deadlines, tx).await {
                         metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                     } else {
                         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -372,11 +385,13 @@ mod tests {
         // Empty prefixed route shows alias chain; regular words like `name`/`chain` proceed to AI.
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "fast", "g", "u1", 1)
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 2)
             .unwrap();
@@ -451,6 +466,7 @@ mod tests {
         // and fails cleanly with missing Gemini key rather than hijacking into "pong".
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
             .unwrap();
@@ -470,6 +486,7 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "gemini", "openai/gpt-5", "u1", 1)
             .unwrap();
@@ -529,8 +546,11 @@ mod tests {
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
             plan,
-            Duration::from_nanos(1),
-            Duration::from_nanos(1),
+            TurnDeadlines {
+                detach_timeout: Duration::from_nanos(1),
+                foreground_hard: Duration::from_nanos(1),
+                background_hard: Duration::from_nanos(1),
+            },
         )
         .await;
         assert!(res.is_err());
@@ -541,11 +561,13 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Alias,
@@ -557,6 +579,7 @@ mod tests {
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "vs", "openai/gpt-5", "u1", 1)
             .unwrap();
@@ -650,6 +673,7 @@ mod tests {
             want_memo: false,
             skip_context: true,
             explicit_len: None,
+            clear_epoch: 0,
             post_process: None,
         }))
     }
@@ -670,21 +694,34 @@ mod tests {
         assert!(!gemini_plan.uses_opencode());
         assert_eq!(
             engine.plan_timeouts(&gemini_plan),
-            (Duration::from_secs(90), Duration::from_secs(3600))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(3600),
+                background_hard: Duration::from_secs(3600),
+            }
         );
 
         let deepseek_plan = dummy_ai_plan(deepseek, Vec::new(), None);
         assert_eq!(
             engine.plan_timeouts(&deepseek_plan),
-            (Duration::from_secs(90), Duration::from_secs(3600))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(3600),
+                background_hard: Duration::from_secs(3600),
+            }
         );
 
         let openrouter_plan = dummy_ai_plan(openrouter, Vec::new(), None);
         assert_eq!(
             engine.plan_timeouts(&openrouter_plan),
-            (Duration::from_secs(90), Duration::from_secs(3600))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(3600),
+                background_hard: Duration::from_secs(3600),
+            }
         );
 
+        // Without Memos configured, foreground cap clamps both foreground and background hard caps.
         assert_eq!(
             Engine::resolve_plan_timeouts(
                 engine.runtime(),
@@ -692,28 +729,63 @@ mod tests {
                 &gemini_plan,
                 Some(Duration::from_mins(14)),
             ),
-            (Duration::from_secs(90), Duration::from_mins(14))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_mins(14),
+                background_hard: Duration::from_mins(14),
+            }
         );
 
         let direct_oc = dummy_ai_plan(opencode.clone(), Vec::new(), None);
         assert!(direct_oc.uses_opencode());
         assert_eq!(
             engine.plan_timeouts(&direct_oc),
-            (Duration::from_secs(90), Duration::from_secs(3600))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(3600),
+                background_hard: Duration::from_secs(3600),
+            }
         );
 
         let vs_oc = dummy_ai_plan(gemini.clone(), vec![opencode.clone()], None);
         assert!(vs_oc.uses_opencode());
         assert_eq!(
             engine.plan_timeouts(&vs_oc),
-            (Duration::from_secs(90), Duration::from_secs(3600))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(3600),
+                background_hard: Duration::from_secs(3600),
+            }
         );
 
         let judge_oc = dummy_ai_plan(gemini, Vec::new(), Some(opencode));
         assert!(judge_oc.uses_opencode());
         assert_eq!(
             engine.plan_timeouts(&judge_oc),
-            (Duration::from_secs(90), Duration::from_secs(3600))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(3600),
+                background_hard: Duration::from_secs(3600),
+            }
+        );
+
+        // With Memos configured, foreground_hard obeys the 14m cap while background_hard keeps `hard`.
+        let mut memos_cfg = Config::default();
+        memos_cfg.memos.url = "https://memos.example.invalid".to_string();
+        memos_cfg.memos.token = crate::config::Secret::from("memos-tok");
+        let memos_engine = Engine::from_config(memos_cfg, Db::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            Engine::resolve_plan_timeouts(
+                memos_engine.runtime(),
+                None,
+                &direct_oc,
+                Some(Duration::from_mins(14)),
+            ),
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_mins(14),
+                background_hard: Duration::from_secs(3600),
+            }
         );
 
         let mut custom_cfg = Config::default();
@@ -721,17 +793,29 @@ mod tests {
         let custom_engine = Engine::from_config(custom_cfg, Db::open_in_memory().unwrap()).unwrap();
         assert_eq!(
             custom_engine.plan_timeouts(&direct_oc),
-            (Duration::from_secs(90), Duration::from_secs(7200))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(90),
+                foreground_hard: Duration::from_secs(7200),
+                background_hard: Duration::from_secs(7200),
+            }
         );
 
         let overridden = engine.with_race_timeout(Duration::from_secs(12));
         assert_eq!(
             overridden.plan_timeouts(&gemini_plan),
-            (Duration::from_secs(12), Duration::from_secs(12))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(12),
+                foreground_hard: Duration::from_secs(12),
+                background_hard: Duration::from_secs(12),
+            }
         );
         assert_eq!(
             overridden.plan_timeouts(&direct_oc),
-            (Duration::from_secs(12), Duration::from_secs(12))
+            TurnDeadlines {
+                detach_timeout: Duration::from_secs(12),
+                foreground_hard: Duration::from_secs(12),
+                background_hard: Duration::from_secs(12),
+            }
         );
     }
 
@@ -816,12 +900,16 @@ mod tests {
         let engine = Engine::from_config(cfg, Db::open_in_memory().unwrap()).unwrap();
         let target = Target::parse("opencode/anthropic/claude-sonnet-4").unwrap();
 
+        let deadlines = TurnDeadlines {
+            detach_timeout: Duration::from_millis(25),
+            foreground_hard: Duration::from_secs(3),
+            background_hard: Duration::from_secs(3),
+        };
         let reply = race::execute_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
             dummy_ai_plan(target.clone(), Vec::new(), None),
-            Duration::from_millis(25),
-            Duration::from_secs(3),
+            deadlines,
         )
         .await
         .unwrap();
@@ -832,8 +920,7 @@ mod tests {
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
             dummy_ai_plan(target, Vec::new(), None),
-            Duration::from_millis(25),
-            Duration::from_secs(3),
+            deadlines,
             tx,
         )
         .await;
@@ -871,6 +958,7 @@ mod tests {
 
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "j", "jev/openai/gpt-5", "u1", 1)
             .unwrap();
@@ -890,11 +978,13 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "fast", "gemini/gemini-2.5-flash", "u1", 1)
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "help", "fast", "u1", 1)
             .unwrap();
@@ -920,6 +1010,7 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Alias,
@@ -983,11 +1074,13 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Alias,
@@ -999,6 +1092,7 @@ mod tests {
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Prompt, "RATIO", "SHOULD_BE_CONSUMED", "u1", 1)
             .unwrap();
@@ -1038,6 +1132,7 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Alias,
@@ -1049,6 +1144,7 @@ mod tests {
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
             .unwrap();
@@ -1078,6 +1174,7 @@ mod tests {
         let engine = test_engine();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Alias,
@@ -1089,11 +1186,13 @@ mod tests {
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Alias, "g", "gemini/gemini-2.5-flash", "u1", 1)
             .unwrap();
         engine
             .db()
+            .sync_db()
             .entries()
             .set(EntryKind::Prompt, "judge", "CUSTOM_JUDGE_PROMPT", "u1", 1)
             .unwrap();
@@ -1203,8 +1302,11 @@ mod tests {
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
             dummy_ai_plan(target, Vec::new(), None),
-            Duration::from_millis(40),
-            Duration::from_millis(40),
+            TurnDeadlines {
+                detach_timeout: Duration::from_millis(40),
+                foreground_hard: Duration::from_millis(40),
+                background_hard: Duration::from_millis(40),
+            },
             tx,
         )
         .await;

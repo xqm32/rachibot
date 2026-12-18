@@ -62,6 +62,19 @@ fn match_memo_url(raw_url: &str, memos_host: &str) -> Option<String> {
     Some(format!("memos/{rest}"))
 }
 
+/// Fetches a Memos resource using authentication only for admins or bot-recorded memos.
+pub(crate) async fn fetch_memo_content_tiered(
+    rt: &crate::infra::Runtime,
+    inv: &rb_core::dsl::Invocation,
+    memo_name: &str,
+) -> Result<String> {
+    if rt.is_admin_inv(inv) || rt.is_bot_memo(memo_name).await {
+        rt.memos.get_content(memo_name).await
+    } else {
+        rt.memos.get_public_content(memo_name).await
+    }
+}
+
 async fn poll_memo_status(ctx: SkillContext<'_>, memo_name: &str) -> Result<SkillOutcome> {
     poll_memo_status_with(ctx, memo_name, MEMO_POLL_TIMEOUT, MEMO_POLL_INTERVAL).await
 }
@@ -75,7 +88,7 @@ async fn poll_memo_status_with(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut content;
     loop {
-        let raw = ctx.rt.memos.get_content(memo_name).await?;
+        let raw = fetch_memo_content_tiered(ctx.rt, ctx.inv, memo_name).await?;
         content = raw.trim().to_string();
         if ctx.has_tag("now") || !is_memo_pending(&content) {
             break;
@@ -112,6 +125,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     let name = ctx.rt.memos.create(content).await?;
+    ctx.rt.record_bot_memo(&name).await;
     ctx.reply(ctx.rt.memos.memo_url(&name))
 }
 
@@ -382,5 +396,103 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out_prose, SkillOutcome::Pass);
+    }
+
+    #[tokio::test]
+    async fn two_tier_memos_withholds_bearer_token_for_unrecorded_non_admin_memo() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured_headers);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                captured_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).to_ascii_lowercase());
+                let body = r#"{"name":"memos/p1","content":"memo body"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let mut cfg = crate::config::Config::default();
+        cfg.memos.url = base_url.clone();
+        cfg.memos.token = crate::config::Secret::new("memo-tok");
+        cfg.server.admin_user_ids = vec!["admin1".to_string()];
+        let rt = crate::infra::Runtime::with_http(
+            cfg,
+            rb_store::Db::open_in_memory().unwrap(),
+            crate::testing::shared_http(),
+        );
+
+        let non_admin_inv = rb_core::dsl::parse(rb_core::Request {
+            qq: "u1".to_string(),
+            msg: "m".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let body1 = fetch_memo_content_tiered(&rt, &non_admin_inv, "memos/unrecorded")
+            .await
+            .unwrap();
+        assert_eq!(body1, "memo body");
+
+        rt.record_bot_memo("memos/bot1").await;
+        let body2 = fetch_memo_content_tiered(&rt, &non_admin_inv, "memos/bot1")
+            .await
+            .unwrap();
+        assert_eq!(body2, "memo body");
+
+        let admin_inv = rb_core::dsl::parse(rb_core::Request {
+            qq: "admin1".to_string(),
+            msg: "m".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let body3 = fetch_memo_content_tiered(&rt, &admin_inv, "memos/unrecorded")
+            .await
+            .unwrap();
+        assert_eq!(body3, "memo body");
+
+        let headers = captured_headers.lock().unwrap().clone();
+        assert_eq!(headers.len(), 3);
+        assert!(
+            !headers[0].contains("authorization:"),
+            "non-admin unrecorded memo must omit Authorization header, got: {}",
+            headers[0]
+        );
+        assert!(
+            headers[1].contains("authorization: bearer memo-tok"),
+            "bot-recorded memo must include Authorization header, got: {}",
+            headers[1]
+        );
+        assert!(
+            headers[2].contains("authorization: bearer memo-tok"),
+            "admin memo must include Authorization header, got: {}",
+            headers[2]
+        );
+
+        srv.abort();
     }
 }

@@ -10,12 +10,12 @@ use rb_store::Db;
 
 pub(crate) use model::{
     TODO_TEXT, TodoBoard, TodoPriority, board_buttons, format_board, load_board, sorted_items,
-    update_board,
+    todo_complete_mac_payload, update_board,
 };
 
 use crate::skills::{SkillContext, SkillOutcome};
 
-fn todo_scope(qq: &str, group: &str, group_mode: bool) -> String {
+pub(crate) fn todo_scope(qq: &str, group: &str, group_mode: bool) -> String {
     if group_mode {
         if group.is_empty() {
             format!("group:dm:{qq}")
@@ -39,7 +39,9 @@ fn strip_todo_group_prefix(ctx: SkillContext<'_>) -> (String, bool, &str) {
     (scope, group_mode, effective_rest)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_from_button(
+    rt: &crate::infra::Runtime,
     db: &Db,
     qq: &str,
     group: &str,
@@ -62,11 +64,11 @@ pub(crate) fn complete_from_button(
     })?;
     Ok(Reply::text_with_buttons(
         format_board(txt, &board, "pending", group_mode, now_unix),
-        board_buttons(txt, &board, group_mode),
+        board_buttons(rt, &scope, txt, &board, group_mode),
     ))
 }
 
-pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TODO_TEXT);
     let (scope, group_mode, effective_rest) = strip_todo_group_prefix(ctx);
     let trimmed = effective_rest.trim();
@@ -75,7 +77,12 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let has_input = !trimmed.is_empty() || has_ref || has_media;
 
     if !has_input && ctx.inv.name.is_empty() {
-        let board = load_board(ctx.db(), &scope, ctx.now_unix)?;
+        let scope_db = scope.clone();
+        let now = ctx.now_unix;
+        let board = ctx
+            .db()
+            .read(move |db| load_board(db, &scope_db, now))
+            .await?;
         if ctx.has_tag("raw") {
             let raw_json = serde_json::to_value(&board)
                 .map_err(|e| DomainError::internal(format!("encode todo json: {e}")))?;
@@ -90,7 +97,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         };
         return ctx.reply_buttons(
             format_board(txt, &board, filter, group_mode, ctx.now_unix),
-            board_buttons(txt, &board, group_mode),
+            board_buttons(ctx.rt, &scope, txt, &board, group_mode),
         );
     }
 
@@ -102,7 +109,7 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(txt.help);
     }
 
-    ai::run(ctx, &scope, group_mode, effective_rest)
+    ai::run(ctx, &scope, group_mode, effective_rest).await
 }
 
 #[cfg(test)]
@@ -115,7 +122,9 @@ mod tests {
 
     use super::*;
     use crate::skills::collab::todo::ai::{apply_todo_ai_response, extract_json_object};
-    use crate::skills::dispatch_message;
+    use crate::skills::{
+        CallbackAction, complete_todo_callback, decode_callback_action, dispatch_message,
+    };
     use crate::testing::test_runtime;
 
     #[tokio::test]
@@ -137,6 +146,7 @@ mod tests {
         ));
 
         rt.db
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Alias,
@@ -201,9 +211,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn todo_ai_apply_and_button_completion_work() {
-        let db = Db::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn todo_ai_apply_and_signed_button_completion_work() {
+        let rt = test_runtime();
+        let db = rt.db.sync_db();
         let raw = r#"```json
 {
   "reply": "Added release prep.",
@@ -213,24 +224,71 @@ mod tests {
   ]
 }
 ```"#;
-        let out = apply_todo_ai_response(&db, "u1", false, false, Locale::En, "u1", raw);
+        let out = apply_todo_ai_response(db, "u1", false, false, Locale::En, "u1", raw);
         assert!(out.contains("Ship Rust v3"));
         assert!(out.contains("2 pending / 0 done"));
 
-        let reply =
-            complete_from_button(&db, "u1", "g1", false, 1, Locale::En, 1_796_947_200).unwrap();
+        // Rendered board buttons include valid HMAC signature and reject forged MACs.
+        let inv_view = parse(Request {
+            qq: "u1".to_string(),
+            group: "g1".to_string(),
+            msg: "todo".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let view = dispatch_message(&rt, &inv_view, &inv_view.msg, Locale::En, 1_796_947_200)
+            .await
+            .unwrap();
+        let SkillOutcome::Reply(Reply::Text { buttons, .. }) = view else {
+            panic!("expected reply with buttons");
+        };
+        let btn_data = &buttons[0][0].data;
+        let Some(CallbackAction::TodoComplete {
+            group_mode,
+            id,
+            mac,
+        }) = decode_callback_action(btn_data)
+        else {
+            panic!("expected signed TodoComplete button, got {btn_data:?}");
+        };
+        assert!(!group_mode);
+
+        let forged_err = complete_todo_callback(
+            std::sync::Arc::clone(&rt),
+            "u1".to_string(),
+            "g1".to_string(),
+            group_mode,
+            id,
+            "AAAAAAAAAAA".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(forged_err.kind(), rb_core::ErrorKind::Forbidden);
+
+        db.prefs()
+            .update("u1", "g1", |p| p.lang = Some(Locale::En))
+            .unwrap();
+        let reply = complete_todo_callback(
+            std::sync::Arc::clone(&rt),
+            "u1".to_string(),
+            "g1".to_string(),
+            group_mode,
+            id,
+            mac,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             reply,
             Reply::Text { text, .. } if text.contains("1 pending / 1 done")
         ));
 
         let qa_raw = r#"{"reply": "Focus on writing release notes next.", "actions": []}"#;
-        let qa_out = apply_todo_ai_response(&db, "u1", false, false, Locale::En, "u1", qa_raw);
+        let qa_out = apply_todo_ai_response(db, "u1", false, false, Locale::En, "u1", qa_raw);
         assert_eq!(qa_out, "Focus on writing release notes next.");
 
         let clear_raw = r#"{"reply": "All cleared.", "actions": [{"op": "clear_all"}]}"#;
-        let clear_out =
-            apply_todo_ai_response(&db, "u1", false, false, Locale::En, "u1", clear_raw);
+        let clear_out = apply_todo_ai_response(db, "u1", false, false, Locale::En, "u1", clear_raw);
         assert!(clear_out.contains("Cleared all 2 todos"));
         assert!(clear_out.contains("0 pending / 0 done"));
 
@@ -241,9 +299,8 @@ mod tests {
         );
 
         let non_ascii_due_raw = r#"{"reply": "Added.", "actions": [{"op": "add", "title": "Review", "due": "本周五下午之前"}]}"#;
-        let _ =
-            apply_todo_ai_response(&db, "u1", false, false, Locale::Zh, "u1", non_ascii_due_raw);
-        let board = load_board(&db, "u1", 1_796_947_200).unwrap();
+        let _ = apply_todo_ai_response(db, "u1", false, false, Locale::Zh, "u1", non_ascii_due_raw);
+        let board = load_board(db, "u1", 1_796_947_200).unwrap();
         let rendered = format_board(
             TODO_TEXT.get(Locale::Zh),
             &board,
@@ -256,6 +313,7 @@ mod tests {
 
     #[test]
     fn dm_group_todo_and_button_completion_share_scope() {
+        let rt = test_runtime();
         let db = Db::open_in_memory().unwrap();
         let scope = todo_scope("u1", "dm:u1", true);
         assert_eq!(scope, "group:dm:u1");
@@ -269,7 +327,7 @@ mod tests {
             r#"{"reply":"ok","actions":[{"op":"add","title":"DM shared item"}]}"#,
         );
         let reply =
-            complete_from_button(&db, "u1", "", true, 1, Locale::En, 1_796_947_200).unwrap();
+            complete_from_button(&rt, &db, "u1", "", true, 1, Locale::En, 1_796_947_200).unwrap();
         assert!(matches!(
             reply,
             Reply::Text { text, .. } if text.contains("all 1 completed")

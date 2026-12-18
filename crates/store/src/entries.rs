@@ -143,6 +143,24 @@ pub struct ResolvedChain {
     pub chain: Vec<String>,
 }
 
+/// Maximum historical revisions retained per `(kind, name)` key on write.
+pub const MAX_REVISIONS_PER_KEY: usize = 100;
+const MAX_REVISIONS_QUERY_LIMIT: i64 = 500;
+
+/// Outcome of an atomic [`EntriesRepo::rollback_revision`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    EmptyHistory,
+    VersionNotFound {
+        total: usize,
+    },
+    Applied {
+        value: String,
+        new_ver: usize,
+        total: usize,
+    },
+}
+
 /// Typed repository view over `entries` and `entry_revisions` (zero-cost `Copy` wrapper).
 #[derive(Debug, Clone, Copy)]
 pub struct EntriesRepo<'a> {
@@ -367,7 +385,7 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Atomically upserts an entry and appends an immutable typed revision.
+    /// Atomically upserts an entry, appends an immutable revision, and retains newest 100 revisions per key.
     pub fn set(
         &self,
         kind: EntryKind,
@@ -380,33 +398,80 @@ impl<'a> EntriesRepo<'a> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err("begin entries::set"))?;
-            {
-                let mut upsert = tx
-                    .prepare_cached(
-                        "INSERT INTO entries (kind, name, value, updated_by, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(kind, name) DO UPDATE SET
-                           value      = excluded.value,
-                           updated_by = excluded.updated_by,
-                           updated_at = excluded.updated_at",
-                    )
-                    .map_err(sqlite_err("prepare upsert entry"))?;
-                upsert
-                    .execute(params![kind.as_str(), name, value, updated_by, now_unix])
-                    .map_err(sqlite_err("upsert entry"))?;
-
-                let mut insert_rev = tx
-                    .prepare_cached(
-                        "INSERT INTO entry_revisions (kind, name, value, updated_by, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )
-                    .map_err(sqlite_err("prepare insert entry_revision"))?;
-                insert_rev
-                    .execute(params![kind.as_str(), name, value, updated_by, now_unix])
-                    .map_err(sqlite_err("insert entry_revision"))?;
-            }
+            upsert_and_insert_revision_tx(&tx, kind, name, value, updated_by, now_unix)?;
             tx.commit().map_err(sqlite_err("commit entries::set"))?;
             Ok(())
+        })
+    }
+
+    /// Atomically resolves 1-based revision `version_1based` and applies it as a new revision.
+    pub fn rollback_revision(
+        &self,
+        kind: EntryKind,
+        name: &str,
+        version_1based: usize,
+        updated_by: &str,
+        now_unix: i64,
+    ) -> Result<RollbackOutcome> {
+        self.db.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err("begin rollback_revision"))?;
+            let total_i64: i64 = {
+                let mut cnt_stmt = tx
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM entry_revisions WHERE kind = ?1 AND name = ?2",
+                    )
+                    .map_err(sqlite_err("prepare rollback revision_count"))?;
+                cnt_stmt
+                    .query_row(params![kind.as_str(), name], |row| row.get(0))
+                    .map_err(sqlite_err("query rollback revision_count"))?
+            };
+            let total = usize::try_from(to_u64(total_i64)).unwrap_or(usize::MAX);
+            if total == 0 {
+                return Ok(RollbackOutcome::EmptyHistory);
+            }
+            if version_1based == 0 || version_1based > total {
+                return Ok(RollbackOutcome::VersionNotFound { total });
+            }
+            let offset = i64::try_from(version_1based - 1).unwrap_or(i64::MAX);
+            let value_opt: Option<String> = {
+                let mut rev_stmt = tx
+                    .prepare_cached(
+                        "SELECT value
+                         FROM entry_revisions
+                         WHERE kind = ?1 AND name = ?2
+                         ORDER BY id ASC
+                         LIMIT 1 OFFSET ?3",
+                    )
+                    .map_err(sqlite_err("prepare rollback revision_at"))?;
+                rev_stmt
+                    .query_row(params![kind.as_str(), name, offset], |row| row.get(0))
+                    .optional()
+                    .map_err(sqlite_err("query rollback revision_at"))?
+            };
+            let Some(value) = value_opt else {
+                return Ok(RollbackOutcome::VersionNotFound { total });
+            };
+            upsert_and_insert_revision_tx(&tx, kind, name, &value, updated_by, now_unix)?;
+            let new_total_i64: i64 = {
+                let mut cnt_stmt = tx
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM entry_revisions WHERE kind = ?1 AND name = ?2",
+                    )
+                    .map_err(sqlite_err("prepare rollback revision_count after"))?;
+                cnt_stmt
+                    .query_row(params![kind.as_str(), name], |row| row.get(0))
+                    .map_err(sqlite_err("query rollback revision_count after"))?
+            };
+            tx.commit()
+                .map_err(sqlite_err("commit rollback_revision"))?;
+            let new_ver = usize::try_from(to_u64(new_total_i64)).unwrap_or(MAX_REVISIONS_PER_KEY);
+            Ok(RollbackOutcome::Applied {
+                value,
+                new_ver,
+                total: new_ver,
+            })
         })
     }
 
@@ -423,26 +488,34 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Returns all typed revisions in chronological order (oldest -> newest).
+    /// Returns up to 500 typed revisions in chronological order (oldest -> newest).
     pub fn revisions(&self, kind: EntryKind, name: &str) -> Result<Vec<EntryRevision>> {
         self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, value, updated_by, updated_at
-                     FROM entry_revisions
-                     WHERE kind = ?1 AND name = ?2
+                     FROM (
+                         SELECT id, value, updated_by, updated_at
+                         FROM entry_revisions
+                         WHERE kind = ?1 AND name = ?2
+                         ORDER BY id DESC
+                         LIMIT ?3
+                     )
                      ORDER BY id ASC",
                 )
                 .map_err(sqlite_err("prepare get entry_revisions"))?;
             let rows = stmt
-                .query_map(params![kind.as_str(), name], |row| {
-                    Ok(EntryRevision {
-                        id: row.get(0)?,
-                        value: row.get(1)?,
-                        updated_by: row.get(2)?,
-                        updated_at: row.get(3)?,
-                    })
-                })
+                .query_map(
+                    params![kind.as_str(), name, MAX_REVISIONS_QUERY_LIMIT],
+                    |row| {
+                        Ok(EntryRevision {
+                            id: row.get(0)?,
+                            value: row.get(1)?,
+                            updated_by: row.get(2)?,
+                            updated_at: row.get(3)?,
+                        })
+                    },
+                )
                 .map_err(sqlite_err("query entry_revisions"))?;
             let mut out = Vec::new();
             for item in rows {
@@ -592,7 +665,7 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Resolves alias chains up to `max_hops` (`42`), rejecting empty targets and cycles.
+    /// Resolves alias chains up to `max_hops` (`42`), rejecting empty targets and cycles inside a read snapshot.
     pub fn resolve_alias(&self, start: &[String], max_hops: usize) -> Result<ResolvedChain> {
         if start.is_empty() {
             return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
@@ -606,70 +679,132 @@ impl<'a> EntriesRepo<'a> {
             .map_or_else(|| "default".to_string(), |s| normalize_alias_name(s));
 
         self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT value FROM entries WHERE kind = 'alias' AND name = ?1")
-                .map_err(sqlite_err("prepare resolve_alias"))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sqlite_err("begin read snapshot for resolve_alias"))?;
+            let resolved = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT value FROM entries WHERE kind = 'alias' AND name = ?1")
+                    .map_err(sqlite_err("prepare resolve_alias"))?;
 
-            while !name.contains('/') {
-                if chain.len() > max_hops {
-                    return Err(DomainError::i18n_tpl(
-                        ErrorKind::InvalidInput,
-                        |loc| TEXT.get(loc).max_depth,
-                        &[("max", &max_hops.to_string())],
-                    ));
-                }
-                let raw_val = stmt
-                    .query_row(params![&name], |row| row.get::<_, String>(0))
-                    .optional()
-                    .map_err(sqlite_err("query resolve_alias"))?;
-                let Some(raw_val) = raw_val else {
-                    let last = chain.last().map_or("", String::as_str);
-                    let set_suffix = last.trim_start_matches('/');
-                    let display_buf;
-                    let display = if set_suffix.is_empty() {
-                        "/"
-                    } else {
-                        display_buf = format!("/{set_suffix}");
-                        display_buf.as_str()
+                while !name.contains('/') {
+                    if chain.len() > max_hops {
+                        return Err(DomainError::i18n_tpl(
+                            ErrorKind::InvalidInput,
+                            |loc| TEXT.get(loc).max_depth,
+                            &[("max", &max_hops.to_string())],
+                        ));
+                    }
+                    let raw_val = stmt
+                        .query_row(params![&name], |row| row.get::<_, String>(0))
+                        .optional()
+                        .map_err(sqlite_err("query resolve_alias"))?;
+                    let Some(raw_val) = raw_val else {
+                        let last = chain.last().map_or("", String::as_str);
+                        let set_suffix = last.trim_start_matches('/');
+                        let display_buf;
+                        let display = if set_suffix.is_empty() {
+                            "/"
+                        } else {
+                            display_buf = format!("/{set_suffix}");
+                            display_buf.as_str()
+                        };
+                        let chain_fmt = format_alias_chain(&chain);
+                        return Err(DomainError::i18n_tpl(
+                            ErrorKind::NotFound,
+                            |loc| TEXT.get(loc).not_found,
+                            &[
+                                ("display", display),
+                                ("chain", &chain_fmt),
+                                ("suffix", set_suffix),
+                            ],
+                        ));
                     };
-                    let chain_fmt = format_alias_chain(&chain);
-                    return Err(DomainError::i18n_tpl(
-                        ErrorKind::NotFound,
-                        |loc| TEXT.get(loc).not_found,
-                        &[
-                            ("display", display),
-                            ("chain", &chain_fmt),
-                            ("suffix", set_suffix),
-                        ],
-                    ));
-                };
-                let trimmed = raw_val.trim();
-                if trimmed.is_empty() {
-                    return Err(DomainError::i18n_tpl(
-                        ErrorKind::InvalidInput,
-                        |loc| TEXT.get(loc).empty,
-                        &[("name", &name)],
-                    ));
+                    let trimmed = raw_val.trim();
+                    if trimmed.is_empty() {
+                        return Err(DomainError::i18n_tpl(
+                            ErrorKind::InvalidInput,
+                            |loc| TEXT.get(loc).empty,
+                            &[("name", &name)],
+                        ));
+                    }
+                    let next = normalize_alias_name(trimmed);
+                    let cycle = chain.iter().any(|c| normalize_alias_name(c) == next);
+                    chain.push(next.clone());
+                    if cycle {
+                        let chain_fmt = format_alias_chain(&chain);
+                        return Err(DomainError::i18n_tpl(
+                            ErrorKind::InvalidInput,
+                            |loc| TEXT.get(loc).cycle,
+                            &[("chain", &chain_fmt)],
+                        ));
+                    }
+                    name = next;
                 }
-                let next = normalize_alias_name(trimmed);
-                let cycle = chain.iter().any(|c| normalize_alias_name(c) == next);
-                chain.push(next.clone());
-                if cycle {
-                    let chain_fmt = format_alias_chain(&chain);
-                    return Err(DomainError::i18n_tpl(
-                        ErrorKind::InvalidInput,
-                        |loc| TEXT.get(loc).cycle,
-                        &[("chain", &chain_fmt)],
-                    ));
+                ResolvedChain {
+                    target_spec: name,
+                    chain,
                 }
-                name = next;
-            }
-            Ok(ResolvedChain {
-                target_spec: name,
-                chain,
-            })
+            };
+            let _ = tx.commit();
+            Ok(resolved)
         })
     }
+}
+
+fn upsert_and_insert_revision_tx(
+    tx: &rusqlite::Transaction<'_>,
+    kind: EntryKind,
+    name: &str,
+    value: &str,
+    updated_by: &str,
+    now_unix: i64,
+) -> Result<()> {
+    {
+        let mut upsert = tx
+            .prepare_cached(
+                "INSERT INTO entries (kind, name, value, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(kind, name) DO UPDATE SET
+                   value      = excluded.value,
+                   updated_by = excluded.updated_by,
+                   updated_at = excluded.updated_at",
+            )
+            .map_err(sqlite_err("prepare upsert entry"))?;
+        upsert
+            .execute(params![kind.as_str(), name, value, updated_by, now_unix])
+            .map_err(sqlite_err("upsert entry"))?;
+
+        let mut insert_rev = tx
+            .prepare_cached(
+                "INSERT INTO entry_revisions (kind, name, value, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(sqlite_err("prepare insert entry_revision"))?;
+        insert_rev
+            .execute(params![kind.as_str(), name, value, updated_by, now_unix])
+            .map_err(sqlite_err("insert entry_revision"))?;
+
+        let mut trim_rev = tx
+            .prepare_cached(
+                "DELETE FROM entry_revisions
+                 WHERE kind = ?1 AND name = ?2 AND id <= (
+                     SELECT id FROM entry_revisions
+                     WHERE kind = ?1 AND name = ?2
+                     ORDER BY id DESC
+                     LIMIT 1 OFFSET ?3
+                 )",
+            )
+            .map_err(sqlite_err("prepare trim entry_revisions"))?;
+        trim_rev
+            .execute(params![
+                kind.as_str(),
+                name,
+                i64::try_from(MAX_REVISIONS_PER_KEY).unwrap_or(100)
+            ])
+            .map_err(sqlite_err("trim entry_revisions"))?;
+    }
+    Ok(())
 }
 
 /// Formats a resolved alias chain (`"/a -> /b -> /c"`).

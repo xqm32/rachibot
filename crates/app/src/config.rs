@@ -57,22 +57,52 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub port: u16,
+    pub bind_addr: Option<String>,
     pub log_level: String,
     pub tokio_worker_threads: usize,
     pub rate_limit_per_min: u32,
     pub api_token: Secret,
     pub otel_enabled: bool,
+    pub admin_user_ids: Vec<String>,
+    pub railway_draining_secs: Option<u64>,
+    pub shutdown_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             port: 3000,
+            bind_addr: None,
             log_level: "info".to_string(),
             tokio_worker_threads: 0,
             rate_limit_per_min: 0,
             api_token: Secret::default(),
             otel_enabled: false,
+            admin_user_ids: Vec::new(),
+            railway_draining_secs: None,
+            shutdown_timeout_secs: 8,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Returns `true` when `user_id` is configured in `ADMIN_USER_IDS`.
+    #[must_use]
+    pub fn is_admin(&self, user_id: &str) -> bool {
+        let trimmed = user_id.trim();
+        !trimmed.is_empty() && self.admin_user_ids.iter().any(|id| id == trimmed)
+    }
+
+    /// Returns `(http_drain_budget, is_railway_zero_drain)` honoring Railway's draining env var.
+    #[must_use]
+    pub const fn effective_shutdown_budget(&self) -> (std::time::Duration, bool) {
+        match self.railway_draining_secs {
+            Some(0) => (std::time::Duration::ZERO, true),
+            Some(secs) => (std::time::Duration::from_secs(secs), false),
+            None => (
+                std::time::Duration::from_secs(self.shutdown_timeout_secs),
+                false,
+            ),
         }
     }
 }
@@ -367,14 +397,51 @@ impl Config {
             !disabled && !traces_none && has_endpoint
         };
 
+        let bind_addr = {
+            let v = get("BIND_ADDR");
+            let t = v.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+
+        let admin_user_ids: Vec<String> = get("ADMIN_USER_IDS")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let railway_draining_secs = {
+            let raw = get("RAILWAY_DEPLOYMENT_DRAINING_SECONDS");
+            let t = raw.trim();
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<u64>().ok()
+            }
+        };
+
+        let shutdown_timeout_secs = get("SHUTDOWN_TIMEOUT_SECS")
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .unwrap_or(8);
+
         Self {
             server: ServerConfig {
                 port,
+                bind_addr,
                 log_level,
                 tokio_worker_threads,
                 rate_limit_per_min,
                 api_token: Secret::new(first_non_empty(&["API_TOKEN", "RACHIBOT_API_TOKEN"])),
                 otel_enabled,
+                admin_user_ids,
+                railway_draining_secs,
+                shutdown_timeout_secs,
             },
             db_path,
             s3: S3Config {
@@ -632,5 +699,52 @@ mod tests {
         assert!(!rendered.contains("super-secret-ds"));
         assert!(!rendered.contains("super-secret-s3"));
         assert!(!rendered.contains("super-secret-bot"));
+    }
+
+    #[test]
+    fn server_bind_admins_and_shutdown_budget() {
+        let defaults = Config::from_lookup(|_| None);
+        assert_eq!(defaults.server.bind_addr, None);
+        assert_eq!(defaults.server.admin_user_ids, [] as [String; 0]);
+        assert_eq!(defaults.server.railway_draining_secs, None);
+        assert_eq!(defaults.server.shutdown_timeout_secs, 8);
+        assert_eq!(
+            defaults.server.effective_shutdown_budget(),
+            (std::time::Duration::from_secs(8), false)
+        );
+        assert!(!defaults.server.is_admin("u1"));
+        assert!(!defaults.server.is_admin(""));
+
+        let env_map = HashMap::from([
+            ("BIND_ADDR", " 127.0.0.1:8080 "),
+            ("ADMIN_USER_IDS", " u1 , , u2, "),
+            ("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "0"),
+            ("SHUTDOWN_TIMEOUT_SECS", "15"),
+        ]);
+        let cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(cfg.server.bind_addr.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(
+            cfg.server.admin_user_ids,
+            vec!["u1".to_string(), "u2".to_string()]
+        );
+        assert!(cfg.server.is_admin(" u1 "));
+        assert!(cfg.server.is_admin("u2"));
+        assert!(!cfg.server.is_admin("u3"));
+        assert_eq!(cfg.server.railway_draining_secs, Some(0));
+        assert_eq!(cfg.server.shutdown_timeout_secs, 15);
+        assert_eq!(
+            cfg.server.effective_shutdown_budget(),
+            (std::time::Duration::ZERO, true)
+        );
+
+        let non_zero_railway = ServerConfig {
+            railway_draining_secs: Some(12),
+            shutdown_timeout_secs: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            non_zero_railway.effective_shutdown_budget(),
+            (std::time::Duration::from_secs(12), false)
+        );
     }
 }

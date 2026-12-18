@@ -89,6 +89,7 @@ struct SingleTargetInput<'a> {
     raw_ref: &'a str,
     skip_context: bool,
     explicit_len: Option<u8>,
+    clear_epoch: u64,
     post_process: Option<PostProcessor>,
 }
 
@@ -115,6 +116,7 @@ async fn stream_ai_plan_inner(
                     raw_ref: &oc.raw_ref,
                     skip_context: true,
                     explicit_len: None,
+                    clear_epoch: 0,
                     post_process: oc.post_process,
                 },
                 &tx,
@@ -164,6 +166,7 @@ async fn stream_ai_plan_inner(
                     raw_ref: &sp.raw_ref,
                     skip_context: sp.skip_context,
                     explicit_len: sp.explicit_len,
+                    clear_epoch: sp.clear_epoch,
                     post_process: sp.post_process,
                 },
                 &tx,
@@ -243,20 +246,7 @@ async fn stream_single_target(
 
     if let Some(pp) = input.post_process {
         let raw_text = std::mem::take(&mut text);
-        match tokio::task::spawn_blocking(move || pp(raw_text)).await {
-            Ok(processed) => {
-                text = processed;
-            }
-            Err(join_err) => {
-                let _ = tx
-                    .send(Err(DomainError::internal(format!(
-                        "post-process task failed: {join_err}"
-                    ))
-                    .with_locale(loc)))
-                    .await;
-                return false;
-            }
-        }
+        text = pp(raw_text).await;
     }
 
     let mut urls = Vec::with_capacity(upload_handles.len());
@@ -294,6 +284,7 @@ async fn stream_single_target(
             group: input.group,
             skip_context: input.skip_context,
             explicit_len: input.explicit_len,
+            clear_epoch: input.clear_epoch,
             turn_messages: input.turn_messages,
             assistant_text: &text,
             image_count: urls.len(),
@@ -425,6 +416,7 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result
         let _ = write!(model_id, "{}", t.raw_spec());
     }
 
+    let clear_epoch = plan.clear_epoch;
     let urls = upload_images_and_drop(rt, all_images)
         .await
         .map_err(|e| e.with_locale(plan.locale))?;
@@ -435,6 +427,7 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result
             group: &plan.group,
             skip_context: plan.skip_context,
             explicit_len: plan.explicit_len,
+            clear_epoch,
             turn_messages: &plan.turn_messages,
             assistant_text: &combined,
             image_count: urls.len(),
@@ -447,9 +440,14 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result
 }
 
 async fn upload_image_to_s3(rt: &Runtime, img: ImageFile) -> Result<String> {
+    let content_type = crate::infra::http::resolve_mime_type(&img.media_type, "image", &img.data);
+    if !rb_core::media::is_safe_raster_mime(&content_type) {
+        return Err(DomainError::bad_input(format!(
+            "unsupported generated image MIME type: {content_type}"
+        )));
+    }
     let _media_permit = rt.http.acquire_media_permit().await?;
-    let key = format!("{}.{}", uuid_v7(), image_ext(&img.media_type));
-    let content_type = img.media_type;
+    let key = format!("{}.{}", uuid_v7(), image_ext(&content_type));
     // Move `img.data` directly into S3 PutObject so the buffer is dropped immediately after upload.
     rt.s3.put(&key, img.data, &content_type).await?;
     rt.s3.presign_get(&key, Duration::from_hours(1))
@@ -493,6 +491,7 @@ struct PersistTurnInput<'a> {
     group: &'a str,
     skip_context: bool,
     explicit_len: Option<u8>,
+    clear_epoch: u64,
     turn_messages: &'a [Message],
     assistant_text: &'a str,
     image_count: usize,
@@ -501,11 +500,11 @@ struct PersistTurnInput<'a> {
 }
 
 async fn persist_turn_state(rt: &Runtime, input: PersistTurnInput<'_>) {
-    let db = rt.db.clone();
     let qq = input.qq.to_string();
     let group = input.group.to_string();
     let skip_context = input.skip_context;
     let effective_len = (!skip_context).then_some(input.explicit_len).flatten();
+    let clear_epoch = input.clear_epoch;
     let history_text: Option<String> = if skip_context {
         None
     } else if !input.assistant_text.trim().is_empty() {
@@ -538,27 +537,29 @@ async fn persist_turn_state(rt: &Runtime, input: PersistTurnInput<'_>) {
     let model_owned = input.model_id.to_string();
     let usage_owned = input.usage.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
-        let now = now_unix_secs();
-        let sess = SessionKey {
-            qq: &qq,
-            group: &group,
-        };
-        if let Err(err) = db.sessions().persist_turn_state_json(
-            sess,
-            effective_len,
-            serialized_turn.as_deref(),
-            now + CONTEXT_TTL_SECS,
-            &model_owned,
-            &usage_owned,
-            now + USAGE_TTL_SECS,
-            now,
-        ) {
-            tracing::warn!(%err, qq = %qq, "persist turn state failed");
-        }
-    })
-    .await;
-    if let Err(err) = res {
-        tracing::warn!(%err, "persist turn state blocking task failed");
+    if let Err(err) = rt
+        .db
+        .write(move |db| {
+            let now = now_unix_secs();
+            let sess = SessionKey {
+                qq: &qq,
+                group: &group,
+            };
+            let _ = db.sessions().persist_turn_state_json_guarded(
+                sess,
+                clear_epoch,
+                effective_len,
+                serialized_turn.as_deref(),
+                now + CONTEXT_TTL_SECS,
+                &model_owned,
+                &usage_owned,
+                now + USAGE_TTL_SECS,
+                now,
+            )?;
+            Ok(())
+        })
+        .await
+    {
+        tracing::warn!(%err, "persist turn state failed");
     }
 }

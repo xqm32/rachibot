@@ -144,7 +144,17 @@ static TEXT: LocaleTable<KvText> = LocaleTable {
     },
 };
 
-pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+/// Builds the canonical HMAC-signed payload for `hr:` history rollback callback buttons.
+pub(crate) fn history_rollback_mac_payload(
+    qq: &str,
+    group: &str,
+    raw_key: &str,
+    ver: i64,
+) -> String {
+    format!("hr:{qq}\0{group}\0{raw_key}\0{ver}")
+}
+
+pub(crate) async fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let (key, val_rest) = ctx.split_arg();
     if !key.is_empty() && !key.starts_with(['/', '#', '$']) && is_english_stopword(key) {
         return Ok(SkillOutcome::Pass);
@@ -162,13 +172,17 @@ pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
         return Err(ctx.usage(ctx.text(&TEXT).set_usage, "/x set /g gemini/gemini-2.5-pro"));
     };
-    ctx.db().entries().set(
-        kind,
-        &normalized_name,
-        value,
-        ctx.sender_label(),
-        ctx.now_unix,
-    )?;
+    ctx.require_admin_if_configured()?;
+
+    let val_owned = value.to_string();
+    let actor = ctx.sender_label().to_string();
+    let now = ctx.now_unix;
+    ctx.db()
+        .write(move |db| {
+            db.entries()
+                .set(kind, &normalized_name, &val_owned, &actor, now)
+        })
+        .await?;
     let display = if kind == EntryKind::Cfg {
         REDACTED_VALUE
     } else {
@@ -177,7 +191,7 @@ pub(crate) fn run_set(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(format!("{key}: {display}"))
 }
 
-pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let (first, tail) = ctx.split_arg();
     if !first.is_empty()
@@ -194,17 +208,19 @@ pub(crate) fn run_get(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
         return Err(ctx.usage(txt.get_usage, "/x get /g"));
     };
-    let Some(val) = ctx.db().entries().get(kind, &normalized_name)? else {
-        return Err(ctx.not_found(txt.key_not_found, &[("key", key)]));
-    };
+    let val = ctx
+        .db()
+        .read(move |db| db.entries().get(kind, &normalized_name))
+        .await?
+        .ok_or_else(|| ctx.not_found(txt.key_not_found, &[("key", key)]))?;
     ctx.reply(format_rev_value(kind, &val, None))
 }
 
-pub(crate) fn run_history(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    exec_history(ctx, ctx.text(&TEXT), ctx.arg())
+pub(crate) async fn run_history(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    exec_history(ctx, ctx.text(&TEXT), ctx.arg()).await
 }
 
-fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillOutcome> {
+async fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillOutcome> {
     let (first, tail) = split_first_word(raw);
     if !first.is_empty()
         && !first.starts_with(['/', '#', '$'])
@@ -216,7 +232,7 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
     let ref_trimmed = ctx.inv.ref_text.trim();
     let key = if first.is_empty() {
         if ref_trimmed.is_empty() {
-            return exec_history_recent(ctx, txt);
+            return exec_history_recent(ctx, txt).await;
         }
         ref_trimmed
     } else {
@@ -235,15 +251,15 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
     };
     let (sub, rest) = split_first_word(tail.trim());
     if is_rollback_subcommand(sub) {
-        return exec_history_rollback(ctx, txt, target, rest);
+        return exec_history_rollback(ctx, txt, target, rest).await;
     }
     if rest.trim().is_empty()
         && let Some(ver) = parse_version_arg(sub)
     {
-        return exec_history_version(ctx, txt, target, ver);
+        return exec_history_version(ctx, txt, target, ver).await;
     }
     if sub.is_empty() || sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("ls") {
-        return exec_history_list(ctx, txt, target, sub, rest);
+        return exec_history_list(ctx, txt, target, sub, rest).await;
     }
     if !first.is_empty() && !first.starts_with(['/', '#', '$']) && !tail.trim().is_empty() {
         return Ok(SkillOutcome::Pass);
@@ -251,13 +267,16 @@ fn exec_history(ctx: SkillContext<'_>, txt: &KvText, raw: &str) -> Result<SkillO
     Err(ctx.usage(txt.history_usage, "/x history /g"))
 }
 
-fn exec_history_recent(ctx: SkillContext<'_>, txt: &KvText) -> Result<SkillOutcome> {
+async fn exec_history_recent(ctx: SkillContext<'_>, txt: &KvText) -> Result<SkillOutcome> {
     let limit = if ctx.has_tag("all") {
         MAX_HISTORY_LIST_LIMIT
     } else {
         DEFAULT_HISTORY_GLOBAL_LIMIT
     };
-    let recent = ctx.db().entries().recent_revisions(limit)?;
+    let recent = ctx
+        .db()
+        .read(move |db| db.entries().recent_revisions(limit))
+        .await?;
     if recent.is_empty() {
         return ctx.reply(txt.history_empty);
     }
@@ -296,7 +315,7 @@ fn exec_history_recent(ctx: SkillContext<'_>, txt: &KvText) -> Result<SkillOutco
     ctx.reply(lines.join("\n"))
 }
 
-fn exec_history_rollback(
+async fn exec_history_rollback(
     ctx: SkillContext<'_>,
     txt: &KvText,
     target: KeyTarget<'_>,
@@ -305,50 +324,71 @@ fn exec_history_rollback(
     let Some(ver) = parse_version_arg(raw_ver) else {
         return Err(ctx.usage(txt.history_usage, "/x history /g rollback 1"));
     };
-    let entries = ctx.db().entries();
-    let total = entries.revision_count(target.kind, target.name)?;
-    if total == 0 {
-        return Err(ctx.not_found(txt.history_not_found, &[("key", target.raw)]));
-    }
-    let Some(rev) = entries.revision_at(target.kind, target.name, ver)? else {
-        let ver_s = ver.to_string();
-        let total_s = total.to_string();
-        return Err(ctx.not_found(
-            txt.history_version_not_found,
-            &[("key", target.raw), ("ver", &ver_s), ("total", &total_s)],
-        ));
-    };
+    ctx.require_admin_if_configured()?;
 
-    entries.set(
-        target.kind,
-        target.name,
-        &rev.value,
-        ctx.sender_label(),
-        ctx.now_unix,
-    )?;
-    let new_ver = total + 1;
-    let from_s = ver.to_string();
-    let to_s = new_ver.to_string();
-    let headline = ctx.render(
-        txt.history_rollback_done,
-        &[("key", target.raw), ("from", &from_s), ("to", &to_s)],
-    );
-    let preview = format_rev_value(target.kind, &rev.value, Some(120));
-    ctx.reply(format!("{headline}\n{preview}"))
+    let kind = target.kind;
+    let name_owned = target.name.to_string();
+    let actor = ctx.sender_label().to_string();
+    let now = ctx.now_unix;
+    let outcome = ctx
+        .db()
+        .write(move |db| {
+            db.entries()
+                .rollback_revision(kind, &name_owned, ver, &actor, now)
+        })
+        .await?;
+
+    match outcome {
+        rb_store::RollbackOutcome::EmptyHistory => {
+            Err(ctx.not_found(txt.history_not_found, &[("key", target.raw)]))
+        }
+        rb_store::RollbackOutcome::VersionNotFound { total } => {
+            let ver_s = ver.to_string();
+            let total_s = total.to_string();
+            Err(ctx.not_found(
+                txt.history_version_not_found,
+                &[("key", target.raw), ("ver", &ver_s), ("total", &total_s)],
+            ))
+        }
+        rb_store::RollbackOutcome::Applied { value, new_ver, .. } => {
+            let from_s = ver.to_string();
+            let to_s = new_ver.to_string();
+            let headline = ctx.render(
+                txt.history_rollback_done,
+                &[("key", target.raw), ("from", &from_s), ("to", &to_s)],
+            );
+            let preview = format_rev_value(target.kind, &value, Some(120));
+            ctx.reply(format!("{headline}\n{preview}"))
+        }
+    }
 }
 
-fn exec_history_version(
+async fn exec_history_version(
     ctx: SkillContext<'_>,
     txt: &KvText,
     target: KeyTarget<'_>,
     ver: usize,
 ) -> Result<SkillOutcome> {
-    let entries = ctx.db().entries();
-    let total = entries.revision_count(target.kind, target.name)?;
+    let kind = target.kind;
+    let name_owned = target.name.to_string();
+    let (total, rev) = ctx
+        .db()
+        .read(move |db| {
+            let entries = db.entries();
+            let total = entries.revision_count(kind, &name_owned)?;
+            let rev = if total == 0 {
+                None
+            } else {
+                entries.revision_at(kind, &name_owned, ver)?
+            };
+            Ok((total, rev))
+        })
+        .await?;
+
     if total == 0 {
         return Err(ctx.not_found(txt.history_not_found, &[("key", target.raw)]));
     }
-    let Some(rev) = entries.revision_at(target.kind, target.name, ver)? else {
+    let Some(rev) = rev else {
         let ver_s = ver.to_string();
         let total_s = total.to_string();
         return Err(ctx.not_found(
@@ -377,8 +417,16 @@ fn exec_history_version(
         target.raw
     );
 
-    if ver < total {
-        let cb = format!("cmd:history {} rollback {ver}", target.raw);
+    if ver < total
+        && let Ok(ver_i64) = i64::try_from(ver)
+    {
+        let mac = ctx.rt.sign_callback(&history_rollback_mac_payload(
+            &ctx.inv.qq,
+            &ctx.inv.group,
+            target.raw,
+            ver_i64,
+        ));
+        let cb = format!("hr:{ver}:{mac}:{}", target.raw);
         if cb.len() <= 64 {
             let ver_s = ver.to_string();
             let label = ctx.render(txt.history_restore_btn, &[("ver", &ver_s)]);
@@ -388,30 +436,14 @@ fn exec_history_version(
     ctx.reply(body)
 }
 
-fn exec_history_list(
+async fn exec_history_list(
     ctx: SkillContext<'_>,
     txt: &KvText,
     target: KeyTarget<'_>,
     sub: &str,
     rest: &str,
 ) -> Result<SkillOutcome> {
-    let entries = ctx.db().entries();
-    let total = entries.revision_count(target.kind, target.name)?;
-    if total == 0 {
-        return Err(ctx.not_found(txt.history_not_found, &[("key", target.raw)]));
-    }
-    if ctx.has_tag("raw") {
-        let mut revisions = entries.revisions(target.kind, target.name)?;
-        if target.kind == EntryKind::Cfg {
-            for rev in &mut revisions {
-                rev.value = REDACTED_VALUE.to_string();
-            }
-        }
-        let json_val = serde_json::to_value(&revisions)
-            .map_err(|e| DomainError::internal(format!("encode revisions json: {e}")))?;
-        return ctx.reply_json(json_val);
-    }
-
+    let raw_mode = ctx.has_tag("raw");
     let limit = if !sub.is_empty() && !rest.trim().is_empty() {
         let Some(n) = parse_version_arg(rest) else {
             return Err(ctx.usage(txt.history_usage, "/x history /g list 10"));
@@ -423,8 +455,40 @@ fn exec_history_list(
         DEFAULT_HISTORY_KEY_LIMIT
     };
 
-    let latest = entries.latest_revisions(target.kind, target.name, limit)?;
-    let shown = latest.len();
+    let kind = target.kind;
+    let name_owned = target.name.to_string();
+    let (total, mut revisions) = ctx
+        .db()
+        .read(move |db| {
+            let entries = db.entries();
+            let total = entries.revision_count(kind, &name_owned)?;
+            if total == 0 {
+                return Ok((0, Vec::new()));
+            }
+            let revs = if raw_mode {
+                entries.revisions(kind, &name_owned)?
+            } else {
+                entries.latest_revisions(kind, &name_owned, limit)?
+            };
+            Ok((total, revs))
+        })
+        .await?;
+
+    if total == 0 {
+        return Err(ctx.not_found(txt.history_not_found, &[("key", target.raw)]));
+    }
+    if raw_mode {
+        if target.kind == EntryKind::Cfg {
+            for rev in &mut revisions {
+                rev.value = REDACTED_VALUE.to_string();
+            }
+        }
+        let json_val = serde_json::to_value(&revisions)
+            .map_err(|e| DomainError::internal(format!("encode revisions json: {e}")))?;
+        return ctx.reply_json(json_val);
+    }
+
+    let shown = revisions.len();
     let total_s = total.to_string();
     let shown_s = shown.to_string();
     let header = if total <= shown {
@@ -445,7 +509,7 @@ fn exec_history_list(
 
     let mut lines = Vec::with_capacity(shown + 3);
     lines.push(header);
-    for (idx, rev) in latest.iter().enumerate() {
+    for (idx, rev) in revisions.iter().enumerate() {
         let ver = total.saturating_sub(idx);
         let ts = format_shanghai_datetime(rev.updated_at);
         let actor = format_actor(&rev.updated_by);
@@ -461,7 +525,7 @@ fn exec_history_list(
     ctx.reply(lines.join("\n"))
 }
 
-pub(crate) fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let (first, tail) = ctx.split_arg();
     if !first.is_empty()
@@ -478,21 +542,26 @@ pub(crate) fn run_del(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some((kind, normalized_name)) = parse_non_empty_key(key) else {
         return Err(ctx.usage(txt.del_usage, "/x del /test"));
     };
-    if ctx.db().entries().delete(kind, &normalized_name)? {
+    ctx.require_admin_if_configured()?;
+
+    let deleted = ctx
+        .db()
+        .write(move |db| db.entries().delete(kind, &normalized_name))
+        .await?;
+    if deleted {
         ctx.reply(ctx.render(txt.del_done, &[("key", key)]))
     } else {
         Err(ctx.not_found(txt.key_not_found, &[("key", key)]))
     }
 }
 
-pub(crate) fn run_ls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_ls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     const LIST_LIMIT: usize = 50;
     let txt = ctx.text(&TEXT);
     let trimmed = ctx.arg().trim();
-    let entries = ctx.db().entries();
 
     if trimmed.is_empty() {
-        let counts = entries.count_by_kind()?;
+        let counts = ctx.db().read(|db| db.entries().count_by_kind()).await?;
         if ctx.has_tag("raw") {
             return ctx.reply_json(serde_json::json!({
                 "alias": counts.alias,
@@ -537,8 +606,17 @@ pub(crate) fn run_ls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let show_all = ctx.has_tag("all");
     let fetch_limit = if show_all { usize::MAX } else { LIST_LIMIT };
-    let total = entries.count_prefix(kind, prefix)?;
-    let rows = entries.list(kind, prefix, fetch_limit)?;
+    let prefix_owned = prefix.to_string();
+    let (total, rows) = ctx
+        .db()
+        .read(move |db| {
+            let entries = db.entries();
+            let total = entries.count_prefix(kind, &prefix_owned)?;
+            let rows = entries.list(kind, &prefix_owned, fetch_limit)?;
+            Ok((total, rows))
+        })
+        .await?;
+
     if ctx.has_tag("raw") {
         let payload = if kind == EntryKind::Cfg {
             let names: Vec<String> = rows.into_iter().map(|r| r.name).collect();
@@ -795,13 +873,39 @@ mod tests {
                 if val[0]["value"] == "[REDACTED]" && !val.to_string().contains("super-hidden-token")
         ));
 
-        // Single-version inspect shows full untruncated content and restore button for old version.
+        // Single-version inspect shows full untruncated content and signed restore button for old version.
         let v1 = run_cmd(&rt, "history #sys v1", Locale::En).await.unwrap();
         match v1 {
             SkillOutcome::Reply(Reply::Text { text, buttons }) => {
                 assert!(text.contains(&format!("prompt version 1 {}", "x".repeat(120))));
                 assert_eq!(buttons.len(), 1);
-                assert_eq!(buttons[0][0].data, "cmd:history #sys rollback 1");
+                let cb_data = &buttons[0][0].data;
+                assert!(cb_data.starts_with("hr:1:"));
+                assert!(cb_data.ends_with(":#sys"));
+                let action = crate::skills::decode_callback_action(cb_data).unwrap();
+                assert_eq!(
+                    action
+                        .clone()
+                        .into_verified_command(&rt, "u1", "g1", Locale::En)
+                        .unwrap(),
+                    Some("history #sys rollback 1".to_string())
+                );
+                // Tampered user or group fails HMAC verification.
+                assert_eq!(
+                    action
+                        .clone()
+                        .into_verified_command(&rt, "other_user", "g1", Locale::En)
+                        .unwrap_err()
+                        .kind(),
+                    rb_core::ErrorKind::Forbidden
+                );
+                assert_eq!(
+                    action
+                        .into_verified_command(&rt, "u1", "g2", Locale::En)
+                        .unwrap_err()
+                        .kind(),
+                    rb_core::ErrorKind::Forbidden
+                );
             }
             other => panic!("unexpected v1 inspect: {other:?}"),
         }
@@ -825,6 +929,62 @@ mod tests {
             cur,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.starts_with("prompt version 2 ")
         ));
+    }
+
+    #[tokio::test]
+    async fn admin_user_ids_gates_set_del_and_rollback() {
+        let mut cfg = crate::config::Config::default();
+        cfg.server.admin_user_ids = vec!["admin1".to_string()];
+        let rt = crate::infra::Runtime::with_http(
+            cfg,
+            rb_store::Db::open_in_memory().unwrap(),
+            crate::testing::shared_http(),
+        );
+
+        let admin_inv = parse(Request {
+            qq: "admin1".to_string(),
+            group: "g1".to_string(),
+            msg: "set /g gemini/gemini-2.5-flash".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        dispatch_message(&rt, &admin_inv, &admin_inv.msg, Locale::En, 100)
+            .await
+            .unwrap();
+
+        // Non-admin can still read and still passes stopword prose, but cannot mutate or rollback.
+        assert_eq!(
+            run_cmd(&rt, "get /g", Locale::En).await.unwrap(),
+            SkillOutcome::Reply(Reply::text("gemini/gemini-2.5-flash"))
+        );
+        assert_eq!(
+            run_cmd(&rt, "set up a deployment checklist", Locale::En)
+                .await
+                .unwrap(),
+            SkillOutcome::Pass
+        );
+        for cmd in ["set /g2 openai/gpt-5", "del /g", "history /g rollback 1"] {
+            let err = run_cmd(&rt, cmd, Locale::En).await.unwrap_err();
+            assert_eq!(
+                err.kind(),
+                rb_core::ErrorKind::Forbidden,
+                "expected Forbidden for non-admin `{cmd}`"
+            );
+        }
+
+        // Trusted CLI bypasses user ID check safely.
+        let cli_inv = parse(Request {
+            qq: "cli".to_string(),
+            trusted_cli: true,
+            msg: "del /g".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            dispatch_message(&rt, &cli_inv, &cli_inv.msg, Locale::En, 101)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

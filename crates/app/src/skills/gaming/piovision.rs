@@ -149,8 +149,11 @@ fn parse_mode(arg: &str, force_tag: bool) -> Option<Mode> {
     None
 }
 
-fn resolve_base_url(ctx: SkillContext<'_>, txt: &PiovisionText) -> Result<String> {
-    let custom = ctx.db().entries().get(EntryKind::Cfg, "piovision_url")?;
+async fn resolve_base_url(ctx: SkillContext<'_>, txt: &PiovisionText) -> Result<String> {
+    let custom = ctx
+        .db()
+        .read(|db| db.entries().get(EntryKind::Cfg, "piovision_url"))
+        .await?;
     let Some(raw) = custom else {
         return Ok(DEFAULT_PIOVISION_URL.to_string());
     };
@@ -618,7 +621,7 @@ async fn run_with_transport(ctx: SkillContext<'_>, transport: Transport) -> Resu
         return Ok(SkillOutcome::Pass);
     };
     let txt = ctx.text(&TEXT);
-    let base = resolve_base_url(ctx, txt)?;
+    let base = resolve_base_url(ctx, txt).await?;
     let hdrs = [("User-Agent", APP_UA)];
     let raw_mode = ctx.has_tag("raw");
 
@@ -629,14 +632,14 @@ async fn run_with_transport(ctx: SkillContext<'_>, transport: Transport) -> Resu
                 let val: serde_json::Value = match transport {
                     Transport::Public => ctx.get_public_json(&url, &hdrs).await?,
                     #[cfg(test)]
-                    Transport::TrustedLoopback => ctx.get_json_with(&url, &hdrs).await?,
+                    Transport::TrustedLoopback => ctx.get_trusted_json_with(&url, &hdrs).await?,
                 };
                 return ctx.reply_json(val);
             }
             let info: AssetsInfoResp = match transport {
                 Transport::Public => ctx.get_public_json(&url, &hdrs).await?,
                 #[cfg(test)]
-                Transport::TrustedLoopback => ctx.get_json_with(&url, &hdrs).await?,
+                Transport::TrustedLoopback => ctx.get_trusted_json_with(&url, &hdrs).await?,
             };
             ctx.reply(format_info_reply(&info, txt))
         }
@@ -654,7 +657,7 @@ async fn run_with_transport(ctx: SkillContext<'_>, transport: Transport) -> Resu
                     }
                     #[cfg(test)]
                     Transport::TrustedLoopback => {
-                        ctx.post_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
+                        ctx.post_trusted_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
                             .await?
                     }
                 };
@@ -667,7 +670,7 @@ async fn run_with_transport(ctx: SkillContext<'_>, transport: Transport) -> Resu
                 }
                 #[cfg(test)]
                 Transport::TrustedLoopback => {
-                    ctx.post_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
+                    ctx.post_trusted_json_timeout::<(), _>(&url, &hdrs, None, REFRESH_TIMEOUT)
                         .await?
                 }
             };
@@ -862,6 +865,7 @@ mod tests {
 
         let rt = test_runtime();
         rt.db
+            .sync_db()
             .entries()
             .set(EntryKind::Cfg, "piovision_url", &base_url, "u1", 1)
             .unwrap();
@@ -986,6 +990,7 @@ mod tests {
 
         let rt = test_runtime();
         rt.db
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Cfg,
@@ -1087,6 +1092,7 @@ mod tests {
 
         // Invalid custom $piovision_url yields BadInput
         rt.db
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Cfg,
@@ -1106,6 +1112,7 @@ mod tests {
     async fn blocks_private_loopback_piovision_url_via_dispatch() {
         let rt = test_runtime();
         rt.db
+            .sync_db()
             .entries()
             .set(
                 EntryKind::Cfg,

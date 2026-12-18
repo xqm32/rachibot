@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use rb_core::DomainError;
+use rb_core::{DomainError, ErrorKind};
 
 const PLAIN_UTF8: &str = "text/plain; charset=utf-8";
 
@@ -47,6 +47,13 @@ impl HttpError {
 
 impl From<DomainError> for HttpError {
     fn from(err: DomainError) -> Self {
+        if err.kind() == ErrorKind::Internal {
+            tracing::error!(error = %err, "internal domain error mapped to HTTP 500");
+            return Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: Cow::Borrowed("internal server error"),
+            };
+        }
         let status = StatusCode::from_u16(err.spec().http_status)
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         Self {

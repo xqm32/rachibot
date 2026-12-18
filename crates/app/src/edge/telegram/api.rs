@@ -524,7 +524,12 @@ impl TelegramApi {
                 TgDecodeOutcome::Ok(v) => return Ok(v),
                 TgDecodeOutcome::RateLimited(wait_secs) if attempt < TG_MAX_RATE_LIMIT_RETRIES => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(wait_secs.clamp(1, 10))).await;
+                    let delay = Duration::from_secs(wait_secs.clamp(1, 10))
+                        + rb_core::media::jitter_duration(
+                            Duration::ZERO,
+                            Duration::from_millis(250),
+                        );
+                    tokio::time::sleep(delay).await;
                 }
                 TgDecodeOutcome::RateLimited(_) => {
                     return Err(DomainError::new(

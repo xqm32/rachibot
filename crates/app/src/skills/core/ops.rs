@@ -6,10 +6,9 @@ use std::time::Duration;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use rb_core::i18n::LocaleTable;
 use rb_core::time::{format_shanghai_datetime, format_utc_date, parse_flexible_utc_secs};
-use rb_core::{ActionButton, DomainError, Result};
+use rb_core::{ActionButton, DomainError, Result, SessionKey};
 use serde::Deserialize;
 
-use crate::infra::aliyun;
 use crate::skills::{SkillContext, SkillOutcome};
 
 struct OpsText {
@@ -108,13 +107,15 @@ fn format_uptime(secs: i64) -> String {
     }
 }
 
-pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
     }
     let txt = ctx.text(&TEXT);
-    let schema_ver = ctx.db().schema_version()?;
-    let st = ctx.db().stats()?;
+    let (schema_ver, st) = ctx
+        .db()
+        .read(|db| Ok((db.schema_version()?, db.stats()?)))
+        .await?;
     let size_kib = st.page_size.saturating_mul(st.page_count) / 1024;
     let uptime_secs = ctx.now_unix.saturating_sub(ctx.rt.started_at).max(0);
     let caps = ctx.rt.cfg.capabilities();
@@ -180,12 +181,27 @@ pub(crate) fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ))
 }
 
-pub(crate) fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
     }
     let txt = ctx.text(&TEXT);
-    let Some(stats) = ctx.db().sessions().get_usage(ctx.scope(), ctx.now_unix)? else {
+    let qq = ctx.inv.qq.clone();
+    let group = ctx.inv.group.clone();
+    let now = ctx.now_unix;
+    let Some(stats) = ctx
+        .db()
+        .read(move |db| {
+            db.sessions().get_usage(
+                SessionKey {
+                    qq: &qq,
+                    group: &group,
+                },
+                now,
+            )
+        })
+        .await?
+    else {
         return Err(ctx.not_found(txt.usage_empty, &[]));
     };
 
@@ -396,8 +412,8 @@ pub(crate) async fn run_balance(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
     }
-    let bal =
-        aliyun::query_account_balance(&ctx.rt.http.trusted, &ctx.rt.aliyun_credentials()).await?;
+    ctx.require_admin_if_configured()?;
+    let bal = ctx.query_aliyun_balance().await?;
     ctx.reply(bal)
 }
 
@@ -464,6 +480,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !is_valid_logs_env(env) {
         return Err(DomainError::bad_input(txt.logs_invalid_env));
     }
+    ctx.require_admin_if_configured()?;
 
     let base_ts = parse_logs_when(ctx, txt)?;
 
@@ -495,13 +512,18 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let keys: Vec<String> = all_logs.iter().map(|(o, _)| o.key.clone()).collect();
     let scope = ctx.group_scope();
-    ctx.ns::<Vec<String>>("logs").set_with_ttl(
-        &scope,
-        "latest",
-        &keys,
-        ctx.now_unix,
-        Some(ctx.now_unix.saturating_add(3600)),
-    )?;
+    let now = ctx.now_unix;
+    ctx.db()
+        .write(move |db| {
+            db.namespace::<Vec<String>>("logs").set_with_ttl(
+                &scope,
+                "latest",
+                &keys,
+                now,
+                Some(now.saturating_add(3600)),
+            )
+        })
+        .await?;
 
     let mut indexed_rows: Vec<(usize, String)> = stream::iter(all_logs.into_iter().enumerate())
         .map(|(idx, (obj, ts))| async move {
@@ -535,7 +557,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let btn_items: Vec<ActionButton> = (1..=count.min(10))
         .map(|i| ActionButton {
             label: format!("📥 #{i}"),
-            data: format!("fcmd:log {i}"),
+            data: format!("log:{i}"),
         })
         .collect();
     let buttons = rb_core::ui::pack_button_rows(btn_items, 5);
@@ -554,11 +576,17 @@ pub(crate) async fn run_log_item(ctx: SkillContext<'_>) -> Result<SkillOutcome> 
     let Ok(idx) = raw_idx.parse::<usize>() else {
         return Err(ctx.usage(txt.log_syntax, "/x log 1"));
     };
+    ctx.require_admin_if_configured()?;
 
     let scope = ctx.group_scope();
+    let now = ctx.now_unix;
     let Some(keys) = ctx
-        .ns::<Vec<String>>("logs")
-        .get(&scope, "latest", ctx.now_unix)?
+        .db()
+        .read(move |db| {
+            db.namespace::<Vec<String>>("logs")
+                .get(&scope, "latest", now)
+        })
+        .await?
     else {
         return Err(ctx.not_found(txt.logs_no_cache, &[]));
     };
@@ -605,6 +633,7 @@ mod tests {
         );
 
         rt.db
+            .sync_db()
             .sessions()
             .record_usage(
                 SessionKey {

@@ -10,19 +10,21 @@ pub mod plugin_kv;
 pub mod prefs;
 pub mod sessions;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use rb_core::{DomainError, ErrorKind, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rb_core::{DomainError, ErrorKind, Result, SessionKey};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub use entries::{
-    EntriesRepo, Entry, EntryCounts, EntryKind, EntryRevision, RecentRevision, ResolvedChain,
-    normalize_alias_name, parse_logical_key,
+    EntriesRepo, Entry, EntryCounts, EntryKind, EntryRevision, MAX_REVISIONS_PER_KEY,
+    RecentRevision, ResolvedChain, RollbackOutcome, normalize_alias_name, parse_logical_key,
 };
 use migrate::run_schema_migrations;
 pub use migrate::{LATEST_SCHEMA_VERSION, SchemaMigrationReport};
@@ -30,11 +32,42 @@ pub use plugin_kv::{KvMutation, Namespace, PluginEntry, RawNamespace, ScopeTx};
 pub use prefs::{PrefsRepo, UserPref};
 pub use sessions::{SessionsRepo, UsageSummary};
 
+#[derive(Debug)]
+struct DbInner {
+    // IMPORTANT: Declare `read_conn` BEFORE `conn` so Rust drops the read-only handle before
+    // closing the read-write handle (`walformat.html §1.4`).
+    read_conn: Option<Mutex<Connection>>,
+    conn: Mutex<Connection>,
+    clear_seq: AtomicU64,
+    recent_clears: Mutex<HashMap<(String, String), u64>>,
+    is_memory: bool,
+    read_only: bool,
+    shutdown_done: AtomicBool,
+}
+
+impl DbInner {
+    fn shutdown_inner(&self) {
+        if self.shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.is_memory || self.read_only {
+            return;
+        }
+        let guard = self.conn.lock();
+        let _ = guard.execute_batch("PRAGMA optimize = 0x10012; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+impl Drop for DbInner {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
 /// Embedded SQLite repository handle with WAL writer + read-only connections and typed sub-repos.
 #[derive(Debug, Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
-    read_conn: Arc<Mutex<Connection>>,
+    inner: Arc<DbInner>,
 }
 
 /// Aggregate row counts and SQLite storage page metrics returned by [`Db::stats`].
@@ -82,11 +115,36 @@ impl Db {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(path, flags)
             .map_err(sqlite_err("open sqlite connection"))?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(sqlite_err("set sqlite busy_timeout"))?;
+
+        let page_count: i64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .map_err(sqlite_err("read initial page_count"))?;
+        if page_count == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                .map_err(sqlite_err("set initial auto_vacuum"))?;
+        }
+
+        let jm: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(sqlite_err("read sqlite journal_mode"))?;
+        let jm = if jm.eq_ignore_ascii_case("wal") {
+            jm
+        } else {
+            conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(sqlite_err("enable sqlite WAL mode"))?
+        };
+        if !jm.eq_ignore_ascii_case("wal") {
+            return Err(DomainError::unavailable(format!(
+                "sqlite journal_mode remained {jm:?} instead of WAL"
+            )));
+        }
+
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -1024;
              PRAGMA mmap_size = 0;
              PRAGMA temp_store = MEMORY;
@@ -102,6 +160,7 @@ impl Db {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
                 .map_err(sqlite_err("enable incremental auto_vacuum via vacuum"))?;
         }
+        let _ = conn.execute_batch("PRAGMA optimize = 0x10012;");
         conn.set_prepared_statement_cache_capacity(32);
 
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -120,11 +179,61 @@ impl Db {
 
         Ok((
             Self {
-                conn: Arc::new(Mutex::new(conn)),
-                read_conn: Arc::new(Mutex::new(read_conn)),
+                inner: Arc::new(DbInner {
+                    read_conn: Some(Mutex::new(read_conn)),
+                    conn: Mutex::new(conn),
+                    clear_seq: AtomicU64::new(0),
+                    recent_clears: Mutex::new(HashMap::new()),
+                    is_memory: false,
+                    read_only: false,
+                    shutdown_done: AtomicBool::new(false),
+                }),
             },
             report,
         ))
+    }
+
+    /// Opens an existing SQLite database strictly read-only without creating files or mutating schemas.
+    /// Returns `Ok(None)` when the database file does not exist.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Ok(None);
+        }
+        match fs::metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(DomainError::wrap(
+                    ErrorKind::Unavailable,
+                    format!("stat sqlite database {}: {e}", path.display()),
+                    e,
+                ));
+            }
+        }
+        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let read_conn = Connection::open_with_flags(path, read_flags)
+            .map_err(sqlite_err("open read-only sqlite connection"))?;
+        read_conn
+            .execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA query_only = ON;
+                 PRAGMA cache_size = -512;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA temp_store = MEMORY;",
+            )
+            .map_err(sqlite_err("apply read-only sqlite pragmas"))?;
+        read_conn.set_prepared_statement_cache_capacity(32);
+        Ok(Some(Self {
+            inner: Arc::new(DbInner {
+                read_conn: None,
+                conn: Mutex::new(read_conn),
+                clear_seq: AtomicU64::new(0),
+                recent_clears: Mutex::new(HashMap::new()),
+                is_memory: false,
+                read_only: true,
+                shutdown_done: AtomicBool::new(false),
+            }),
+        }))
     }
 
     fn open_in_memory_and_migrate() -> Result<(Self, SchemaMigrationReport)> {
@@ -139,11 +248,17 @@ impl Db {
         .map_err(sqlite_err("apply in-memory sqlite pragmas"))?;
         let report = run_schema_migrations(&mut conn)?;
         conn.set_prepared_statement_cache_capacity(32);
-        let shared = Arc::new(Mutex::new(conn));
         Ok((
             Self {
-                conn: Arc::clone(&shared),
-                read_conn: shared,
+                inner: Arc::new(DbInner {
+                    read_conn: None,
+                    conn: Mutex::new(conn),
+                    clear_seq: AtomicU64::new(0),
+                    recent_clears: Mutex::new(HashMap::new()),
+                    is_memory: true,
+                    read_only: false,
+                    shutdown_done: AtomicBool::new(false),
+                }),
             },
             report,
         ))
@@ -155,8 +270,33 @@ impl Db {
         Ok(db)
     }
 
+    /// Runs `PRAGMA optimize = 0x10012` and `PRAGMA wal_checkpoint(TRUNCATE)` once on graceful shutdown.
+    pub fn shutdown(&self) {
+        self.inner.shutdown_inner();
+    }
+
+    pub(crate) fn record_clear_fence(&self, session: SessionKey<'_>) -> u64 {
+        let seq = self.inner.clear_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut map = self.inner.recent_clears.lock();
+        if map.len() >= 4096 {
+            let cutoff = seq.saturating_sub(2048);
+            map.retain(|_, v| *v > cutoff);
+        }
+        map.insert((session.qq.to_string(), session.group.to_string()), seq);
+        seq
+    }
+
+    pub(crate) fn current_clear_epoch(&self, session: SessionKey<'_>) -> u64 {
+        self.inner
+            .recent_clears
+            .lock()
+            .get(&(session.qq.to_string(), session.group.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut guard = self.conn.lock();
+        let mut guard = self.inner.conn.lock();
         f(&mut guard)
     }
 
@@ -164,8 +304,13 @@ impl Db {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
-        let mut guard = self.read_conn.lock();
-        f(&mut guard)
+        if let Some(read_conn) = &self.inner.read_conn {
+            let mut guard = read_conn.lock();
+            f(&mut guard)
+        } else {
+            let mut guard = self.inner.conn.lock();
+            f(&mut guard)
+        }
     }
 
     /// Zero-cost repository for logical entries & revision trails (`entries`, `entry_revisions`).
@@ -216,102 +361,188 @@ impl Db {
     /// Returns table row counts and SQLite page/freelist metrics (useful for `rachibot doctor`).
     pub fn stats(&self) -> Result<DbStats> {
         self.with_read_conn(|conn| {
-            let (entries, revisions, user_prefs, sessions, session_turns, session_usage, plugin_kv) = conn
-                .query_row(
-                    "SELECT
-                        (SELECT COUNT(*) FROM entries),
-                        (SELECT COUNT(*) FROM entry_revisions),
-                        (SELECT COUNT(*) FROM user_prefs),
-                        (SELECT COUNT(*) FROM sessions),
-                        (SELECT COUNT(*) FROM session_turns),
-                        (SELECT COUNT(*) FROM session_usage),
-                        (SELECT COUNT(*) FROM plugin_kv)",
-                    [],
-                    |row| {
-                        Ok((
-                            to_u64(row.get::<_, i64>(0)?),
-                            to_u64(row.get::<_, i64>(1)?),
-                            to_u64(row.get::<_, i64>(2)?),
-                            to_u64(row.get::<_, i64>(3)?),
-                            to_u64(row.get::<_, i64>(4)?),
-                            to_u64(row.get::<_, i64>(5)?),
-                            to_u64(row.get::<_, i64>(6)?),
-                        ))
-                    },
-                )
-                .map_err(sqlite_err("query db stats"))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sqlite_err("begin read snapshot for db stats"))?;
+            let stats = {
+                let (
+                    entries,
+                    revisions,
+                    user_prefs,
+                    sessions,
+                    session_turns,
+                    session_usage,
+                    plugin_kv,
+                ) = tx
+                    .query_row(
+                        "SELECT
+                            (SELECT COUNT(*) FROM entries),
+                            (SELECT COUNT(*) FROM entry_revisions),
+                            (SELECT COUNT(*) FROM user_prefs),
+                            (SELECT COUNT(*) FROM sessions),
+                            (SELECT COUNT(*) FROM session_turns),
+                            (SELECT COUNT(*) FROM session_usage),
+                            (SELECT COUNT(*) FROM plugin_kv)",
+                        [],
+                        |row| {
+                            Ok((
+                                to_u64(row.get::<_, i64>(0)?),
+                                to_u64(row.get::<_, i64>(1)?),
+                                to_u64(row.get::<_, i64>(2)?),
+                                to_u64(row.get::<_, i64>(3)?),
+                                to_u64(row.get::<_, i64>(4)?),
+                                to_u64(row.get::<_, i64>(5)?),
+                                to_u64(row.get::<_, i64>(6)?),
+                            ))
+                        },
+                    )
+                    .map_err(sqlite_err("query db stats"))?;
 
-            let page_size = conn
-                .pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))
-                .map(to_u64)
-                .map_err(sqlite_err("read page_size"))?;
-            let page_count = conn
-                .pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))
-                .map(to_u64)
-                .map_err(sqlite_err("read page_count"))?;
-            let freelist_count = conn
-                .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
-                .map(to_u64)
-                .map_err(sqlite_err("read freelist_count"))?;
+                let page_size = tx
+                    .pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))
+                    .map(to_u64)
+                    .map_err(sqlite_err("read page_size"))?;
+                let page_count = tx
+                    .pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))
+                    .map(to_u64)
+                    .map_err(sqlite_err("read page_count"))?;
+                let freelist_count = tx
+                    .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+                    .map(to_u64)
+                    .map_err(sqlite_err("read freelist_count"))?;
 
-            Ok(DbStats {
-                entries,
-                revisions,
-                user_prefs,
-                sessions,
-                session_turns,
-                session_usage,
-                plugin_kv,
-                page_size,
-                page_count,
-                freelist_count,
-            })
+                DbStats {
+                    entries,
+                    revisions,
+                    user_prefs,
+                    sessions,
+                    session_turns,
+                    session_usage,
+                    plugin_kv,
+                    page_size,
+                    page_count,
+                    freelist_count,
+                }
+            };
+            let _ = tx.commit();
+            Ok(stats)
         })
     }
 
-    /// Purges expired rows across TTL tables without taking a write lock when idle.
+    /// Purges expired rows across TTL tables in bounded chunks without taking a write lock when idle.
     pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
-        let has_expired = self.with_read_conn(|conn| {
+        const BATCH_SIZE: usize = 500;
+        const MAX_GLOBAL_REVISIONS: i64 = 5_000;
+        const FREELIST_VACUUM_THRESHOLD: i64 = 32;
+
+        let (has_expired, has_excess_revisions) = self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT
                         EXISTS(SELECT 1 FROM sessions WHERE expires_at <= ?1)
                         OR EXISTS(SELECT 1 FROM session_usage WHERE expires_at <= ?1)
-                        OR EXISTS(SELECT 1 FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1)",
+                        OR EXISTS(SELECT 1 FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1),
+                        EXISTS(SELECT 1 FROM entry_revisions ORDER BY id DESC LIMIT 1 OFFSET 5000)",
                 )
                 .map_err(sqlite_err("prepare check expired rows"))?;
-            stmt.query_row(params![now_unix], |row| row.get::<_, bool>(0))
-                .map_err(sqlite_err("check expired rows"))
+            stmt.query_row(params![now_unix], |row| {
+                Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))
+            })
+            .map_err(sqlite_err("check expired rows"))
         })?;
-        if !has_expired {
+        if !has_expired && !has_excess_revisions {
             return Ok(0);
         }
 
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err("begin purge_expired"))?;
-            let mut deleted = 0usize;
-            for sql in [
-                "DELETE FROM sessions WHERE expires_at <= ?1",
-                "DELETE FROM session_usage WHERE expires_at <= ?1",
-                "DELETE FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            ] {
-                let mut stmt = tx
-                    .prepare_cached(sql)
-                    .map_err(sqlite_err("prepare purge expired rows"))?;
-                deleted += stmt
-                    .execute(params![now_unix])
-                    .map_err(sqlite_err("purge expired rows"))?;
+        let mut deleted_expired = 0usize;
+        if has_expired {
+            let batch_queries = [
+                "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at <= ?1 LIMIT 500)",
+                "DELETE FROM session_usage WHERE (user_id, group_id) IN (SELECT user_id, group_id FROM session_usage WHERE expires_at <= ?1 LIMIT 500)",
+                "DELETE FROM plugin_kv WHERE (ns, scope, key) IN (SELECT ns, scope, key FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1 LIMIT 500)",
+            ];
+            loop {
+                let chunk_deleted = self.with_conn(|conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(sqlite_err("begin purge_expired chunk"))?;
+                    let mut chunk = 0usize;
+                    for sql in batch_queries {
+                        let mut stmt = tx
+                            .prepare_cached(sql)
+                            .map_err(sqlite_err("prepare purge expired chunk"))?;
+                        chunk += stmt
+                            .execute(params![now_unix])
+                            .map_err(sqlite_err("purge expired chunk"))?;
+                    }
+                    tx.commit()
+                        .map_err(sqlite_err("commit purge_expired chunk"))?;
+                    Ok(chunk)
+                })?;
+                deleted_expired += chunk_deleted;
+                if chunk_deleted < BATCH_SIZE {
+                    break;
+                }
             }
-            tx.commit().map_err(sqlite_err("commit purge_expired"))?;
-            if deleted > 0 {
-                let _ = conn.execute_batch(
-                    "PRAGMA incremental_vacuum(64); PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);",
-                );
+        }
+
+        let mut trimmed_revs = 0usize;
+        if has_excess_revisions {
+            loop {
+                let chunk_trimmed = self.with_conn(|conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(sqlite_err("begin trim global entry_revisions"))?;
+                    let cutoff: Option<i64> = {
+                        let mut q = tx
+                            .prepare_cached(
+                                "SELECT id FROM entry_revisions ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                            )
+                            .map_err(sqlite_err("prepare cutoff entry_revisions"))?;
+                        q.query_row(params![MAX_GLOBAL_REVISIONS], |r| r.get(0))
+                            .optional()
+                            .map_err(sqlite_err("query cutoff entry_revisions"))?
+                    };
+                    let removed = if let Some(cutoff_id) = cutoff {
+                        let mut del = tx
+                            .prepare_cached(
+                                "DELETE FROM entry_revisions
+                                 WHERE id IN (
+                                     SELECT id FROM entry_revisions WHERE id <= ?1 ORDER BY id ASC LIMIT 500
+                                 )",
+                            )
+                            .map_err(sqlite_err("prepare trim global entry_revisions"))?;
+                        del.execute(params![cutoff_id])
+                            .map_err(sqlite_err("trim global entry_revisions"))?
+                    } else {
+                        0
+                    };
+                    tx.commit()
+                        .map_err(sqlite_err("commit trim global entry_revisions"))?;
+                    Ok(removed)
+                })?;
+                trimmed_revs += chunk_trimmed;
+                if chunk_trimmed < BATCH_SIZE {
+                    break;
+                }
             }
-            Ok(deleted)
-        })
+        }
+
+        if deleted_expired > 0 || trimmed_revs > 0 {
+            let _ = self.with_conn(|conn| {
+                let freelist: i64 = conn
+                    .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                    .unwrap_or(0);
+                if freelist > FREELIST_VACUUM_THRESHOLD {
+                    let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+                }
+                let _ = conn
+                    .execute_batch("PRAGMA optimize = 0x10012; PRAGMA wal_checkpoint(PASSIVE);");
+                Ok(())
+            });
+        }
+
+        Ok(deleted_expired)
     }
 }
 
@@ -846,5 +1077,104 @@ mod tests {
                 Some("gemini/gemini-2.5-flash")
             );
         }
+    }
+
+    #[test]
+    fn read_only_shutdown_clear_fence_revision_caps_and_chunked_purge() {
+        let dir = std::env::temp_dir().join(format!(
+            "rb-hardening-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let db_path = dir.join("test.db");
+
+        assert!(Db::open_read_only(&db_path).unwrap().is_none());
+
+        let db = Db::open(&db_path).unwrap();
+        let ro = Db::open_read_only(&db_path).unwrap().unwrap();
+        assert_eq!(ro.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert!(ro.entries().set(EntryKind::Kv, "k", "v", "u1", 1).is_err());
+        ro.shutdown();
+        drop(ro);
+
+        // Clear-fence blocks stale turn resurrection while preserving usage telemetry.
+        let sess = SessionKey {
+            qq: "u1",
+            group: "g1",
+        };
+        let epoch0 = db.sessions().clear_epoch(sess);
+        let msg_json = SessionsRepo::prepare_turn_json(&[Message {
+            role: Role::User,
+            parts: std::iter::once(Part::Text(Arc::from("hi"))).collect(),
+        }])
+        .unwrap();
+        assert!(db.sessions().clear_context(sess).is_ok());
+        let saved = db
+            .sessions()
+            .persist_turn_state_json_guarded(
+                sess,
+                epoch0,
+                Some(12),
+                msg_json.as_deref(),
+                9_999,
+                "openrouter/test",
+                &Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    reasoning_tokens: 0,
+                    total_tokens: 15,
+                    cost: Some(0.01),
+                },
+                9_999,
+                100,
+            )
+            .unwrap();
+        assert!(!saved);
+        assert_eq!(db.sessions().load_context(sess, 10, 100).unwrap(), []);
+        assert_eq!(
+            db.sessions()
+                .get_usage(sess, 100)
+                .unwrap()
+                .unwrap()
+                .total_calls,
+            1
+        );
+
+        // Per-key revision trim caps at MAX_REVISIONS_PER_KEY (100) and rollback works atomically.
+        for i in 1..=105 {
+            db.entries()
+                .set(EntryKind::Kv, "hist", &format!("v{i}"), "u1", i64::from(i))
+                .unwrap();
+        }
+        assert_eq!(
+            db.entries().revision_count(EntryKind::Kv, "hist").unwrap(),
+            MAX_REVISIONS_PER_KEY
+        );
+        let rb = db
+            .entries()
+            .rollback_revision(EntryKind::Kv, "hist", 1, "u1", 200)
+            .unwrap();
+        assert_eq!(
+            rb,
+            RollbackOutcome::Applied {
+                value: "v6".to_string(),
+                new_ver: MAX_REVISIONS_PER_KEY,
+                total: MAX_REVISIONS_PER_KEY,
+            }
+        );
+
+        // Chunked purge_expired handles >500 expired rows cleanly.
+        let pkv = db.raw_namespace("chunk_test");
+        for i in 0..650 {
+            pkv.set("s", &format!("k{i}"), "val", 10, Some(20)).unwrap();
+        }
+        assert_eq!(db.purge_expired(25).unwrap(), 650);
+        assert_eq!(pkv.list_scope("s", 25).unwrap(), []);
+
+        db.shutdown();
+        db.shutdown(); // Idempotent second call
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

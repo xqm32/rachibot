@@ -84,12 +84,18 @@ pub fn compact_metric(n: i64) -> String {
 /// Packs flat items into rows of at most `max_per_row` elements (clamped to `>= 1`).
 pub fn pack_button_rows<T>(items: Vec<T>, max_per_row: usize) -> Vec<Vec<T>> {
     let per_row = max_per_row.max(1);
-    let mut rows = Vec::with_capacity(items.len().div_ceil(per_row));
-    let mut row = Vec::with_capacity(per_row);
+    let total = items.len();
+    let mut rows = Vec::with_capacity(total.div_ceil(per_row));
+    let mut row = Vec::with_capacity(per_row.min(total));
+    let mut remaining = total;
     for item in items {
         row.push(item);
+        remaining -= 1;
         if row.len() == per_row {
-            rows.push(std::mem::replace(&mut row, Vec::with_capacity(per_row)));
+            rows.push(std::mem::replace(
+                &mut row,
+                Vec::with_capacity(per_row.min(remaining)),
+            ));
         }
     }
     if !row.is_empty() {
@@ -131,6 +137,7 @@ mod tests {
             pack_button_rows(vec![1, 2, 3, 4, 5], 2),
             vec![vec![1, 2], vec![3, 4], vec![5]]
         );
+        assert_eq!(pack_button_rows(vec![1, 2], usize::MAX), vec![vec![1, 2]]);
         assert_eq!(
             usage(Locale::Zh, "/x ping", "/x ping", &[]),
             "💡 用法：/x ping\n示例：/x ping"

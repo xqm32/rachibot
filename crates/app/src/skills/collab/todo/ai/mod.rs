@@ -137,14 +137,13 @@ fn format_board_context(board: &TodoBoard, group_mode: bool, now_unix: i64) -> S
     out
 }
 
-pub(crate) fn run(
+pub(crate) async fn run(
     ctx: SkillContext<'_>,
     scope: &str,
     group_mode: bool,
     effective_rest: &str,
 ) -> Result<SkillOutcome> {
     let ai = ctx.text(&TODO_AI_TEXT);
-    let board = load_board(ctx.db(), scope, ctx.now_unix)?;
     let preview = ctx.has_tag("preview");
     let has_media = ctx.inv.attachment.is_some() || !ctx.inv.image.is_empty();
     let has_ref = !ctx.inv.ref_text.trim().is_empty();
@@ -156,9 +155,11 @@ pub(crate) fn run(
         trimmed_rest.to_string()
     };
 
-    let has_tag_route = if ctx.inv.name.is_empty() {
-        let bare: Vec<&str> = ctx
-            .inv
+    let scope_db = scope.to_string();
+    let now = ctx.now_unix;
+    let check_routes = ctx.inv.name.is_empty();
+    let bare_tags: Vec<String> = if check_routes {
+        ctx.inv
             .tags
             .bare_keys()
             .filter(|k| {
@@ -171,47 +172,73 @@ pub(crate) fn run(
                         "vs" | "judge" | "context" | "memo" | "lang"
                     )
             })
-            .collect();
-        !bare.is_empty()
-            && ctx
-                .db()
-                .entries()
-                .find_first_non_empty(EntryKind::Alias, &bare)?
-                .is_some()
+            .map(str::to_string)
+            .collect()
     } else {
-        false
+        Vec::new()
     };
 
-    let route_override = if ctx.inv.name.is_empty() && !has_tag_route {
-        let Some(route) = ctx
-            .db()
-            .entries()
-            .find_first_non_empty(EntryKind::Alias, &["todo", "default", ""])?
-        else {
-            let mut ex = "/x/g todo".to_string();
-            if !ctx.arg().trim().is_empty() {
-                ex.push(' ');
-                ex.push_str(ctx.arg().trim());
+    let (board, route_override, missing_model) = ctx
+        .db()
+        .read(move |db| {
+            let board = load_board(db, &scope_db, now)?;
+            if !check_routes {
+                return Ok((board, None, false));
             }
-            return Err(ctx.bad_input(ai.no_model_configured, &[("example", &ex)]));
-        };
-        if route.is_empty() {
-            None
-        } else {
-            Some(route.to_string())
+            let has_tag_route = if bare_tags.is_empty() {
+                false
+            } else {
+                let refs: Vec<&str> = bare_tags.iter().map(String::as_str).collect();
+                db.entries()
+                    .find_first_non_empty(EntryKind::Alias, &refs)?
+                    .is_some()
+            };
+            if has_tag_route {
+                return Ok((board, None, false));
+            }
+            let Some(route) = db
+                .entries()
+                .find_first_non_empty(EntryKind::Alias, &["todo", "default", ""])?
+            else {
+                return Ok((board, None, true));
+            };
+            let ov = (!route.is_empty()).then(|| route.to_string());
+            Ok((board, ov, false))
+        })
+        .await?;
+
+    if missing_model {
+        let mut ex = "/x/g todo".to_string();
+        if !ctx.arg().trim().is_empty() {
+            ex.push(' ');
+            ex.push_str(ctx.arg().trim());
         }
-    } else {
-        None
-    };
+        return Err(ctx.bad_input(ai.no_model_configured, &[("example", &ex)]));
+    }
 
     let board_ctx = format_board_context(&board, group_mode, ctx.now_unix);
     let db = ctx.db().clone();
     let scope_owned = scope.to_string();
     let loc = ctx.locale;
     let actor = ctx.inv.qq.clone();
-    let post_process = Arc::new(move |raw: String| {
-        apply_todo_ai_response(&db, &scope_owned, group_mode, preview, loc, &actor, &raw)
-    }) as crate::skills::PostProcessor;
+    let post_process: crate::skills::PostProcessor = Arc::new(move |raw: String| {
+        let db = db.clone();
+        let scope = scope_owned.clone();
+        let actor = actor.clone();
+        Box::pin(async move {
+            match db
+                .write(move |sync_db| {
+                    Ok(apply_todo_ai_response(
+                        sync_db, &scope, group_mode, preview, loc, &actor, &raw,
+                    ))
+                })
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => format!("❌ {}", err.render(loc)),
+            }
+        })
+    });
 
     ctx.prompt(PromptPatch {
         extra_parts: vec![Part::text(board_ctx)],

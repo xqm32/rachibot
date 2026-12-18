@@ -15,18 +15,19 @@ rb-core ──> rb-store ──> infra ──> skills (extensions) ──> engin
 - **Core Microkernel**
   - [`crates/core`](crates/core/src/lib.rs) (`rb-core`): zero-I/O ADTs (`Request`, `Reply`, `TurnEvent`, `Target`), LL(1) DSL parser, localized `LocaleTable<T>` errors, HTML5 extractor, DST timezone calendar math, UTF-8 safe `str_ext`.
   - [`crates/store`](crates/store/src/lib.rs) (`rb-store`): embedded SQLite (`STRICT` + `WITHOUT ROWID`, dual WAL reader/writer pools, transactional `PRAGMA user_version` schema migrations, `plugin_kv`).
-  - [`crates/app/src/config.rs`](crates/app/src/config.rs): centralized environment parsing (`Config`, redacted `Secret`, `CapabilitySummary`).
-  - [`crates/app/src/infra`](crates/app/src/infra/mod.rs): SSRF/DNS-guarded `HttpClients`, S3/Memos/Aliyun/Card clients, unified streaming AI providers (`transport.rs`, `gemini/`, `deepseek/`, `openrouter/`, `opencode.rs`).
-  - [`crates/app/src/engine`](crates/app/src/engine/mod.rs): single streaming-first pipeline (`run_stream` / `execute`), typed `ExecutionPlan::{OpenCode, Standard}`, rate/dedup `Guards`, single-flight Memos detach race (`race.rs`), cancellation-safe evaluation (`eval.rs`).
-  - [`crates/app/src/edge`](crates/app/src/edge/mod.rs): Axum HTTP/SSE (`http/`), Telegram (`telegram/`), Discord (`discord/`), shared command lowering & chunking (`common.rs`), and `catch_unwind` task/middleware panic containment.
+  - [`crates/app/src/config.rs`](crates/app/src/config.rs): centralized environment parsing (`Config`, `ADMIN_USER_IDS`, `BIND_ADDR`, shutdown/drain budgets, redacted `Secret`, `CapabilitySummary`).
+  - [`crates/app/src/infra`](crates/app/src/infra/mod.rs): `AsyncDb` (`infra/db.rs`) concurrency-gated `spawn_blocking` SQLite bridge, SSRF/DNS-guarded `HttpClients` (`public`/`trusted`/`github_api`), persistent callback HMAC signing, S3/Memos/Aliyun/Card clients, unified streaming AI providers (`transport.rs`, `gemini/`, `deepseek/`, `openrouter/`, `opencode.rs`).
+  - [`crates/app/src/engine`](crates/app/src/engine/mod.rs): single streaming-first pipeline (`run_stream` / `execute`), typed `ExecutionPlan::{OpenCode, Standard}`, SHA-256 rate/dedup `Guards`, single-flight Memos detach race (`race.rs`) tracked by `ActiveMemoJobs`, cancellation-safe evaluation (`eval.rs`).
+  - [`crates/app/src/edge`](crates/app/src/edge/mod.rs): Axum + Hyper HTTP/SSE with dual-stack `socket2` listener & bounded graceful drain (`http/`), Telegram (`telegram/`), Discord (`discord/`), shared command lowering & chunking (`common.rs`), and `catch_unwind` task/middleware panic containment.
 
 - **Declarative Extension Host (`crate::skills`)**
   - Vertical skill submodules (`collab`, `core`, `dev`, `gaming`, `geek`, `market`) are private inside [`crates/app/src/skills/mod.rs`](crates/app/src/skills/mod.rs).
+  - Admin mutations (`set`/`del`/rollback, `balance`/`logs`/`log`, cross-user `vote #force`) honor `ADMIN_USER_IDS` when configured and trusted local CLI invocations.
   - External callers (`engine/`, `edge/`) interact with extensions ONLY through [`crates/app/src/skills/mod.rs`](crates/app/src/skills/mod.rs):
     1. `intercept_turn` — Stage-1 commands, pattern matches, and `#prompt` / Stage-2 tag enrichment
     2. `enrich_inline_context` — inline `$TICKER` market context injection
     3. `inspect_bare_context` — bare-invocation help hint for `#help` / bare contexts
-    4. `complete_todo_callback` — button callback state mutation (`spawn_blocking`)
+    4. `complete_todo_callback` — HMAC-verified button callback state mutation (`AsyncDb`), plus closed `CallbackAction::into_verified_command`
 
 - **`OpenCode` Route Isolation**
   - Explicit `ExecutionPlan::OpenCode` turns short-circuit BEFORE extension hooks: Stage-1/Stage-2 skills (`help`, `todo`, `links`, `$TICKER`), `#prompt` system instructions, and `session_turns` history loads/writes are bypassed.
@@ -40,16 +41,20 @@ rb-core ──> rb-store ──> infra ──> skills (extensions) ──> engin
 ## Mechanical Invariants & Guardrails
 
 1. **No Raw `&str[a..b]` Slicing**: `clippy::string_slice = "deny"` is enforced workspace-wide, and `#[allow(clippy::string_slice)]` is forbidden by `architecture_tests`. Use `.get(..)`, `.split_at_checked(..)`, `.split_once(..)`, or `rb_core::str_ext`.
-2. **Acyclic Layering & Extension Encapsulation**: `engine/` and `edge/` must never import `skills::{collab, core, dev, gaming, geek, market}` or delivery crates in lower layers (`architecture_tests` fails on violations).
+2. **Acyclic Layering & Extension Encapsulation**: `engine/` and `edge/` must never import `skills::{collab, core, dev, gaming, geek, market}` or delivery crates in lower layers; `skills/` (outside `skills/context.rs`) must never use `.http.trusted`; `skills/` and `edge/` must never emit arbitrary `"cmd:` / `"fcmd:` callbacks (`architecture_tests` fails on violations).
 3. **Centralized Environment Access**: `std::env::var` / `var_os` in production code is restricted to `config.rs` and `infra/otel.rs`.
-4. **Blocking & Async Safety**: run blocking SQLite work and CPU post-processors inside `tokio::task::spawn_blocking`; edge tasks and HTTP handlers must be wrapped in `AssertUnwindSafe(...).catch_unwind()`.
+4. **Blocking & Async Safety**: run blocking SQLite work (via `AsyncDb`) and CPU post-processors cleanly off async executor threads; edge tasks and HTTP handlers must be wrapped in `AssertUnwindSafe(...).catch_unwind()`.
 5. **`Cargo.lock` Immutability**: always run Cargo with `--locked`. Never add dependencies without updating the lockfile explicitly.
 
-## Verification Commands
+## Build Profiles & Verification Commands
+
+- `[profile.release]`: `opt-level = "s"`, `lto = "thin"`, `codegen-units = 16`, `strip = true` (fast Docker/Railway builds).
+- `[profile.dist]`: inherits `release` with `lto = "fat"`, `codegen-units = 1` (`cargo build --profile dist --locked -p rachibot` for smallest release binary).
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo test --doc --workspace --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```

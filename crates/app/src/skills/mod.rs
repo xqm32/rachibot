@@ -5,8 +5,8 @@
 //! 1. Define a typed `Text` struct + `static TEXT: LocaleTable<Text>` in your module (the Rust
 //!    compiler enforces every compiled `Locale`).
 //! 2. Implement `pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome>` (or `async fn`)
-//!    using `ctx.text(&TEXT)`, `ctx.render(...)`, `ctx.ns::<T>(...)`, `ctx.get_json*`, and
-//!    `ctx.reply(...)` / `ctx.prompt(...)` / `ctx.usage(...)`.
+//!    using `ctx.text(&TEXT)`, `ctx.render(...)`, `ctx.db().read(...)` / `ctx.db().write(...)`,
+//!    `ctx.get_json*`, and `ctx.reply(...)` / `ctx.prompt(...)` / `ctx.usage(...)`.
 //! 3. Add one declarative entry to `define_skills!` in [`registry`] specifying variant,
 //!    triggers, optional tags, and handler.
 
@@ -22,7 +22,9 @@ mod market;
 pub(crate) mod net;
 pub mod registry;
 
-pub use context::{PostProcessor, PromptPatch, SkillContext, SkillOutcome, TriggerKind};
+pub use context::{
+    PostProcessor, PostProcessorFuture, PromptPatch, SkillContext, SkillOutcome, TriggerKind,
+};
 pub use dispatch::{
     CallbackAction, complete_todo_callback, decode_callback_action, dispatch_message,
     dispatch_resolved, dispatch_tag, enrich_inline_context, inspect_bare_context, intercept_turn,

@@ -87,8 +87,8 @@ fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime>
     };
     builder
         .enable_all()
-        .max_blocking_threads(32)
-        .thread_stack_size(512 * 1024)
+        .max_blocking_threads(16)
+        .thread_stack_size(2 * 1024 * 1024)
         .build()
         .map_err(|e| DomainError::wrap(ErrorKind::Internal, format!("build tokio runtime: {e}"), e))
 }
@@ -118,28 +118,31 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
         Command::Doctor { db_path, json } => {
             let _otel = rachibot::infra::otel::init_tracing(&cfg.server.log_level, false, None);
             let path = resolve_db_path(db_path, cfg.db_path.clone());
-            let (db, report) = Db::open_and_migrate(&path)?;
-            db.ping()?;
-            let schema_ver = db.schema_version()?;
-            let db_stats = db.stats()?;
+            let (db_exists, schema_ver, db_stats) = match Db::open_read_only(&path)? {
+                Some(db) => {
+                    db.ping()?;
+                    let ver = db.schema_version()?;
+                    let st = db.stats()?;
+                    (true, ver, st)
+                }
+                None => (false, 0, rb_store::DbStats::default()),
+            };
             let db_kib = (db_stats.page_size.saturating_mul(db_stats.page_count)) / 1024;
             let caps = cfg.capabilities();
             if json {
                 #[derive(Serialize)]
                 struct DoctorReport<'a> {
                     db_path: String,
+                    db_exists: bool,
                     schema_version: u32,
-                    migrated_from: u32,
-                    migrated_to: u32,
                     size_kib: u64,
                     storage: rb_store::DbStats,
                     capabilities: &'a rachibot::config::CapabilitySummary,
                 }
                 let out = serde_json::to_string_pretty(&DoctorReport {
                     db_path: path.display().to_string(),
+                    db_exists,
                     schema_version: schema_ver,
-                    migrated_from: report.from_version,
-                    migrated_to: report.to_version,
                     size_kib: db_kib,
                     storage: db_stats,
                     capabilities: &caps,
@@ -150,10 +153,8 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                 println!("{out}");
             } else {
                 println!(
-                    "rachibot doctor\ndb_path: {}\nschema_version: v{schema_ver} (migrated v{} -> v{})\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} deepseek={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
+                    "rachibot doctor\ndb_path: {} (exists={db_exists})\nschema_version: v{schema_ver}\nstorage: entries={} revisions={} prefs={} sessions={} turns={} usage={} plugin_kv={} size_kib={} freelist_pages={}\ncapabilities: gemini={} openrouter={} opencode={} deepseek={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
                     path.display(),
-                    report.from_version,
-                    report.to_version,
                     db_stats.entries,
                     db_stats.revisions,
                     db_stats.user_prefs,
@@ -199,6 +200,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                         qq,
                         group,
                         msg: normalized_msg,
+                        trusted_cli: true,
                         ..Default::default()
                     })
                     .await;
@@ -217,6 +219,7 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
                     }
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(5), engine.shutdown()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), engine.db().shutdown()).await;
                 res.map(|_| ())
             });
         }
@@ -226,15 +229,53 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
     let worker_threads = cfg.server.tokio_worker_threads;
     let rt = build_tokio_runtime(worker_threads)?;
     rt.block_on(async move {
-        let http = rachibot::infra::HttpClients::new()?;
-        let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
-        db.ping()?;
+        let otel_http = cfg
+            .server
+            .otel_enabled
+            .then(rachibot::infra::build_otel_client)
+            .transpose()?;
         let otel = rachibot::infra::otel::init_tracing(
             &cfg.server.log_level,
             cfg.server.otel_enabled,
-            Some(http.trusted.clone()),
+            otel_http,
         );
+        let http = rachibot::infra::HttpClients::new()?;
+        let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
+        db.ping()?;
         let caps = cfg.capabilities();
+        let (total_drain, is_zero_drain) = cfg.server.effective_shutdown_budget();
+        let post_http_reserve = Duration::from_secs(2);
+        let http_drain = if is_zero_drain {
+            Duration::ZERO
+        } else {
+            total_drain.saturating_sub(post_http_reserve)
+        };
+        let post_http_budget = total_drain
+            .saturating_sub(http_drain)
+            .max(post_http_reserve);
+
+        if matches!(command, Command::Serve) && cfg.server.api_token.is_empty() {
+            tracing::warn!(
+                "API_TOKEN is unset; HTTP POST / endpoint accepts unauthenticated requests"
+            );
+        }
+        if matches!(command, Command::Serve)
+            && cfg.telegram.configured()
+            && cfg.telegram.webhook_secret.is_empty()
+        {
+            tracing::warn!(
+                "TELEGRAM_WEBHOOK_SECRET is unset; Telegram webhook verifies bot token path only"
+            );
+        }
+        if cfg.server.admin_user_ids.is_empty() {
+            tracing::warn!("ADMIN_USER_IDS is unset; admin skill mutations use open fallback");
+        }
+        if matches!(command, Command::Serve) && is_zero_drain {
+            tracing::warn!(
+                "RAILWAY_DEPLOYMENT_DRAINING_SECONDS=0; skipping HTTP graceful connection drain"
+            );
+        }
+
         tracing::info!(
             db_path = %cfg.db_path.display(),
             schema_from = schema.from_version,
@@ -258,19 +299,35 @@ fn run(command: Command, mut cfg: Config) -> Result<()> {
             "runtime ready"
         );
 
-        let runtime = rachibot::infra::Runtime::with_http(cfg, db, http);
+        let runtime = rachibot::infra::Runtime::try_with_http(cfg, db, http)?;
         let engine = Arc::new(Engine::new(runtime));
         let cancel = CancellationToken::new();
         edge::spawn_shutdown_listener(cancel.clone());
         engine.start_janitor(cancel.clone());
 
         let res = match command {
-            Command::Serve => edge::serve(Arc::clone(&engine), cancel.clone()).await,
+            Command::Serve => {
+                edge::http::serve_with_drain_budget(Arc::clone(&engine), cancel.clone(), http_drain)
+                    .await
+            }
             Command::Bot => edge::run_bot(Arc::clone(&engine), cancel.clone()).await,
             Command::Migrate { .. } | Command::Doctor { .. } | Command::Exec { .. } => Ok(()),
         };
         cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(10), engine.shutdown()).await;
+        engine.runtime().active_memo_jobs.begin_drain();
+        let shutdown_deadline = tokio::time::Instant::now() + post_http_budget;
+        let _ = tokio::time::timeout_at(
+            shutdown_deadline,
+            futures_util::future::join(
+                engine.runtime().active_memo_jobs.wait_idle(),
+                engine.shutdown(),
+            ),
+        )
+        .await;
+        let db_budget = shutdown_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_secs(1));
+        let _ = tokio::time::timeout(db_budget, engine.db().shutdown()).await;
         otel.shutdown().await;
         res
     })

@@ -138,7 +138,7 @@ fn parse_help_args(has_raw_tag: bool, raw_arg: &str) -> (bool, String) {
     }
 }
 
-pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     let (force_raw, question) = parse_help_args(ctx.has_tag("raw"), ctx.arg());
 
@@ -165,19 +165,21 @@ pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
     }
 
-    let route_override =
-        if ctx.inv.name.is_empty() && ctx.db().entries().has_non_empty(EntryKind::Alias, "help")? {
-            Some("help".to_string())
-        } else {
-            None
-        };
-
-    let instruction = ctx
+    let check_alias = ctx.inv.name.is_empty();
+    let (has_help_alias, custom_prompt) = ctx
         .db()
-        .entries()
-        .get(EntryKind::Prompt, "help")?
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| txt.system_prompt.to_string());
+        .read(move |db| {
+            let has_alias = check_alias && db.entries().has_non_empty(EntryKind::Alias, "help")?;
+            let prompt = db
+                .entries()
+                .get(EntryKind::Prompt, "help")?
+                .filter(|s| !s.trim().is_empty());
+            Ok((has_alias, prompt))
+        })
+        .await?;
+
+    let route_override = has_help_alias.then(|| "help".to_string());
+    let instruction = custom_prompt.unwrap_or_else(|| txt.system_prompt.to_string());
 
     ctx.prompt(PromptPatch {
         extra_parts: vec![Part::text(format!(

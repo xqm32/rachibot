@@ -22,7 +22,7 @@ use url::Url;
 use crate::config::S3Config;
 use crate::infra::http::{
     map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited_for,
-    read_bytes_prefix, send_bytes, service_not_configured,
+    read_bytes_prefix, service_not_configured,
 };
 
 const MAX_LIST_OBJECTS: usize = 1000;
@@ -341,15 +341,25 @@ impl S3Client {
 
                 let url = self.list_url(prefix, continuation.as_deref())?;
                 let headers = self.sign_headers("GET", &url, &[], b"")?;
-                let body = send_bytes(
-                    "S3 ListObjectsV2",
-                    self.http
-                        .get(url)
-                        .headers(headers)
-                        .timeout(std::time::Duration::from_secs(30)),
-                    MAX_S3_XML_BYTES,
-                )
-                .await?;
+                let resp = self
+                    .http
+                    .get(url)
+                    .headers(headers)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .send()
+                    .await
+                    .map_err(|e| map_transport_error("S3 ListObjectsV2", &e))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let err_body = read_bytes_prefix(resp, 64 * 1024).await;
+                    return Err(map_s3_status_error(
+                        "S3 ListObjectsV2",
+                        status.as_u16(),
+                        &err_body,
+                    ));
+                }
+                let body =
+                    read_bytes_limited_for("S3 ListObjectsV2", resp, MAX_S3_XML_BYTES).await?;
                 let parsed = parse_list_objects_xml(&body)?;
                 let total_in_page = parsed.contents.len();
                 for (idx, item) in parsed.contents.into_iter().enumerate() {
@@ -415,7 +425,7 @@ impl S3Client {
             let status = resp.status();
             if !status.is_success() {
                 let err_body = read_bytes_prefix(resp, 64 * 1024).await;
-                return Err(map_http_status_error(
+                return Err(map_s3_status_error(
                     "S3 GetObject",
                     status.as_u16(),
                     &err_body,
@@ -467,11 +477,7 @@ impl S3Client {
             let status = resp.status();
             if !status.is_success() {
                 let body = read_bytes_prefix(resp, 64 * 1024).await;
-                return Err(map_http_status_error(
-                    "S3 PutObject",
-                    status.as_u16(),
-                    &body,
-                ));
+                return Err(map_s3_status_error("S3 PutObject", status.as_u16(), &body));
             }
             Ok(())
         }
@@ -626,12 +632,17 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn canonical_uri(url: &Url) -> String {
-    let decoded = percent_decode_path(url.path());
-    if decoded.is_empty() {
-        "/".to_string()
-    } else {
-        aws_uri_encode_bytes(&decoded, false)
+    let path = url.path();
+    if path.is_empty() || path == "/" {
+        return "/".to_string();
     }
+    path.split('/')
+        .map(|seg| {
+            let decoded = percent_decode_path(seg);
+            aws_uri_encode_bytes(&decoded, true)
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn canonical_query(pairs: &[(&str, &str)]) -> String {
@@ -675,6 +686,40 @@ fn derive_signing_key(
     let k_region = hmac_sha256(&k_date, region.as_bytes())?;
     let k_service = hmac_sha256(&k_region, service.as_bytes())?;
     hmac_sha256(&k_service, b"aws4_request")
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct S3ErrorXml {
+    code: String,
+    message: String,
+}
+
+fn sanitize_s3_error_body(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?.trim();
+    if !text.starts_with('<') {
+        return None;
+    }
+    let parsed: S3ErrorXml = quick_xml::de::from_str(text).ok()?;
+    let code = parsed.code.trim();
+    let msg = parsed.message.trim();
+    match (code.is_empty(), msg.is_empty()) {
+        (false, false) if !msg.eq_ignore_ascii_case(code) => Some(format!("{code}: {msg}")),
+        (false, _) => Some(code.to_string()),
+        (true, false) => Some(msg.to_string()),
+        (true, true) => None,
+    }
+}
+
+fn map_s3_status_error(service: &str, status: u16, body: &[u8]) -> DomainError {
+    if let Some(clean) = sanitize_s3_error_body(body) {
+        return map_http_status_error(service, status, clean.as_bytes());
+    }
+    let text = std::str::from_utf8(body).unwrap_or("").trim();
+    if text.starts_with('<') {
+        return map_http_status_error(service, status, &[]);
+    }
+    map_http_status_error(service, status, body)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1158,5 +1203,22 @@ mod tests {
                 ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn canonical_uri_preserves_encoded_slash_and_xml_errors_are_sanitized() {
+        let u = Url::parse("https://s3.example.com/my-bucket/a%2Fb/c%20d.png").unwrap();
+        assert_eq!(canonical_uri(&u), "/my-bucket/a%2Fb/c%20d.png");
+
+        let xml = b"<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><RequestId>req-1</RequestId><HostId>secret-host</HostId></Error>";
+        let err = map_s3_status_error("S3 GetObject", 404, xml).with_locale(rb_core::Locale::En);
+        assert!(err.user_message().contains("NoSuchKey"));
+        assert!(!err.user_message().contains("secret-host"));
+        assert!(!err.user_message().contains("<Error>"));
+
+        let html = b"<html><body>502 Bad Gateway internal-ip</body></html>";
+        let html_err =
+            map_s3_status_error("S3 GetObject", 502, html).with_locale(rb_core::Locale::En);
+        assert!(!html_err.user_message().contains("internal-ip"));
     }
 }

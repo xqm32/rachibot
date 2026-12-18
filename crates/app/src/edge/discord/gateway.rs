@@ -4,10 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rb_core::{DomainError, Result};
+use rb_core::{DomainError, ErrorKind, Result};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use tokio_util::sync::CancellationToken;
 
 use crate::edge::discord::DiscordBot;
@@ -65,6 +69,68 @@ fn gateway_ws_url(base: &str) -> String {
     }
 }
 
+async fn connect_gateway_ws(
+    ws_url: &str,
+    ws_cfg: WebSocketConfig,
+) -> Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>> {
+    let parsed = url::Url::parse(ws_url).map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("invalid discord gateway url: {e}"),
+            e,
+        )
+    })?;
+    if !parsed.scheme().eq_ignore_ascii_case("wss") {
+        return Err(DomainError::unavailable(
+            "discord gateway url must use wss://",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| DomainError::unavailable("discord gateway url missing host"))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let server_name = ServerName::try_from(clean_host.to_string()).map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("invalid discord gateway server name: {e}"),
+            e,
+        )
+    })?;
+
+    let tcp = TcpStream::connect((clean_host, port)).await.map_err(|e| {
+        DomainError::wrap(
+            ErrorKind::Unavailable,
+            format!("discord gateway tcp connect: {e}"),
+            e,
+        )
+    })?;
+    let _ = tcp.set_nodelay(true);
+
+    let tls = TlsConnector::from(Arc::clone(shared_tls_config()))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| {
+            DomainError::wrap(
+                ErrorKind::Unavailable,
+                format!("discord gateway tls handshake: {e}"),
+                e,
+            )
+        })?;
+
+    let (ws, _) = client_async_with_config(ws_url, tls, Some(ws_cfg))
+        .await
+        .map_err(|e| {
+            DomainError::wrap(
+                ErrorKind::Unavailable,
+                format!("discord gateway websocket handshake: {e}"),
+                e,
+            )
+        })?;
+    Ok(ws)
+}
+
 fn is_fatal_close_code(code: u16) -> Option<&'static str> {
     match code {
         4004 => Some("Discord authentication failed (check DISCORD_BOT_TOKEN)"),
@@ -83,14 +149,76 @@ const fn is_reset_session_close_code(code: u16) -> bool {
     matches!(code, 1000 | 1001 | 4003 | 4005 | 4007 | 4009)
 }
 
+#[derive(Debug, Default)]
+struct IdentifyBudget {
+    remaining: Option<u32>,
+    reset_at: Option<tokio::time::Instant>,
+}
+
+impl IdentifyBudget {
+    fn record(
+        &mut self,
+        limit: &crate::edge::discord::types::SessionStartLimit,
+        now: tokio::time::Instant,
+    ) {
+        self.remaining = Some(limit.remaining);
+        self.reset_at = Some(now + Duration::from_millis(limit.reset_after));
+    }
+
+    fn exhaustion_wait(&self, now: tokio::time::Instant) -> Option<Duration> {
+        match (self.remaining, self.reset_at) {
+            (Some(0), Some(reset_at)) if now < reset_at => {
+                Some(reset_at.saturating_duration_since(now))
+            }
+            _ => None,
+        }
+    }
+
+    fn consume_identify(&mut self) {
+        if let Some(ref mut rem) = self.remaining {
+            *rem = rem.saturating_sub(1);
+        }
+    }
+}
+
+fn jittered_retry(delay: Duration) -> Duration {
+    rb_core::media::jitter_duration(delay / 2, delay)
+}
+
+async fn send_reconnect_close<S>(
+    write: &mut futures_util::stream::SplitSink<WebSocketStream<S>, WsMessage>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let frame = WsMessage::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: 4000u16.into(),
+        reason: "reconnect".into(),
+    }));
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, write.send(frame)).await;
+}
+
 /// Runs the Discord Gateway v10 loop with automatic resume and exponential backoff until `cancel`.
 pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -> Result<()> {
     let mut sess = GatewaySession::default();
+    let mut budget = IdentifyBudget::default();
     let mut retry_delay = Duration::from_secs(1);
 
     loop {
         if cancel.is_cancelled() {
             return Ok(());
+        }
+
+        let needs_identify = sess.session_id.is_empty() || sess.seq.is_none();
+        if needs_identify && let Some(wait) = budget.exhaustion_wait(tokio::time::Instant::now()) {
+            tracing::warn!(
+                wait_ms = wait.as_millis(),
+                "discord session_start_limit exhausted; sleeping before identify"
+            );
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = cancel.cancelled() => return Ok(()),
+            }
+            sess.gateway_url.clear();
         }
 
         if sess.gateway_url.is_empty() {
@@ -100,13 +228,29 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                 res = bot.api().get_gateway_bot() => res,
             };
             match gateway_res {
-                Ok(url) => {
-                    sess.gateway_url = url;
+                Ok(resp) => {
+                    sess.gateway_url = resp.url;
+                    let now = tokio::time::Instant::now();
+                    if let Some(ref limit) = resp.session_start_limit {
+                        budget.record(limit, now);
+                    }
+                    if needs_identify && let Some(wait) = budget.exhaustion_wait(now) {
+                        tracing::warn!(
+                            wait_ms = wait.as_millis(),
+                            "discord session_start_limit exhausted; sleeping until reset"
+                        );
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            () = cancel.cancelled() => return Ok(()),
+                        }
+                        sess.gateway_url.clear();
+                        continue;
+                    }
                 }
                 Err(err) => {
                     tracing::error!(%err, "discord /gateway/bot failed");
                     tokio::select! {
-                        () = tokio::time::sleep(retry_delay) => {}
+                        () = tokio::time::sleep(jittered_retry(retry_delay)) => {}
                         () = cancel.cancelled() => return Ok(()),
                     }
                     retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -122,7 +266,6 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             &sess.gateway_url
         };
         let ws_url = gateway_ws_url(target_base);
-        let connector = Connector::Rustls(Arc::clone(shared_tls_config()));
         let ws_cfg = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
             .write_buffer_size(8 * 1024)
@@ -133,20 +276,17 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
         let connect_res = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
-            res = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                connect_async_tls_with_config(ws_url, Some(ws_cfg), false, Some(connector)),
-            ) => res,
+            res = tokio::time::timeout(CONNECT_TIMEOUT, connect_gateway_ws(&ws_url, ws_cfg)) => res,
         };
         let ws_stream = match connect_res {
-            Ok(Ok((stream, _))) => stream,
+            Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
                 tracing::error!(%err, "discord gateway connect failed");
                 if using_resume_url {
                     sess.resume_url.clear();
                 }
                 tokio::select! {
-                    () = tokio::time::sleep(retry_delay) => {}
+                    () = tokio::time::sleep(jittered_retry(retry_delay)) => {}
                     () = cancel.cancelled() => return Ok(()),
                 }
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -158,7 +298,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                     sess.resume_url.clear();
                 }
                 tokio::select! {
-                    () = tokio::time::sleep(retry_delay) => {}
+                    () = tokio::time::sleep(jittered_retry(retry_delay)) => {}
                     () = cancel.cancelled() => return Ok(()),
                 }
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -166,7 +306,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             }
         };
 
-        match drive_connection(&bot, ws_stream, &mut sess, &cancel).await {
+        match drive_connection(&bot, ws_stream, &mut sess, &mut budget, &cancel).await {
             LoopExit::Cancelled => return Ok(()),
             LoopExit::Fatal(err) => {
                 tracing::error!(%err, "discord gateway stopped with fatal error");
@@ -181,7 +321,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                     retry_delay = Duration::from_secs(1);
                 }
                 tokio::select! {
-                    () = tokio::time::sleep(retry_delay) => {}
+                    () = tokio::time::sleep(jittered_retry(retry_delay)) => {}
                     () = cancel.cancelled() => return Ok(()),
                 }
                 if !was_healthy {
@@ -192,14 +332,16 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
     }
 }
 
-async fn drive_connection(
+async fn drive_connection<S>(
     bot: &Arc<DiscordBot>,
-    ws_stream: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    ws_stream: WebSocketStream<S>,
     sess: &mut GatewaySession,
+    budget: &mut IdentifyBudget,
     cancel: &CancellationToken,
-) -> LoopExit {
+) -> LoopExit
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let (mut write, mut read) = ws_stream.split();
     let mut was_healthy = false;
 
@@ -255,7 +397,8 @@ async fn drive_connection(
         }
     };
 
-    let init_payload = if !sess.session_id.is_empty() && sess.seq.is_some() {
+    let is_resume = !sess.session_id.is_empty() && sess.seq.is_some();
+    let init_payload = if is_resume {
         serde_json::json!({
             "op": 6,
             "d": {
@@ -288,6 +431,9 @@ async fn drive_connection(
             was_healthy,
         };
     }
+    if !is_resume {
+        budget.consume_identify();
+    }
 
     let hb_dur = Duration::from_millis(hello_interval_ms);
     let mut hb_timer = tokio::time::interval_at(tokio::time::Instant::now() + hb_dur / 4, hb_dur);
@@ -303,6 +449,7 @@ async fn drive_connection(
             _ = hb_timer.tick() => {
                 if !acked {
                     tracing::warn!("discord heartbeat ACK missed; reconnecting");
+                    send_reconnect_close(&mut write).await;
                     return LoopExit::Reconnect { reset_session: false, was_healthy };
                 }
                 acked = false;
@@ -357,11 +504,15 @@ async fn drive_connection(
                             }
                             7 => {
                                 tracing::info!("discord gateway requested reconnect");
+                                send_reconnect_close(&mut write).await;
                                 return LoopExit::Reconnect { reset_session: false, was_healthy };
                             }
                             9 => {
                                 let resumable = payload.d.as_ref().and_then(serde_json::Value::as_bool).unwrap_or(false);
                                 tracing::warn!(resumable, "discord gateway invalid session");
+                                if resumable {
+                                    send_reconnect_close(&mut write).await;
+                                }
                                 return LoopExit::Reconnect { reset_session: !resumable, was_healthy };
                             }
                             11 => {
@@ -490,5 +641,34 @@ mod tests {
         assert_eq!(sess.resume_url, "");
         assert_eq!(sess.session_id, "");
         assert_eq!(sess.seq, None);
+    }
+
+    #[test]
+    fn gateway_bot_resp_and_identify_budget_honor_session_start_limit() {
+        let resp: crate::edge::discord::types::GatewayBotResp = serde_json::from_str(
+            r#"{
+                "url": "wss://gateway.discord.gg",
+                "session_start_limit": {
+                    "total": 1000,
+                    "remaining": 1,
+                    "reset_after": 5000,
+                    "max_concurrency": 1
+                }
+            }"#,
+        )
+        .unwrap();
+        let limit = resp.session_start_limit.unwrap();
+        assert_eq!(limit.remaining, 1);
+
+        let now = tokio::time::Instant::now();
+        let mut budget = IdentifyBudget::default();
+        budget.record(&limit, now);
+        assert_eq!(budget.exhaustion_wait(now), None);
+
+        budget.consume_identify();
+        assert_eq!(budget.remaining, Some(0));
+        let wait = budget.exhaustion_wait(now).unwrap();
+        assert!(wait <= Duration::from_secs(5) && wait > Duration::ZERO);
+        assert_eq!(budget.exhaustion_wait(now + Duration::from_secs(6)), None);
     }
 }

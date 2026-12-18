@@ -15,7 +15,7 @@ run = "cargo test --workspace --all-features --locked && cargo test --doc --work
 
 [tasks.audit]
 description = "Check dependency advisories, licenses, bans, and unused deps"
-run = "cargo deny check && cargo shear"
+run = "cargo deny check --locked && cargo shear"
 
 [tasks.ci]
 description = "Run full local CI quality gate (fmt, clippy, tests, audit)"

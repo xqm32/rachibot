@@ -54,12 +54,10 @@ fn validate_model_name(model: &str) -> Result<&str> {
     let normalized = model.strip_prefix("models/").unwrap_or(model);
     if normalized.is_empty()
         || normalized.contains("..")
-        || normalized.starts_with('/')
-        || normalized.ends_with('/')
-        || normalized.contains("//")
+        || normalized.contains('/')
         || !normalized
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
     {
         return Err(DomainError::bad_input(format!(
             "invalid Gemini model name: {model:?}"
@@ -410,6 +408,7 @@ mod tests {
         assert!(validate_model_name("").is_err());
         assert!(validate_model_name("../other").is_err());
         assert!(validate_model_name("gemini-2.5-pro?key=evil").is_err());
+        assert!(validate_model_name("models/gemini-2.5-pro/evil").is_err());
         assert!(validate_model_name("gemini 2.5").is_err());
     }
 

@@ -26,7 +26,7 @@ use tracing_subscriber::layer::{Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const OTEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const OTEL_EXPORT_TIMEOUT: Duration = Duration::from_secs(4);
 const BATCH_QUEUE_SIZE: usize = 256;
 const BATCH_EXPORT_SIZE: usize = 64;
@@ -37,6 +37,21 @@ static OTEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, Default)]
 pub struct TelemetryGuard {
     provider: Option<SdkTracerProvider>,
+}
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        OTEL_ACTIVE.store(false, Ordering::Release);
+        if let Some(provider) = self.provider.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = provider.shutdown();
+                });
+            } else {
+                let _ = provider.shutdown();
+            }
+        }
+    }
 }
 
 impl TelemetryGuard {

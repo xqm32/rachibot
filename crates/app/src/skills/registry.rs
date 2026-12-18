@@ -252,7 +252,7 @@ fn match_ascii_or_utf8(raw: &str, f: fn(&str) -> Option<SkillId>) -> Option<Skil
 
 define_skills! {
     // --- Core / Basic / Storage / Session / Utility / Ops ---
-    Help     => "help",     Basic,   sync,  core::help::run,         ["help", "?"] prefixed: true,
+    Help     => "help",     Basic,   async, core::help::run,         ["help", "?"] prefixed: true,
         "查看使用指南、分类命令或向 AI 提问用法", "Show quick guide, category commands, or ask AI";
     Ping     => "ping",     Basic,   sync,  core::basic::run_ping,   ["ping"],
         "连通性健康检查（回复 pong）", "Health check (replies pong)";
@@ -264,30 +264,30 @@ define_skills! {
         "查看当前消息解析出的全部标签及取值", "List all parsed tags and values";
     Snapshot => "snapshot", Basic,   sync,  core::basic::run_snapshot, ["snapshot"],
         "输出调试用的请求快照 JSON", "Print sanitized request snapshot JSON";
-    Lang     => "lang",     Basic,   sync,  core::basic::run_lang,   ["lang"],
+    Lang     => "lang",     Basic,   async, core::basic::run_lang,   ["lang"],
         "查看或切换会话显示语言（zh / en）", "Show or switch session language (zh / en)";
 
-    Set      => "set",      Storage, sync,  core::kv::run_set,       ["set"],
+    Set      => "set",      Storage, async, core::kv::run_set,       ["set"],
         "保存模型别名（/g）、预设标签（#tag）或配置", "Save model alias (/g), preset (#tag), or KV";
-    Get      => "get",      Storage, sync,  core::kv::run_get,       ["get"],
+    Get      => "get",      Storage, async, core::kv::run_get,       ["get"],
         "读取已保存的别名、标签或键值", "Read a saved alias, preset, or KV entry";
-    Ls       => "ls",       Storage, sync,  core::kv::run_ls,        ["ls"],
+    Ls       => "ls",       Storage, async, core::kv::run_ls,        ["ls"],
         "浏览配置条目（/ 别名、# 标签、$ 脱敏配置、kv）", "Browse stored entries (/, #, $, kv)";
-    History  => "history",  Storage, sync,  core::kv::run_history,   ["history"],
+    History  => "history",  Storage, async, core::kv::run_history,   ["history"],
         "查看最近变更、配置版本历史、单版全文或一键回滚", "View recent config changes, revision history, full versions, or rollback";
-    Del      => "del",      Storage, sync,  core::kv::run_del,       ["del"],
+    Del      => "del",      Storage, async, core::kv::run_del,       ["del"],
         "删除指定的配置条目", "Delete a stored entry";
 
-    Clear    => "clear",    Session, sync,  core::pref::run_clear,   ["clear"],
+    Clear    => "clear",    Session, async, core::pref::run_clear,   ["clear"],
         "清空当前会话的多轮对话记忆", "Clear multi-turn conversation memory";
-    Context  => "context",  Session, sync,  core::pref::run_context, ["context"],
+    Context  => "context",  Session, async, core::pref::run_context, ["context"],
         "查看、开关或设置会话对话上下文", "Inspect, toggle, or size session memory";
-    Pref     => "pref",     Session, sync,  core::pref::run,         ["pref"],
+    Pref     => "pref",     Session, async, core::pref::run,         ["pref"],
         "查看或切换个人偏好（context / cheerio / length / lang）", "View or toggle session prefs (context, cheerio, length, lang)";
-    Usage    => "usage",    Session, sync,  core::ops::run_usage,    ["usage"],
+    Usage    => "usage",    Session, async, core::ops::run_usage,    ["usage"],
         "查看当前会话 Token 与费用累计统计", "Show cumulative session token & cost stats";
 
-    Status   => "status",   Ops,     sync,  core::ops::run_status,   ["status"],
+    Status   => "status",   Ops,     async, core::ops::run_status,   ["status"],
         "查看运行时长、SQLite 状态与已启用能力", "Show runtime uptime, SQLite stats, and capabilities";
     Models   => "models",   Ops,     async, core::ops::run_models,   ["models"],
         "列出可用上游模型列表（支持 #gemini / #deepseek / #price / #raw）", "List available models (#gemini / #deepseek / #price / #raw)";
@@ -308,11 +308,11 @@ define_skills! {
         "提取并抓取消息中网页/PDF 正文（支持 #links / #cheerio）", "Extract & fetch web/PDF links (#links / #cheerio)";
 
     // --- Collaboration ---
-    Todo  => "todo",  Collab, sync, collab::todo::run,  ["todo", "td", "待办"] prefixed: true,
+    Todo  => "todo",  Collab, async, collab::todo::run,  ["todo", "td", "待办"] prefixed: true,
         "个人/群待办清单与 LLM 原生智能助手", "Personal/group Todo board & LLM-first assistant";
-    Vote  => "vote",  Collab, sync, collab::vote::run,  ["vote"],
+    Vote  => "vote",  Collab, async, collab::vote::run,  ["vote"],
         "发起、参与或结束群投票（#anon / #multi）", "Create, cast, or close group polls (#anon / #multi)";
-    Quote => "quote", Collab, sync, collab::quote::run, ["quote"],
+    Quote => "quote", Collab, async, collab::quote::run, ["quote"],
         "群语录库随机抽签、收录与搜索", "Group quote bank: draw, save, and search";
 
     // --- Market & Weather ---
@@ -352,7 +352,7 @@ define_skills! {
         "计算 SHA256 / SHA384 / SHA512 / CRC32 摘要", "Compute SHA256 / SHA384 / SHA512 / CRC32 digests";
     Uuid    => "uuid",    Dev, sync,  dev::codec::run_uuid,       ["uuid"],
         "生成批量 UUID v4 或有序 v7", "Generate batch UUID v4 or time-ordered v7";
-    Pick    => "pick",    Dev, sync,  dev::random::run_pick,      ["pick"],
+    Pick    => "pick",    Dev, async, dev::random::run_pick,      ["pick"],
         "从候选项中随机抽取一个结果", "Pick one random option";
     Roll    => "roll",    Dev, sync,  dev::random::run_roll,      ["roll"],
         "掷骰子（支持 XdY+Z 表达式）", "Roll dice (supports XdY+Z)";

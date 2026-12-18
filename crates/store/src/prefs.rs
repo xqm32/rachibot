@@ -236,10 +236,14 @@ fn row_to_pref_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resul
     let extra = if extra_trimmed == "{}" || extra_trimmed.is_empty() {
         None
     } else {
-        serde_json::from_str::<BTreeMap<String, serde_json::Value>>(extra_trimmed)
-            .ok()
-            .filter(|m| !m.is_empty())
-            .map(Arc::new)
+        match serde_json::from_str::<BTreeMap<String, serde_json::Value>>(extra_trimmed) {
+            Ok(m) if !m.is_empty() => Some(Arc::new(m)),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(%err, "ignoring corrupt user_prefs extra_json");
+                None
+            }
+        }
     };
     Ok(UserPref {
         context_enabled: ctx_int.map(|v| v != 0),

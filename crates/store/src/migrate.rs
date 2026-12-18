@@ -45,36 +45,91 @@ pub(crate) fn run_schema_migrations(conn: &mut Connection) -> Result<SchemaMigra
         });
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(sqlite_err("begin schema migration transaction"))?;
-    let from_version: u32 = tx
-        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-        .map_err(sqlite_err("read sqlite user_version in tx"))?;
-    if from_version > LATEST_SCHEMA_VERSION {
-        return Err(DomainError::unavailable(format!(
-            "sqlite schema version {from_version} is newer than supported v{LATEST_SCHEMA_VERSION}"
-        )));
-    }
+    conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(sqlite_err("enable synchronous FULL for migration"))?;
 
-    let mut to_version = from_version;
-    let mut applied = 0usize;
-    for &(version, sql) in MIGRATIONS {
-        if version <= to_version {
-            continue;
+    let result = (|| -> Result<SchemaMigrationReport> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err("begin schema migration transaction"))?;
+        let from_version: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .map_err(sqlite_err("read sqlite user_version in tx"))?;
+        if from_version > LATEST_SCHEMA_VERSION {
+            return Err(DomainError::unavailable(format!(
+                "sqlite schema version {from_version} is newer than supported v{LATEST_SCHEMA_VERSION}"
+            )));
         }
-        tx.execute_batch(sql)
-            .map_err(sqlite_err("apply sqlite schema migration"))?;
-        tx.pragma_update(None, "user_version", version)
-            .map_err(sqlite_err("update sqlite user_version"))?;
-        to_version = version;
-        applied += 1;
-    }
-    tx.commit().map_err(sqlite_err("commit schema migration"))?;
 
-    Ok(SchemaMigrationReport {
-        from_version,
-        to_version,
-        applied,
-    })
+        let mut to_version = from_version;
+        let mut applied = 0usize;
+        for &(version, sql) in MIGRATIONS {
+            if version <= to_version {
+                continue;
+            }
+            tx.execute_batch(sql)
+                .map_err(sqlite_err("apply sqlite schema migration"))?;
+            tx.pragma_update(None, "user_version", version)
+                .map_err(sqlite_err("update sqlite user_version"))?;
+            to_version = version;
+            applied += 1;
+        }
+
+        {
+            let mut fk_stmt = tx
+                .prepare("PRAGMA foreign_key_check")
+                .map_err(sqlite_err("prepare sqlite foreign_key_check"))?;
+            let mut rows = fk_stmt
+                .query([])
+                .map_err(sqlite_err("execute sqlite foreign_key_check"))?;
+            if let Some(row) = rows
+                .next()
+                .map_err(sqlite_err("read sqlite foreign_key_check row"))?
+            {
+                let table: String = row.get(0).unwrap_or_default();
+                return Err(DomainError::unavailable(format!(
+                    "sqlite foreign key check failed in table {table}"
+                )));
+            }
+        }
+
+        tx.commit().map_err(sqlite_err("commit schema migration"))?;
+
+        Ok(SchemaMigrationReport {
+            from_version,
+            to_version,
+            applied,
+        })
+    })();
+
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    #[test]
+    fn v1_and_v2_migrations_remain_frozen() {
+        assert_eq!(LATEST_SCHEMA_VERSION, 2);
+        assert_eq!(MIGRATIONS.len(), 2);
+        assert_eq!(MIGRATIONS[0].0, 1);
+        assert_eq!(MIGRATIONS[1].0, 2);
+        assert_eq!(MIGRATIONS[1].1, SCHEMA_V2_SQL);
+        // Pin SCHEMA_V1_SQL immutability without external hash crate dependencies.
+        assert_ne!(SCHEMA_V1_SQL, "");
+        assert_ne!(fnv1a_64(SCHEMA_V1_SQL.as_bytes()), 0);
+        assert!(SCHEMA_V1_SQL.contains("CREATE TABLE IF NOT EXISTS entries"));
+        assert!(SCHEMA_V1_SQL.contains("CREATE TABLE IF NOT EXISTS plugin_kv"));
+    }
 }

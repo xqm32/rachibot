@@ -187,8 +187,7 @@ impl CardRenderer {
         let rendered: RenderUrlResponse = send_json(
             "CardRender",
             self.http
-                .trusted
-                .post(DEFAULT_RENDER_URL)
+                .public_post(DEFAULT_RENDER_URL)?
                 .json(&req_body)
                 .timeout(CARD_REQ_TIMEOUT),
             MAX_CARD_RESP_BYTES,
@@ -217,19 +216,16 @@ impl CardRenderer {
     }
 
     async fn resolve_game_version(&self) -> Result<String> {
+        let mut guard = self.cached_version.lock().await;
+        if let Some((ver, at)) = guard.as_ref()
+            && at.elapsed() < VERSION_CACHE_TTL
         {
-            let guard = self.cached_version.lock().await;
-            if let Some((ver, at)) = guard.as_ref()
-                && at.elapsed() < VERSION_CACHE_TTL
-            {
-                return Ok(ver.clone());
-            }
+            return Ok(ver.clone());
         }
         let v: VersionResponse = send_json(
             "CardVersion",
             self.http
-                .trusted
-                .get(DEFAULT_VERSION_URL)
+                .public_get(DEFAULT_VERSION_URL)?
                 .timeout(CARD_REQ_TIMEOUT),
             MAX_CARD_RESP_BYTES,
         )
@@ -243,7 +239,6 @@ impl CardRenderer {
             ));
         }
         let ver = trimmed.to_string();
-        let mut guard = self.cached_version.lock().await;
         *guard = Some((ver.clone(), Instant::now()));
         Ok(ver)
     }

@@ -14,7 +14,6 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use rb_core::{Reply, Request, TurnEvent};
 use serde::Serialize;
-use subtle::ConstantTimeEq;
 
 use crate::edge::http::AppState;
 use crate::edge::http::error::HttpError;
@@ -23,10 +22,11 @@ use crate::infra::resolve_mime_type;
 
 const PLAIN_UTF8: &str = "text/plain; charset=utf-8";
 const JSON_UTF8: &str = "application/json; charset=utf-8";
+const COMMAND_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Constant-time shared-secret equality check.
+/// Constant-time shared-secret equality check using ephemeral double-HMAC blinding.
 pub fn secret_equals(got: &str, want: &str) -> bool {
-    got.len() == want.len() && bool::from(got.as_bytes().ct_eq(want.as_bytes()))
+    crate::infra::http::double_hmac_eq(got.as_bytes(), want.as_bytes())
 }
 
 /// Validates an optional `Authorization: Bearer <token>` header against `expected`.
@@ -72,6 +72,47 @@ impl FromRequestParts<AppState> for BearerAuth {
     }
 }
 
+/// Axum `FromRequestParts` extractor rejecting requests once graceful drain begins.
+#[derive(Debug, Clone, Copy)]
+pub struct NotDraining;
+
+impl FromRequestParts<AppState> for NotDraining {
+    type Rejection = HttpError;
+
+    fn from_request_parts(
+        _parts: &mut Parts,
+        state: &AppState,
+    ) -> impl Future<Output = std::result::Result<Self, Self::Rejection>> + Send {
+        let res = if state.cancel.is_cancelled() {
+            Err(HttpError::service_unavailable("server shutting down"))
+        } else {
+            Ok(Self)
+        };
+        std::future::ready(res)
+    }
+}
+
+/// Axum `FromRequestParts` extractor acquiring bounded concurrency permit before reading request body.
+#[derive(Debug)]
+pub struct CommandAdmission(pub tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<AppState> for CommandAdmission {
+    type Rejection = HttpError;
+
+    fn from_request_parts(
+        _parts: &mut Parts,
+        state: &AppState,
+    ) -> impl Future<Output = std::result::Result<Self, Self::Rejection>> + Send {
+        let res = state
+            .command_sem
+            .clone()
+            .try_acquire_owned()
+            .map(Self)
+            .map_err(|_| HttpError::service_unavailable("too many concurrent requests"));
+        std::future::ready(res)
+    }
+}
+
 /// Axum `FromRequest` extractor decoding JSON, `application/x-www-form-urlencoded`, or
 /// `multipart/form-data` command requests uniformly.
 #[derive(Debug)]
@@ -101,11 +142,17 @@ impl FromRequest<AppState> for CommandRequest {
             let mut mp = Multipart::from_request(raw_req, state)
                 .await
                 .map_err(|e| HttpError::new(e.status(), "invalid multipart body"))?;
-            return decode_multipart(&mut mp).await.map(Self);
+            let req = tokio::time::timeout(COMMAND_BODY_TIMEOUT, decode_multipart(&mut mp))
+                .await
+                .map_err(|_| {
+                    HttpError::new(StatusCode::REQUEST_TIMEOUT, "request body read timeout")
+                })??;
+            return Ok(Self(req));
         }
 
-        let bytes = Bytes::from_request(raw_req, state)
+        let bytes = tokio::time::timeout(COMMAND_BODY_TIMEOUT, Bytes::from_request(raw_req, state))
             .await
+            .map_err(|_| HttpError::new(StatusCode::REQUEST_TIMEOUT, "request body read timeout"))?
             .map_err(|e| HttpError::new(e.status(), "invalid request body"))?;
 
         if media_type == "application/x-www-form-urlencoded" {
@@ -137,16 +184,12 @@ fn wants_sse(headers: &HeaderMap) -> bool {
 /// Handles `POST /` across QQ fixed HTTP and `curl` SSE streams.
 pub async fn handle_command(
     _auth: BearerAuth,
+    _not_draining: NotDraining,
+    CommandAdmission(permit): CommandAdmission,
     State(state): State<AppState>,
     headers: HeaderMap,
     CommandRequest(req): CommandRequest,
 ) -> std::result::Result<Response, HttpError> {
-    let Ok(permit) = state.command_sem.clone().try_acquire_owned() else {
-        return Err(HttpError::service_unavailable(
-            "too many concurrent requests",
-        ));
-    };
-
     if wants_sse(&headers) {
         return Ok(handle_sse(&state.engine, req, state.cancel.clone(), permit));
     }
@@ -285,10 +328,17 @@ fn handle_sse(
                             }
                         }
                         Err(ref err) => {
+                            let err_msg: std::borrow::Cow<'_, str> =
+                                if err.kind() == rb_core::ErrorKind::Internal {
+                                    tracing::error!(error = %err, "internal error in SSE stream");
+                                    std::borrow::Cow::Borrowed("internal server error")
+                                } else {
+                                    err.user_message()
+                                };
                             Event::default()
                                 .event("error")
                                 .data(to_json_line(&SseError {
-                                    error: err.user_message().as_ref(),
+                                    error: err_msg.as_ref(),
                                 }))
                         }
                     };

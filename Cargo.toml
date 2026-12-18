@@ -36,17 +36,19 @@ too_many_lines = "allow"
 rb-core = { path = "crates/core" }
 rb-store = { path = "crates/store" }
 
-axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "multipart", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "multipart", "tokio"] }
 base64 = "0.23"
 bytes = "1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hmac = "0.13"
 html5gum = "0.9"
+hyper = { version = "1", default-features = false, features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "server-graceful", "service", "tokio"] }
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
 parking_lot = "0.12"
 proptest = "1"
@@ -59,14 +61,15 @@ serde_json = "1"
 serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }
 sha2 = "0.11"
 smallvec = { version = "1", features = ["serde"] }
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "smallvec"] }
 url = "2"
@@ -76,7 +79,19 @@ webpki-roots = "1"
 [profile.dev]
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
+[profile.dev.package.proptest]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.html5gum]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.hmac]
 opt-level = 2
 
 [profile.ci]
@@ -84,8 +99,22 @@ inherits = "dev"
 debug = 0
 incremental = false
 
+[profile.ci.package.html5gum]
+opt-level = 0
+
+[profile.ci.package.sha2]
+opt-level = 0
+
+[profile.ci.package.hmac]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+
+[profile.dist]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
-strip = true

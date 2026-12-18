@@ -121,7 +121,7 @@ pub(crate) fn run_snapshot(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply_json(payload)
 }
 
-pub(crate) fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+pub(crate) async fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let txt = ctx.text(&TEXT);
     if ctx.arg().split_whitespace().count() > 1 {
         return Ok(SkillOutcome::Pass);
@@ -131,17 +131,26 @@ pub(crate) fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return ctx.reply(ctx.render(txt.lang_status, &[("code", ctx.locale.as_str())]));
     }
 
-    let scope = ctx.scope().pref_scope();
+    let qq = ctx.inv.qq.clone();
+    let group = ctx.inv.group.clone();
+    let pref_scope = ctx.scope().pref_scope().to_string();
     if matches!(arg.as_str(), "reset" | "clear" | "default") {
-        ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-            p.lang = None;
-        })?;
         let eff = ctx
             .db()
-            .prefs()
-            .effective(ctx.scope())?
-            .lang
-            .unwrap_or_default();
+            .write(move |db| {
+                db.prefs().update(&qq, &pref_scope, |p| {
+                    p.lang = None;
+                })?;
+                Ok(db
+                    .prefs()
+                    .effective(rb_core::SessionKey {
+                        qq: &qq,
+                        group: &group,
+                    })?
+                    .lang
+                    .unwrap_or_default())
+            })
+            .await?;
         return ctx.reply(ctx.render(
             TEXT.get(eff).lang_reset,
             &[("code", eff.as_str()), ("name", eff.native_name())],
@@ -153,9 +162,13 @@ pub(crate) fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         let syntax = format!("/x lang [{}|reset]", langs.join("|"));
         return Err(ctx.usage(&syntax, "/x lang en"));
     };
-    ctx.db().prefs().update(&ctx.inv.qq, scope, |p| {
-        p.lang = Some(target_loc);
-    })?;
+    ctx.db()
+        .write(move |db| {
+            db.prefs().update(&qq, &pref_scope, |p| {
+                p.lang = Some(target_loc);
+            })
+        })
+        .await?;
     ctx.reply(ctx.render(
         TEXT.get(target_loc).lang_switched,
         &[
@@ -222,6 +235,7 @@ mod tests {
         ));
         assert_eq!(
             rt.db
+                .sync_db()
                 .prefs()
                 .effective(rb_core::SessionKey {
                     qq: "u1",

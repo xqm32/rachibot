@@ -740,7 +740,10 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
         .trim()
         .to_string();
     if auth.is_empty()
-        && let Some(val) = ctx.db().entries().get(EntryKind::Cfg, "lol")?
+        && let Some(val) = ctx
+            .db()
+            .read(|db| db.entries().get(EntryKind::Cfg, "lol"))
+            .await?
     {
         auth = val.trim().to_string();
     }
@@ -766,9 +769,13 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
 
     let custom_lol = ctx
         .db()
-        .entries()
-        .get(EntryKind::Prompt, "lol")?
-        .is_some_and(|v| !v.trim().is_empty());
+        .read(|db| {
+            Ok(db
+                .entries()
+                .get(EntryKind::Prompt, "lol")?
+                .is_some_and(|v| !v.trim().is_empty()))
+        })
+        .await?;
 
     let mut patch = PromptPatch {
         extra_parts: vec![Part::text(detail)],

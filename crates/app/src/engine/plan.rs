@@ -86,6 +86,7 @@ pub struct StandardPlan {
     pub want_memo: bool,
     pub skip_context: bool,
     pub explicit_len: Option<u8>,
+    pub clear_epoch: u64,
     pub post_process: Option<PostProcessor>,
 }
 

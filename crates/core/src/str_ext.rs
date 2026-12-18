@@ -42,6 +42,37 @@ pub fn split_at_boundary(s: &str, idx: usize) -> Option<(&str, &str)> {
     s.split_at_checked(idx)
 }
 
+fn percent_encode_bytes(input: &str) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX_UPPER[(b >> 4) as usize]));
+            out.push(char::from(HEX_UPPER[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+/// Percent-encodes an arbitrary UTF-8 string per RFC 3986 unreserved characters (`A-Za-z0-9-._~`).
+pub fn percent_encode_component(input: &str) -> String {
+    percent_encode_bytes(input)
+}
+
+/// Percent-encodes a URL path segment, escaping bare `.` and `..` as `%2E` and `%2E%2E`.
+pub fn percent_encode_path_segment(input: &str) -> String {
+    if input == "." {
+        return "%2E".to_string();
+    }
+    if input == ".." {
+        return "%2E%2E".to_string();
+    }
+    percent_encode_bytes(input)
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -66,6 +97,20 @@ mod tests {
         assert_eq!(split_at_boundary("你好", 3), Some(("你", "好")));
     }
 
+    #[test]
+    fn percent_encoding_handles_reserved_dots_and_utf8() {
+        assert_eq!(percent_encode_component("abc-._~123"), "abc-._~123");
+        assert_eq!(
+            percent_encode_component("a/b?c=1&d #"),
+            "a%2Fb%3Fc%3D1%26d%20%23"
+        );
+        assert_eq!(percent_encode_component("中"), "%E4%B8%AD");
+        assert_eq!(percent_encode_path_segment("."), "%2E");
+        assert_eq!(percent_encode_path_segment(".."), "%2E%2E");
+        assert_eq!(percent_encode_path_segment("../secret"), "..%2Fsecret");
+        assert_eq!(percent_encode_path_segment("gemini-2.5"), "gemini-2.5");
+    }
+
     proptest! {
         #[test]
         fn str_ext_never_panics_on_arbitrary_utf8(s in "\\PC*", pat in "[a-zA-Z0-9._:/ -]{0,8}", idx in 0usize..64) {
@@ -74,6 +119,10 @@ mod tests {
             let _ = starts_with_ignore_ascii_case(&s, &pat);
             let _ = ends_with_ignore_ascii_case(&s, &pat);
             let _ = split_at_boundary(&s, idx);
+            let _ = percent_encode_component(&s);
+            let seg = percent_encode_path_segment(&s);
+            prop_assert_ne!(seg.as_str(), ".");
+            prop_assert_ne!(seg.as_str(), "..");
         }
     }
 }

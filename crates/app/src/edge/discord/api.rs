@@ -82,8 +82,8 @@ impl DiscordApi {
         !self.auth_header.is_empty()
     }
 
-    /// Queries the recommended Gateway WebSocket URL via `GET /gateway/bot`.
-    pub async fn get_gateway_bot(&self) -> Result<String> {
+    /// Queries the recommended Gateway WebSocket URL and `session_start_limit` via `GET /gateway/bot`.
+    pub async fn get_gateway_bot(&self) -> Result<GatewayBotResp> {
         let resp: GatewayBotResp = self
             .request_json(
                 reqwest::Method::GET,
@@ -97,7 +97,7 @@ impl DiscordApi {
                 "discord /gateway/bot returned empty url",
             ));
         }
-        Ok(resp.url)
+        Ok(resp)
     }
 
     /// Registers global Discord Slash Commands (`/x`, `/todo`, `/vote`, `/card`, `/7s`, `/help`).
@@ -676,7 +676,9 @@ impl DiscordApi {
                     .ok()
                     .and_then(|v| v.get("retry_after")?.as_f64());
                 attempt += 1;
-                tokio::time::sleep(sanitize_retry_after_secs(body_retry, header_retry)).await;
+                let wait = sanitize_retry_after_secs(body_retry, header_retry)
+                    + rb_core::media::jitter_duration(Duration::ZERO, Duration::from_millis(250));
+                tokio::time::sleep(wait).await;
                 continue;
             }
 
@@ -783,8 +785,10 @@ mod tests {
     #[test]
     fn decode_discord_json_checks_error_status_before_empty_body() {
         let err = decode_discord_json::<()>(500, b"").unwrap_err();
-        assert_eq!(err.spec().http_status, 500);
+        assert_eq!(err.upstream_status(), Some(500));
+        assert_eq!(err.spec().http_status, 502);
         let err_400 = decode_discord_json::<serde_json::Value>(400, b"").unwrap_err();
+        assert_eq!(err_400.upstream_status(), Some(400));
         assert_eq!(err_400.spec().http_status, 400);
         decode_discord_json::<()>(204, b"").unwrap();
     }

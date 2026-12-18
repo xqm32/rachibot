@@ -167,8 +167,8 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let custom_xkcd = ctx
         .db()
-        .entries()
-        .has_non_empty(EntryKind::Prompt, "xkcd")?;
+        .read(|db| db.entries().has_non_empty(EntryKind::Prompt, "xkcd"))
+        .await?;
     let media_type = xkcd_image_mime(&img_url).to_string();
     let meta_xml = format!(
         "<xkcd num=\"{}\" title=\"{}\">\nAlt text: {}\n</xkcd>",

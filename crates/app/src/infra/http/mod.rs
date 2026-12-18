@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use hmac::{Hmac, KeyInit, Mac};
 use netguard::{
     SafePublicResolver, is_blocked_fetch_error, safe_redirect_policy, validate_public_url,
 };
@@ -16,6 +17,8 @@ use rb_core::media::{decode_data_url, normalize_mime, strip_data_url_prefix};
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
+use sha2::Sha256;
+use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
@@ -104,22 +107,28 @@ pub const DEFAULT_MAX_MEDIA_BYTES: usize = 25 << 20;
 /// Default total timeout for trusted HTTP requests (AI generation, streaming, uploads: 1 hour).
 pub const DEFAULT_TRUSTED_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_CONCURRENT_MEDIA: usize = 4;
+const MAX_CONCURRENT_LINKS: usize = 8;
+const MAX_GITHUB_REDIRECTS: usize = 3;
 
 /// Pair of shared `reqwest` connection pools reused across the entire process.
 #[derive(Debug, Clone)]
 pub struct HttpClients {
-    /// Pooled client for trusted APIs (AI providers, S3, Memos, Telegram, GitHub, etc.).
+    /// Pooled client for trusted APIs (AI providers, S3, Memos, Telegram, Aliyun, etc.).
     pub trusted: Client,
+    /// Dedicated GitHub REST client allowing bounded same-origin `https://api.github.com` redirects.
+    pub github_api: Client,
     /// SSRF-hardened client for user-supplied URLs and untrusted public fetches.
     public: Client,
     /// SSRF-hardened client without a short idle read timeout for long-running public POST endpoints.
     public_long: Client,
     /// Limits concurrent large media downloads and S3 uploads to cap peak memory.
     media_sem: Arc<Semaphore>,
+    /// Limits concurrent public link fetches across turns.
+    link_sem: Arc<Semaphore>,
 }
 
 impl HttpClients {
-    /// Constructs the two shared HTTP client pools with minimal connection & memory overhead.
+    /// Constructs the shared HTTP client pools with minimal connection & memory overhead.
     pub fn new() -> Result<Self> {
         let trusted = Client::builder()
             .tls_backend_preconfigured(shared_http_tls_config())
@@ -131,12 +140,47 @@ impl HttpClients {
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_adaptive_window(true)
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
             .timeout(DEFAULT_TRUSTED_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
                 DomainError::wrap(
                     ErrorKind::Internal,
                     format!("build trusted http client: {e}"),
+                    e,
+                )
+            })?;
+
+        let github_api = Client::builder()
+            .tls_backend_preconfigured(shared_http_tls_config())
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_GITHUB_REDIRECTS {
+                    return attempt.stop();
+                }
+                let u = attempt.url();
+                if u.scheme() == "https"
+                    && u.host_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
+                    && u.port().is_none()
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()
+            .map_err(|e| {
+                DomainError::wrap(
+                    ErrorKind::Internal,
+                    format!("build github_api http client: {e}"),
                     e,
                 )
             })?;
@@ -181,9 +225,11 @@ impl HttpClients {
 
         Ok(Self {
             trusted,
+            github_api,
             public,
             public_long,
             media_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA)),
+            link_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_LINKS)),
         })
     }
 
@@ -196,7 +242,16 @@ impl HttpClients {
             .map_err(|_| DomainError::unavailable("media semaphore closed"))
     }
 
-    /// Validates an untrusted URL against SSRF rules and constructs a `GET` builder on [`Self::public`].
+    /// Acquires a permit bounding concurrent public link/page fetches.
+    pub async fn acquire_link_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.link_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| DomainError::unavailable("link semaphore closed"))
+    }
+
+    /// Validates an untrusted URL against SSRF rules and constructs a `GET` builder on the `public` pool.
     pub fn public_get(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
         let parsed = Url::parse(raw_url).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
@@ -206,7 +261,7 @@ impl HttpClients {
         self.public_get_url(parsed)
     }
 
-    /// Validates a parsed untrusted URL against SSRF rules and constructs a `GET` builder on [`Self::public`].
+    /// Validates a parsed untrusted URL against SSRF rules and constructs a `GET` builder on the `public` pool.
     pub fn public_get_url(&self, parsed: Url) -> Result<reqwest::RequestBuilder> {
         validate_public_url(&parsed).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
@@ -216,7 +271,7 @@ impl HttpClients {
         Ok(self.public.get(parsed))
     }
 
-    /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on [`Self::public`].
+    /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on the `public` pool.
     pub fn public_post(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
         let parsed = Url::parse(raw_url).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
@@ -226,7 +281,7 @@ impl HttpClients {
         self.public_post_url(parsed)
     }
 
-    /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on [`Self::public`].
+    /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on the `public` pool.
     pub fn public_post_url(&self, parsed: Url) -> Result<reqwest::RequestBuilder> {
         validate_public_url(&parsed).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
@@ -237,7 +292,7 @@ impl HttpClients {
     }
 
     /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on
-    /// [`Self::public_long`] with an explicit request timeout and no short idle read timeout.
+    /// the `public_long` pool with an explicit request timeout and no short idle read timeout.
     pub fn public_post_timeout(
         &self,
         raw_url: &str,
@@ -252,7 +307,7 @@ impl HttpClients {
     }
 
     /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on
-    /// [`Self::public_long`] with an explicit request timeout and no short idle read timeout.
+    /// the `public_long` pool with an explicit request timeout and no short idle read timeout.
     pub fn public_post_url_timeout(
         &self,
         parsed: Url,
@@ -631,8 +686,65 @@ pub async fn fetch_media_limited(
     Ok((data, mime))
 }
 
-/// Resolves normalized MIME type from HTTP header, fallback hint, or magic bytes.
+/// Builds an isolated short-timeout HTTPS client for OpenTelemetry OTLP trace export.
+pub fn build_otel_client() -> Result<Client> {
+    Client::builder()
+        .tls_backend_preconfigured(shared_http_tls_config())
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| DomainError::unavailable(format!("build otel http client: {e}")))
+}
+
+/// Constant-time comparison for equal-length authentication tags or signatures.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+/// Double-HMAC comparison hiding both secret contents and length mismatches from timing side channels.
+#[must_use]
+pub fn double_hmac_eq(a: &[u8], b: &[u8]) -> bool {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut key = [0u8; 32];
+    for chunk in key.as_chunks_mut::<8>().0 {
+        chunk.copy_from_slice(&rb_core::media::random_u64().to_le_bytes());
+    }
+    let (Ok(mut mac_a), Ok(mut mac_b)) = (
+        HmacSha256::new_from_slice(&key),
+        HmacSha256::new_from_slice(&key),
+    ) else {
+        return constant_time_eq(a, b);
+    };
+    mac_a.update(a);
+    mac_b.update(b);
+    let digest_a = mac_a.finalize().into_bytes();
+    let digest_b = mac_b.finalize().into_bytes();
+    bool::from(digest_a.ct_eq(&digest_b))
+}
+
+/// Computes exponential backoff with equal jitter clamped to `max`.
+#[must_use]
+pub fn retry_backoff_with_jitter(base: Duration, attempt: u32, max: Duration) -> Duration {
+    let shift = attempt.min(16);
+    let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let capped = base.saturating_mul(mult).min(max);
+    rb_core::media::jitter_duration(capped / 2, capped)
+}
+
+/// Resolves normalized MIME type from magic bytes first (when known), then HTTP header or fallback hint.
 pub fn resolve_mime_type(header_ct: &str, fallback: &str, data: &[u8]) -> String {
+    if !data.is_empty() {
+        let magic = sniff_magic_mime(data);
+        if magic != "application/octet-stream" {
+            return magic.to_string();
+        }
+    }
     let ct = normalize_mime(header_ct);
     if is_usable_mime(&ct, fallback) {
         return ct;
@@ -643,7 +755,7 @@ pub fn resolve_mime_type(header_ct: &str, fallback: &str, data: &[u8]) -> String
             return fb;
         }
     }
-    sniff_magic_mime(data).to_string()
+    "application/octet-stream".to_string()
 }
 
 fn is_usable_mime(ct: &str, fallback: &str) -> bool {
@@ -893,5 +1005,38 @@ mod tests {
             "raw stream error should be mapped: {msg}"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn hmac_eq_magic_first_mime_and_backoff_jitter() {
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc123", b"abc12"));
+
+        assert!(double_hmac_eq(b"secret-token", b"secret-token"));
+        assert!(!double_hmac_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!double_hmac_eq(b"secret-token", b"short"));
+        assert!(double_hmac_eq(b"", b""));
+
+        // Magic bytes override spoofed image headers (preventing SVG/PDF masquerading as PNG).
+        assert_eq!(
+            resolve_mime_type(
+                "image/png",
+                "image",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+            ),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            resolve_mime_type("image/png", "image", b"%PDF-1.7\n"),
+            "application/pdf"
+        );
+        assert_eq!(resolve_mime_type("image/png", "", b""), "image/png");
+
+        let d = retry_backoff_with_jitter(Duration::from_secs(1), 2, Duration::from_secs(10));
+        assert!((Duration::from_secs(2)..=Duration::from_secs(4)).contains(&d));
+        let capped = retry_backoff_with_jitter(Duration::from_secs(1), 10, Duration::from_secs(5));
+        assert!((Duration::from_millis(2500)..=Duration::from_secs(5)).contains(&capped));
+        assert!(build_otel_client().is_ok());
     }
 }

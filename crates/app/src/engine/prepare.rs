@@ -29,6 +29,7 @@ const MAX_VERSUS_CONTENDERS: usize = 3;
 
 pub(crate) struct PrepareText {
     pub rate_limited: &'static str,
+    pub versus_empty_target: &'static str,
     pub versus_no_postprocess: &'static str,
     pub versus_max_contenders: &'static str,
     pub opencode_text_only: &'static str,
@@ -37,12 +38,14 @@ pub(crate) struct PrepareText {
 pub(crate) static PREPARE_TEXT: LocaleTable<PrepareText> = LocaleTable {
     zh: &PrepareText {
         rate_limited: "请求过于频繁，请稍后再试",
+        versus_empty_target: "#vs 需要指定至少一个对比模型别名，例如 #vs:gpt,claude",
         versus_no_postprocess: "该命令不支持与 #vs 多模型对比模式同时使用",
         versus_max_contenders: "#vs 最多同时对比 {max} 个额外模型",
         opencode_text_only: "OpenCode 仅支持文本输入，请附带文字说明",
     },
     en: &PrepareText {
         rate_limited: "Too many requests; please try again shortly",
+        versus_empty_target: "#vs requires at least one contender model alias, e.g. #vs:gpt,claude",
         versus_no_postprocess: "This command cannot be combined with #vs versus comparison mode",
         versus_max_contenders: "#vs supports at most {max} extra models",
         opencode_text_only: "OpenCode only accepts text prompts; please include a text message",
@@ -70,13 +73,26 @@ pub(crate) async fn prepare_turn(
         .with_locale(raw_loc));
     }
 
-    let pref = rt
+    let qq = req.qq.clone();
+    let group = req.group.clone();
+    let need_prefix = !req.ref_text.is_empty();
+    let (pref, clear_epoch, ref_prefix) = rt
         .db
-        .prefs()
-        .effective(SessionKey {
-            qq: &req.qq,
-            group: &req.group,
+        .read(move |db| {
+            let sk = SessionKey {
+                qq: &qq,
+                group: &group,
+            };
+            let pref = db.prefs().effective(sk).unwrap_or_default();
+            let clear_epoch = db.sessions().clear_epoch(sk);
+            let ref_prefix = if need_prefix {
+                db.entries().get(EntryKind::Cfg, "prefix")?
+            } else {
+                None
+            };
+            Ok((pref, clear_epoch, ref_prefix))
         })
+        .await
         .unwrap_or_default();
     let raw_loc = peek_raw_header_locale(&req.msg)
         .or(pref.lang)
@@ -84,21 +100,29 @@ pub(crate) async fn prepare_turn(
 
     let inv = parse(req).map_err(|e| e.with_locale(raw_loc))?;
     let loc = resolve_invocation_locale(&inv, &pref);
-    prepare_turn_localized(rt, metrics, inv, &pref, loc)
-        .await
-        .map_err(|e| e.with_locale(loc))
+    prepare_turn_localized(
+        rt,
+        metrics,
+        inv,
+        &pref,
+        clear_epoch,
+        ref_prefix.as_deref(),
+        loc,
+    )
+    .await
+    .map_err(|e| e.with_locale(loc))
 }
 
-fn strip_configured_prefix(rt: &Runtime, raw_ref: &str) -> Result<String> {
+fn apply_configured_prefix(raw_ref: &str, prefix: Option<&str>) -> String {
     let mut ref_text = raw_ref.to_string();
     if !ref_text.is_empty()
-        && let Some(prefix) = rt.db.entries().get(EntryKind::Cfg, "prefix")?
+        && let Some(prefix) = prefix
         && !prefix.is_empty()
-        && let Some(stripped) = ref_text.strip_prefix(&prefix)
+        && let Some(stripped) = ref_text.strip_prefix(prefix)
     {
         ref_text = stripped.trim().to_string();
     }
-    Ok(ref_text)
+    ref_text
 }
 
 fn build_opencode_prompt(system_notes: &[String], extra_parts: &[Part], user_msg: &str) -> String {
@@ -132,45 +156,59 @@ async fn prepare_turn_localized(
     metrics: &Metrics,
     inv: Invocation,
     pref: &UserPref,
+    clear_epoch: u64,
+    ref_prefix: Option<&str>,
     loc: Locale,
 ) -> Result<TurnPreparation> {
     let now = rb_core::time::now_unix_secs();
 
     // Pre-extension fast-path for explicit `/opencode/...` or `/alias` routes pointing to OpenCode:
     // bypass all Stage-1/Stage-2 skills, `#prompt` instructions, `$TICKER` enrichment, and history.
-    if inv.tags.first_ignore_ascii_case("vs").is_none()
-        && !inv.name.is_empty()
-        && let Ok(resolved) = rt
+    if inv.tags.first_ignore_ascii_case("vs").is_none() && !inv.name.is_empty() {
+        let chain = inv.chain.clone();
+        if let Some((resolved, target)) = rt
             .db
-            .entries()
-            .resolve_alias(&inv.chain, usize::from(MAX_CONTEXT_LENGTH))
-        && let Ok(target @ Target::OpenCode { .. }) = Target::parse(&resolved.target_spec)
-    {
-        let ref_text = strip_configured_prefix(rt, &inv.ref_text)?;
-        if ref_text.trim().is_empty() && inv.msg.trim().is_empty() {
-            if inv.attachment.is_some() {
-                return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                    PREPARE_TEXT.get(loc).opencode_text_only
-                }));
+            .read(move |db| {
+                let Ok(resolved) = db
+                    .entries()
+                    .resolve_alias(&chain, usize::from(MAX_CONTEXT_LENGTH))
+                else {
+                    return Ok(None);
+                };
+                let Ok(target @ Target::OpenCode { .. }) = Target::parse(&resolved.target_spec)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((resolved, target)))
+            })
+            .await?
+        {
+            let ref_text = apply_configured_prefix(&inv.ref_text, ref_prefix);
+            if ref_text.trim().is_empty() && inv.msg.trim().is_empty() {
+                if inv.attachment.is_some() {
+                    return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                        PREPARE_TEXT.get(loc).opencode_text_only
+                    }));
+                }
+                metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
+                return Ok(TurnPreparation::Immediate(Reply::text(format_alias_chain(
+                    &resolved.chain,
+                ))));
             }
-            metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-            return Ok(TurnPreparation::Immediate(Reply::text(format_alias_chain(
-                &resolved.chain,
+            metrics.ai_turns.fetch_add(1, Ordering::Relaxed);
+            return Ok(TurnPreparation::Ai(ExecutionPlan::OpenCode(Box::new(
+                OpenCodePlan {
+                    qq: inv.qq,
+                    group: inv.group,
+                    locale: loc,
+                    target,
+                    raw_msg: inv.msg,
+                    raw_ref: ref_text,
+                    want_memo: inv.tags.has_builtin(BuiltinTag::Memo),
+                    post_process: None,
+                },
             ))));
         }
-        metrics.ai_turns.fetch_add(1, Ordering::Relaxed);
-        return Ok(TurnPreparation::Ai(ExecutionPlan::OpenCode(Box::new(
-            OpenCodePlan {
-                qq: inv.qq,
-                group: inv.group,
-                locale: loc,
-                target,
-                raw_msg: inv.msg,
-                raw_ref: ref_text,
-                want_memo: inv.tags.has_builtin(BuiltinTag::Memo),
-                post_process: None,
-            },
-        ))));
     }
 
     let mut chain_start: SmallVec<[String; 2]> = inv.chain.clone();
@@ -187,7 +225,7 @@ async fn prepare_turn_localized(
     }
 
     let tag_route = if inv.name.is_empty() {
-        find_tag_route(rt, &inv.tags)?
+        find_tag_route(rt, &inv.tags).await?
     } else {
         None
     };
@@ -213,29 +251,56 @@ async fn prepare_turn_localized(
         && patch.route_override.is_none()
     {
         metrics.skill_turns.fetch_add(1, Ordering::Relaxed);
-        return Ok(TurnPreparation::Immediate(inspect_bare_context(
-            rt, &inv, loc, now,
-        )?));
+        return Ok(TurnPreparation::Immediate(
+            inspect_bare_context(rt, &inv, loc, now).await?,
+        ));
     }
 
-    let resolved = rt
-        .db
-        .entries()
-        .resolve_alias(&chain_start, usize::from(MAX_CONTEXT_LENGTH))?;
-    let target = Target::parse(&resolved.target_spec)?;
     let effective_tags = if patch.extra_tags.is_empty() {
         inv.tags.clone()
     } else {
         inv.tags.merge(&patch.extra_tags)
     };
-    let (versus, judge) = parse_versus_targets(rt, &effective_tags)?;
-    if !versus.is_empty() && patch.post_process.is_some() {
-        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-            PREPARE_TEXT.get(loc).versus_no_postprocess
-        }));
-    }
+    let vs_vals = validate_versus_tags(&effective_tags, patch.post_process.is_some())?;
+    let judge_raw = (!vs_vals.is_empty())
+        .then(|| {
+            effective_tags
+                .first_ignore_ascii_case("judge")
+                .map(str::to_string)
+        })
+        .flatten();
 
-    let ref_text = strip_configured_prefix(rt, &inv.ref_text)?;
+    let chain_for_db = chain_start.clone();
+    let (resolved, vs_specs, judge_spec) = rt
+        .db
+        .read(move |db| {
+            let resolved = db
+                .entries()
+                .resolve_alias(&chain_for_db, usize::from(MAX_CONTEXT_LENGTH))?;
+            let mut vs_specs = Vec::with_capacity(vs_vals.len());
+            for raw in vs_vals {
+                let vs_resolved = db
+                    .entries()
+                    .resolve_alias(&[raw], usize::from(MAX_CONTEXT_LENGTH))?;
+                vs_specs.push(vs_resolved.target_spec);
+            }
+            let judge_spec = if let Some(raw_judge) = judge_raw {
+                Some(
+                    db.entries()
+                        .resolve_alias(&[raw_judge], usize::from(MAX_CONTEXT_LENGTH))?
+                        .target_spec,
+                )
+            } else {
+                None
+            };
+            Ok((resolved, vs_specs, judge_spec))
+        })
+        .await?;
+
+    let target = Target::parse(&resolved.target_spec)?;
+    let (versus, judge) = parse_versus_specs(&vs_specs, judge_spec.as_deref())?;
+
+    let ref_text = apply_configured_prefix(&inv.ref_text, ref_prefix);
 
     if inv.attachment.is_none()
         && patch.extra_parts.is_empty()
@@ -294,24 +359,54 @@ async fn prepare_turn_localized(
         consumed.push("judge".to_string());
     }
 
-    let mut instructions = patch.system_notes;
-    instructions.extend(load_tag_instructions(rt, &effective_tags, &consumed)?);
-
-    let jev_rule_yaml = validate_target(&target, &instructions)?;
-    for vt in &versus {
-        let _ = validate_target(vt, &instructions)?;
-    }
-
+    let prompt_keys = collect_prompt_keys(&effective_tags, &consumed);
     let stateless_zero = inv.context.length() == Some(0);
     let skip_context = stateless_zero
         || (patch.skip_context
             && !inv.context.enabled()
             && !effective_tags.has_builtin(BuiltinTag::Context));
-    let (history, explicit_len) = if skip_context {
-        (Vec::new(), None)
+    let (context_len, explicit_len) =
+        compute_context_request(&inv, &effective_tags, pref, skip_context);
+
+    let (prompt_notes, history) = if prompt_keys.is_empty() && context_len == 0 {
+        (Vec::new(), Vec::new())
     } else {
-        load_context_for_plan(rt, &inv, &effective_tags, pref, now)?
+        let sess_qq = inv.qq.clone();
+        let sess_group = inv.group.clone();
+        rt.db
+            .read(move |db| {
+                let prompt_notes = if prompt_keys.is_empty() {
+                    Vec::new()
+                } else {
+                    let key_refs: Vec<&str> = prompt_keys.iter().map(String::as_str).collect();
+                    db.entries()
+                        .get_batch(EntryKind::Prompt, &key_refs)?
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect()
+                };
+                let history = if context_len == 0 {
+                    Vec::new()
+                } else {
+                    let sk = SessionKey {
+                        qq: &sess_qq,
+                        group: &sess_group,
+                    };
+                    db.sessions().load_context(sk, context_len, now)?
+                };
+                Ok((prompt_notes, history))
+            })
+            .await?
     };
+
+    let mut instructions = patch.system_notes;
+    instructions.extend(prompt_notes);
+
+    let jev_rule_yaml = validate_target(&target, &instructions)?;
+    for vt in &versus {
+        let _ = validate_target(vt, &instructions)?;
+    }
 
     let eff_msg_owned = patch.msg_override.take().unwrap_or_else(|| inv.msg.clone());
     patch.system_notes = Vec::new();
@@ -357,6 +452,7 @@ async fn prepare_turn_localized(
             want_memo,
             skip_context,
             explicit_len,
+            clear_epoch,
             post_process: patch.post_process,
         },
     ))))
@@ -370,52 +466,51 @@ fn is_reserved_route_tag(tag: &str) -> bool {
     BuiltinTag::is_reserved_key(tag) || SkillId::from_tag(tag).is_some()
 }
 
-fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
-    let keys: SmallVec<[&str; 4]> = tags
+async fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
+    let keys: SmallVec<[String; 4]> = tags
         .bare_keys()
         .filter(|k| !k.is_empty() && !is_reserved_route_tag(k))
+        .map(str::to_string)
         .collect();
     if keys.is_empty() {
         return Ok(None);
     }
-    Ok(rt
-        .db
-        .entries()
-        .find_first_non_empty(EntryKind::Alias, &keys)?
-        .map(str::to_string))
+    rt.db
+        .read(move |db| {
+            let key_refs: SmallVec<[&str; 4]> = keys.iter().map(String::as_str).collect();
+            Ok(db
+                .entries()
+                .find_first_non_empty(EntryKind::Alias, &key_refs)?
+                .map(str::to_string))
+        })
+        .await
 }
 
-fn load_context_for_plan(
-    rt: &Runtime,
+fn compute_context_request(
     inv: &Invocation,
     effective_tags: &TagSet,
     pref: &UserPref,
-    now: i64,
-) -> Result<(Vec<Message>, Option<u8>)> {
+    skip_context: bool,
+) -> (usize, Option<u8>) {
+    if skip_context {
+        return (0, None);
+    }
     let enabled = inv.context.enabled()
         || effective_tags.has_builtin(BuiltinTag::Context)
         || pref.context_enabled.unwrap_or(false);
     let explicit_len = inv.context.length();
     if !enabled && explicit_len.is_none() {
-        return Ok((Vec::new(), None));
+        return (0, None);
     }
     let len = explicit_len
         .or(pref.context_len)
         .unwrap_or(DEFAULT_CONTEXT_LEN)
         .min(MAX_CONTEXT_LENGTH);
-    if len == 0 {
-        return Ok((Vec::new(), explicit_len));
-    }
-    let msgs = rt
-        .db
-        .sessions()
-        .load_context(inv.session(), usize::from(len), now)?;
-    Ok((msgs, explicit_len))
+    (usize::from(len), explicit_len)
 }
 
-fn load_tag_instructions(rt: &Runtime, tags: &TagSet, consumed: &[String]) -> Result<Vec<String>> {
-    let active_keys: Vec<&str> = tags
-        .entries()
+fn collect_prompt_keys(tags: &TagSet, consumed: &[String]) -> Vec<String> {
+    tags.entries()
         .iter()
         .filter(|entry| {
             !entry.key.is_empty()
@@ -425,17 +520,8 @@ fn load_tag_instructions(rt: &Runtime, tags: &TagSet, consumed: &[String]) -> Re
                         && entry.values.is_empty()))
                 && !consumed.iter().any(|c| c.eq_ignore_ascii_case(&entry.key))
         })
-        .map(|entry| entry.key.as_str())
-        .collect();
-    if active_keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let vals = rt.db.entries().get_batch(EntryKind::Prompt, &active_keys)?;
-    Ok(vals
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
-        .collect())
+        .map(|entry| entry.key.clone())
+        .collect()
 }
 
 fn build_user_parts(
@@ -463,10 +549,18 @@ fn build_user_parts(
     parts
 }
 
-fn parse_versus_targets(rt: &Runtime, tags: &TagSet) -> Result<(Vec<Target>, Option<Target>)> {
-    let vs_vals: Vec<&str> = tags.values_ignore_ascii_case("vs").collect();
+fn validate_versus_tags(tags: &TagSet, has_post_process: bool) -> Result<Vec<String>> {
+    let vs_vals: Vec<String> = tags
+        .values_ignore_ascii_case("vs")
+        .map(str::to_string)
+        .collect();
     if vs_vals.is_empty() {
-        return Ok((Vec::new(), None));
+        return Ok(Vec::new());
+    }
+    if vs_vals.iter().any(|v| v.trim().is_empty()) {
+        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+            PREPARE_TEXT.get(loc).versus_empty_target
+        }));
     }
     if vs_vals.len() > MAX_VERSUS_CONTENDERS {
         let max_str = MAX_VERSUS_CONTENDERS.to_string();
@@ -476,26 +570,28 @@ fn parse_versus_targets(rt: &Runtime, tags: &TagSet) -> Result<(Vec<Target>, Opt
             &[("max", &max_str)],
         ));
     }
-    let mut versus = Vec::with_capacity(vs_vals.len());
-    for raw in vs_vals {
-        let resolved = rt
-            .db
-            .entries()
-            .resolve_alias(&[raw.to_string()], usize::from(MAX_CONTEXT_LENGTH))?;
-        versus.push(Target::parse(&resolved.target_spec)?);
+    if has_post_process {
+        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+            PREPARE_TEXT.get(loc).versus_no_postprocess
+        }));
     }
+    Ok(vs_vals)
+}
 
-    let judge = if let Some(raw_judge) = tags.first_ignore_ascii_case("judge") {
-        let resolved = rt
-            .db
-            .entries()
-            .resolve_alias(&[raw_judge.to_string()], usize::from(MAX_CONTEXT_LENGTH))?;
-        let jt = Target::parse(&resolved.target_spec)?;
+fn parse_versus_specs(
+    vs_specs: &[String],
+    judge_spec: Option<&str>,
+) -> Result<(Vec<Target>, Option<Target>)> {
+    let mut versus = Vec::with_capacity(vs_specs.len());
+    for spec in vs_specs {
+        versus.push(Target::parse(spec)?);
+    }
+    let judge = if let Some(spec) = judge_spec {
+        let jt = Target::parse(spec)?;
         let _ = validate_target(&jt, &[])?;
         Some(jt)
     } else {
         None
     };
-
     Ok((versus, judge))
 }

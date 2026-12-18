@@ -1,6 +1,7 @@
 //! Shared bounded HTTP transport, UA/header builders, and encoding helpers for skills.
 
 use bytes::Bytes;
+pub(crate) use rb_core::str_ext::percent_encode_component;
 use rb_core::{DomainError, Result};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -56,24 +57,19 @@ pub(crate) fn github_headers(token: &str) -> Vec<(&'static str, String)> {
 
 const SKILL_REQ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Executes a bounded HTTP request via the supplied trusted `Client` with deferred-i18n error mapping.
-pub(crate) async fn fetch_bytes(
-    client: &Client,
-    method: reqwest::Method,
+/// Executes a bounded SSRF-validated HTTP GET returning raw response bytes.
+pub(crate) async fn fetch_public_bytes_limited(
+    http: &HttpClients,
     url: &str,
     headers: &[(&str, &str)],
     max_bytes: usize,
 ) -> Result<Bytes> {
     let hdrs = build_header_map(headers)?;
-    http_send_bytes(
-        "Upstream API",
-        client
-            .request(method, url)
-            .headers(hdrs)
-            .timeout(SKILL_REQ_TIMEOUT),
-        max_bytes,
-    )
-    .await
+    let req = http
+        .public_get(url)?
+        .headers(hdrs)
+        .timeout(SKILL_REQ_TIMEOUT);
+    http_send_bytes("Upstream URL", req, max_bytes).await
 }
 
 /// Executes an SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
@@ -100,6 +96,16 @@ pub(crate) async fn fetch_public_json_limited<T: DeserializeOwned>(
     http_send_json("Upstream URL", req, max_bytes).await
 }
 
+/// Executes an SSRF-validated bounded HTTP POST (default timeout) and JSON-decodes `T`.
+pub(crate) async fn post_public_json<B: Serialize, T: DeserializeOwned>(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&B>,
+) -> Result<T> {
+    post_public_json_timeout(http, url, headers, body, SKILL_REQ_TIMEOUT).await
+}
+
 /// Executes an SSRF-validated bounded HTTP POST with an explicit timeout and JSON-decodes `T`.
 pub(crate) async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
     http: &HttpClients,
@@ -116,7 +122,7 @@ pub(crate) async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
     http_send_json("Upstream URL", req, MAX_SKILL_RESP_BYTES).await
 }
 
-/// Executes a bounded HTTP GET and decodes JSON into `T`.
+/// Executes a bounded HTTP GET and decodes JSON into `T` via an explicit `Client` (GitHub / trusted loopback).
 pub(crate) async fn fetch_json<T: DeserializeOwned>(
     client: &Client,
     url: &str,
@@ -131,17 +137,7 @@ pub(crate) async fn fetch_json<T: DeserializeOwned>(
     .await
 }
 
-/// Executes a bounded HTTP POST (with optional JSON body) and decodes JSON into `T`.
-pub(crate) async fn post_json<B: Serialize, T: DeserializeOwned>(
-    client: &Client,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&B>,
-) -> Result<T> {
-    post_json_timeout(client, url, headers, body, SKILL_REQ_TIMEOUT).await
-}
-
-/// Executes a bounded HTTP POST with an explicit request timeout and decodes JSON into `T`.
+/// Executes a bounded HTTP POST with an explicit timeout via a trusted `Client` and decodes JSON into `T`.
 pub(crate) async fn post_json_timeout<B: Serialize, T: DeserializeOwned>(
     client: &Client,
     url: &str,
@@ -155,20 +151,4 @@ pub(crate) async fn post_json_timeout<B: Serialize, T: DeserializeOwned>(
         req = req.json(payload);
     }
     http_send_json("Upstream API", req, MAX_SKILL_RESP_BYTES).await
-}
-
-/// Percent-encodes arbitrary UTF-8 string bytes as query/path component (RFC 3986 `%XX`).
-pub(crate) fn percent_encode_component(raw: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
-    for &b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[(b >> 4) as usize]));
-            out.push(char::from(HEX[(b & 0x0f) as usize]));
-        }
-    }
-    out
 }

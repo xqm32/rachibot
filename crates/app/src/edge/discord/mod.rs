@@ -167,31 +167,35 @@ impl DiscordBot {
             return;
         };
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
-            let api = self.api.clone();
+            let bot = Arc::clone(self);
             let inter_id = inter.id;
             let token = inter.token;
-            let loc = match &cmd {
-                DiscordCommand::SlashCard { locale, .. } => *locale,
-                DiscordCommand::SlashX { req, .. } => {
-                    self.effective_locale(&req.qq, &req.group, &req.msg)
-                }
-                DiscordCommand::Button {
-                    user_id,
-                    guild_id,
-                    channel_id,
-                    ..
-                } => self.effective_locale(
-                    &user_qq(user_id),
-                    &channel_group(guild_id.as_deref(), channel_id),
-                    "",
-                ),
-                DiscordCommand::MessageX { .. } | DiscordCommand::MessageCard { .. } => {
-                    Locale::default()
-                }
-            };
-            let busy = TEXT.get(loc).busy;
             self.engine.tasks().spawn(async move {
-                let _ = api
+                let loc = match &cmd {
+                    DiscordCommand::SlashCard { locale, .. } => *locale,
+                    DiscordCommand::SlashX { req, .. } => {
+                        bot.effective_locale(&req.qq, &req.group, &req.msg).await
+                    }
+                    DiscordCommand::Button {
+                        user_id,
+                        guild_id,
+                        channel_id,
+                        ..
+                    } => {
+                        bot.effective_locale(
+                            &user_qq(user_id),
+                            &channel_group(guild_id.as_deref(), channel_id),
+                            "",
+                        )
+                        .await
+                    }
+                    DiscordCommand::MessageX { .. } | DiscordCommand::MessageCard { .. } => {
+                        Locale::default()
+                    }
+                };
+                let busy = TEXT.get(loc).busy;
+                let _ = bot
+                    .api
                     .respond_interaction_ephemeral(&inter_id, &token, busy)
                     .await;
             });
@@ -225,16 +229,24 @@ impl DiscordBot {
         );
     }
 
-    fn effective_locale(&self, qq: &str, group: &str, msg: &str) -> Locale {
-        rb_core::dsl::peek_raw_header_locale(msg).unwrap_or_else(|| {
-            self.engine
-                .db()
-                .prefs()
-                .effective(SessionKey { qq, group })
-                .ok()
-                .and_then(|p| p.lang)
-                .unwrap_or_default()
-        })
+    async fn effective_locale(&self, qq: &str, group: &str, msg: &str) -> Locale {
+        if let Some(loc) = rb_core::dsl::peek_raw_header_locale(msg) {
+            return loc;
+        }
+        let qq_owned = qq.to_string();
+        let group_owned = group.to_string();
+        self.engine
+            .db()
+            .read(move |db| {
+                db.prefs().effective(SessionKey {
+                    qq: &qq_owned,
+                    group: &group_owned,
+                })
+            })
+            .await
+            .ok()
+            .and_then(|p| p.lang)
+            .unwrap_or_default()
     }
 
     async fn process_message(&self, msg_id: String, cmd: DiscordCommand) {
@@ -263,7 +275,7 @@ impl DiscordBot {
                 attachment,
             } => {
                 if let Some((att_url, hint_mime, att_size)) = attachment {
-                    let loc = self.effective_locale(&req.qq, &req.group, &req.msg);
+                    let loc = self.effective_locale(&req.qq, &req.group, &req.msg).await;
                     match self
                         .api
                         .download_attachment(
@@ -331,9 +343,9 @@ impl DiscordBot {
                     .await
                     .is_ok()
                 {
-                    let hard_cap = (!self.engine.runtime().memos.configured())
-                        .then_some(Duration::from_mins(14));
-                    let turn_stream = self.engine.run_stream_with_hard_cap(req, hard_cap);
+                    let turn_stream = self
+                        .engine
+                        .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)));
                     stream::deliver_interaction_stream(&self.api, &app_id, &token, turn_stream)
                         .await;
                 }
@@ -534,30 +546,42 @@ impl DiscordBot {
         let Some(action) = decode_callback_action(custom_id) else {
             return;
         };
-        let is_followup = matches!(action, CallbackAction::FollowupCommand(_));
+        let is_followup = action.is_followup();
         let group = channel_group(guild_id, channel_id);
         let res = match action {
-            CallbackAction::TodoComplete { group_mode, id } => {
+            CallbackAction::TodoComplete {
+                group_mode,
+                id,
+                mac,
+            } => {
                 crate::skills::complete_todo_callback(
                     Arc::clone(self.engine.runtime()),
                     qq,
                     group,
                     group_mode,
                     id,
+                    mac,
                 )
                 .await
             }
-            CallbackAction::Command(cmd_text) | CallbackAction::FollowupCommand(cmd_text) => {
-                self.engine
-                    .execute(Request {
-                        qq,
-                        user_name,
-                        group,
-                        surface: Surface::Discord,
-                        msg: cmd_text,
-                        ..Default::default()
-                    })
-                    .await
+            other => {
+                let loc = self.effective_locale(&qq, &group, "").await;
+                match other.into_verified_command(self.engine.runtime(), &qq, &group, loc) {
+                    Ok(Some(cmd_text)) => {
+                        self.engine
+                            .execute(Request {
+                                qq,
+                                user_name,
+                                group,
+                                surface: Surface::Discord,
+                                msg: cmd_text,
+                                ..Default::default()
+                            })
+                            .await
+                    }
+                    Ok(None) => return,
+                    Err(err) => Err(err),
+                }
             }
         };
 

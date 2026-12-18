@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rb_core::i18n::LocaleTable;
-use rb_core::media::{decode_data_url, strip_data_url_prefix};
+use rb_core::media::{decode_data_url, is_safe_raster_mime, strip_data_url_prefix};
 use rb_core::{CatalogEntry, DomainError, ErrorKind, ImageFile, Message, Result, Usage};
 use serde::Deserialize;
 use serde_json::Value;
@@ -109,7 +109,7 @@ fn resolve_image_items(
             }
             *remaining_img_bytes = remaining_img_bytes.saturating_sub(raw.len());
             let media_type = resolve_mime_type(&declared_mime, "image", &raw);
-            if !media_type.starts_with("image/") {
+            if !is_safe_raster_mime(&media_type) {
                 continue;
             }
             out.push(StreamImagePayload::Decoded(ImageFile {
@@ -209,7 +209,7 @@ async fn emit_openrouter_chunk(
                         }
                     };
                 *remaining_img_bytes = remaining_img_bytes.saturating_sub(data.len());
-                if !media_type.starts_with("image/") {
+                if !is_safe_raster_mime(&media_type) {
                     continue;
                 }
                 ImageFile { media_type, data }
@@ -354,7 +354,7 @@ impl OpenRouterClient {
                     let (data, media_type) =
                         fetch_media_limited(&self.http, &url, "image", remaining).await?;
                     remaining = remaining.saturating_sub(data.len());
-                    if media_type.starts_with("image/") {
+                    if is_safe_raster_mime(&media_type) {
                         images.push(ImageFile { media_type, data });
                     }
                 }
