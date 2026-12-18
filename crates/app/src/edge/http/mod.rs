@@ -16,7 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::FutureExt as _;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use rb_core::{DomainError, ErrorKind, Result};
@@ -381,6 +381,15 @@ pub async fn serve_with_drain_budget(
     let bound_addr = listener.local_addr().unwrap_or(fallback_addr);
     tracing::info!(addr = %bound_addr, "http server listening");
 
+    serve_listener(listener, engine, cancel, drain_budget).await
+}
+
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    engine: Arc<Engine>,
+    cancel: CancellationToken,
+    drain_budget: Duration,
+) -> Result<()> {
     let state = AppState::with_cancel(Arc::clone(&engine), cancel.clone());
     if let Some(bot) = state.bot.clone() {
         let tg_cancel = cancel.clone();
@@ -406,9 +415,11 @@ pub async fn serve_with_drain_budget(
     let mut conn_builder = AutoConnBuilder::new(TokioExecutor::new());
     conn_builder
         .http1()
+        .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(65));
     conn_builder
         .http2()
+        .timer(TokioTimer::new())
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
 
@@ -828,5 +839,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(draining_cmd.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn serve_listener_handles_real_http1_and_http2_tcp_requests_and_drains() {
+        let app = TestApp::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let cancel = CancellationToken::new();
+
+        let server = tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(app.engine()),
+            cancel.clone(),
+            Duration::from_secs(2),
+        ));
+
+        let h1 = reqwest::Client::builder().http1_only().build().unwrap();
+        let health = h1.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(health.text().await.unwrap(), "Hello rachibot");
+
+        let ready = h1.get(format!("{base}/readyz")).send().await.unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        assert_eq!(ready.text().await.unwrap(), "ok");
+
+        let ping = h1
+            .post(format!("{base}/"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"qq":"u1","msg":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ping.status(), StatusCode::OK);
+        assert_eq!(ping.text().await.unwrap(), "pong");
+
+        let h2 = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let h2_health = h2.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(h2_health.status(), StatusCode::OK);
+        assert_eq!(h2_health.text().await.unwrap(), "Hello rachibot");
+
+        let h2_ready = h2.get(format!("{base}/readyz")).send().await.unwrap();
+        assert_eq!(h2_ready.status(), StatusCode::OK);
+        assert_eq!(h2_ready.text().await.unwrap(), "ok");
+
+        drop(h1);
+        drop(h2);
+        cancel.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(joined.is_ok(), "serve_listener failed: {joined:?}");
     }
 }
