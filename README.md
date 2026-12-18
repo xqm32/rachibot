@@ -136,7 +136,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo test --doc --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
-cargo deny check --locked
+cargo deny --locked check
 cargo shear
 cargo build --release --locked --bin rachibot
 cargo build --profile dist --locked --bin rachibot

@@ -73,7 +73,7 @@ jobs:
         with:
           tool: cargo-deny,cargo-shear
       - name: Run cargo-deny
-        run: cargo deny check --locked
+        run: cargo deny --locked check
       - name: Run cargo-shear
         run: cargo shear
 
