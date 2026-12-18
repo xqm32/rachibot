@@ -98,34 +98,50 @@ pub const fn unix_secs_to_utc_parts(unix_secs: i64) -> (i64, u32, u32, u32, u32,
     (year, m as u32, d as u32, hour, minute, second)
 }
 
-fn format_year_4(year: i64) -> String {
+fn write_year_4(out: &mut String, year: i64) {
+    use std::fmt::Write as _;
     if year < 0 {
-        format!("-{:04}", year.unsigned_abs())
+        let _ = write!(out, "-{:04}", year.unsigned_abs());
     } else {
-        format!("{year:04}")
+        let _ = write!(out, "{year:04}");
     }
 }
 
 /// Formats `unix_secs` as an ISO-8601 UTC timestamp (`"YYYY-MM-DDTHH:MM:SSZ"`).
 pub fn format_utc_iso8601(unix_secs: i64) -> String {
+    use std::fmt::Write as _;
     let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(unix_secs);
-    let y = format_year_4(year);
-    format!("{y}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    let mut out = String::with_capacity(20);
+    write_year_4(&mut out, year);
+    let _ = write!(
+        out,
+        "-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    );
+    out
 }
 
 /// Formats `unix_secs` as `"YYYY-MM-DD"` in UTC.
 pub fn format_utc_date(unix_secs: i64) -> String {
+    use std::fmt::Write as _;
     let (year, month, day, ..) = unix_secs_to_utc_parts(unix_secs);
-    let y = format_year_4(year);
-    format!("{y}-{month:02}-{day:02}")
+    let mut out = String::with_capacity(10);
+    write_year_4(&mut out, year);
+    let _ = write!(out, "-{month:02}-{day:02}");
+    out
 }
 
 /// Formats `unix_secs` as `"YYYY-MM-DD HH:MM:SS"` in UTC+`offset_secs`.
 pub fn format_offset_datetime(unix_secs: i64, offset_secs: i64) -> String {
+    use std::fmt::Write as _;
     let adjusted = unix_secs.saturating_add(offset_secs);
     let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(adjusted);
-    let y = format_year_4(year);
-    format!("{y}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+    let mut out = String::with_capacity(19);
+    write_year_4(&mut out, year);
+    let _ = write!(
+        out,
+        "-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+    );
+    out
 }
 
 /// Formats `unix_secs` as `"YYYY-MM-DD HH:MM:SS"` in `Asia/Shanghai` (UTC+8).
@@ -135,10 +151,13 @@ pub fn format_shanghai_datetime(unix_secs: i64) -> String {
 
 /// Formats `unix_secs` as `"YYYY-MM-DD"` in `Asia/Shanghai` (UTC+8).
 pub fn format_shanghai_date(unix_secs: i64) -> String {
+    use std::fmt::Write as _;
     let (year, month, day, ..) =
         unix_secs_to_utc_parts(unix_secs.saturating_add(SHANGHAI_OFFSET_SECS));
-    let y = format_year_4(year);
-    format!("{y}-{month:02}-{day:02}")
+    let mut out = String::with_capacity(10);
+    write_year_4(&mut out, year);
+    let _ = write!(out, "-{month:02}-{day:02}");
+    out
 }
 
 /// Formats `unix_secs` as `"MM-DD HH:MM"` in `Asia/Shanghai` (UTC+8).
@@ -151,10 +170,14 @@ pub fn format_shanghai_short(unix_secs: i64) -> String {
 /// Formats `unix_secs` into AWS `SigV4` `(x-amz-date, date_stamp)` strings:
 /// `("YYYYMMDDTHHMMSSZ", "YYYYMMDD")`.
 pub fn format_sigv4_timestamps(unix_secs: i64) -> (String, String) {
+    use std::fmt::Write as _;
     let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(unix_secs);
-    let y = format_year_4(year);
-    let date_stamp = format!("{y}{month:02}{day:02}");
-    let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
+    let mut date_stamp = String::with_capacity(8);
+    write_year_4(&mut date_stamp, year);
+    let _ = write!(date_stamp, "{month:02}{day:02}");
+    let mut amz_date = String::with_capacity(16);
+    amz_date.push_str(&date_stamp);
+    let _ = write!(amz_date, "T{hour:02}{minute:02}{second:02}Z");
     (amz_date, date_stamp)
 }
 
@@ -350,116 +373,11 @@ const fn dst_zone(
 }
 
 static WORLD_ZONES: &[ZoneEntry] = &[
-    // Universal
-    fixed_zone("UTC", 0, "UTC"),
-    fixed_zone("GMT", 0, "UTC"),
-    fixed_zone("Etc/UTC", 0, "UTC"),
-    fixed_zone("Etc/GMT", 0, "GMT"),
-    // East / Southeast / South / West Asia
-    fixed_zone("Asia/Shanghai", 16, "CST"),
-    fixed_zone("Asia/Chongqing", 16, "CST"),
-    fixed_zone("Asia/Harbin", 16, "CST"),
-    fixed_zone("Asia/Urumqi", 12, "XJT"),
-    fixed_zone("Asia/Taipei", 16, "CST"),
-    fixed_zone("Asia/Hong_Kong", 16, "HKT"),
-    fixed_zone("Asia/Macau", 16, "MOP"),
-    fixed_zone("Asia/Singapore", 16, "SGT"),
-    fixed_zone("Asia/Kuala_Lumpur", 16, "MYT"),
-    fixed_zone("Asia/Manila", 16, "PHT"),
-    fixed_zone("Asia/Makassar", 16, "WITA"),
-    fixed_zone("Asia/Tokyo", 18, "JST"),
-    fixed_zone("Asia/Seoul", 18, "KST"),
-    fixed_zone("Asia/Pyongyang", 18, "KST"),
-    fixed_zone("Asia/Jayapura", 18, "WIT"),
-    fixed_zone("Asia/Bangkok", 14, "ICT"),
-    fixed_zone("Asia/Ho_Chi_Minh", 14, "ICT"),
-    fixed_zone("Asia/Saigon", 14, "ICT"),
-    fixed_zone("Asia/Jakarta", 14, "WIB"),
-    fixed_zone("Asia/Phnom_Penh", 14, "ICT"),
-    fixed_zone("Asia/Vientiane", 14, "ICT"),
-    fixed_zone("Asia/Yangon", 13, "MMT"),
-    fixed_zone("Asia/Rangoon", 13, "MMT"),
-    fixed_zone("Asia/Dhaka", 12, "BST"),
-    fixed_zone("Asia/Almaty", 10, "AQTT"),
-    fixed_zone("Asia/Tashkent", 10, "UZT"),
-    fixed_zone("Asia/Karachi", 10, "PKT"),
-    fixed_zone("Asia/Kolkata", 11, "IST"),
-    fixed_zone("Asia/Calcutta", 11, "IST"),
-    fixed_zone("Asia/Colombo", 11, "IST"),
-    fixed_zone("Asia/Kabul", 9, "AFT"),
-    fixed_zone("Asia/Dubai", 8, "GST"),
-    fixed_zone("Asia/Muscat", 8, "GST"),
-    fixed_zone("Asia/Baku", 8, "AZT"),
-    fixed_zone("Asia/Tbilisi", 8, "GET"),
-    fixed_zone("Asia/Yerevan", 8, "AMT"),
-    fixed_zone("Asia/Riyadh", 6, "AST"),
-    fixed_zone("Asia/Qatar", 6, "AST"),
-    fixed_zone("Asia/Kuwait", 6, "AST"),
-    fixed_zone("Asia/Baghdad", 6, "AST"),
-    fixed_zone("Asia/Amman", 6, "EET"),
-    fixed_zone("Asia/Vladivostok", 20, "VLAT"),
-    fixed_zone("Asia/Irkutsk", 16, "IRKT"),
-    fixed_zone("Asia/Novosibirsk", 14, "NOVT"),
-    fixed_zone("Asia/Yekaterinburg", 10, "YEKT"),
-    // Europe
-    dst_zone("Europe/London", 0, "GMT", "BST", DstRule::Europe),
-    dst_zone("Europe/Dublin", 0, "GMT", "IST", DstRule::Europe),
-    dst_zone("Europe/Lisbon", 0, "WET", "WEST", DstRule::Europe),
-    dst_zone("Atlantic/Canary", 0, "WET", "WEST", DstRule::Europe),
-    dst_zone("Atlantic/Azores", -2, "AZOT", "AZOST", DstRule::Europe),
-    fixed_zone("Atlantic/Reykjavik", 0, "GMT"),
-    dst_zone("Europe/Paris", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Berlin", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Frankfurt", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Amsterdam", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Brussels", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Zurich", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Vienna", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Rome", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Madrid", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Prague", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Warsaw", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Budapest", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Stockholm", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Oslo", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Copenhagen", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Belgrade", 2, "CET", "CEST", DstRule::Europe),
-    dst_zone("Europe/Athens", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Helsinki", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Bucharest", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Sofia", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Kyiv", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Kiev", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Riga", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Tallinn", 4, "EET", "EEST", DstRule::Europe),
-    dst_zone("Europe/Vilnius", 4, "EET", "EEST", DstRule::Europe),
-    fixed_zone("Europe/Moscow", 6, "MSK"),
-    fixed_zone("Europe/Minsk", 6, "MSK"),
-    fixed_zone("Europe/Istanbul", 6, "TRT"),
-    // Americas
-    dst_zone("America/St_Johns", -7, "NST", "NDT", DstRule::NorthAmerica),
-    dst_zone("America/Halifax", -8, "AST", "ADT", DstRule::NorthAmerica),
-    dst_zone("America/New_York", -10, "EST", "EDT", DstRule::NorthAmerica),
-    dst_zone("America/Toronto", -10, "EST", "EDT", DstRule::NorthAmerica),
-    dst_zone("America/Detroit", -10, "EST", "EDT", DstRule::NorthAmerica),
-    dst_zone("America/Chicago", -12, "CST", "CDT", DstRule::NorthAmerica),
-    dst_zone("America/Winnipeg", -12, "CST", "CDT", DstRule::NorthAmerica),
-    dst_zone("America/Denver", -14, "MST", "MDT", DstRule::NorthAmerica),
-    dst_zone("America/Edmonton", -14, "MST", "MDT", DstRule::NorthAmerica),
-    dst_zone(
-        "America/Los_Angeles",
-        -16,
-        "PST",
-        "PDT",
-        DstRule::NorthAmerica,
-    ),
-    dst_zone(
-        "America/Vancouver",
-        -16,
-        "PST",
-        "PDT",
-        DstRule::NorthAmerica,
-    ),
+    fixed_zone("Africa/Accra", 0, "GMT"),
+    fixed_zone("Africa/Addis_Ababa", 6, "EAT"),
+    fixed_zone("Africa/Johannesburg", 4, "SAST"),
+    fixed_zone("Africa/Lagos", 2, "WAT"),
+    fixed_zone("Africa/Nairobi", 6, "EAT"),
     dst_zone(
         "America/Anchorage",
         -18,
@@ -467,18 +385,97 @@ static WORLD_ZONES: &[ZoneEntry] = &[
         "AKDT",
         DstRule::NorthAmerica,
     ),
-    fixed_zone("America/Phoenix", -14, "MST"),
-    fixed_zone("America/Mexico_City", -12, "CST"),
-    fixed_zone("America/Bogota", -10, "COT"),
-    fixed_zone("America/Lima", -10, "PET"),
-    fixed_zone("America/Caracas", -8, "VET"),
-    fixed_zone("America/Sao_Paulo", -6, "BRT"),
     fixed_zone("America/Argentina/Buenos_Aires", -6, "ART"),
+    fixed_zone("America/Bogota", -10, "COT"),
     fixed_zone("America/Buenos_Aires", -6, "ART"),
-    fixed_zone("America/Montevideo", -6, "UYT"),
-    // Australia & Pacific
+    fixed_zone("America/Caracas", -8, "VET"),
+    dst_zone("America/Chicago", -12, "CST", "CDT", DstRule::NorthAmerica),
+    dst_zone("America/Denver", -14, "MST", "MDT", DstRule::NorthAmerica),
+    dst_zone("America/Detroit", -10, "EST", "EDT", DstRule::NorthAmerica),
+    dst_zone("America/Edmonton", -14, "MST", "MDT", DstRule::NorthAmerica),
+    dst_zone("America/Halifax", -8, "AST", "ADT", DstRule::NorthAmerica),
+    fixed_zone("America/Lima", -10, "PET"),
     dst_zone(
-        "Australia/Sydney",
+        "America/Los_Angeles",
+        -16,
+        "PST",
+        "PDT",
+        DstRule::NorthAmerica,
+    ),
+    fixed_zone("America/Mexico_City", -12, "CST"),
+    fixed_zone("America/Montevideo", -6, "UYT"),
+    dst_zone("America/New_York", -10, "EST", "EDT", DstRule::NorthAmerica),
+    fixed_zone("America/Phoenix", -14, "MST"),
+    fixed_zone("America/Sao_Paulo", -6, "BRT"),
+    dst_zone("America/St_Johns", -7, "NST", "NDT", DstRule::NorthAmerica),
+    dst_zone("America/Toronto", -10, "EST", "EDT", DstRule::NorthAmerica),
+    dst_zone(
+        "America/Vancouver",
+        -16,
+        "PST",
+        "PDT",
+        DstRule::NorthAmerica,
+    ),
+    dst_zone("America/Winnipeg", -12, "CST", "CDT", DstRule::NorthAmerica),
+    fixed_zone("Asia/Almaty", 10, "AQTT"),
+    fixed_zone("Asia/Amman", 6, "EET"),
+    fixed_zone("Asia/Baghdad", 6, "AST"),
+    fixed_zone("Asia/Baku", 8, "AZT"),
+    fixed_zone("Asia/Bangkok", 14, "ICT"),
+    fixed_zone("Asia/Calcutta", 11, "IST"),
+    fixed_zone("Asia/Chongqing", 16, "CST"),
+    fixed_zone("Asia/Colombo", 11, "IST"),
+    fixed_zone("Asia/Dhaka", 12, "BST"),
+    fixed_zone("Asia/Dubai", 8, "GST"),
+    fixed_zone("Asia/Harbin", 16, "CST"),
+    fixed_zone("Asia/Ho_Chi_Minh", 14, "ICT"),
+    fixed_zone("Asia/Hong_Kong", 16, "HKT"),
+    fixed_zone("Asia/Irkutsk", 16, "IRKT"),
+    fixed_zone("Asia/Jakarta", 14, "WIB"),
+    fixed_zone("Asia/Jayapura", 18, "WIT"),
+    fixed_zone("Asia/Kabul", 9, "AFT"),
+    fixed_zone("Asia/Karachi", 10, "PKT"),
+    fixed_zone("Asia/Kolkata", 11, "IST"),
+    fixed_zone("Asia/Kuala_Lumpur", 16, "MYT"),
+    fixed_zone("Asia/Kuwait", 6, "AST"),
+    fixed_zone("Asia/Macau", 16, "MOP"),
+    fixed_zone("Asia/Makassar", 16, "WITA"),
+    fixed_zone("Asia/Manila", 16, "PHT"),
+    fixed_zone("Asia/Muscat", 8, "GST"),
+    fixed_zone("Asia/Novosibirsk", 14, "NOVT"),
+    fixed_zone("Asia/Phnom_Penh", 14, "ICT"),
+    fixed_zone("Asia/Pyongyang", 18, "KST"),
+    fixed_zone("Asia/Qatar", 6, "AST"),
+    fixed_zone("Asia/Rangoon", 13, "MMT"),
+    fixed_zone("Asia/Riyadh", 6, "AST"),
+    fixed_zone("Asia/Saigon", 14, "ICT"),
+    fixed_zone("Asia/Seoul", 18, "KST"),
+    fixed_zone("Asia/Shanghai", 16, "CST"),
+    fixed_zone("Asia/Singapore", 16, "SGT"),
+    fixed_zone("Asia/Taipei", 16, "CST"),
+    fixed_zone("Asia/Tashkent", 10, "UZT"),
+    fixed_zone("Asia/Tbilisi", 8, "GET"),
+    fixed_zone("Asia/Tokyo", 18, "JST"),
+    fixed_zone("Asia/Urumqi", 12, "XJT"),
+    fixed_zone("Asia/Vientiane", 14, "ICT"),
+    fixed_zone("Asia/Vladivostok", 20, "VLAT"),
+    fixed_zone("Asia/Yangon", 13, "MMT"),
+    fixed_zone("Asia/Yekaterinburg", 10, "YEKT"),
+    fixed_zone("Asia/Yerevan", 8, "AMT"),
+    dst_zone("Atlantic/Azores", -2, "AZOT", "AZOST", DstRule::Europe),
+    dst_zone("Atlantic/Canary", 0, "WET", "WEST", DstRule::Europe),
+    fixed_zone("Atlantic/Reykjavik", 0, "GMT"),
+    dst_zone(
+        "Australia/Adelaide",
+        19,
+        "ACST",
+        "ACDT",
+        DstRule::AustraliaSouth,
+    ),
+    fixed_zone("Australia/Brisbane", 20, "AEST"),
+    fixed_zone("Australia/Darwin", 19, "ACST"),
+    dst_zone(
+        "Australia/Hobart",
         20,
         "AEST",
         "AEDT",
@@ -491,33 +488,53 @@ static WORLD_ZONES: &[ZoneEntry] = &[
         "AEDT",
         DstRule::AustraliaSouth,
     ),
+    fixed_zone("Australia/Perth", 16, "AWST"),
     dst_zone(
-        "Australia/Hobart",
+        "Australia/Sydney",
         20,
         "AEST",
         "AEDT",
         DstRule::AustraliaSouth,
     ),
-    dst_zone(
-        "Australia/Adelaide",
-        19,
-        "ACST",
-        "ACDT",
-        DstRule::AustraliaSouth,
-    ),
-    fixed_zone("Australia/Brisbane", 20, "AEST"),
-    fixed_zone("Australia/Darwin", 19, "ACST"),
-    fixed_zone("Australia/Perth", 16, "AWST"),
+    fixed_zone("Etc/GMT", 0, "GMT"),
+    fixed_zone("Etc/UTC", 0, "UTC"),
+    dst_zone("Europe/Amsterdam", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Athens", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Belgrade", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Berlin", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Brussels", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Bucharest", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Budapest", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Copenhagen", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Dublin", 0, "GMT", "IST", DstRule::Europe),
+    dst_zone("Europe/Frankfurt", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Helsinki", 4, "EET", "EEST", DstRule::Europe),
+    fixed_zone("Europe/Istanbul", 6, "TRT"),
+    dst_zone("Europe/Kiev", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Kyiv", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Lisbon", 0, "WET", "WEST", DstRule::Europe),
+    dst_zone("Europe/London", 0, "GMT", "BST", DstRule::Europe),
+    dst_zone("Europe/Madrid", 2, "CET", "CEST", DstRule::Europe),
+    fixed_zone("Europe/Minsk", 6, "MSK"),
+    fixed_zone("Europe/Moscow", 6, "MSK"),
+    dst_zone("Europe/Oslo", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Paris", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Prague", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Riga", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Rome", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Sofia", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Stockholm", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Tallinn", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Vienna", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Vilnius", 4, "EET", "EEST", DstRule::Europe),
+    dst_zone("Europe/Warsaw", 2, "CET", "CEST", DstRule::Europe),
+    dst_zone("Europe/Zurich", 2, "CET", "CEST", DstRule::Europe),
+    fixed_zone("GMT", 0, "UTC"),
     dst_zone("Pacific/Auckland", 24, "NZST", "NZDT", DstRule::NewZealand),
     fixed_zone("Pacific/Fiji", 24, "FJT"),
     fixed_zone("Pacific/Guam", 20, "ChST"),
     fixed_zone("Pacific/Honolulu", -20, "HST"),
-    // Africa
-    fixed_zone("Africa/Johannesburg", 4, "SAST"),
-    fixed_zone("Africa/Lagos", 2, "WAT"),
-    fixed_zone("Africa/Nairobi", 6, "EAT"),
-    fixed_zone("Africa/Addis_Ababa", 6, "EAT"),
-    fixed_zone("Africa/Accra", 0, "GMT"),
+    fixed_zone("UTC", 0, "UTC"),
 ];
 
 fn eval_zone_entry(entry: &ZoneEntry, unix_secs: i64) -> (i64, &'static str) {
@@ -623,11 +640,13 @@ fn parse_etc_gmt(zone: &str) -> Option<(i64, &'static str)> {
 
 /// Computes `(offset_secs, tz_abbr)` for supported city IANA zone names at `unix_secs`.
 pub fn city_utc_offset_secs(zone: &str, unix_secs: i64) -> Option<(i64, &'static str)> {
-    if let Some(entry) = WORLD_ZONES
-        .iter()
-        .find(|z| z.name.eq_ignore_ascii_case(zone))
-    {
-        return Some(eval_zone_entry(entry, unix_secs));
+    if let Ok(idx) = WORLD_ZONES.binary_search_by(|z| {
+        z.name
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(zone.bytes().map(|b| b.to_ascii_lowercase()))
+    }) {
+        return Some(eval_zone_entry(&WORLD_ZONES[idx], unix_secs));
     }
     parse_etc_gmt(zone)
 }
@@ -794,5 +813,14 @@ mod tests {
         let _ = format_utc_iso8601(i64::MAX);
         let _ = city_utc_offset_secs("America/New_York", i64::MIN);
         let _ = city_utc_offset_secs("America/New_York", i64::MAX);
+        assert!(
+            WORLD_ZONES.windows(2).all(|w| {
+                w[0].name
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .lt(w[1].name.bytes().map(|b| b.to_ascii_lowercase()))
+            }),
+            "WORLD_ZONES must remain strictly sorted for binary search"
+        );
     }
 }

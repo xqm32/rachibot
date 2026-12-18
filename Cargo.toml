@@ -3,7 +3,11 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/store",
-    "crates/app",
+    "crates/infra",
+    "crates/skills",
+    "crates/engine",
+    "crates/edge",
+    "crates/rachibot",
 ]
 
 [workspace.package]
@@ -11,6 +15,9 @@ version = "3.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
+description = "Ultra-low-memory Rust AI & utility bot for QQ HTTP/SSE, Telegram, and Discord"
+repository = "https://github.com/xqm32/rachibot"
+readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -35,6 +42,10 @@ too_many_lines = "allow"
 [workspace.dependencies]
 rb-core = { path = "crates/core" }
 rb-store = { path = "crates/store" }
+rb-infra = { path = "crates/infra" }
+rb-skills = { path = "crates/skills" }
+rb-engine = { path = "crates/engine" }
+rb-edge = { path = "crates/edge" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "multipart", "tokio"] }
 base64 = "0.23"
@@ -61,7 +72,7 @@ serde_json = "1"
 serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }
 sha2 = "0.11"
 smallvec = { version = "1", features = ["serde"] }
-socket2 = { version = "0.6", features = ["all"] }
+socket2 = "0.6"
 subtle = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
@@ -75,6 +86,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 webpki-roots = "1"
+zeroize = "1"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -99,6 +111,9 @@ inherits = "dev"
 debug = 0
 incremental = false
 
+[profile.ci.package.libsqlite3-sys]
+opt-level = 0
+
 [profile.ci.package.html5gum]
 opt-level = 0
 
@@ -110,7 +125,7 @@ opt-level = 0
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = false
 codegen-units = 16
 strip = true
 

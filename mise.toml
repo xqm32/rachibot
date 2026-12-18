@@ -6,8 +6,8 @@ description = "Check workspace formatting"
 run = "cargo fmt --all -- --check"
 
 [tasks.check]
-description = "Format check and strict pedantic clippy lints"
-run = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+description = "Format check, strict pedantic clippy lints, and rustdoc check"
+run = 'cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked'
 
 [tasks.test]
 description = "Run workspace unit tests and doctests"

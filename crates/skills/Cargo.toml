@@ -1,0 +1,32 @@
+[package]
+name = "rb-skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+quick-xml.workspace = true
+rb-core.workspace = true
+rb-infra.workspace = true
+rb-store.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+rb-infra = { workspace = true, features = ["test-support"] }

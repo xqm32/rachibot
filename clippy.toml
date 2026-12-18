@@ -1,0 +1,6 @@
+disallowed-methods = [
+    { path = "std::env::var", reason = "centralize environment reads in crates/infra/src/config.rs" },
+    { path = "std::env::var_os", reason = "centralize environment reads in crates/infra/src/config.rs" },
+    { path = "std::env::vars", reason = "centralize environment reads in crates/infra/src/config.rs" },
+    { path = "std::env::vars_os", reason = "centralize environment reads in crates/infra/src/config.rs" },
+]

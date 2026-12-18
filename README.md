@@ -2,16 +2,17 @@
 
 Ultra-low-memory, streaming-first multi-provider AI & utility bot written in Rust (`edition = "2024"`).
 
-Designed for single-container cloud deployment with embedded SQLite (WAL, 1.5 MiB total WAL cache cap, zero Redis sidecar), exposing a unified engine across:
-- **QQ Bot / Fixed HTTP (`POST /`)** — `text/plain`, `application/json`, `X-Images`, and 90s Memos async fallback
+Designed for single-container cloud deployment with embedded SQLite (WAL, coherent 30s `EntriesCache`, zero Redis sidecar), exposing a unified engine across:
+- **QQ Bot / Fixed HTTP (`POST /`)** — clean QQ plain-text formatting by default (`Accept: text/markdown` returns raw Markdown), `application/json`, `X-Images`, and 90s Memos async fallback
 - **`curl` / Streaming HTTP (`POST /` with `Accept: text/event-stream`)** — real-time Server-Sent Events (`delta`, `images`, `done`, `error`)
-- **Telegram Bot (Webhook & Long Polling)** — progressive in-place message editing, Markdown→HTML formatting, inline keyboards, PDF/image attachments, and `/7s` / `/card` rendering
-- **Discord Bot (Gateway v10 + REST)** — progressive message editing, Slash Commands, interactive buttons, replies/attachments, and 2,000-char fence-aware splitting
+- **Telegram Bot (Webhook & Long Polling)** — progressive in-place message editing, upgraded Markdown→HTML formatting (tables, expandable blockquotes, spoilers, 16 KiB HTML cap), inline keyboards, PDF/image attachments, and `/7s` / `/card` rendering
+- **Discord Bot (Gateway v10 + REST)** — progressive fence-closing message editing, Slash Commands, interactive buttons, image embeds, `allowed_mentions` safety, replies/attachments, and 2,000-char fence-aware splitting
 
 ## Quickstart & Owner CLI
 
 ```bash
 mise install
+cp .env.example .env
 
 # Inspect read-only SQLite readiness, schema version, and configured capabilities (never creates or mutates DB, never prints secrets)
 cargo run -p rachibot -- doctor
@@ -67,26 +68,33 @@ Commands use a single whitespace-free header followed by the message:
 
 ## Workspace & Module Architecture
 
+Dependencies follow a strictly acyclic 7-crate DAG enforced by Cargo (non-DAG rules checked in [`crates/rachibot/tests/architecture.rs`](crates/rachibot/tests/architecture.rs)):
+
 ```text
 crates/
-├── core/      (rb-core)         Zero-I/O domain core: ADTs, decentralized `LocaleTable<T>` & stateless `LocaleSelect` i18n (`i18n.rs`), deferred `DomainError`, LL(1) DSL, HTML5, calendar time, lean `ui` primitives (`usage`, `compact_count`, `bar`, `DIVIDER`), `TurnEvent`
-├── store/     (rb-store)        SQLite-native repository (`STRICT` + `WITHOUT ROWID`, dual WAL read/write connections, incremental `auto_vacuum`, transactional `PRAGMA user_version` migrations, typed `entries`/`prefs`/`sessions`/`plugin_kv`)
-└── app/       (rachibot)        Unified application & CLI (`lib.rs` enforces acyclic `config <- infra <- skills <- engine <- edge` DAG) + MiMalloc
-    ├── config.rs                Domain-grouped Config structs with redacted Secret & CapabilitySummary
-    ├── infra/                   `AsyncDb` spawn_blocking SQLite bridge, locale-free pooled HTTP (`public`/`trusted`/`github_api`) + SSRF/DNS guard + shared rustls config, callback HMAC keys, optional OTLP/HTTP traces (`otel.rs`), clients (S3, Memos, Aliyun, Cards), AI providers (`openrouter/`, `deepseek/`, `gemini/`, `opencode.rs`, shared `transport.rs`)
-    ├── skills/                  Compact single-line `registry.rs` (`define_skills!`), `dispatch.rs`, `context.rs` across `core/`, `collab/` (`todo/ai/`), `market/` (`quotes/`), `geek/`, `dev/`, `gaming/` (`hoyo/`)
-    ├── engine/                  Modular prepare, `AsyncDb` persistence, eval, plan, race, guards + atomic Metrics + boundary Locale stamping
-    ├── edge/                    Axum + Hyper HTTP/SSE with dual-stack `[::]` bind & bounded graceful drain, Telegram webhook/polling & Discord Gateway/REST + HMAC callbacks
-    └── testing.rs               In-memory TestApp & shared TLS/HTTP test fixture (#[cfg(test)])
+├── core/      (rb-core)    Zero-I/O ADTs, `locale_text!`, `json_struct!`, `LocaleTable<T>`, deferred `DomainError`, LL(1) DSL, HTML5, DST calendar time, `ui` primitives
+├── store/     (rb-store)   SQLite WAL repository (`STRICT` + `WITHOUT ROWID`, dual reader/writer handles, frozen `user_version` migrations, `EntriesCache` / `CacheLookup<T>`, `entries`/`prefs`/`sessions`/`plugin_kv`)
+├── infra/     (rb-infra)   Centralized `Config`, `AsyncDb` bridge, SSRF-guarded `HttpClients`, OTel traces, S3/Memos/Aliyun/Card clients, unified AI providers (`openrouter/`, `deepseek/`, `gemini/`, `opencode.rs`, `transport.rs`), `test-support` (`MockHttpServer`)
+├── skills/    (rb-skills)  Declarative `define_skills!` registry, `dispatch.rs`, `SkillContext`, closed `CallbackAction`, vertical slices (`core/`, `collab/`, `market/`, `geek/`, `dev/`, `gaming/`)
+├── engine/    (rb-engine)  Streaming-first pipeline (`run_stream`), `OpenCode` route isolation, `prepare`, `eval`, `plan`, single-flight Memos detach `race`, `RandomState`/GCRA/LRU `guards`
+├── edge/      (rb-edge)    Axum + Hyper HTTP/SSE with dual-stack `[::]` bind & bounded graceful drain, Telegram & Discord adapters, shared `common.rs` (`PreviewSink`, `spawn_guarded`, `Backoff`), multi-surface `render/` (`qq`, `telegram`, `discord`, `table`)
+└── rachibot/  (rachibot)   CLI binary (`serve`, `bot`, `exec`, `migrate`, `doctor`), MiMalloc, integration & architecture tests
 ```
 
 ### Extending i18n Languages
 
-Every crate and module owns its own co-located user-facing copy using `LocaleTable<T>` (in `crates/core/src/i18n.rs`) and deferred `LocaleSelect` (`fn(Locale) -> &'static str`) on `DomainError`:
-1. **Add the `Locale` variant**: Update `crates/core/src/i18n.rs` (`Locale` enum, `Locale::ALL`, `Locale::as_str`, `Locale::native_name`, `Locale::parse`), add the new field to `LocaleTable<T>` and `LocaleTable::get`.
-2. **Compiler-guided translation**: The Rust compiler immediately flags every co-located `LocaleTable<T>` and `LocaleSelect` across `rb-core`, `rb-store`, and `rachibot` (`infra/`, `engine/`, `edge/`, `skills/`) that needs the new language.
+Every crate and module owns its own co-located user-facing copy via `locale_text!` (for `&'static str` tables) or `LocaleTable<T>` (in `crates/core/src/i18n.rs`) and deferred `LocaleSelect` on `DomainError`:
+1. **Add the `Locale` variant**: Update `crates/core/src/i18n.rs` (`Locale` enum, `Locale::ALL`, `Locale::as_str`, `Locale::native_name`, `Locale::parse`, `LocaleTable<T>`, `LocaleTable::get`).
+2. **Compiler-guided translation**: `rustc` flags every co-located `locale_text!`, `LocaleTable<T>`, and `LocaleSelect` across the workspace that needs the new language.
+
+### Notes on Breaking Changes & Stability
+
+- **`links` boundary**: The `links` command/tag no longer fetches internal-network or Memos URLs.
+- **Memos compatibility**: Memos HTTP payloads, `PATCH /api/{clean}?updateMask=content`, `GET /api/{clean}`, public URLs, `MEMO_PENDING`, 90s SSE detach (`{"type":"detached","text":"<memo_url>"}`), `#memo` headers (`"📝 {memo_url}\n\n"`), `/xm` plain text, and `POST /memos` returning `404` are preserved unchanged.
 
 ## Environment Variables
+
+See [`.env.example`](.env.example) for a ready-to-copy template.
 
 | Variable | Description | Default |
 |---|---|---|
@@ -127,8 +135,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo test --doc --workspace --all-features --locked
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo deny check --locked
-cargo build --release --locked -p rachibot
-cargo build --profile dist --locked -p rachibot
+cargo shear
+cargo build --release --locked --bin rachibot
+cargo build --profile dist --locked --bin rachibot
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for architecture rules and vulnerability reporting.

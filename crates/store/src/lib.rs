@@ -10,13 +10,16 @@ pub mod plugin_kv;
 pub mod prefs;
 pub mod sessions;
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rb_core::{DomainError, ErrorKind, Result, SessionKey};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -32,14 +35,117 @@ pub use plugin_kv::{KvMutation, Namespace, PluginEntry, RawNamespace, ScopeTx};
 pub use prefs::{PrefsRepo, UserPref};
 pub use sessions::{SessionsRepo, UsageSummary};
 
+const STMT_CACHE_CAPACITY: usize = 64;
+const ENTRIES_CACHE_TTL: Duration = Duration::from_secs(30);
+const ENTRIES_CACHE_MAX: usize = 512;
+const OPTIMIZE_INTERVAL_SECS: i64 = 3600;
+
+trait SessionLookupKey {
+    fn as_pair(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn SessionLookupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn SessionLookupKey + '_ {}
+
+impl Hash for dyn SessionLookupKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_pair().hash(state);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OwnedSessionKey(String, String);
+
+impl SessionLookupKey for OwnedSessionKey {
+    fn as_pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+struct BorrowedSessionKey<'a>(&'a str, &'a str);
+
+impl SessionLookupKey for BorrowedSessionKey<'_> {
+    fn as_pair(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn SessionLookupKey + 'a> for OwnedSessionKey {
+    fn borrow(&self) -> &(dyn SessionLookupKey + 'a) {
+        self
+    }
+}
+
+/// Tri-state coherent cache lookup result distinguishing a cache miss from a cached absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLookup<T> {
+    Miss,
+    Hit(Option<T>),
+}
+
+#[derive(Debug, Default)]
+struct EntriesCache {
+    buckets: [HashMap<String, (Option<String>, Instant)>; 4],
+}
+
+impl EntriesCache {
+    fn get(&self, kind: EntryKind, name: &str, now: Instant) -> CacheLookup<&str> {
+        let Some((val, expires_at)) = self.buckets[kind as usize].get(name) else {
+            return CacheLookup::Miss;
+        };
+        if *expires_at > now {
+            CacheLookup::Hit(val.as_deref())
+        } else {
+            CacheLookup::Miss
+        }
+    }
+
+    fn insert(&mut self, kind: EntryKind, name: &str, value: Option<String>, now: Instant) {
+        let total: usize = self.buckets.iter().map(HashMap::len).sum();
+        if total >= ENTRIES_CACHE_MAX {
+            for map in &mut self.buckets {
+                map.retain(|_, (_, exp)| *exp > now);
+            }
+            let remaining: usize = self.buckets.iter().map(HashMap::len).sum();
+            if remaining >= ENTRIES_CACHE_MAX {
+                for map in &mut self.buckets {
+                    let drop_n = map.len() / 2;
+                    let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
+                    for k in keys {
+                        map.remove(&k);
+                    }
+                }
+            }
+        }
+        let exp = now + ENTRIES_CACHE_TTL;
+        let map = &mut self.buckets[kind as usize];
+        if let Some(slot) = map.get_mut(name) {
+            *slot = (value, exp);
+        } else {
+            map.insert(name.to_string(), (value, exp));
+        }
+    }
+
+    fn remove(&mut self, kind: EntryKind, name: &str) {
+        self.buckets[kind as usize].remove(name);
+    }
+}
+
 #[derive(Debug)]
 struct DbInner {
-    // IMPORTANT: Declare `read_conn` BEFORE `conn` so Rust drops the read-only handle before
-    // closing the read-write handle (`walformat.html §1.4`).
-    read_conn: Option<Mutex<Connection>>,
+    // Declare `read_conn` before `conn` so Rust drops the reader handle before the writer handle.
+    read_conn: Mutex<Option<Connection>>,
     conn: Mutex<Connection>,
+    entries_cache: RwLock<EntriesCache>,
+    entries_cache_gen: AtomicU64,
     clear_seq: AtomicU64,
-    recent_clears: Mutex<HashMap<(String, String), u64>>,
+    recent_clears: Mutex<HashMap<OwnedSessionKey, u64>>,
+    last_optimize_unix: AtomicI64,
     is_memory: bool,
     read_only: bool,
     shutdown_done: AtomicBool,
@@ -50,6 +156,8 @@ impl DbInner {
         if self.shutdown_done.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Release the read-only handle before WAL TRUNCATE so no reader snapshot blocks truncation.
+        *self.read_conn.lock() = None;
         if self.is_memory || self.read_only {
             return;
         }
@@ -84,6 +192,23 @@ pub struct DbStats {
     pub page_size: u64,
     pub page_count: u64,
     pub freelist_count: u64,
+}
+
+fn open_read_only_conn(path: &Path) -> Result<Connection> {
+    let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let read_conn = Connection::open_with_flags(path, read_flags)
+        .map_err(sqlite_err("open read-only sqlite connection"))?;
+    read_conn
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;
+             PRAGMA cache_size = -512;
+             PRAGMA mmap_size = 0;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(sqlite_err("apply read-only sqlite pragmas"))?;
+    read_conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+    Ok(read_conn)
 }
 
 impl Db {
@@ -161,29 +286,20 @@ impl Db {
                 .map_err(sqlite_err("enable incremental auto_vacuum via vacuum"))?;
         }
         let _ = conn.execute_batch("PRAGMA optimize = 0x10012;");
-        conn.set_prepared_statement_cache_capacity(32);
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
 
-        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let read_conn = Connection::open_with_flags(path, read_flags)
-            .map_err(sqlite_err("open read-only sqlite connection"))?;
-        read_conn
-            .execute_batch(
-                "PRAGMA busy_timeout = 5000;
-                 PRAGMA query_only = ON;
-                 PRAGMA cache_size = -512;
-                 PRAGMA mmap_size = 0;
-                 PRAGMA temp_store = MEMORY;",
-            )
-            .map_err(sqlite_err("apply read-only sqlite pragmas"))?;
-        read_conn.set_prepared_statement_cache_capacity(32);
+        let read_conn = open_read_only_conn(path)?;
 
         Ok((
             Self {
                 inner: Arc::new(DbInner {
-                    read_conn: Some(Mutex::new(read_conn)),
+                    read_conn: Mutex::new(Some(read_conn)),
                     conn: Mutex::new(conn),
+                    entries_cache: RwLock::new(EntriesCache::default()),
+                    entries_cache_gen: AtomicU64::new(0),
                     clear_seq: AtomicU64::new(0),
                     recent_clears: Mutex::new(HashMap::new()),
+                    last_optimize_unix: AtomicI64::new(0),
                     is_memory: false,
                     read_only: false,
                     shutdown_done: AtomicBool::new(false),
@@ -210,25 +326,16 @@ impl Db {
                 ));
             }
         }
-        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let read_conn = Connection::open_with_flags(path, read_flags)
-            .map_err(sqlite_err("open read-only sqlite connection"))?;
-        read_conn
-            .execute_batch(
-                "PRAGMA busy_timeout = 5000;
-                 PRAGMA query_only = ON;
-                 PRAGMA cache_size = -512;
-                 PRAGMA mmap_size = 0;
-                 PRAGMA temp_store = MEMORY;",
-            )
-            .map_err(sqlite_err("apply read-only sqlite pragmas"))?;
-        read_conn.set_prepared_statement_cache_capacity(32);
+        let read_conn = open_read_only_conn(path)?;
         Ok(Some(Self {
             inner: Arc::new(DbInner {
-                read_conn: None,
+                read_conn: Mutex::new(None),
                 conn: Mutex::new(read_conn),
+                entries_cache: RwLock::new(EntriesCache::default()),
+                entries_cache_gen: AtomicU64::new(0),
                 clear_seq: AtomicU64::new(0),
                 recent_clears: Mutex::new(HashMap::new()),
+                last_optimize_unix: AtomicI64::new(0),
                 is_memory: false,
                 read_only: true,
                 shutdown_done: AtomicBool::new(false),
@@ -247,14 +354,17 @@ impl Db {
         )
         .map_err(sqlite_err("apply in-memory sqlite pragmas"))?;
         let report = run_schema_migrations(&mut conn)?;
-        conn.set_prepared_statement_cache_capacity(32);
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         Ok((
             Self {
                 inner: Arc::new(DbInner {
-                    read_conn: None,
+                    read_conn: Mutex::new(None),
                     conn: Mutex::new(conn),
+                    entries_cache: RwLock::new(EntriesCache::default()),
+                    entries_cache_gen: AtomicU64::new(0),
                     clear_seq: AtomicU64::new(0),
                     recent_clears: Mutex::new(HashMap::new()),
+                    last_optimize_unix: AtomicI64::new(0),
                     is_memory: true,
                     read_only: false,
                     shutdown_done: AtomicBool::new(false),
@@ -275,6 +385,60 @@ impl Db {
         self.inner.shutdown_inner();
     }
 
+    pub(crate) fn entries_cache_gen(&self) -> u64 {
+        self.inner.entries_cache_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cached_entry(&self, kind: EntryKind, name: &str) -> CacheLookup<String> {
+        let guard = self.inner.entries_cache.read();
+        match guard.get(kind, name, Instant::now()) {
+            CacheLookup::Hit(opt) => CacheLookup::Hit(opt.map(str::to_string)),
+            CacheLookup::Miss => CacheLookup::Miss,
+        }
+    }
+
+    pub(crate) fn cache_entry_if_gen(
+        &self,
+        expected_gen: u64,
+        kind: EntryKind,
+        name: &str,
+        value: Option<String>,
+    ) {
+        if self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        let mut guard = self.inner.entries_cache.write();
+        if self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        guard.insert(kind, name, value, Instant::now());
+    }
+
+    pub(crate) fn cache_entries_if_gen(
+        &self,
+        expected_gen: u64,
+        entries: Vec<(EntryKind, String, Option<String>)>,
+    ) {
+        if entries.is_empty()
+            || self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen
+        {
+            return;
+        }
+        let mut guard = self.inner.entries_cache.write();
+        if self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        let now = Instant::now();
+        for (kind, name, value) in entries {
+            guard.insert(kind, &name, value, now);
+        }
+    }
+
+    pub(crate) fn invalidate_entry(&self, kind: EntryKind, name: &str) {
+        self.inner.entries_cache_gen.fetch_add(1, Ordering::AcqRel);
+        self.inner.entries_cache.write().remove(kind, name);
+    }
+
     pub(crate) fn record_clear_fence(&self, session: SessionKey<'_>) -> u64 {
         let seq = self.inner.clear_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut map = self.inner.recent_clears.lock();
@@ -282,15 +446,22 @@ impl Db {
             let cutoff = seq.saturating_sub(2048);
             map.retain(|_, v| *v > cutoff);
         }
-        map.insert((session.qq.to_string(), session.group.to_string()), seq);
+        map.insert(
+            OwnedSessionKey(session.qq.to_string(), session.group.to_string()),
+            seq,
+        );
         seq
     }
 
     pub(crate) fn current_clear_epoch(&self, session: SessionKey<'_>) -> u64 {
+        if self.inner.clear_seq.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let key = BorrowedSessionKey(session.qq, session.group);
         self.inner
             .recent_clears
             .lock()
-            .get(&(session.qq.to_string(), session.group.to_string()))
+            .get(&key as &dyn SessionLookupKey)
             .copied()
             .unwrap_or(0)
     }
@@ -304,13 +475,13 @@ impl Db {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
-        if let Some(read_conn) = &self.inner.read_conn {
-            let mut guard = read_conn.lock();
-            f(&mut guard)
-        } else {
-            let mut guard = self.inner.conn.lock();
-            f(&mut guard)
+        let mut read_guard = self.inner.read_conn.lock();
+        if let Some(conn) = read_guard.as_mut() {
+            return f(conn);
         }
+        drop(read_guard);
+        let mut guard = self.inner.conn.lock();
+        f(&mut guard)
     }
 
     /// Zero-cost repository for logical entries & revision trails (`entries`, `entry_revisions`).
@@ -435,54 +606,64 @@ impl Db {
         const MAX_GLOBAL_REVISIONS: i64 = 5_000;
         const FREELIST_VACUUM_THRESHOLD: i64 = 32;
 
-        let (has_expired, has_excess_revisions) = self.with_read_conn(|conn| {
+        let (has_sess, has_usage, has_kv, has_excess_revisions) = self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT
-                        EXISTS(SELECT 1 FROM sessions WHERE expires_at <= ?1)
-                        OR EXISTS(SELECT 1 FROM session_usage WHERE expires_at <= ?1)
-                        OR EXISTS(SELECT 1 FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1),
-                        EXISTS(SELECT 1 FROM entry_revisions ORDER BY id DESC LIMIT 1 OFFSET 5000)",
+                        EXISTS(SELECT 1 FROM sessions WHERE expires_at <= ?1),
+                        EXISTS(SELECT 1 FROM session_usage WHERE expires_at <= ?1),
+                        EXISTS(SELECT 1 FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1),
+                        (SELECT COUNT(*) FROM entry_revisions) > 5000",
                 )
                 .map_err(sqlite_err("prepare check expired rows"))?;
             stmt.query_row(params![now_unix], |row| {
-                Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
             })
             .map_err(sqlite_err("check expired rows"))
         })?;
-        if !has_expired && !has_excess_revisions {
+        let mut active = [has_sess, has_usage, has_kv];
+        if !active.iter().any(|&v| v) && !has_excess_revisions {
             return Ok(0);
         }
 
         let mut deleted_expired = 0usize;
-        if has_expired {
+        if active.iter().any(|&v| v) {
             let batch_queries = [
                 "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at <= ?1 LIMIT 500)",
                 "DELETE FROM session_usage WHERE (user_id, group_id) IN (SELECT user_id, group_id FROM session_usage WHERE expires_at <= ?1 LIMIT 500)",
                 "DELETE FROM plugin_kv WHERE (ns, scope, key) IN (SELECT ns, scope, key FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1 LIMIT 500)",
             ];
-            loop {
-                let chunk_deleted = self.with_conn(|conn| {
+            while active.iter().any(|&v| v) {
+                let (chunk_deleted, next_active) = self.with_conn(|conn| {
                     let tx = conn
                         .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(sqlite_err("begin purge_expired chunk"))?;
                     let mut chunk = 0usize;
-                    for sql in batch_queries {
+                    let mut still = [false; 3];
+                    for (idx, sql) in batch_queries.iter().enumerate() {
+                        if !active[idx] {
+                            continue;
+                        }
                         let mut stmt = tx
                             .prepare_cached(sql)
                             .map_err(sqlite_err("prepare purge expired chunk"))?;
-                        chunk += stmt
+                        let n = stmt
                             .execute(params![now_unix])
                             .map_err(sqlite_err("purge expired chunk"))?;
+                        chunk += n;
+                        still[idx] = n >= BATCH_SIZE;
                     }
                     tx.commit()
                         .map_err(sqlite_err("commit purge_expired chunk"))?;
-                    Ok(chunk)
+                    Ok((chunk, still))
                 })?;
                 deleted_expired += chunk_deleted;
-                if chunk_deleted < BATCH_SIZE {
-                    break;
-                }
+                active = next_active;
             }
         }
 
@@ -529,6 +710,8 @@ impl Db {
         }
 
         if deleted_expired > 0 || trimmed_revs > 0 {
+            let last_opt = self.inner.last_optimize_unix.load(Ordering::Relaxed);
+            let run_optimize = now_unix.saturating_sub(last_opt) >= OPTIMIZE_INTERVAL_SECS;
             let _ = self.with_conn(|conn| {
                 let freelist: i64 = conn
                     .pragma_query_value(None, "freelist_count", |r| r.get(0))
@@ -536,8 +719,13 @@ impl Db {
                 if freelist > FREELIST_VACUUM_THRESHOLD {
                     let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
                 }
-                let _ = conn
-                    .execute_batch("PRAGMA optimize = 0x10012; PRAGMA wal_checkpoint(PASSIVE);");
+                if run_optimize {
+                    let _ = conn.execute_batch("PRAGMA optimize = 0x10012;");
+                    self.inner
+                        .last_optimize_unix
+                        .store(now_unix, Ordering::Relaxed);
+                }
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                 Ok(())
             });
         }
@@ -696,7 +884,7 @@ mod tests {
         assert_eq!(prefixed[0].name, "fast");
         assert_eq!(prefixed[1].name, "fast_pro");
 
-        let resolved = entries.resolve_alias(&["fast".to_string()], 42).unwrap();
+        let resolved = entries.resolve_alias("fast", 42).unwrap();
         assert_eq!(resolved.target_spec, "gemini/gemini-2.5-flash");
         assert_eq!(resolved.chain, vec!["fast", "g", "gemini/gemini-2.5-flash"]);
 
@@ -706,9 +894,7 @@ mod tests {
         entries
             .set(EntryKind::Alias, "loop_b", "loop_a", "u1", 5)
             .unwrap();
-        let err = entries
-            .resolve_alias(&["loop_a".to_string()], 42)
-            .unwrap_err();
+        let err = entries.resolve_alias("loop_a", 42).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.render(Locale::En).contains("Cycle detected"));
         assert!(err.render(Locale::Zh).contains("循环引用"));
@@ -727,10 +913,7 @@ mod tests {
                 role: Role::User,
                 parts: [
                     Part::Text(Arc::from(format!("turn-{i}:{huge}"))),
-                    Part::File {
-                        url: "https://example.com/a.png".to_string(),
-                        media_type: "image/png".to_string(),
-                    },
+                    Part::file("https://example.com/a.png", "image/png"),
                 ]
                 .into_iter()
                 .collect(),

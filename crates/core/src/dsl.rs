@@ -3,33 +3,29 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use smallvec::{SmallVec, smallvec};
 use url::Url;
 
 use crate::error::{DomainError, ErrorKind, Result};
-use crate::i18n::{Locale, LocaleTable};
+use crate::i18n::Locale;
 
-struct DslText {
-    context_format: &'static str,
-    context_range: &'static str,
-    header_too_long: &'static str,
-    too_many_tags: &'static str,
-}
-
-static TEXT: LocaleTable<DslText> = LocaleTable {
-    zh: &DslText {
-        context_format: "上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下",
-        context_range: "上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下",
-        header_too_long: "指令头过长（最多 4096 字节）\n示例：/x/g<10> 总结一下",
-        too_many_tags: "指令标签过多（最多 64 个）\n示例：/x/g<10> 总结一下",
+crate::locale_text!(TEXT (DslText) => {
+    context_format: {
+        zh: "上下文长度格式有误，请使用 <数字>（0~42）\n示例：/x/g<10> 总结一下",
+        en: "Invalid context length format; use <N> (0-42)\nExample: /x/g<10> summarize",
     },
-    en: &DslText {
-        context_format: "Invalid context length format; use <N> (0-42)\nExample: /x/g<10> summarize",
-        context_range: "Context length must be between 0 and 42\nExample: /x/g<10> summarize",
-        header_too_long: "Command header is too long (max 4096 bytes)\nExample: /x/g<10> summarize",
-        too_many_tags: "Too many directive tags (max 64)\nExample: /x/g<10> summarize",
+    context_range: {
+        zh: "上下文长度需在 0~42 之间\n示例：/x/g<10> 总结一下",
+        en: "Context length must be between 0 and 42\nExample: /x/g<10> summarize",
     },
-};
+    header_too_long: {
+        zh: "指令头过长（最多 4096 字节）\n示例：/x/g<10> 总结一下",
+        en: "Command header is too long (max 4096 bytes)\nExample: /x/g<10> summarize",
+    },
+    too_many_tags: {
+        zh: "指令标签过多（最多 64 个）\n示例：/x/g<10> 总结一下",
+        en: "Too many directive tags (max 64)\nExample: /x/g<10> summarize",
+    },
+});
 use crate::media::{normalize_mime, strip_data_url_prefix};
 use crate::types::{Part, Request};
 
@@ -85,20 +81,20 @@ impl BuiltinTag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagEntry {
     pub key: String,
-    pub values: SmallVec<[String; 2]>,
+    pub values: Vec<String>,
     pub has_bare: bool,
 }
 
 /// Ordered collection of unique tag keys and optional `#key:value` parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagSet {
-    entries: SmallVec<[TagEntry; 4]>,
+    entries: Vec<TagEntry>,
 }
 
 impl TagSet {
     pub fn new() -> Self {
         Self {
-            entries: SmallVec::new(),
+            entries: Vec::new(),
         }
     }
 
@@ -227,13 +223,13 @@ impl TagSet {
 /// Builder for constructing a [`TagSet`].
 #[derive(Debug, Default)]
 pub struct TagSetBuilder {
-    entries: SmallVec<[TagEntry; 4]>,
+    entries: Vec<TagEntry>,
 }
 
 impl TagSetBuilder {
     pub fn new() -> Self {
         Self {
-            entries: SmallVec::new(),
+            entries: Vec::new(),
         }
     }
 
@@ -260,7 +256,7 @@ impl TagSetBuilder {
         }
         self.entries.push(TagEntry {
             key: key.to_string(),
-            values: SmallVec::new(),
+            values: Vec::new(),
             has_bare: false,
         });
         let last = self.entries.len() - 1;
@@ -371,7 +367,6 @@ pub struct Invocation {
     pub image: String,
     pub attachment: Option<Part>,
     pub name: String,
-    pub chain: SmallVec<[String; 2]>,
     pub tags: TagSet,
     pub context: ContextDirective,
     pub escaped: bool,
@@ -478,7 +473,6 @@ pub fn parse(req: Request) -> Result<Invocation> {
         image: req.image,
         attachment,
         name: String::new(),
-        chain: smallvec![String::new()],
         tags: TagSet::new(),
         context: ContextDirective::Off,
         escaped: false,
@@ -549,7 +543,6 @@ pub fn parse(req: Request) -> Result<Invocation> {
     }
 
     inv.escaped = inv.tags.has_bare("");
-    inv.chain = smallvec![inv.name.clone()];
     inv.msg = tail.to_string();
     inv.raw_msg = raw_msg;
     Ok(inv)
@@ -563,19 +556,13 @@ fn parse_attachment(raw_url: &str, data: Option<bytes::Bytes>, mime_type: &str) 
         if ct.is_empty() {
             ct = "application/octet-stream".to_string();
         }
-        return Some(Part::InlineFile {
-            data: bytes,
-            media_type: ct,
-        });
+        return Some(Part::inline_file(bytes, ct));
     }
     let img = raw_url.trim();
     if !img.is_empty()
         && let Some(media_type) = parse_supported_image_url(img, mime_type)
     {
-        return Some(Part::File {
-            url: img.to_string(),
-            media_type,
-        });
+        return Some(Part::file(img, media_type));
     }
     None
 }
@@ -696,30 +683,30 @@ fn parse_non_neg_digits(s: &str) -> Option<u32> {
 
 /// Extracts deduplicated `http://` / `https://` URLs from `ref_text` followed by `msg`,
 /// balancing parentheses and trimming trailing sentence punctuation without regex.
-pub fn extract_urls(ref_text: &str, msg: &str) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
-    let mut seen: Option<HashSet<String>> = None;
+pub fn extract_urls<'a>(ref_text: &'a str, msg: &'a str) -> Vec<String> {
+    let mut urls: Vec<&'a str> = Vec::new();
+    let mut seen: Option<HashSet<&'a str>> = None;
     for src in [ref_text, msg] {
         if src.is_empty() {
             continue;
         }
         scan_urls(src, |u| {
             if let Some(set) = seen.as_mut() {
-                if set.insert(u.to_string()) {
-                    urls.push(u.to_string());
+                if set.insert(u) {
+                    urls.push(u);
                 }
-            } else if !urls.iter().any(|existing| existing == u) {
-                urls.push(u.to_string());
+            } else if !urls.contains(&u) {
+                urls.push(u);
                 if urls.len() > 8 {
-                    seen = Some(urls.iter().cloned().collect());
+                    seen = Some(urls.iter().copied().collect());
                 }
             }
         });
     }
-    urls
+    urls.into_iter().map(str::to_string).collect()
 }
 
-fn scan_urls(src: &str, mut emit: impl FnMut(&str)) {
+fn scan_urls<'a>(src: &'a str, mut emit: impl FnMut(&'a str)) {
     let mut i = 0;
     while let Some(rest_slice) = src.get(i..) {
         let Some(rel_http) = rest_slice.find(['h', 'H']) else {

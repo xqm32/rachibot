@@ -1,0 +1,97 @@
+//! HTTP (QQ fixed protocol, `curl` SSE, webhooks), Telegram, and Discord Bot delivery adapters.
+
+pub mod common;
+pub mod discord;
+#[cfg(test)]
+mod fuzz_tests;
+pub mod http;
+pub mod render;
+pub mod telegram;
+#[cfg(test)]
+mod testing;
+
+use std::sync::Arc;
+
+use rb_core::{DomainError, Result};
+use rb_engine::Engine;
+use tokio_util::sync::CancellationToken;
+
+use crate::discord::DiscordBot;
+use crate::telegram::TelegramBot;
+
+/// Spawns a signal listener cancelling `cancel` on `SIGINT` or Unix `SIGTERM`.
+pub fn spawn_shutdown_listener(cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to install SIGTERM handler");
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+        tracing::info!("shutdown signal received");
+        cancel.cancel();
+    });
+}
+
+/// Starts the Axum HTTP server (`GET /`, `GET /readyz`, `POST /`, webhooks) and Discord Gateway
+/// when `DISCORD_BOT_TOKEN` is configured.
+pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
+    http::serve(engine, cancel).await
+}
+
+/// Starts standalone polling / gateway bot runner(s) (`BOT_TOKEN` and/or `DISCORD_BOT_TOKEN`).
+pub async fn run_bot(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
+    let has_tg = engine.config().telegram.configured();
+    let has_dc = engine.config().discord.configured();
+    match (has_tg, has_dc) {
+        (true, true) => {
+            let tg = Arc::new(TelegramBot::new(Arc::clone(&engine)));
+            let dc = Arc::new(DiscordBot::new(engine));
+            let tg_cancel = cancel.child_token();
+            let dc_cancel = cancel.child_token();
+            let mut tg_fut = Box::pin(tg.run_polling(tg_cancel.clone()));
+            let mut dc_fut = Box::pin(dc.run_gateway(dc_cancel.clone()));
+            tokio::select! {
+                r1 = &mut tg_fut => {
+                    dc_cancel.cancel();
+                    let r2 = dc_fut.await;
+                    r1?;
+                    r2
+                }
+                r2 = &mut dc_fut => {
+                    tg_cancel.cancel();
+                    let r1 = tg_fut.await;
+                    r2?;
+                    r1
+                }
+            }
+        }
+        (true, false) => {
+            let tg = Arc::new(TelegramBot::new(engine));
+            Box::pin(tg.run_polling(cancel)).await
+        }
+        (false, true) => {
+            let dc = Arc::new(DiscordBot::new(engine));
+            Box::pin(dc.run_gateway(cancel)).await
+        }
+        (false, false) => Err(DomainError::unavailable(
+            "neither BOT_TOKEN nor DISCORD_BOT_TOKEN is set",
+        )),
+    }
+}

@@ -9,45 +9,46 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smallvec::SmallVec;
 
 use crate::error::{DomainError, ErrorKind, Result};
-use crate::i18n::LocaleTable;
 use crate::media::truncate_bytes_utf8;
 
-struct TargetText {
-    invalid_model_target: &'static str,
-    invalid_model_path: &'static str,
-    empty_model_name: &'static str,
-    gemini_model_empty: &'static str,
-    deepseek_model_empty: &'static str,
-    openrouter_model_empty: &'static str,
-    opencode_model_format: &'static str,
-    agent_model_empty: &'static str,
-    jev_model_empty: &'static str,
-}
-
-static TEXT: LocaleTable<TargetText> = LocaleTable {
-    zh: &TargetText {
-        invalid_model_target: "模型配置无效，请检查 set 别名设置",
-        invalid_model_path: "模型路径格式无效：{path}",
-        empty_model_name: "模型名不能为空",
-        gemini_model_empty: "Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro",
-        deepseek_model_empty: "DeepSeek 模型名不能为空\n示例：deepseek/deepseek-flash",
-        openrouter_model_empty: "OpenRouter 模型名不能为空\n示例：openrouter/deepseek/deepseek-r1",
-        opencode_model_format: "OpenCode 模型格式需为 opencode/<provider>/<model>",
-        agent_model_empty: "Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4",
-        jev_model_empty: "Jev 决策模型名不能为空\n示例：jev/openai/gpt-5",
+crate::locale_text!(TEXT (TargetText) => {
+    invalid_model_target: {
+        zh: "模型配置无效，请检查 set 别名设置",
+        en: "Invalid model target; check your set alias settings",
     },
-    en: &TargetText {
-        invalid_model_target: "Invalid model target; check your set alias settings",
-        invalid_model_path: "Invalid model path format: {path}",
-        empty_model_name: "Model name cannot be empty",
-        gemini_model_empty: "Gemini model name cannot be empty\nExample: gemini/gemini-2.5-pro",
-        deepseek_model_empty: "DeepSeek model name cannot be empty\nExample: deepseek/deepseek-flash",
-        openrouter_model_empty: "OpenRouter model name cannot be empty\nExample: openrouter/deepseek/deepseek-r1",
-        opencode_model_format: "OpenCode target must be opencode/<provider>/<model>",
-        agent_model_empty: "Agent model name cannot be empty\nExample: agent/anthropic/claude-sonnet-4",
-        jev_model_empty: "Jev decision model name cannot be empty\nExample: jev/openai/gpt-5",
+    invalid_model_path: {
+        zh: "模型路径格式无效：{path}",
+        en: "Invalid model path format: {path}",
     },
-};
+    empty_model_name: {
+        zh: "模型名不能为空",
+        en: "Model name cannot be empty",
+    },
+    gemini_model_empty: {
+        zh: "Gemini 模型名不能为空\n示例：gemini/gemini-2.5-pro",
+        en: "Gemini model name cannot be empty\nExample: gemini/gemini-2.5-pro",
+    },
+    deepseek_model_empty: {
+        zh: "DeepSeek 模型名不能为空\n示例：deepseek/deepseek-flash",
+        en: "DeepSeek model name cannot be empty\nExample: deepseek/deepseek-flash",
+    },
+    openrouter_model_empty: {
+        zh: "OpenRouter 模型名不能为空\n示例：openrouter/deepseek/deepseek-r1",
+        en: "OpenRouter model name cannot be empty\nExample: openrouter/deepseek/deepseek-r1",
+    },
+    opencode_model_format: {
+        zh: "OpenCode 模型格式需为 opencode/<provider>/<model>",
+        en: "OpenCode target must be opencode/<provider>/<model>",
+    },
+    agent_model_empty: {
+        zh: "Agent 模型名不能为空\n示例：agent/anthropic/claude-sonnet-4",
+        en: "Agent model name cannot be empty\nExample: agent/anthropic/claude-sonnet-4",
+    },
+    jev_model_empty: {
+        zh: "Jev 决策模型名不能为空\n示例：jev/openai/gpt-5",
+        en: "Jev decision model name cannot be empty\nExample: jev/openai/gpt-5",
+    },
+});
 
 /// Maximum UTF-8 byte length kept for each persisted `Part::Text` in conversation history.
 pub const MAX_HISTORY_TEXT_BYTES: usize = 8192;
@@ -90,7 +91,7 @@ pub struct Request {
         skip_serializing_if = "String::is_empty"
     )]
     pub group: String,
-    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
+    #[serde(skip)]
     pub surface: Surface,
     #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub msg: String,
@@ -128,17 +129,30 @@ pub struct ActionButton {
     pub data: String,
 }
 
+/// Semantic text format carried by [`Reply::Text`] and [`Reply::Images`].
+///
+/// Surfaces render `Markdown` natively (HTML on Telegram, clean text on QQ HTTP, Markdown on Discord)
+/// while keeping `Plain` outputs (e.g., `/xm`, `cron`, `echo`, `kv`) completely verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextFormat {
+    #[default]
+    Plain,
+    Markdown,
+}
+
 /// Unified result produced by a skill or the AI engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     Text {
         text: Cow<'static, str>,
         buttons: Vec<Vec<ActionButton>>,
+        format: TextFormat,
     },
     Json(serde_json::Value),
     Images {
         urls: Vec<String>,
         text: String,
+        format: TextFormat,
     },
 }
 
@@ -147,6 +161,15 @@ impl Reply {
         Self::Text {
             text: text.into(),
             buttons: Vec::new(),
+            format: TextFormat::Plain,
+        }
+    }
+
+    pub fn markdown(text: impl Into<Cow<'static, str>>) -> Self {
+        Self::Text {
+            text: text.into(),
+            buttons: Vec::new(),
+            format: TextFormat::Markdown,
         }
     }
 
@@ -157,16 +180,32 @@ impl Reply {
         Self::Text {
             text: text.into(),
             buttons,
+            format: TextFormat::Plain,
         }
+    }
+
+    pub fn images(urls: Vec<String>, text: String) -> Self {
+        Self::Images {
+            urls,
+            text,
+            format: TextFormat::Plain,
+        }
+    }
+
+    pub fn images_with_format(urls: Vec<String>, text: String, format: TextFormat) -> Self {
+        Self::Images { urls, text, format }
     }
 
     /// Extracts a plain-text representation suitable for text-only surfaces (e.g., Memos).
     pub fn plain_text(&self) -> Cow<'_, str> {
         match self {
             Self::Text { text, .. } => Cow::Borrowed(text.as_ref()),
-            Self::Images { urls, text } => {
-                let urls_joined = urls.join("\n");
+            Self::Images { urls, text, .. } => {
                 let txt = text.trim();
+                if txt.is_empty() && urls.len() == 1 {
+                    return Cow::Borrowed(urls[0].as_str());
+                }
+                let urls_joined = urls.join("\n");
                 if txt.is_empty() {
                     Cow::Owned(urls_joined)
                 } else if urls_joined.is_empty() {
@@ -221,17 +260,45 @@ impl Role {
     }
 }
 
+/// Remote file attachment referenced by URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePart {
+    pub url: String,
+    pub media_type: String,
+}
+
+/// In-memory binary attachment payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineFilePart {
+    pub data: Bytes,
+    pub media_type: String,
+}
+
 /// A single multimodal content part inside a [`Message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Part {
     Text(Arc<str>),
-    File { url: String, media_type: String },
-    InlineFile { data: Bytes, media_type: String },
+    File(Box<FilePart>),
+    InlineFile(Box<InlineFilePart>),
 }
 
 impl Part {
     pub fn text(s: impl Into<Arc<str>>) -> Self {
         Self::Text(s.into())
+    }
+
+    pub fn file(url: impl Into<String>, media_type: impl Into<String>) -> Self {
+        Self::File(Box::new(FilePart {
+            url: url.into(),
+            media_type: media_type.into(),
+        }))
+    }
+
+    pub fn inline_file(data: Bytes, media_type: impl Into<String>) -> Self {
+        Self::InlineFile(Box::new(InlineFilePart {
+            data,
+            media_type: media_type.into(),
+        }))
     }
 }
 
@@ -256,17 +323,17 @@ impl Serialize for Part {
                 st.serialize_field("text", text.as_ref())?;
                 st.end()
             }
-            Self::File { url, media_type } => {
-                let fields = 2 + usize::from(!media_type.is_empty());
+            Self::File(file) => {
+                let fields = 2 + usize::from(!file.media_type.is_empty());
                 let mut st = serializer.serialize_struct("Part", fields)?;
                 st.serialize_field("type", "file")?;
-                st.serialize_field("url", url)?;
-                if !media_type.is_empty() {
-                    st.serialize_field("mediaType", media_type)?;
+                st.serialize_field("url", &file.url)?;
+                if !file.media_type.is_empty() {
+                    st.serialize_field("mediaType", &file.media_type)?;
                 }
                 st.end()
             }
-            Self::InlineFile { .. } => {
+            Self::InlineFile(_) => {
                 // Binary uploads are never persisted inline into history.
                 let mut st = serializer.serialize_struct("Part", 2)?;
                 st.serialize_field("type", "text")?;
@@ -282,10 +349,7 @@ impl<'de> Deserialize<'de> for Part {
         let wp = WirePartDe::deserialize(deserializer)?;
         match wp.kind.as_ref() {
             "text" => Ok(Self::Text(Arc::from(wp.text.as_ref()))),
-            "file" => Ok(Self::File {
-                url: wp.url,
-                media_type: wp.media_type,
-            }),
+            "file" => Ok(Self::file(wp.url, wp.media_type)),
             other => Err(serde::de::Error::custom(format!(
                 "unknown message part type {other:?}"
             ))),
@@ -297,7 +361,7 @@ impl<'de> Deserialize<'de> for Part {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
     pub role: Role,
-    pub parts: SmallVec<[Part; 2]>,
+    pub parts: SmallVec<[Part; 1]>,
 }
 
 impl Message {
@@ -315,7 +379,7 @@ impl Message {
                         Arc::from(trimmed)
                     }));
                 }
-                Part::File { .. } | Part::InlineFile { .. } => {
+                Part::File(_) | Part::InlineFile(_) => {
                     out_parts.push(Part::Text(Arc::from("[attachment omitted from history]")));
                 }
             }
@@ -332,7 +396,7 @@ struct MessageWireDe<'a> {
     #[serde(borrow)]
     role: Cow<'a, str>,
     #[serde(default)]
-    parts: SmallVec<[Part; 2]>,
+    parts: SmallVec<[Part; 1]>,
 }
 
 impl<'de> Deserialize<'de> for Message {
@@ -723,7 +787,14 @@ pub enum TurnEvent {
     Delta(String),
     ImageUploaded(String),
     Detached { memo_url: String },
-    Done(Reply),
+    Done(Box<Reply>),
+}
+
+impl TurnEvent {
+    /// Wraps a terminal [`Reply`] on the heap so streaming `Delta` slots stay compact.
+    pub fn done(reply: Reply) -> Self {
+        Self::Done(Box::new(reply))
+    }
 }
 
 #[cfg(test)]

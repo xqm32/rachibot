@@ -26,56 +26,82 @@ static TEXT: LocaleTable<UiText> = LocaleTable {
 /// Light box-drawing rule that renders cleanly across QQ, Telegram, and Discord.
 pub const DIVIDER: &str = "────────";
 
+/// Zero-allocation proportional-font progress bar clamped to `[0, 1]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Bar {
+    filled: usize,
+    width: usize,
+}
+
+impl Bar {
+    /// Constructs a [`Bar`] with ratio clamped to `[0, 1]`.
+    pub fn new(ratio: f64, width: usize) -> Self {
+        let clamped = if ratio.is_nan() || ratio < 0.0 {
+            0.0
+        } else if ratio > 1.0 {
+            1.0
+        } else {
+            ratio
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let filled = ((clamped * width as f64).round() as usize).min(width);
+        Self { filled, width }
+    }
+}
+
+impl std::fmt::Display for Bar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for _ in 0..self.filled {
+            f.write_str("▰")?;
+        }
+        for _ in self.filled..self.width {
+            f.write_str("▱")?;
+        }
+        Ok(())
+    }
+}
+
 /// Renders an equal-cell proportional-font progress bar clamped to `[0, 1]`.
 pub fn bar(ratio: f64, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let clamped = if ratio.is_nan() || ratio < 0.0 {
-        0.0
-    } else if ratio > 1.0 {
-        1.0
-    } else {
-        ratio
-    };
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let filled = ((clamped * width as f64).round() as usize).min(width);
+    let b = Bar::new(ratio, width);
     let mut out = String::with_capacity(width * 3);
-    for _ in 0..filled {
-        out.push('▰');
-    }
-    for _ in filled..width {
-        out.push('▱');
-    }
+    let _ = write!(out, "{b}");
     out
 }
 
-/// Formats counts using locale-natural units (`万`/`亿` vs `k`/`m`).
+/// Formats counts using locale-natural units (`万`/`亿` vs `k`/`m`), supporting negative values.
 pub fn compact_count(loc: Locale, n: i64) -> String {
+    let abs = n.unsigned_abs();
+    let sign = if n < 0 { "-" } else { "" };
     #[allow(clippy::cast_precision_loss)]
     if TEXT.get(loc).use_cjk_units {
-        if n >= 99_995_000 {
-            return format!("{:.1}亿", n as f64 / 100_000_000.0);
+        if abs >= 99_995_000 {
+            return format!("{sign}{:.1}亿", abs as f64 / 100_000_000.0);
         }
-        if n >= 10_000 {
-            return format!("{:.1}万", n as f64 / 10_000.0);
+        if abs >= 10_000 {
+            return format!("{sign}{:.1}万", abs as f64 / 10_000.0);
         }
         return n.to_string();
     }
     compact_metric(n)
 }
 
-/// Formats developer metrics (GitHub stars/forks) uniformly as `k`/`m`.
+/// Formats developer metrics (GitHub stars/forks) uniformly as `k`/`m`, supporting negative values.
 pub fn compact_metric(n: i64) -> String {
+    let abs = n.unsigned_abs();
+    let sign = if n < 0 { "-" } else { "" };
     #[allow(clippy::cast_precision_loss)]
-    if n >= 999_950 {
-        format!("{:.1}m", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
+    if abs >= 999_950 {
+        format!("{sign}{:.1}m", abs as f64 / 1_000_000.0)
+    } else if abs >= 1_000 {
+        format!("{sign}{:.1}k", abs as f64 / 1_000.0)
     } else {
         n.to_string()
     }
@@ -129,10 +155,13 @@ mod tests {
     #[test]
     fn formatting_primitives() {
         assert_eq!(bar(0.5, 4), "▰▰▱▱");
+        assert_eq!(format!("{}", Bar::new(0.25, 4)), "▰▱▱▱");
         assert_eq!(compact_count(Locale::Zh, 15_000), "1.5万");
+        assert_eq!(compact_count(Locale::Zh, -15_000), "-1.5万");
         assert_eq!(compact_count(Locale::Zh, 99_995_000), "1.0亿");
         assert_eq!(compact_count(Locale::En, 15_000), "15.0k");
         assert_eq!(compact_metric(999_950), "1.0m");
+        assert_eq!(compact_metric(-2_500), "-2.5k");
         assert_eq!(
             pack_button_rows(vec![1, 2, 3, 4, 5], 2),
             vec![vec![1, 2], vec![3, 4], vec![5]]

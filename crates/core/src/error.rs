@@ -347,17 +347,12 @@ impl DomainError {
             }
             ErrorMessage::Raw(raw) => {
                 if !raw.is_empty() {
-                    match extract_error_message(raw) {
-                        Cow::Borrowed(s) if !s.is_empty() => return Cow::Borrowed(s),
-                        Cow::Owned(s) if !s.is_empty() => return Cow::Owned(s),
-                        _ => {}
-                    }
+                    return Cow::Borrowed(raw);
                 }
                 if let Some(src) = &self.0.source {
                     let src_str = src.to_string();
-                    let extracted = extract_error_message(&src_str);
-                    if !extracted.is_empty() {
-                        return Cow::Owned(extracted.into_owned());
+                    if !src_str.is_empty() {
+                        return Cow::Owned(src_str);
                     }
                 }
                 Cow::Borrowed(self.0.kind.label())

@@ -10,6 +10,32 @@ use serde::de::DeserializeOwned;
 
 use crate::{Db, next_prefix_bound, sqlite_err};
 
+const SQL_GET: &str = "SELECT value FROM plugin_kv
+     WHERE ns = ?1 AND scope = ?2 AND key = ?3
+       AND (expires_at IS NULL OR expires_at > ?4)";
+const SQL_UPSERT: &str = "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT(ns, scope, key) DO UPDATE SET
+       value      = excluded.value,
+       updated_at = excluded.updated_at,
+       expires_at = excluded.expires_at";
+const SQL_DELETE: &str = "DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2 AND key = ?3";
+const SQL_DELETE_SCOPE: &str = "DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2";
+const SQL_LIST_SCOPE: &str = "SELECT key, value, updated_at, expires_at
+     FROM plugin_kv
+     WHERE ns = ?1 AND scope = ?2
+       AND (expires_at IS NULL OR expires_at > ?3)
+     ORDER BY key ASC LIMIT ?4";
+
+fn map_plugin_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginEntry> {
+    Ok(PluginEntry {
+        key: row.get(0)?,
+        value: row.get(1)?,
+        updated_at: row.get(2)?,
+        expires_at: row.get(3)?,
+    })
+}
+
 /// Raw entry returned from `plugin_kv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginEntry {
@@ -39,11 +65,7 @@ impl<'a> RawNamespace<'a> {
     pub fn get(&self, scope: &str, key: &str, now_unix: i64) -> Result<Option<String>> {
         self.db.with_read_conn(|conn| {
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT value FROM plugin_kv
-                     WHERE ns = ?1 AND scope = ?2 AND key = ?3
-                       AND (expires_at IS NULL OR expires_at > ?4)",
-                )
+                .prepare_cached(SQL_GET)
                 .map_err(sqlite_err("prepare plugin_kv get"))?;
             stmt.query_row(params![self.ns, scope, key, now_unix], |row| row.get(0))
                 .optional()
@@ -62,14 +84,7 @@ impl<'a> RawNamespace<'a> {
     ) -> Result<()> {
         self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare_cached(
-                    "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(ns, scope, key) DO UPDATE SET
-                       value      = excluded.value,
-                       updated_at = excluded.updated_at,
-                       expires_at = excluded.expires_at",
-                )
+                .prepare_cached(SQL_UPSERT)
                 .map_err(sqlite_err("prepare plugin_kv set"))?;
             stmt.execute(params![self.ns, scope, key, value, now_unix, expires_at])
                 .map_err(sqlite_err("plugin_kv set"))?;
@@ -81,7 +96,7 @@ impl<'a> RawNamespace<'a> {
     pub fn delete(&self, scope: &str, key: &str) -> Result<bool> {
         self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2 AND key = ?3")
+                .prepare_cached(SQL_DELETE)
                 .map_err(sqlite_err("prepare plugin_kv delete"))?;
             let n = stmt
                 .execute(params![self.ns, scope, key])
@@ -94,7 +109,7 @@ impl<'a> RawNamespace<'a> {
     pub fn delete_scope(&self, scope: &str) -> Result<usize> {
         self.db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2")
+                .prepare_cached(SQL_DELETE_SCOPE)
                 .map_err(sqlite_err("prepare plugin_kv delete_scope"))?;
             stmt.execute(params![self.ns, scope])
                 .map_err(sqlite_err("plugin_kv delete_scope"))
@@ -119,66 +134,47 @@ impl<'a> RawNamespace<'a> {
         }
         let capped = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
         self.db.with_read_conn(|conn| {
-            let mut out = Vec::new();
-            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PluginEntry> {
-                Ok(PluginEntry {
-                    key: row.get(0)?,
-                    value: row.get(1)?,
-                    updated_at: row.get(2)?,
-                    expires_at: row.get(3)?,
-                })
-            };
-            if prefix.is_empty() {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT key, value, updated_at, expires_at
-                         FROM plugin_kv
-                         WHERE ns = ?1 AND scope = ?2
-                           AND (expires_at IS NULL OR expires_at > ?3)
-                         ORDER BY key ASC LIMIT ?4",
-                    )
-                    .map_err(sqlite_err("prepare plugin_kv list_scope"))?;
-                let rows = stmt
-                    .query_map(params![self.ns, scope, now_unix, capped], map_row)
-                    .map_err(sqlite_err("query plugin_kv list_scope"))?;
-                for r in rows {
-                    out.push(r.map_err(sqlite_err("read plugin_kv row"))?);
-                }
+            let (sql, bound) = if prefix.is_empty() {
+                (SQL_LIST_SCOPE, None)
             } else if let Some(upper) = next_prefix_bound(prefix) {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT key, value, updated_at, expires_at
-                         FROM plugin_kv
-                         WHERE ns = ?1 AND scope = ?2 AND key >= ?3 AND key < ?4
-                           AND (expires_at IS NULL OR expires_at > ?5)
-                         ORDER BY key ASC LIMIT ?6",
-                    )
-                    .map_err(sqlite_err("prepare plugin_kv list_prefix"))?;
-                let rows = stmt
-                    .query_map(
-                        params![self.ns, scope, prefix, upper, now_unix, capped],
-                        map_row,
-                    )
-                    .map_err(sqlite_err("query plugin_kv list_prefix"))?;
-                for r in rows {
-                    out.push(r.map_err(sqlite_err("read plugin_kv row"))?);
-                }
+                (
+                    "SELECT key, value, updated_at, expires_at
+                     FROM plugin_kv
+                     WHERE ns = ?1 AND scope = ?2 AND key >= ?3 AND key < ?4
+                       AND (expires_at IS NULL OR expires_at > ?5)
+                     ORDER BY key ASC LIMIT ?6",
+                    Some(upper),
+                )
             } else {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT key, value, updated_at, expires_at
-                         FROM plugin_kv
-                         WHERE ns = ?1 AND scope = ?2 AND key >= ?3
-                           AND (expires_at IS NULL OR expires_at > ?4)
-                         ORDER BY key ASC LIMIT ?5",
-                    )
-                    .map_err(sqlite_err("prepare plugin_kv list_tail"))?;
-                let rows = stmt
-                    .query_map(params![self.ns, scope, prefix, now_unix, capped], map_row)
-                    .map_err(sqlite_err("query plugin_kv list_tail"))?;
-                for r in rows {
-                    out.push(r.map_err(sqlite_err("read plugin_kv row"))?);
-                }
+                (
+                    "SELECT key, value, updated_at, expires_at
+                     FROM plugin_kv
+                     WHERE ns = ?1 AND scope = ?2 AND key >= ?3
+                       AND (expires_at IS NULL OR expires_at > ?4)
+                     ORDER BY key ASC LIMIT ?5",
+                    None,
+                )
+            };
+            let mut stmt = conn
+                .prepare_cached(sql)
+                .map_err(sqlite_err("prepare plugin_kv list_prefix"))?;
+            let rows = if prefix.is_empty() {
+                stmt.query_map(params![self.ns, scope, now_unix, capped], map_plugin_entry)
+            } else if let Some(upper) = bound {
+                stmt.query_map(
+                    params![self.ns, scope, prefix, upper, now_unix, capped],
+                    map_plugin_entry,
+                )
+            } else {
+                stmt.query_map(
+                    params![self.ns, scope, prefix, now_unix, capped],
+                    map_plugin_entry,
+                )
+            }
+            .map_err(sqlite_err("query plugin_kv list_prefix"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(sqlite_err("read plugin_kv row"))?);
             }
             Ok(out)
         })
@@ -223,11 +219,7 @@ impl<'a> RawNamespace<'a> {
                 .map_err(sqlite_err("begin plugin_kv update_raw"))?;
             let current: Option<String> = {
                 let mut sel = tx
-                    .prepare_cached(
-                        "SELECT value FROM plugin_kv
-                         WHERE ns = ?1 AND scope = ?2 AND key = ?3
-                           AND (expires_at IS NULL OR expires_at > ?4)",
-                    )
+                    .prepare_cached(SQL_GET)
                     .map_err(sqlite_err("prepare select plugin_kv update_raw"))?;
                 sel.query_row(params![self.ns, scope, key, now_unix], |row| row.get(0))
                     .optional()
@@ -237,23 +229,14 @@ impl<'a> RawNamespace<'a> {
             match mutation {
                 Some(Some(next_val)) => {
                     let mut up = tx
-                        .prepare_cached(
-                            "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                             ON CONFLICT(ns, scope, key) DO UPDATE SET
-                               value      = excluded.value,
-                               updated_at = excluded.updated_at,
-                               expires_at = excluded.expires_at",
-                        )
+                        .prepare_cached(SQL_UPSERT)
                         .map_err(sqlite_err("prepare upsert plugin_kv update_raw"))?;
                     up.execute(params![self.ns, scope, key, next_val, now_unix, expires_at])
                         .map_err(sqlite_err("upsert plugin_kv update_raw"))?;
                 }
                 Some(None) => {
                     let mut del = tx
-                        .prepare_cached(
-                            "DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2 AND key = ?3",
-                        )
+                        .prepare_cached(SQL_DELETE)
                         .map_err(sqlite_err("prepare delete plugin_kv update_raw"))?;
                     del.execute(params![self.ns, scope, key])
                         .map_err(sqlite_err("delete plugin_kv update_raw"))?;
@@ -279,24 +262,13 @@ impl ScopeTx<'_, '_> {
     pub fn list_scope(&self) -> Result<Vec<PluginEntry>> {
         let mut stmt = self
             .tx
-            .prepare_cached(
-                "SELECT key, value, updated_at, expires_at
-                 FROM plugin_kv
-                 WHERE ns = ?1 AND scope = ?2
-                   AND (expires_at IS NULL OR expires_at > ?3)
-                 ORDER BY key ASC
-                 LIMIT 1000",
-            )
+            .prepare_cached(SQL_LIST_SCOPE)
             .map_err(sqlite_err("prepare scope_tx list_scope"))?;
         let rows = stmt
-            .query_map(params![self.ns, self.scope, self.now_unix], |row| {
-                Ok(PluginEntry {
-                    key: row.get(0)?,
-                    value: row.get(1)?,
-                    updated_at: row.get(2)?,
-                    expires_at: row.get(3)?,
-                })
-            })
+            .query_map(
+                params![self.ns, self.scope, self.now_unix, 1_000_i64],
+                map_plugin_entry,
+            )
             .map_err(sqlite_err("query scope_tx list_scope"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -308,14 +280,7 @@ impl ScopeTx<'_, '_> {
     pub fn set(&self, key: &str, value: &str, expires_at: Option<i64>) -> Result<()> {
         let mut stmt = self
             .tx
-            .prepare_cached(
-                "INSERT INTO plugin_kv (ns, scope, key, value, updated_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(ns, scope, key) DO UPDATE SET
-                   value      = excluded.value,
-                   updated_at = excluded.updated_at,
-                   expires_at = excluded.expires_at",
-            )
+            .prepare_cached(SQL_UPSERT)
             .map_err(sqlite_err("prepare scope_tx set"))?;
         stmt.execute(params![
             self.ns,
@@ -332,7 +297,7 @@ impl ScopeTx<'_, '_> {
     pub fn delete(&self, key: &str) -> Result<bool> {
         let mut stmt = self
             .tx
-            .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2 AND key = ?3")
+            .prepare_cached(SQL_DELETE)
             .map_err(sqlite_err("prepare scope_tx delete"))?;
         let n = stmt
             .execute(params![self.ns, self.scope, key])
@@ -343,7 +308,7 @@ impl ScopeTx<'_, '_> {
     pub fn delete_scope(&self) -> Result<usize> {
         let mut stmt = self
             .tx
-            .prepare_cached("DELETE FROM plugin_kv WHERE ns = ?1 AND scope = ?2")
+            .prepare_cached(SQL_DELETE_SCOPE)
             .map_err(sqlite_err("prepare scope_tx delete_scope"))?;
         stmt.execute(params![self.ns, self.scope])
             .map_err(sqlite_err("scope_tx delete_scope"))

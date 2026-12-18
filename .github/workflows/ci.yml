@@ -39,7 +39,7 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
           CARGO_INCREMENTAL: "0"
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc --workspace --no-deps --all-features --locked
 
   test:
     runs-on: ubuntu-latest

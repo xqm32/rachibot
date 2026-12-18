@@ -30,6 +30,7 @@ deny = [
   { name = "openssl-sys", wrappers = [] },
   { name = "native-tls", wrappers = [] },
   { name = "ring", wrappers = [] },
+  { name = "regex", wrappers = [] },
 ]
 
 [sources]

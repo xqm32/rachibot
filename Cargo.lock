@@ -1572,43 +1572,21 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 name = "rachibot"
 version = "3.0.0"
 dependencies = [
- "axum",
- "base64",
- "bytes",
  "clap",
  "futures-util",
- "hmac",
- "hyper",
- "hyper-util",
- "memchr",
  "mimalloc",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "parking_lot",
- "quick-xml",
  "rb-core",
+ "rb-edge",
+ "rb-engine",
+ "rb-infra",
+ "rb-skills",
  "rb-store",
- "reqwest",
- "rustls",
  "serde",
- "serde-saphyr",
  "serde_json",
- "sha2",
  "smallvec",
- "socket2",
- "subtle",
  "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
  "tokio-util",
- "tower",
- "tower-http",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "url",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1688,6 +1666,108 @@ dependencies = [
  "smallvec",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "rb-edge"
+version = "3.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rb-core",
+ "rb-engine",
+ "rb-infra",
+ "rb-skills",
+ "rb-store",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "rb-engine"
+version = "3.0.0"
+dependencies = [
+ "futures-util",
+ "parking_lot",
+ "rb-core",
+ "rb-infra",
+ "rb-skills",
+ "rb-store",
+ "smallvec",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "rb-infra"
+version = "3.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "futures-util",
+ "hmac",
+ "memchr",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "parking_lot",
+ "quick-xml",
+ "rb-core",
+ "rb-store",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2",
+ "smallvec",
+ "subtle",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "url",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "rb-skills"
+version = "3.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "futures-util",
+ "quick-xml",
+ "rb-core",
+ "rb-infra",
+ "rb-store",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,582 @@
+//! Stage-1 command/pattern and Stage-2 tag dispatch for compiled [`SkillId`]s.
+
+use rb_core::dsl::Invocation;
+use rb_core::i18n::Locale;
+use rb_core::media::split_first_word;
+use rb_core::{DomainError, ErrorKind, Result, locale_text};
+use tracing::Instrument as _;
+
+use crate::context::{SkillContext, SkillOutcome, TriggerKind};
+use crate::registry::SkillId;
+use crate::{dev, market};
+use rb_infra::Runtime;
+
+const PATTERN_COMMAND_PREFIXES: &[&str] = &["fx"];
+
+locale_text!(CALLBACK_TEXT (CallbackText) => {
+    not_owner: {
+        zh: "只能操作你自己的待办按钮",
+        en: "You can only use your own Todo action buttons",
+    },
+});
+
+fn is_valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+/// Closed typed action decoded from an interactive button callback payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackAction {
+    VoteCast {
+        option: usize,
+    },
+    VoteStatus,
+    TodoComplete {
+        group_mode: bool,
+        id: i64,
+        owner: Option<String>,
+    },
+    TodoList {
+        group_mode: bool,
+        owner: Option<String>,
+    },
+    LogPresign {
+        index: usize,
+    },
+    HistoryRollback {
+        target: String,
+        version: i64,
+    },
+}
+
+impl CallbackAction {
+    /// Returns `true` for follow-up callbacks that deliver a separate message rather than editing in-place.
+    #[must_use]
+    pub const fn is_followup(&self) -> bool {
+        matches!(self, Self::LogPresign { .. })
+    }
+
+    /// Validates button ownership (for personal Todo lists) and lowers the action into its safe
+    /// command string, returning `Ok(None)` for `TodoComplete` (handled directly by [`complete_todo_callback`]).
+    /// Server-side admin gating for `HistoryRollback` is enforced by `history rollback`.
+    pub fn into_verified_command(self, qq: &str, loc: Locale) -> Result<Option<String>> {
+        match self {
+            Self::VoteCast { option } => Ok(Some(format!("vote {option}"))),
+            Self::VoteStatus => Ok(Some("vote status".to_string())),
+            Self::TodoList { group_mode, owner } => {
+                if !group_mode
+                    && let Some(o) = owner.as_deref()
+                    && o != qq
+                {
+                    return Err(DomainError::i18n(ErrorKind::Forbidden, |l| {
+                        CALLBACK_TEXT.get(l).not_owner
+                    })
+                    .with_locale(loc));
+                }
+                Ok(Some(if group_mode {
+                    "todo group".to_string()
+                } else {
+                    "todo".to_string()
+                }))
+            }
+            Self::LogPresign { index } => Ok(Some(format!("log {index}"))),
+            Self::HistoryRollback { target, version } => {
+                Ok(Some(format!("history {target} rollback {version}")))
+            }
+            Self::TodoComplete { .. } => Ok(None),
+        }
+    }
+}
+
+/// Returns `true` when `word` matches a registered Stage-1 command, Stage-2 tag, or pattern command.
+pub fn is_known_command(word: &str) -> bool {
+    SkillId::from_trigger(word).is_some()
+        || SkillId::from_tag(word).is_some()
+        || PATTERN_COMMAND_PREFIXES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(word))
+}
+
+/// Decodes interactive button callback payloads into a typed [`CallbackAction`].
+pub fn decode_callback_action(data: &str) -> Option<CallbackAction> {
+    if let Some(arg) = data.strip_prefix("v:") {
+        if arg == "status" {
+            return Some(CallbackAction::VoteStatus);
+        }
+        let option = arg.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        return Some(CallbackAction::VoteCast { option });
+    }
+    if let Some(rest) = data.strip_prefix("t:") {
+        if rest == "ls" {
+            return Some(CallbackAction::TodoList {
+                group_mode: false,
+                owner: None,
+            });
+        }
+        if let Some(owner) = rest.strip_prefix("ls:") {
+            return is_valid_token(owner).then(|| CallbackAction::TodoList {
+                group_mode: false,
+                owner: Some(owner.to_string()),
+            });
+        }
+        let (id_str, owner) = rest.strip_prefix("d:")?.split_once(':')?;
+        let id = id_str.parse::<i64>().ok().filter(|&n| n > 0)?;
+        return is_valid_token(owner).then(|| CallbackAction::TodoComplete {
+            group_mode: false,
+            id,
+            owner: Some(owner.to_string()),
+        });
+    }
+    if let Some(rest) = data.strip_prefix("tg:") {
+        if rest == "ls" {
+            return Some(CallbackAction::TodoList {
+                group_mode: true,
+                owner: None,
+            });
+        }
+        let id = rest
+            .strip_prefix("d:")?
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)?;
+        return Some(CallbackAction::TodoComplete {
+            group_mode: true,
+            id,
+            owner: None,
+        });
+    }
+    if let Some(idx_str) = data.strip_prefix("log:") {
+        let index = idx_str.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        return Some(CallbackAction::LogPresign { index });
+    }
+    if let Some(rest) = data.strip_prefix("hr:") {
+        let (ver_str, raw_key) = rest.split_once(':')?;
+        let version = ver_str.parse::<i64>().ok().filter(|&v| v > 0)?;
+        if !is_valid_token(raw_key) {
+            return None;
+        }
+        return Some(CallbackAction::HistoryRollback {
+            target: raw_key.to_string(),
+            version,
+        });
+    }
+    None
+}
+
+/// Resolves a Stage-1 command trigger by first word without allocating or touching I/O.
+pub fn lookup_trigger_for_message(msg: &str) -> Option<(SkillId, &str, &str)> {
+    let (first, arg) = split_first_word(msg);
+    if first.is_empty() {
+        return None;
+    }
+    SkillId::from_trigger(first).map(|id| (id, first, arg))
+}
+
+async fn run_skill(skill: SkillId, ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let span = tracing::info_span!("skill.run", skill = skill.name());
+    skill.run(ctx).instrument(span).await
+}
+
+async fn dispatch_pattern_skills(ctx: SkillContext<'_>, msg: &str) -> Result<SkillOutcome> {
+    if let Some(quotes) = market::quotes::parse_market_query(msg) {
+        return market::quotes::run_quotes(ctx, &quotes).await;
+    }
+    if let Some(fx_q) = market::fx::parse_fx_query(msg) {
+        return market::fx::run_fx(ctx, &fx_q).await;
+    }
+    let trimmed = msg.trim();
+    if !ctx.inv.context.enabled()
+        && ctx.inv.ref_text.trim().is_empty()
+        && ctx.inv.attachment.is_none()
+        && dev::registry::is_http_cat_code(trimmed)
+    {
+        return ctx.reply(dev::registry::http_cat_url(trimmed));
+    }
+    Ok(SkillOutcome::Pass)
+}
+
+/// Dispatches a Stage-1 command message (`first_word rest`), then pattern-based fallbacks when no
+/// model route is specified, returning [`SkillOutcome::Pass`] when unclaimed.
+pub async fn dispatch_message(
+    rt: &Runtime,
+    inv: &Invocation,
+    pref: &rb_store::UserPref,
+    msg: &str,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<SkillOutcome> {
+    if let Some((skill, word, arg)) = lookup_trigger_for_message(msg) {
+        return run_skill(
+            skill,
+            SkillContext {
+                rt,
+                inv,
+                pref,
+                trigger: TriggerKind::Command { word, arg },
+                locale,
+                now_unix,
+            },
+        )
+        .await;
+    }
+    if inv.name.is_empty() {
+        let ctx = SkillContext {
+            rt,
+            inv,
+            pref,
+            trigger: TriggerKind::Command { word: "", arg: msg },
+            locale,
+            now_unix,
+        };
+        return dispatch_pattern_skills(ctx, msg).await;
+    }
+    Ok(SkillOutcome::Pass)
+}
+
+/// Executes a Stage-2 enricher tag (e.g., `"links"`), returning [`SkillOutcome::Pass`] if unregistered.
+pub async fn dispatch_tag(
+    tag: &str,
+    rt: &Runtime,
+    inv: &Invocation,
+    pref: &rb_store::UserPref,
+    msg: &str,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<SkillOutcome> {
+    let Some(skill) = SkillId::from_tag(tag) else {
+        return Ok(SkillOutcome::Pass);
+    };
+    run_skill(
+        skill,
+        SkillContext {
+            rt,
+            inv,
+            pref,
+            trigger: TriggerKind::Tag {
+                name: tag,
+                arg: msg,
+            },
+            locale,
+            now_unix,
+        },
+    )
+    .await
+}
+
+/// Unified Extension Host hook running Stage-1 commands/patterns and concurrent Stage-2 `#tag` enrichers.
+pub async fn intercept_turn(
+    rt: &Runtime,
+    inv: &Invocation,
+    pref: &rb_store::UserPref,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<SkillOutcome> {
+    let mut patch = crate::PromptPatch::default();
+    let (stage1, stage1_skill) = if inv.name.is_empty() {
+        let s1 = dispatch_message(rt, inv, pref, &inv.msg, locale, now_unix).await?;
+        let executed = if matches!(s1, SkillOutcome::Pass) {
+            None
+        } else {
+            lookup_trigger_for_message(&inv.msg).map(|(s, ..)| s)
+        };
+        (s1, executed)
+    } else if let Some((skill, word, arg)) = lookup_trigger_for_message(&inv.msg)
+        && skill.supports_prefixed_model()
+    {
+        let s1 = run_skill(
+            skill,
+            SkillContext {
+                rt,
+                inv,
+                pref,
+                trigger: TriggerKind::Command { word, arg },
+                locale,
+                now_unix,
+            },
+        )
+        .await?;
+        let executed = (!matches!(s1, SkillOutcome::Pass)).then_some(skill);
+        (s1, executed)
+    } else {
+        (SkillOutcome::Pass, None)
+    };
+    match stage1 {
+        SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
+        SkillOutcome::Prompt(p) => patch.merge(*p),
+        SkillOutcome::Pass => {}
+    }
+
+    let base_msg = patch
+        .msg_override
+        .as_deref()
+        .unwrap_or(&inv.msg)
+        .to_string();
+    let mut seen_skills = Vec::<SkillId>::new();
+    if let Some(s) = stage1_skill {
+        seen_skills.push(s);
+    }
+    let tag_futs: Vec<_> = inv
+        .tags
+        .keys()
+        .filter(|tag| {
+            let Some(skill) = SkillId::from_tag(tag) else {
+                return false;
+            };
+            if seen_skills.contains(&skill) {
+                return false;
+            }
+            seen_skills.push(skill);
+            true
+        })
+        .map(|tag| dispatch_tag(tag, rt, inv, pref, &base_msg, locale, now_unix))
+        .collect();
+    if !tag_futs.is_empty() {
+        for res in futures_util::future::join_all(tag_futs).await {
+            match res? {
+                SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
+                SkillOutcome::Prompt(p) => patch.merge(*p),
+                SkillOutcome::Pass => {}
+            }
+        }
+    }
+
+    Ok(if patch.is_empty() {
+        SkillOutcome::Pass
+    } else {
+        SkillOutcome::prompt(patch)
+    })
+}
+
+/// Extension Host hook appending passive inline context (such as `$TICKER` live quotes) to `patch`.
+pub async fn enrich_inline_context(
+    rt: &Runtime,
+    msg: &str,
+    locale: Locale,
+    patch: &mut crate::PromptPatch,
+) {
+    const MAX_ENRICH_TICKERS: usize = 5;
+    let inline_tickers = market::quotes::extract_market_tokens(msg, MAX_ENRICH_TICKERS);
+    if !inline_tickers.is_empty()
+        && let Some(block) =
+            market::quotes::format_inline_market_context(&rt.http, locale, &inline_tickers).await
+    {
+        patch.extra_parts.push(rb_core::Part::text(block));
+    }
+}
+
+/// Extension Host hook rendering the bare `>` context-memory status panel.
+pub async fn inspect_bare_context(
+    rt: &Runtime,
+    inv: &Invocation,
+    pref: &rb_store::UserPref,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<rb_core::Reply> {
+    crate::core::pref::inspect_context_async(&rt.db, inv, Some(pref), locale, now_unix).await
+}
+
+/// Extension Host hook completing an interactive Todo button callback without blocking the async reactor.
+pub async fn complete_todo_callback(
+    rt: std::sync::Arc<Runtime>,
+    qq: String,
+    group: String,
+    group_mode: bool,
+    id: i64,
+    owner: Option<String>,
+) -> Result<rb_core::Reply> {
+    if !group_mode && owner.as_deref().is_none_or(|o| o.is_empty() || o != qq) {
+        let qq_loc = qq.clone();
+        let group_loc = group.clone();
+        let loc = rt
+            .db
+            .read(move |db| {
+                Ok(db
+                    .prefs()
+                    .effective(rb_core::SessionKey {
+                        qq: &qq_loc,
+                        group: &group_loc,
+                    })
+                    .ok()
+                    .and_then(|p| p.lang)
+                    .unwrap_or_default())
+            })
+            .await
+            .unwrap_or_default();
+        return Err(
+            DomainError::i18n(ErrorKind::Forbidden, |l| CALLBACK_TEXT.get(l).not_owner)
+                .with_locale(loc),
+        );
+    }
+
+    rt.db
+        .write(move |db| {
+            let loc = db
+                .prefs()
+                .effective(rb_core::SessionKey {
+                    qq: &qq,
+                    group: &group,
+                })
+                .ok()
+                .and_then(|p| p.lang)
+                .unwrap_or_default();
+            crate::collab::todo::complete_from_button(
+                db,
+                &qq,
+                &group,
+                group_mode,
+                id,
+                loc,
+                rb_core::time::now_unix_secs(),
+            )
+        })
+        .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::registry::SkillCategory;
+
+    #[test]
+    fn static_dispatch_table_has_unique_triggers_and_tags() {
+        let mut seen_triggers = HashSet::new();
+        let mut seen_tags = HashSet::new();
+        for &skill in SkillId::ALL {
+            assert_ne!(skill.name(), "");
+            for &trig in skill.triggers() {
+                assert!(
+                    seen_triggers.insert(trig),
+                    "duplicate skill trigger {trig:?}"
+                );
+                assert_eq!(SkillId::from_trigger(trig), Some(skill));
+            }
+            for &tag in skill.tags() {
+                assert!(seen_tags.insert(tag), "duplicate skill tag {tag:?}");
+                assert_eq!(SkillId::from_tag(tag), Some(skill));
+            }
+        }
+        assert_eq!(SkillId::from_trigger("HELP"), Some(SkillId::Help));
+        assert_eq!(SkillId::Help.category(), SkillCategory::Basic);
+        for &skill in SkillId::ALL {
+            for &loc in rb_core::i18n::Locale::ALL {
+                assert_ne!(skill.summary(loc).trim(), "");
+            }
+        }
+        assert!(is_known_command("m"));
+        assert!(is_known_command("fx"));
+        assert!(is_known_command("hoyo"));
+        assert!(is_known_command("todo"));
+        assert!(is_known_command("clear"));
+        assert!(is_known_command("context"));
+        assert!(is_known_command("ls"));
+        assert!(is_known_command("status"));
+        assert!(!is_known_command("list"));
+        assert!(!is_known_command("features"));
+        assert!(!is_known_command("enable"));
+        assert!(!is_known_command("disable"));
+        assert!(!is_known_command("nonexistent"));
+        assert_eq!(SkillId::from_trigger("?"), Some(SkillId::Help));
+        assert_eq!(SkillId::from_trigger("B站"), Some(SkillId::Bilibili));
+        assert_eq!(SkillId::from_trigger("b站"), Some(SkillId::Bilibili));
+        assert!(is_known_command("B站"));
+        assert_eq!(SkillId::from_trigger("💰💰"), Some(SkillId::Balance));
+        assert_eq!(SkillId::from_tag("LINKS"), Some(SkillId::Links));
+        assert_eq!(
+            lookup_trigger_for_message("models llama").map(|x| x.0),
+            Some(SkillId::Models)
+        );
+        assert_eq!(lookup_trigger_for_message("list models llama"), None);
+        assert_eq!(lookup_trigger_for_message("你好"), None);
+        assert_eq!(SkillId::from_trigger("nonexistent"), None);
+        assert_eq!(decode_callback_action("t:d:3"), None);
+        assert_eq!(
+            decode_callback_action("t:d:3:u1"),
+            Some(CallbackAction::TodoComplete {
+                group_mode: false,
+                id: 3,
+                owner: Some("u1".to_string()),
+            })
+        );
+        assert_eq!(
+            decode_callback_action("t:ls:u1"),
+            Some(CallbackAction::TodoList {
+                group_mode: false,
+                owner: Some("u1".to_string()),
+            })
+        );
+        assert_eq!(
+            decode_callback_action("t:ls"),
+            Some(CallbackAction::TodoList {
+                group_mode: false,
+                owner: None,
+            })
+        );
+        assert_eq!(
+            decode_callback_action("tg:d:7"),
+            Some(CallbackAction::TodoComplete {
+                group_mode: true,
+                id: 7,
+                owner: None,
+            })
+        );
+        assert_eq!(
+            decode_callback_action("tg:ls"),
+            Some(CallbackAction::TodoList {
+                group_mode: true,
+                owner: None,
+            })
+        );
+        assert_eq!(
+            decode_callback_action("v:2"),
+            Some(CallbackAction::VoteCast { option: 2 })
+        );
+        assert_eq!(
+            decode_callback_action("v:status"),
+            Some(CallbackAction::VoteStatus)
+        );
+        assert_eq!(
+            decode_callback_action("log:1"),
+            Some(CallbackAction::LogPresign { index: 1 })
+        );
+        assert_eq!(
+            decode_callback_action("hr:1:#sys"),
+            Some(CallbackAction::HistoryRollback {
+                target: "#sys".to_string(),
+                version: 1,
+            })
+        );
+        assert_eq!(decode_callback_action("cmd:set /x /g"), None);
+        assert_eq!(decode_callback_action("fcmd:log 1"), None);
+    }
+
+    #[tokio::test]
+    async fn intercept_turn_deduplicates_stage2_skill_tags() {
+        let rt = rb_infra::test_support::test_runtime().unwrap();
+        let inv = rb_core::dsl::parse(rb_core::Request {
+            msg: "#links#LINKS hello".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = intercept_turn(
+            &rt,
+            &inv,
+            &rb_store::UserPref::default(),
+            Locale::En,
+            1_796_947_200,
+        )
+        .await
+        .unwrap();
+        match out {
+            SkillOutcome::Prompt(p) => {
+                assert_eq!(p.consumed_tags, vec!["cheerio".to_string()]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+}

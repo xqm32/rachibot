@@ -113,9 +113,68 @@ pub fn is_memo_pending(content: &str) -> bool {
         .any(|&loc| trimmed == *MEMO_PENDING.get(loc))
 }
 
+/// Declares a compile-time exhaustive `static <NAME>: LocaleTable<...>` with `zh` and `en`
+/// translations side-by-side so each key is written only once.
+#[macro_export]
+macro_rules! locale_text {
+    ($vis:vis $name:ident => { $( $field:ident : { zh: $zh:expr, en: $en:expr $(,)? } ),* $(,)? }) => {
+        $crate::locale_text!($vis $name (TextTable) => { $( $field : { zh: $zh, en: $en } ),* });
+    };
+    ($vis:vis $name:ident ($ty:ident) => { $( $field:ident : { zh: $zh:expr, en: $en:expr $(,)? } ),* $(,)? }) => {
+        $vis struct $ty {
+            $( pub $field: &'static str, )*
+        }
+        $vis static $name: $crate::i18n::LocaleTable<$ty> = $crate::i18n::LocaleTable {
+            zh: &$ty { $( $field: $zh, )* },
+            en: &$ty { $( $field: $en, )* },
+        };
+    };
+}
+
 /// Fast single-pass `{key}` template renderer supporting arbitrary word order across languages.
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len() + 16);
+    render_into(&mut out, template, vars);
+    out
+}
+
+/// Appends rendered `{key}` template output into `out` without allocating an intermediate `String`.
+pub fn render_into(out: &mut String, template: &str, vars: &[(&str, &str)]) {
+    render_with_into(out, template, |key, buf| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+            buf.push_str(val);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Renders `{key}` templates directly from `std::fmt::Display` values without temporary `.to_string()`.
+pub fn render_fmt(template: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    render_fmt_into(&mut out, template, vars);
+    out
+}
+
+/// Appends rendered `{key}` template output from `Display` values directly into `out`.
+pub fn render_fmt_into(out: &mut String, template: &str, vars: &[(&str, &dyn std::fmt::Display)]) {
+    use std::fmt::Write as _;
+    render_with_into(out, template, |key, buf| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+            let _ = write!(buf, "{val}");
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn render_with_into(
+    out: &mut String,
+    template: &str,
+    mut write_var: impl FnMut(&str, &mut String) -> bool,
+) {
     let mut rest = template;
     while let Some((before_open, after_open)) = rest.split_once('{') {
         out.push_str(before_open);
@@ -126,9 +185,7 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
                 rest = after_open.get(reopen..).unwrap_or("");
                 continue;
             }
-            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == inside) {
-                out.push_str(val);
-            } else {
+            if !write_var(inside, out) {
                 out.push('{');
                 out.push_str(inside);
                 out.push('}');
@@ -137,11 +194,10 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
         } else {
             out.push('{');
             out.push_str(after_open);
-            return out;
+            return;
         }
     }
     out.push_str(rest);
-    out
 }
 
 #[cfg(test)]

@@ -121,14 +121,13 @@ mod tests {
 
     #[test]
     fn v1_and_v2_migrations_remain_frozen() {
+        const SCHEMA_V1_FNV1A_64: u64 = 0x3f53_314e_ce18_3ae5;
         assert_eq!(LATEST_SCHEMA_VERSION, 2);
         assert_eq!(MIGRATIONS.len(), 2);
         assert_eq!(MIGRATIONS[0].0, 1);
         assert_eq!(MIGRATIONS[1].0, 2);
         assert_eq!(MIGRATIONS[1].1, SCHEMA_V2_SQL);
-        // Pin SCHEMA_V1_SQL immutability without external hash crate dependencies.
-        assert_ne!(SCHEMA_V1_SQL, "");
-        assert_ne!(fnv1a_64(SCHEMA_V1_SQL.as_bytes()), 0);
+        assert_eq!(fnv1a_64(SCHEMA_V1_SQL.as_bytes()), SCHEMA_V1_FNV1A_64);
         assert!(SCHEMA_V1_SQL.contains("CREATE TABLE IF NOT EXISTS entries"));
         assert!(SCHEMA_V1_SQL.contains("CREATE TABLE IF NOT EXISTS plugin_kv"));
     }

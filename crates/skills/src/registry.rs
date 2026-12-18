@@ -1,0 +1,408 @@
+//! Declarative compile-time skill registry (`define_skills!`).
+
+use rb_core::i18n::{Locale, LocaleTable};
+use rb_core::{Result, locale_text};
+
+use crate::context::{SkillContext, SkillOutcome};
+use crate::{collab, core, dev, gaming, geek, market};
+
+macro_rules! dispatch_arm {
+    (sync $handler:path, $ctx:expr) => {
+        $handler($ctx)
+    };
+    (async $handler:path, $ctx:expr) => {
+        $handler($ctx).await
+    };
+}
+
+macro_rules! opt_bool {
+    () => {
+        false
+    };
+    ($val:expr) => {
+        $val
+    };
+}
+
+macro_rules! opt_str {
+    () => {
+        ""
+    };
+    ($val:expr) => {
+        $val
+    };
+}
+
+/// Side-effect classification for each skill (used by offline fuzzing and diagnostics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IoKind {
+    Pure,
+    Db,
+    Network,
+}
+
+/// High-level skill category for diagnostics, interactive help, and client command export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkillCategory {
+    Basic,
+    Storage,
+    Session,
+    Utility,
+    Ops,
+    Collab,
+    Market,
+    Geek,
+    Dev,
+    Gaming,
+}
+
+locale_text!(CATEGORY_LABELS (CategoryLabels) => {
+    basic: { zh: "基础与语言", en: "Basic & Language" },
+    storage: { zh: "配置与存储", en: "Storage & Config" },
+    session: { zh: "会话与偏好", en: "Session & Prefs" },
+    utility: { zh: "链接与笔记", en: "Links & Notes" },
+    ops: { zh: "运维与用量", en: "Ops & Usage" },
+    collab: { zh: "协作效率", en: "Collaboration" },
+    market: { zh: "行情与天气", en: "Market & Weather" },
+    geek: { zh: "极客资讯", en: "Geek Feeds" },
+    dev: { zh: "开发工具", en: "Developer Tools" },
+    gaming: { zh: "游戏与赛事", en: "Gaming & Esports" },
+});
+
+impl SkillCategory {
+    /// Exhaustive list of all skill categories in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Basic,
+        Self::Storage,
+        Self::Session,
+        Self::Utility,
+        Self::Ops,
+        Self::Collab,
+        Self::Market,
+        Self::Geek,
+        Self::Dev,
+        Self::Gaming,
+    ];
+
+    /// Canonical lowercase ASCII slug for CLI/help routing (`"basic"`, `"storage"`, ...).
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Storage => "storage",
+            Self::Session => "session",
+            Self::Utility => "utility",
+            Self::Ops => "ops",
+            Self::Collab => "collab",
+            Self::Market => "market",
+            Self::Geek => "geek",
+            Self::Dev => "dev",
+            Self::Gaming => "gaming",
+        }
+    }
+
+    /// Localized display label for `loc`.
+    pub const fn label(self, loc: Locale) -> &'static str {
+        let labels = CATEGORY_LABELS.get(loc);
+        match self {
+            Self::Basic => labels.basic,
+            Self::Storage => labels.storage,
+            Self::Session => labels.session,
+            Self::Utility => labels.utility,
+            Self::Ops => labels.ops,
+            Self::Collab => labels.collab,
+            Self::Market => labels.market,
+            Self::Geek => labels.geek,
+            Self::Dev => labels.dev,
+            Self::Gaming => labels.gaming,
+        }
+    }
+
+    /// Parses a category slug or common localized alias (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        for &cat in Self::ALL {
+            if trimmed.eq_ignore_ascii_case(cat.slug()) {
+                return Some(cat);
+            }
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "基础" => Some(Self::Basic),
+            "存储" | "配置" | "kv" => Some(Self::Storage),
+            "会话" | "偏好" => Some(Self::Session),
+            "工具" | "实用" | "笔记" => Some(Self::Utility),
+            "运维" | "状态" => Some(Self::Ops),
+            "协作" => Some(Self::Collab),
+            "行情" | "金融" | "天气" => Some(Self::Market),
+            "极客" | "资讯" => Some(Self::Geek),
+            "开发" => Some(Self::Dev),
+            "游戏" | "赛事" => Some(Self::Gaming),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! define_skills {
+    ($(
+        $variant:ident => $name:literal, $cat:ident, $io:ident, $mode:ident, $handler:path,
+        [$($trig:literal),* $(,)?]
+        $(tags [$($tag:literal),* $(,)?])?
+        $(prefixed: $prefixed:literal)?
+        $(usage: $usage:literal)?
+        , $zh:literal, $en:literal
+        ;
+    )*) => {
+        /// Compile-time closed set of vertical-slice skills dispatched without dynamic boxing or vtables.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SkillId {
+            $($variant,)*
+        }
+
+        impl SkillId {
+            /// Exhaustive list of every registered skill variant.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            /// Canonical identifier for diagnostics and testing.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            /// Functional category to which this skill belongs.
+            pub const fn category(self) -> SkillCategory {
+                match self {
+                    $(Self::$variant => SkillCategory::$cat,)*
+                }
+            }
+
+            /// Declared I/O side-effect class (`Pure`, `Db`, or `Network`).
+            pub const fn io_kind(self) -> IoKind {
+                match self {
+                    $(Self::$variant => IoKind::$io,)*
+                }
+            }
+
+            /// Optional compact argument hint for generated manuals (e.g. `"<expr>"`).
+            pub const fn usage_hint(self) -> &'static str {
+                match self {
+                    $(Self::$variant => opt_str!($($usage)?),)*
+                }
+            }
+
+            /// Concise localized one-line description for `/x help` and external command manifests.
+            pub const fn summary(self, loc: Locale) -> &'static str {
+                match self {
+                    $(Self::$variant => *LocaleTable { zh: &$zh, en: &$en }.get(loc),)*
+                }
+            }
+
+            /// Stage-1 lowercase command triggers routed to this skill.
+            pub const fn triggers(self) -> &'static [&'static str] {
+                match self {
+                    $(Self::$variant => &[$($trig,)*],)*
+                }
+            }
+
+            /// Stage-2 lowercase enricher tags routed to this skill.
+            pub const fn tags(self) -> &'static [&'static str] {
+                match self {
+                    $(Self::$variant => &[$($($tag,)*)?],)*
+                }
+            }
+
+            /// Whether this command can still enrich/intercept when `/model` is prefixed.
+            pub const fn supports_prefixed_model(self) -> bool {
+                match self {
+                    $(Self::$variant => opt_bool!($($prefixed)?),)*
+                }
+            }
+
+            /// Zero-allocation case-insensitive Stage-1 command trigger lookup.
+            pub fn from_trigger(raw: &str) -> Option<Self> {
+                match_ascii_or_utf8(raw, |lower| match lower {
+                    $($($trig => Some(Self::$variant),)*)*
+                    _ => None,
+                })
+            }
+
+            /// Zero-allocation case-insensitive Stage-2 enricher tag lookup.
+            pub fn from_tag(raw: &str) -> Option<Self> {
+                match_ascii_or_utf8(raw, |lower| match lower {
+                    $($($($tag => Some(Self::$variant),)*)?)*
+                    _ => None,
+                })
+            }
+
+            /// Executes the skill against `ctx` using monomorphized static dispatch.
+            pub async fn run(self, ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+                match self {
+                    $(Self::$variant => dispatch_arm!($mode $handler, ctx),)*
+                }
+            }
+        }
+    };
+}
+
+fn match_ascii_or_utf8(raw: &str, f: fn(&str) -> Option<SkillId>) -> Option<SkillId> {
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(raw.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..raw.len()]).ok()?;
+    f(lower)
+}
+
+define_skills! {
+    // --- Core / Basic / Storage / Session / Utility / Ops ---
+    Help     => "help",     Basic,   Db,      async, core::help::run,         ["help", "?"] prefixed: true usage: "[cat|cmd|full|question]",
+        "查看使用指南、分类命令或向 AI 提问用法", "Show quick guide, category commands, or ask AI";
+    Ping     => "ping",     Basic,   Pure,    sync,  core::basic::run_ping,   ["ping"],
+        "连通性健康检查（回复 pong）", "Health check (replies pong)";
+    Echo     => "echo",     Basic,   Pure,    sync,  core::basic::run_echo,   ["echo"] usage: "<text>",
+        "原样回显消息、引用文本或图片", "Echo text, replied message, or image";
+    Tags     => "tags",     Basic,   Pure,    sync,  core::basic::run_tags,   ["tags"],
+        "查看当前消息携带的标签键名", "List tag keys parsed from this message";
+    Labels   => "labels",   Basic,   Pure,    sync,  core::basic::run_labels, ["labels"],
+        "查看当前消息解析出的全部标签及取值", "List all parsed tags and values";
+    Snapshot => "snapshot", Basic,   Pure,    sync,  core::basic::run_snapshot, ["snapshot"],
+        "输出调试用的请求快照 JSON", "Print sanitized request snapshot JSON";
+    Lang     => "lang",     Basic,   Db,      async, core::basic::run_lang,   ["lang"] usage: "[zh|en|reset]",
+        "查看或切换会话显示语言（zh / en）", "Show or switch session language (zh / en)";
+
+    Set      => "set",      Storage, Db,      async, core::kv::run_set,       ["set"] usage: "<key> <val>",
+        "保存模型别名（/g）、预设标签（#tag）或配置", "Save model alias (/g), preset (#tag), or KV";
+    Get      => "get",      Storage, Db,      async, core::kv::run_get,       ["get"] usage: "<key>",
+        "读取已保存的别名、标签或键值", "Read a saved alias, preset, or KV entry";
+    Ls       => "ls",       Storage, Db,      async, core::kv::run_ls,        ["ls"] usage: "[/|#|$|kv]",
+        "浏览配置条目（/ 别名、# 标签、$ 脱敏配置、kv）", "Browse stored entries (/, #, $, kv)";
+    History  => "history",  Storage, Db,      async, core::kv::run_history,   ["history"] usage: "[key] [ver|rollback <ver>]",
+        "查看最近变更、配置版本历史、单版全文或一键回滚", "View recent config changes, revision history, full versions, or rollback";
+    Del      => "del",      Storage, Db,      async, core::kv::run_del,       ["del"] usage: "<key>",
+        "删除指定的配置条目", "Delete a stored entry";
+
+    Clear    => "clear",    Session, Db,      async, core::pref::run_clear,   ["clear"],
+        "清空当前会话的多轮对话记忆", "Clear multi-turn conversation memory";
+    Context  => "context",  Session, Db,      async, core::pref::run_context, ["context"] usage: "[on|off|<N>|clear]",
+        "查看、开关或设置会话对话上下文", "Inspect, toggle, or size session memory";
+    Pref     => "pref",     Session, Db,      async, core::pref::run,         ["pref"] usage: "[context|cheerio|length|lang|reset] [val]",
+        "查看或切换个人偏好（context / cheerio / length / lang）", "View or toggle session prefs (context, cheerio, length, lang)";
+    Usage    => "usage",    Session, Db,      async, core::ops::run_usage,    ["usage"],
+        "查看当前会话 Token 与费用累计统计", "Show cumulative session token & cost stats";
+
+    Status   => "status",   Ops,     Db,      async, core::ops::run_status,   ["status"],
+        "查看运行时长、SQLite 状态与已启用能力", "Show runtime uptime, SQLite stats, and capabilities";
+    Models   => "models",   Ops,     Network, async, core::ops::run_models,   ["models"] usage: "[#gemini|#deepseek|#price|#raw]",
+        "列出可用上游模型列表（支持 #gemini / #deepseek / #price / #raw）", "List available models (#gemini / #deepseek / #price / #raw)";
+    Credits  => "credits",  Ops,     Network, async, core::ops::run_credits,  ["credits"] usage: "[#deepseek|#raw]",
+        "查看 OpenRouter 额度或 DeepSeek 余额（#deepseek / #raw）", "Check OpenRouter credits or DeepSeek balance (#deepseek / #raw)";
+    Balance  => "balance",  Ops,     Network, async, core::ops::run_balance,  ["balance", "ly", "yy", "💰💰"],
+        "查询阿里云账户可用余额", "Query Aliyun account balance";
+    Logs     => "logs",     Ops,     Network, async, core::ops::run_logs,     ["logs"] usage: "<env>",
+        "检索日志 S3 中的对局日志列表", "Search match logs in Logs S3";
+    LogItem  => "log_item", Ops,     Network, async, core::ops::run_log_item, ["log"] usage: "<index>",
+        "获取缓存日志列表第 N 项的预签名下载链接", "Generate presigned URL for cached log item N";
+
+    Memo     => "memo",     Utility, Network, async, core::memo::run,         ["memo"] usage: "<text>",
+        "创建 Memos 笔记或查看回复中 Memos 的内容状态", "Create a Memos note or inspect a replied Memos link";
+    MemoPoll => "memo_poll", Utility, Network, async, core::memo::run_poll,   ["m"] usage: "[memo_url]",
+        "轮询最近异步生成的 Memos 状态", "Poll latest pending async Memos status";
+    Links    => "links",    Utility, Network, async, core::links::run,        ["links"] tags ["links"] prefixed: true usage: "[url]",
+        "提取并抓取消息中网页/PDF 正文（支持 #links / #cheerio）", "Extract & fetch web/PDF links (#links / #cheerio)";
+
+    // --- Collaboration ---
+    Todo  => "todo",  Collab, Db, async, collab::todo::run,  ["todo", "td", "待办"] prefixed: true usage: "[#group] [prompt]",
+        "个人/群待办清单与 LLM 原生智能助手", "Personal/group Todo board & LLM-first assistant";
+    Vote  => "vote",  Collab, Db, async, collab::vote::run,  ["vote"] usage: "<topic|opt1|opt2> | <idx> | close",
+        "发起、参与或结束群投票（#anon / #multi）", "Create, cast, or close group polls (#anon / #multi)";
+    Quote => "quote", Collab, Db, async, collab::quote::run, ["quote"] usage: "[add|rm|list|keyword]",
+        "群语录库随机抽签、收录与搜索", "Group quote bank: draw, save, and search";
+
+    // --- Market & Weather ---
+    Watch   => "watch",   Market, Network, async, market::quotes::run_watch,   ["watch", "w"] usage: "[add|rm|list|clear]",
+        "管理行情自选并批量刷新报价（也支持直接发 $代码）", "Manage market watchlist & quotes (or $TICKER inline)";
+    Weather => "weather", Market, Network, async, market::weather::run_weather, ["weather", "天气"] usage: "<city>",
+        "查询城市实时天气与未来 3 天预报", "Current weather and 3-day city forecast";
+
+    // --- Geek / Knowledge / Academic ---
+    News     => "news",  Geek, Network, async, geek::news::run,     ["news", "热榜"]             prefixed: true usage: "[v2ex|hn|gh] [question]",
+        "V2EX / Hacker News / GitHub 热榜速览或 AI 摘要", "V2EX / HN / GitHub trending feeds or AI digest";
+    Arxiv    => "arxiv", Geek, Network, async, geek::arxiv::run,    ["arxiv", "paper", "论文"]   prefixed: true usage: "<id|url> [question]",
+        "获取 arXiv 论文摘要卡或交由 AI 精读", "Fetch arXiv paper card or AI breakdown";
+    Bilibili => "bv",    Geek, Network, async, geek::bilibili::run, ["bv", "bili", "b站"]        prefixed: true usage: "<bvid|url> [question]",
+        "提取 B 站视频信息或由 AI 结合简介总结", "Inspect Bilibili video details or AI summary";
+    Wiki     => "wiki",  Geek, Network, async, geek::wiki::run,     ["wiki", "维基"]             prefixed: true usage: "<topic> [| question]",
+        "检索维基百科摘要或结合提问回答", "Lookup Wikipedia summary or ask AI with context";
+    Xkcd     => "xkcd",  Geek, Network, async, geek::xkcd::run,     ["xkcd"]                     prefixed: true usage: "[num]",
+        "查看最新/指定/随机 xkcd 漫画", "Fetch latest, specific, or random xkcd comic";
+
+    // --- Developer Tools ---
+    Calc    => "calc",    Dev, Pure,    sync,  dev::calc::run_calc,        ["calc"] usage: "<expr>",
+        "安全数学与进制/单位表达式计算", "Safe math, radix, and unit expression evaluator";
+    Cidr    => "cidr",    Dev, Pure,    sync,  dev::cidr::run_cidr,        ["cidr"] usage: "<ip/prefix>",
+        "IPv4/IPv6 CIDR 子网地址范围计算", "IPv4/IPv6 CIDR subnet range calculator";
+    Cron    => "cron",    Dev, Pure,    sync,  dev::cron::run_cron,        ["cron"] usage: "<5-field>",
+        "预览 5 段式 Cron 未来触发时间（北京时间）", "Preview next 5-field Cron runs (Shanghai time)";
+    Jwt     => "jwt",     Dev, Pure,    sync,  dev::codec::run_jwt,        ["jwt"] usage: "<token>",
+        "解码 JWT Header 与 Payload（不校验签名）", "Decode JWT header & payload offline";
+    B64     => "b64",     Dev, Pure,    sync,  dev::codec::run_b64,        ["b64"] usage: "<e|d> <text>",
+        "Base64 统一编解码（/x b64 e|d <文本>）", "Base64 encode/decode (/x b64 e|d <text>)";
+    B64e    => "b64e",    Dev, Pure,    sync,  dev::codec::run_b64e,       ["b64e"] usage: "<text>",
+        "Base64 编码文本", "Base64 encode text";
+    B64d    => "b64d",    Dev, Pure,    sync,  dev::codec::run_b64d,       ["b64d"] usage: "<text>",
+        "Base64 解码文本", "Base64 decode text";
+    Hash    => "hash",    Dev, Pure,    sync,  dev::codec::run_hash,       ["hash"] usage: "[sha256|sha384|sha512|crc32] <text>",
+        "计算 SHA256 / SHA384 / SHA512 / CRC32 摘要", "Compute SHA256 / SHA384 / SHA512 / CRC32 digests";
+    Uuid    => "uuid",    Dev, Pure,    sync,  dev::codec::run_uuid,       ["uuid"] usage: "[v4|v7] [n]",
+        "生成批量 UUID v4 或有序 v7", "Generate batch UUID v4 or time-ordered v7";
+    Pick    => "pick",    Dev, Pure,    async, dev::random::run_pick,      ["pick"] usage: "<a b ...>",
+        "从候选项中随机抽取一个结果", "Pick one random option";
+    Roll    => "roll",    Dev, Pure,    sync,  dev::random::run_roll,      ["roll"] usage: "[XdY+Z]",
+        "掷骰子（支持 XdY+Z 表达式）", "Roll dice (supports XdY+Z)";
+    Jrrp    => "jrrp",    Dev, Pure,    sync,  dev::random::run_jrrp,      ["jrrp", "今日人品"],
+        "按日期与用户生成每日运势分数", "Deterministic daily luck score";
+    Time    => "time",    Dev, Db,      async, dev::time::run_time,        ["time"] usage: "[city|tz|epoch|now]",
+        "世界时钟、城市时区查找与时间戳转换", "World clock, city timezone, and epoch converter";
+    Ip      => "ip",      Dev, Network, async, dev::network::run_ip,       ["ip"] usage: "<ip>",
+        "查询 IP 归属地与 ASN 信息（支持 #z 摘要）", "Lookup IP geolocation & ASN info (#z compact)";
+    Resolve => "resolve", Dev, Network, async, dev::network::run_resolve,  ["resolve", "dns"] usage: "<domain>",
+        "执行 DNS 记录解析（Google DoH）", "Resolve DNS records (Google DoH)";
+    Tls     => "tls",     Dev, Network, async, dev::network::run_tls,      ["tls", "cert"] usage: "<host[:port]>",
+        "检测域名 TLS 证书链、SAN 与过期时间", "Inspect remote TLS certificate chain & expiry";
+    Gh      => "gh",      Dev, Network, async, dev::registry::run_gh,      ["gh"] usage: "<owner/repo>",
+        "查看 GitHub 仓库 Star / Release / 简介", "Inspect GitHub repository stats & latest release";
+    Pkg     => "pkg",     Dev, Network, async, dev::registry::run_pkg,     ["pkg"] usage: "<npm|pypi|crate|go> <name>",
+        "查询 npm / PyPI / crates.io / Go 包版本信息", "Lookup npm / PyPI / crates.io / Go package info";
+    Tldr    => "tldr",    Dev, Network, async, dev::registry::run_tldr,    ["tldr"] usage: "[platform] <cmd>",
+        "查询常用命令行工具 TLDR 速查页", "Lookup concise tldr command examples";
+
+    // --- Gaming / Esports / ACG ---
+    Hoyo         => "hoyo",  Gaming, Network, async, gaming::hoyo::run,         ["hoyo", "mhy", "米哈游日历", "米游日历"] usage: "[game] [cat] [days]",
+        "米哈游全系游戏活动、大月卡与卡池倒计时日历", "HoYoverse event, BP, and banner countdowns";
+    Rooms        => "rooms", Gaming, Network, async, gaming::tcg::run_rooms,     ["rooms", "r"],
+        "查询七圣召唤在线对战房间", "List active Genius Invokation TCG rooms";
+    Decks        => "decks", Gaming, Network, async, gaming::tcg::run_decks,     ["decks", "d", "牌组", "来点牌组", "来点儿牌组"],
+        "查询七圣召唤热门/推荐卡组", "Browse recommended Genius Invokation TCG decks";
+    Guyu         => "guyu",  Gaming, Network, async, gaming::tcg::run_guyu,      ["guyu", "gy"],
+        "查询谷雨最新 PR 更新状态", "Inspect latest Guyu repository PRs";
+    Piovision    => "piovision", Gaming, Network, async, gaming::piovision::run, ["piovision", "pv"] usage: "[force|info]",
+        "刷新或查看 PioVision 七圣召唤识别资源（支持 force / info / #raw）", "Refresh or inspect PioVision TCG recognition assets (force / info / #raw)";
+    Steam        => "steam", Gaming, Network, async, gaming::store::run_steam,   ["steam"] usage: "<game|AppID|url>",
+        "查询 Steam 游戏价格、评分与实时在线人数", "Lookup Steam game pricing, reviews, and players";
+    Free         => "free",  Gaming, Network, async, gaming::store::run_free,    ["free", "喜加一"],
+        "查看本周与即将上线的 Epic 免费游戏", "List current and upcoming Epic free games";
+    Bgm          => "bgm",   Gaming, Network, async, gaming::store::run_bgm,     ["bgm"] usage: "<keyword>",
+        "搜索 Bangumi 番剧/游戏/书籍条目", "Search Bangumi anime/game/book entries";
+    EsportsMatch => "match", Gaming, Network, async, gaming::esports::run_match, ["match"] usage: "[lol|cs|val] [date]",
+        "查询 LOL / CS / VALORANT 近期赛事赛程", "Query LOL / CS / VALORANT match schedules";
+    Lol          => "lol",   Gaming, Network, async, gaming::esports::run_lol,   ["lol"]   prefixed: true usage: "[filter] [date]",
+        "查询英雄联盟赛事数据或结合 AI 战报分析", "Inspect LOL esports data or AI match analysis";
+    Lolm         => "lolm",  Gaming, Network, async, gaming::esports::run_lolm,  ["lolm"],
+        "查询 LOL 赛事赛程与评分（/x match lol 快捷命令）", "Show LOL esports schedule & grades (shorthand for /x match lol)";
+    Csm          => "csm",   Gaming, Network, async, gaming::esports::run_csm,   ["csm"],
+        "查询 CS 赛事赛程与评分（/x match cs 快捷命令）", "Show CS esports schedule & grades (shorthand for /x match cs)";
+    Valm         => "valm",  Gaming, Network, async, gaming::esports::run_valm,  ["valm"],
+        "查询 VALORANT 赛事赛程与评分（/x match val 快捷命令）", "Show VALORANT esports schedule & grades (shorthand for /x match val)";
+}

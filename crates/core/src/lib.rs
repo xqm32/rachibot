@@ -14,8 +14,9 @@ pub use dsl::SessionKey;
 pub use error::{DomainError, ErrorKind, ErrorSpec, Result};
 pub use i18n::Locale;
 pub use types::{
-    ActionButton, CatalogEntry, ImageFile, ImageOptions, MAX_HISTORY_TEXT_BYTES, Message, Part,
-    Reply, Request, Role, Surface, Target, TurnEvent, Usage,
+    ActionButton, CatalogEntry, FilePart, ImageFile, ImageOptions, InlineFilePart,
+    MAX_HISTORY_TEXT_BYTES, Message, Part, Reply, Request, Role, Surface, Target, TextFormat,
+    TurnEvent, Usage,
 };
 
 /// Deserializes a field whose JSON value may be omitted or explicitly `null`, falling back to `T::default()`.
@@ -25,4 +26,30 @@ where
     D: serde::Deserializer<'de>,
 {
     <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+/// Declares a serde `Deserialize + Default` DTO struct with `#[serde(default)]` and automatic
+/// `deserialize_null_default` on every field.
+#[macro_export]
+macro_rules! json_struct {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $fvis:vis $field:ident : $ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        #[derive(::serde::Deserialize, Default)]
+        #[serde(default)]
+        $(#[$meta])*
+        $vis struct $name {
+            $(
+                $(#[$fmeta])*
+                #[serde(deserialize_with = "rb_core::deserialize_null_default")]
+                $fvis $field: $ty,
+            )*
+        }
+    };
 }

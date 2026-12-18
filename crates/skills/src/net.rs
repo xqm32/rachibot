@@ -1,0 +1,108 @@
+//! Shared bounded HTTP transport, UA/header builders, and encoding helpers for skills.
+
+use bytes::Bytes;
+pub(crate) use rb_core::str_ext::percent_encode_component;
+use rb_core::{DomainError, Result};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use rb_infra::HttpClients;
+use rb_infra::http::{send_bytes as http_send_bytes, send_json as http_send_json};
+
+/// Maximum response body read by utility skills (`4 MiB`).
+pub(crate) const MAX_SKILL_RESP_BYTES: usize = 4 << 20;
+
+/// Default desktop browser User-Agent for upstream web APIs.
+pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Default application User-Agent for REST APIs.
+pub(crate) const APP_UA: &str = "rachibot/1.0";
+
+/// Checks whether a slug contains only safe path characters (`A-Za-z0-9._-`, non-empty, not `.` or `..`).
+pub(crate) fn is_safe_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn build_header_map(headers: &[(&str, &str)]) -> Result<HeaderMap> {
+    let mut hdrs = HeaderMap::new();
+    for &(k, v) in headers {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| DomainError::internal(format!("invalid header name {k:?}: {e}")))?;
+        let val = HeaderValue::from_str(v)
+            .map_err(|e| DomainError::internal(format!("invalid header value: {e}")))?;
+        hdrs.insert(name, val);
+    }
+    Ok(hdrs)
+}
+
+const SKILL_REQ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Executes a bounded SSRF-validated HTTP GET returning raw response bytes.
+pub(crate) async fn fetch_public_bytes_limited(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<Bytes> {
+    let hdrs = build_header_map(headers)?;
+    let req = http
+        .public_get(url)?
+        .headers(hdrs)
+        .timeout(SKILL_REQ_TIMEOUT);
+    http_send_bytes("Upstream URL", req, max_bytes).await
+}
+
+/// Executes an SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
+pub(crate) async fn fetch_public_json<T: DeserializeOwned>(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<T> {
+    fetch_public_json_limited(http, url, headers, MAX_SKILL_RESP_BYTES).await
+}
+
+/// Executes a bounded SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
+pub(crate) async fn fetch_public_json_limited<T: DeserializeOwned>(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<T> {
+    let hdrs = build_header_map(headers)?;
+    let req = http
+        .public_get(url)?
+        .headers(hdrs)
+        .timeout(SKILL_REQ_TIMEOUT);
+    http_send_json("Upstream URL", req, max_bytes).await
+}
+
+/// Executes an SSRF-validated bounded HTTP POST (default timeout) and JSON-decodes `T`.
+pub(crate) async fn post_public_json<B: Serialize, T: DeserializeOwned>(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&B>,
+) -> Result<T> {
+    post_public_json_timeout(http, url, headers, body, SKILL_REQ_TIMEOUT).await
+}
+
+/// Executes an SSRF-validated bounded HTTP POST with an explicit timeout and JSON-decodes `T`.
+pub(crate) async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
+    http: &HttpClients,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&B>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    let hdrs = build_header_map(headers)?;
+    let mut req = http.public_post_timeout(url, timeout)?.headers(hdrs);
+    if let Some(payload) = body {
+        req = req.json(payload);
+    }
+    http_send_json("Upstream URL", req, MAX_SKILL_RESP_BYTES).await
+}

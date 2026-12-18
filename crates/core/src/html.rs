@@ -1,6 +1,5 @@
 //! Streaming HTML5 text and metadata extraction via `html5gum` (zero DOM allocation).
 
-use std::convert::Infallible;
 use std::io::Read;
 
 use html5gum::emitters::callback::{CallbackEmitter, CallbackEvent};
@@ -11,7 +10,6 @@ const MAX_HTML_STACK_DEPTH: usize = 64;
 const MAX_HTML_OVERFLOW_DEPTH: usize = 64;
 const MAX_HTML_TAG_BYTES: usize = 64;
 const MAX_HTML_OUT_BYTES: usize = 1 << 20;
-const MAX_OG_PROP_BYTES: usize = 64;
 const MAX_OG_CONTENT_BYTES: usize = 8192;
 const MAX_OG_HEADER_TOKENS: usize = 4096;
 type TagName = SmallVec<[u8; 16]>;
@@ -203,6 +201,37 @@ impl TextExtractState {
             _ => {}
         }
     }
+
+    fn is_full(&self) -> bool {
+        self.out.len() >= MAX_HTML_OUT_BYTES
+    }
+}
+
+fn run_str_tokenizer<F>(html: &str, mut on_event: F)
+where
+    F: FnMut(&CallbackEvent<'_>) -> bool,
+{
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            on_event(&event).then_some(())
+        });
+    emitter.naively_switch_states(true);
+    let _ = Tokenizer::new_with_emitter(html, emitter).next();
+}
+
+fn run_reader_tokenizer<R: Read, F>(reader: R, mut on_event: F) -> std::io::Result<()>
+where
+    F: FnMut(&CallbackEvent<'_>) -> bool,
+{
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            on_event(&event).then_some(())
+        });
+    emitter.naively_switch_states(true);
+    if let Some(res) = Tokenizer::new_with_emitter(IoReader::new(reader), emitter).next() {
+        res?;
+    }
+    Ok(())
 }
 
 /// Streams HTML from `html` and concatenates all visible text node contents without materializing a DOM tree.
@@ -212,28 +241,20 @@ pub fn extract_text(html: &str) -> String {
         compact: false,
         ..Default::default()
     };
-    let mut emitter = CallbackEmitter::new(
-        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            state.handle_event(&event);
-            None
-        },
-    );
-    emitter.naively_switch_states(true);
-    let _ = Tokenizer::new_with_emitter(html, emitter).finish();
+    run_str_tokenizer(html, |event| {
+        state.handle_event(event);
+        state.is_full()
+    });
     state.out
 }
 
 /// Streams HTML from a [`Read`] source and concatenates all visible text node contents.
 pub fn extract_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
     let mut state = TextExtractState::default();
-    let mut emitter = CallbackEmitter::new(
-        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            state.handle_event(&event);
-            None
-        },
-    );
-    emitter.naively_switch_states(true);
-    Tokenizer::new_with_emitter(IoReader::new(reader), emitter).finish()?;
+    run_reader_tokenizer(reader, |event| {
+        state.handle_event(event);
+        state.is_full()
+    })?;
     Ok(state.out)
 }
 
@@ -244,14 +265,10 @@ pub fn extract_compact_text(html: &str) -> String {
         compact: true,
         ..Default::default()
     };
-    let mut emitter = CallbackEmitter::new(
-        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            state.handle_event(&event);
-            None
-        },
-    );
-    emitter.naively_switch_states(true);
-    let _ = Tokenizer::new_with_emitter(html, emitter).finish();
+    run_str_tokenizer(html, |event| {
+        state.handle_event(event);
+        state.is_full()
+    });
     state.out
 }
 
@@ -261,14 +278,10 @@ pub fn extract_compact_text_reader<R: Read>(reader: R) -> std::io::Result<String
         compact: true,
         ..Default::default()
     };
-    let mut emitter = CallbackEmitter::new(
-        |event: CallbackEvent<'_>, _span: Span<()>| -> Option<Infallible> {
-            state.handle_event(&event);
-            None
-        },
-    );
-    emitter.naively_switch_states(true);
-    Tokenizer::new_with_emitter(IoReader::new(reader), emitter).finish()?;
+    run_reader_tokenizer(reader, |event| {
+        state.handle_event(event);
+        state.is_full()
+    })?;
     Ok(state.out)
 }
 
@@ -287,6 +300,7 @@ struct ByIdState<'a> {
     attr_is_id: bool,
     saw_id_attr: bool,
     matched_id: bool,
+    pending_break: bool,
     done: bool,
 }
 
@@ -347,6 +361,9 @@ impl ByIdState<'_> {
                     }
                     return;
                 }
+                if !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
+                    self.pending_break = true;
+                }
                 if !self.tag_overflow
                     && self.overflow_depth == 0
                     && let Some(top) = self.overflow.last()
@@ -401,6 +418,9 @@ impl ByIdState<'_> {
                 {
                     return;
                 }
+                if is_block_break_tag(name) {
+                    self.pending_break = true;
+                }
                 if self.overflow_depth > 0 {
                     self.overflow_depth -= 1;
                     return;
@@ -427,6 +447,17 @@ impl ByIdState<'_> {
             CallbackEvent::String { value }
                 if !self.stack.is_empty() && self.skip_tag.is_none() =>
             {
+                if self.pending_break {
+                    self.pending_break = false;
+                    let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
+                    if !starts_ws
+                        && !self.out.is_empty()
+                        && !self.out.ends_with(char::is_whitespace)
+                        && self.out.len() < MAX_HTML_OUT_BYTES
+                    {
+                        self.out.push('\n');
+                    }
+                }
                 push_utf8_lossy(&mut self.out, value);
                 if self.out.len() >= MAX_HTML_OUT_BYTES {
                     self.done = true;
@@ -495,11 +526,8 @@ struct OgImageState {
     saw_prop: bool,
     saw_name: bool,
     saw_content: bool,
-    prop_overflow: bool,
-    name_overflow: bool,
+    matched_og: bool,
     content_overflow: bool,
-    prop: Vec<u8>,
-    name: Vec<u8>,
     content: Vec<u8>,
     tokens: usize,
     result: Option<String>,
@@ -523,55 +551,29 @@ impl OgImageState {
                 self.saw_prop = false;
                 self.saw_name = false;
                 self.saw_content = false;
-                self.prop_overflow = false;
-                self.name_overflow = false;
+                self.matched_og = false;
                 self.content_overflow = false;
-                self.prop.clear();
-                self.name.clear();
                 self.content.clear();
             }
             CallbackEvent::AttributeName { name } if self.in_meta => {
-                if name.eq_ignore_ascii_case(b"property") {
-                    if self.saw_prop {
-                        self.cur_attr = MetaAttr::None;
-                    } else {
-                        self.saw_prop = true;
-                        self.cur_attr = MetaAttr::Property;
-                    }
-                } else if name.eq_ignore_ascii_case(b"name") {
-                    if self.saw_name {
-                        self.cur_attr = MetaAttr::None;
-                    } else {
-                        self.saw_name = true;
-                        self.cur_attr = MetaAttr::Name;
-                    }
-                } else if name.eq_ignore_ascii_case(b"content") {
-                    if self.saw_content {
-                        self.cur_attr = MetaAttr::None;
-                    } else {
-                        self.saw_content = true;
-                        self.cur_attr = MetaAttr::Content;
-                    }
+                if name.eq_ignore_ascii_case(b"property") && !self.saw_prop {
+                    self.saw_prop = true;
+                    self.cur_attr = MetaAttr::Property;
+                } else if name.eq_ignore_ascii_case(b"name") && !self.saw_name {
+                    self.saw_name = true;
+                    self.cur_attr = MetaAttr::Name;
+                } else if name.eq_ignore_ascii_case(b"content") && !self.saw_content {
+                    self.saw_content = true;
+                    self.cur_attr = MetaAttr::Content;
                 } else {
                     self.cur_attr = MetaAttr::None;
                 }
             }
             CallbackEvent::AttributeValue { value } if self.in_meta => {
                 match self.cur_attr {
-                    MetaAttr::Property => {
-                        let avail = MAX_OG_PROP_BYTES.saturating_sub(self.prop.len());
-                        if value.len() > avail {
-                            self.prop_overflow = true;
-                        } else if !self.prop_overflow {
-                            self.prop.extend_from_slice(value);
-                        }
-                    }
-                    MetaAttr::Name => {
-                        let avail = MAX_OG_PROP_BYTES.saturating_sub(self.name.len());
-                        if value.len() > avail {
-                            self.name_overflow = true;
-                        } else if !self.name_overflow {
-                            self.name.extend_from_slice(value);
+                    MetaAttr::Property | MetaAttr::Name => {
+                        if *value == b"og:image" {
+                            self.matched_og = true;
                         }
                     }
                     MetaAttr::Content => {
@@ -587,10 +589,8 @@ impl OgImageState {
                 self.cur_attr = MetaAttr::None;
             }
             CallbackEvent::CloseStartTag { .. } => {
-                let matched_prop = !self.prop_overflow && self.prop == b"og:image";
-                let matched_name = !self.name_overflow && self.name == b"og:image";
                 if self.in_meta
-                    && (matched_prop || matched_name)
+                    && self.matched_og
                     && !self.content_overflow
                     && !self.content.is_empty()
                 {
@@ -618,28 +618,20 @@ impl OgImageState {
 /// stopping early on match or `</head>`.
 pub fn extract_og_image(html: &str) -> Option<String> {
     let mut state = OgImageState::default();
-    let mut emitter =
-        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
-            state.handle_event(&event);
-            state.done.then_some(())
-        });
-    emitter.naively_switch_states(true);
-    let _ = Tokenizer::new_with_emitter(html, emitter).next();
+    run_str_tokenizer(html, |event| {
+        state.handle_event(event);
+        state.done
+    });
     state.result
 }
 
 /// Streams HTML from a [`Read`] source and returns the `og:image` content URL if found before `</head>`.
 pub fn extract_og_image_reader<R: Read>(reader: R) -> std::io::Result<Option<String>> {
     let mut state = OgImageState::default();
-    let mut emitter =
-        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
-            state.handle_event(&event);
-            state.done.then_some(())
-        });
-    emitter.naively_switch_states(true);
-    if let Some(res) = Tokenizer::new_with_emitter(IoReader::new(reader), emitter).next() {
-        res?;
-    }
+    run_reader_tokenizer(reader, |event| {
+        state.handle_event(event);
+        state.done
+    })?;
     Ok(state.result)
 }
 
@@ -711,7 +703,7 @@ mod tests {
         "#;
         assert_eq!(
             extract_element_text_by_id(html, "js_content"),
-            "FirstSecondItem1Item2"
+            "First\nSecond\nItem1\nItem2"
         );
         assert_eq!(
             extract_element_text_by_id(r#"<div id="js_content" />after"#, "js_content"),

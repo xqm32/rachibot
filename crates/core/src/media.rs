@@ -111,18 +111,23 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
             )));
         }
 
-        STANDARD
-            .decode(cleaned.as_ref())
-            .or_else(|_| STANDARD_NO_PAD.decode(cleaned.as_ref()))
-            .or_else(|_| URL_SAFE.decode(cleaned.as_ref()))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned.as_ref()))
-            .map_err(|e| {
-                DomainError::wrap(
-                    crate::error::ErrorKind::InvalidInput,
-                    format!("decode data url base64: {e}"),
-                    e,
-                )
-            })?
+        let engine = {
+            let is_url_safe = cleaned.iter().any(|&b| b == b'-' || b == b'_');
+            let has_pad = cleaned.ends_with(b"=");
+            match (is_url_safe, has_pad) {
+                (false, true) => &STANDARD,
+                (false, false) => &STANDARD_NO_PAD,
+                (true, true) => &URL_SAFE,
+                (true, false) => &URL_SAFE_NO_PAD,
+            }
+        };
+        engine.decode(cleaned.as_ref()).map_err(|e| {
+            DomainError::wrap(
+                crate::error::ErrorKind::InvalidInput,
+                format!("decode data url base64: {e}"),
+                e,
+            )
+        })?
     } else {
         let cap_hint = if max_bytes > 0 {
             if payload.len() > max_bytes.saturating_mul(3).saturating_add(4096)
@@ -164,6 +169,11 @@ pub fn decode_data_url(raw_url: &str, max_bytes: usize) -> Result<(Vec<u8>, Stri
         )));
     }
     Ok((data, declared_mime))
+}
+
+/// Percent-decodes URL path/query segments into a UTF-8 lossy `String` (single workspace copy).
+pub fn percent_decode(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_with_cap(input, input.len())).into_owned()
 }
 
 fn percent_decode_with_cap(input: &str, cap_hint: usize) -> Vec<u8> {
@@ -333,10 +343,15 @@ pub fn jitter_duration(min: std::time::Duration, max: std::time::Duration) -> st
 
 /// Returns `true` only for safe static/animated raster image MIME types (`svg+xml` / active docs rejected).
 pub fn is_safe_raster_mime(mime: &str) -> bool {
-    matches!(
-        normalize_mime(mime).as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/avif"
-    )
+    let core = mime.split(';').next().unwrap_or("").trim();
+    core.eq_ignore_ascii_case("image/png")
+        || core.eq_ignore_ascii_case("image/jpeg")
+        || core.eq_ignore_ascii_case("image/jpg")
+        || core.eq_ignore_ascii_case("image/pjpeg")
+        || core.eq_ignore_ascii_case("image/x-png")
+        || core.eq_ignore_ascii_case("image/webp")
+        || core.eq_ignore_ascii_case("image/gif")
+        || core.eq_ignore_ascii_case("image/avif")
 }
 
 /// Generates a random index in `0..bound` (returns `0` when `bound == 0`).

@@ -1,5 +1,6 @@
 //! Scoped user preferences with strongly typed hot columns and an extensible `extra` map.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -7,6 +8,17 @@ use rb_core::{DomainError, Locale, Result, SessionKey};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{Db, sqlite_err};
+
+const SQL_GET_PREF: &str = "SELECT context_enabled, cheerio_enabled, context_len, lang, extra_json
+     FROM user_prefs WHERE user_id = ?1 AND scope = ?2";
+const SQL_UPSERT_PREF: &str = "INSERT INTO user_prefs (user_id, scope, context_enabled, cheerio_enabled, context_len, lang, extra_json)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+     ON CONFLICT(user_id, scope) DO UPDATE SET
+       context_enabled = excluded.context_enabled,
+       cheerio_enabled = excluded.cheerio_enabled,
+       context_len     = excluded.context_len,
+       lang            = excluded.lang,
+       extra_json      = excluded.extra_json";
 
 /// Scoped user preferences row (`user_prefs`).
 ///
@@ -68,12 +80,14 @@ impl UserPref {
         }
     }
 
-    pub(crate) fn extra_json(&self) -> Result<String> {
+    pub(crate) fn extra_json(&self) -> Result<Cow<'_, str>> {
         match &self.extra {
-            Some(map) if !map.is_empty() => serde_json::to_string(map.as_ref()).map_err(|e| {
-                DomainError::internal(format!("serialize user_prefs extra_json: {e}"))
-            }),
-            _ => Ok("{}".to_string()),
+            Some(map) if !map.is_empty() => serde_json::to_string(map.as_ref())
+                .map(Cow::Owned)
+                .map_err(|e| {
+                    DomainError::internal(format!("serialize user_prefs extra_json: {e}"))
+                }),
+            _ => Ok(Cow::Borrowed("{}")),
         }
     }
 }
@@ -94,10 +108,7 @@ impl<'a> PrefsRepo<'a> {
         let scope = if scope.is_empty() { "global" } else { scope };
         self.db.with_read_conn(|conn| {
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT context_enabled, cheerio_enabled, context_len, lang, extra_json
-                     FROM user_prefs WHERE user_id = ?1 AND scope = ?2",
-                )
+                .prepare_cached(SQL_GET_PREF)
                 .map_err(sqlite_err("prepare get user_pref"))?;
             stmt.query_row(params![user_id, scope], row_to_pref)
                 .optional()
@@ -162,10 +173,7 @@ impl<'a> PrefsRepo<'a> {
                 .map_err(sqlite_err("begin update_pref"))?;
             let mut pref = {
                 let mut select_stmt = tx
-                    .prepare_cached(
-                        "SELECT context_enabled, cheerio_enabled, context_len, lang, extra_json
-                         FROM user_prefs WHERE user_id = ?1 AND scope = ?2",
-                    )
+                    .prepare_cached(SQL_GET_PREF)
                     .map_err(sqlite_err("prepare select update_pref"))?;
                 select_stmt
                     .query_row(params![user_id, scope], row_to_pref)
@@ -177,16 +185,7 @@ impl<'a> PrefsRepo<'a> {
             let extra_json = pref.extra_json()?;
             {
                 let mut upsert_stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO user_prefs (user_id, scope, context_enabled, cheerio_enabled, context_len, lang, extra_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                         ON CONFLICT(user_id, scope) DO UPDATE SET
-                           context_enabled = excluded.context_enabled,
-                           cheerio_enabled = excluded.cheerio_enabled,
-                           context_len     = excluded.context_len,
-                           lang            = excluded.lang,
-                           extra_json      = excluded.extra_json",
-                    )
+                    .prepare_cached(SQL_UPSERT_PREF)
                     .map_err(sqlite_err("prepare upsert user_prefs"))?;
                 upsert_stmt
                     .execute(params![
@@ -196,7 +195,7 @@ impl<'a> PrefsRepo<'a> {
                         pref.cheerio_enabled.map(i64::from),
                         pref.context_len.map(i64::from),
                         pref.lang.map(Locale::as_str),
-                        extra_json,
+                        extra_json.as_ref(),
                     ])
                     .map_err(sqlite_err("upsert user_prefs"))?;
             }
