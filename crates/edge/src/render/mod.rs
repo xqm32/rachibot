@@ -20,7 +20,16 @@ pub(crate) fn parse_atx_heading(line: &str) -> Option<(usize, &str)> {
     if !after.starts_with([' ', '\t']) {
         return None;
     }
-    let body = after.trim().trim_end_matches('#').trim();
+    let trimmed_after = after.trim();
+    let stripped_hashes = trimmed_after.trim_end_matches('#');
+    let body = if stripped_hashes.is_empty() {
+        ""
+    } else if stripped_hashes.len() < trimmed_after.len() && stripped_hashes.ends_with([' ', '\t'])
+    {
+        stripped_hashes.trim_end()
+    } else {
+        trimmed_after
+    };
     (!body.is_empty()).then_some((hashes, body))
 }
 
@@ -181,4 +190,17 @@ pub(crate) fn find_inline_code_span(s: &str, start: usize) -> Option<(&str, usiz
         pos += s.get(pos..)?.chars().next()?.len_utf8();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_atx_heading_follows_commonmark_closing_hashes() {
+        assert_eq!(parse_atx_heading("## C#"), Some((2, "C#")));
+        assert_eq!(parse_atx_heading("## Title ##"), Some((2, "Title")));
+        assert_eq!(parse_atx_heading("## Title##"), Some((2, "Title##")));
+        assert_eq!(parse_atx_heading("## ###"), None);
+    }
 }

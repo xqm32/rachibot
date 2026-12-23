@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rb_core::{ActionButton, Reply, TextFormat};
+use rb_core::{ActionButton, Reply};
 use rb_engine::TurnStream;
 
 use crate::common::{
@@ -12,16 +12,22 @@ use crate::discord::api::DiscordApi;
 use crate::render::discord::{close_open_fences_for_preview, format_for_discord};
 
 pub const MAX_DISCORD_CHARS: usize = 2000;
-const PREVIEW_MAX_CHARS: usize = MAX_DISCORD_CHARS - 16;
+const PREVIEW_MAX_CHARS: usize = MAX_DISCORD_CHARS - 32;
 const SPLIT_BUDGET_CHARS: usize = 1900;
 const FIRST_PREVIEW_DELAY: Duration = Duration::from_millis(350);
 const FIRST_PREVIEW_CHARS: usize = 40;
 const EDIT_THROTTLE: Duration = Duration::from_millis(1200);
 const TYPING_INTERVAL: Duration = Duration::from_secs(8);
 const STREAM_CURSOR: &str = " ▌";
+const SATURATED_SUFFIX: &str = "\n… (generating)";
 
-fn format_preview_text(raw: &str) -> String {
-    let with_cursor = format!("{raw}{STREAM_CURSOR}");
+fn format_preview_text(raw: &str, saturated: bool) -> String {
+    let suffix = if saturated {
+        SATURATED_SUFFIX
+    } else {
+        STREAM_CURSOR
+    };
+    let with_cursor = format!("{raw}{suffix}");
     let closed = close_open_fences_for_preview(&with_cursor);
     if closed.chars().count() <= MAX_DISCORD_CHARS {
         closed
@@ -31,7 +37,7 @@ fn format_preview_text(raw: &str) -> String {
 }
 
 fn valid_discord_image_embeds(urls: &[String]) -> Option<Vec<serde_json::Value>> {
-    if urls.is_empty() || urls.len() > 4 {
+    if urls.is_empty() || urls.len() > 10 {
         return None;
     }
     let all_valid = urls.iter().all(|u| {
@@ -64,8 +70,6 @@ fn prepare_reply_payload(reply: Reply) -> (String, Vec<serde_json::Value>, Vec<V
                     combined.push_str("\n\n");
                 }
                 combined.push_str(&format_for_discord(txt, format));
-            } else if !combined.is_empty() {
-                combined = format_for_discord(&combined, TextFormat::Markdown);
             }
             (combined, Vec::new(), Vec::new())
         }
@@ -101,19 +105,19 @@ impl PreviewSink for DcChannelSink<'_> {
         }))
     }
 
-    fn format_preview(&self, raw: &str) -> String {
-        format_preview_text(raw)
+    fn format_preview(&self, raw: &str, saturated: bool) -> String {
+        format_preview_text(raw, saturated)
     }
 
     async fn send_or_edit_preview(&mut self, preview: &str) -> bool {
         if let Some(mid) = self.sent_msg_id.as_deref() {
             self.api
-                .edit_message(self.channel_id, mid, preview, &[], &[])
+                .edit_message_best_effort(self.channel_id, mid, preview, &[], &[])
                 .await
                 .is_ok()
         } else if let Ok(mid) = self
             .api
-            .send_message(self.channel_id, Some(self.reply_to_id), preview, &[], &[])
+            .send_message_best_effort(self.channel_id, Some(self.reply_to_id), preview, &[], &[])
             .await
         {
             self.sent_msg_id = Some(mid);
@@ -238,16 +242,17 @@ struct DcInteractionSink<'a> {
     api: &'a DiscordApi,
     app_id: &'a str,
     token: &'a str,
+    fallback_channel_id: Option<&'a str>,
 }
 
 impl PreviewSink for DcInteractionSink<'_> {
-    fn format_preview(&self, raw: &str) -> String {
-        format_preview_text(raw)
+    fn format_preview(&self, raw: &str, saturated: bool) -> String {
+        format_preview_text(raw, saturated)
     }
 
     async fn send_or_edit_preview(&mut self, preview: &str) -> bool {
         self.api
-            .edit_interaction_original(self.app_id, self.token, preview, &[], &[])
+            .edit_interaction_original_best_effort(self.app_id, self.token, preview, &[], &[])
             .await
             .is_ok()
     }
@@ -257,6 +262,7 @@ impl PreviewSink for DcInteractionSink<'_> {
             self.api,
             self.app_id,
             self.token,
+            self.fallback_channel_id,
             memo_url,
             &[],
             &[],
@@ -267,12 +273,31 @@ impl PreviewSink for DcInteractionSink<'_> {
     }
 
     async fn deliver_final(&mut self, reply: Reply) {
-        deliver_interaction_reply_mode(self.api, self.app_id, self.token, reply, true, true).await;
+        deliver_interaction_reply_mode(
+            self.api,
+            self.app_id,
+            self.token,
+            self.fallback_channel_id,
+            reply,
+            true,
+            true,
+        )
+        .await;
     }
 
     async fn deliver_error(&mut self, msg: &str) {
-        deliver_interaction_text_mode(self.api, self.app_id, self.token, msg, &[], &[], true, true)
-            .await;
+        deliver_interaction_text_mode(
+            self.api,
+            self.app_id,
+            self.token,
+            self.fallback_channel_id,
+            msg,
+            &[],
+            &[],
+            true,
+            true,
+        )
+        .await;
     }
 
     async fn cleanup_empty(&mut self) {
@@ -288,6 +313,7 @@ pub async fn deliver_interaction_stream(
     api: &DiscordApi,
     app_id: &str,
     token: &str,
+    fallback_channel_id: Option<&str>,
     stream: TurnStream,
 ) {
     let tracker = PreviewTracker::new(
@@ -296,7 +322,12 @@ pub async fn deliver_interaction_stream(
         EDIT_THROTTLE,
         PREVIEW_MAX_CHARS,
     );
-    let mut sink = DcInteractionSink { api, app_id, token };
+    let mut sink = DcInteractionSink {
+        api,
+        app_id,
+        token,
+        fallback_channel_id,
+    };
     drive_turn_stream(stream, tracker, &mut sink).await;
 }
 
@@ -306,7 +337,7 @@ pub(crate) async fn deliver_interaction_update_reply(
     token: &str,
     reply: Reply,
 ) {
-    deliver_interaction_reply_mode(api, app_id, token, reply, true, false).await;
+    deliver_interaction_reply_mode(api, app_id, token, None, reply, true, false).await;
 }
 
 pub(crate) async fn deliver_interaction_followup_reply(
@@ -315,13 +346,14 @@ pub(crate) async fn deliver_interaction_followup_reply(
     token: &str,
     reply: Reply,
 ) {
-    deliver_interaction_reply_mode(api, app_id, token, reply, false, false).await;
+    deliver_interaction_reply_mode(api, app_id, token, None, reply, false, false).await;
 }
 
 async fn deliver_interaction_reply_mode(
     api: &DiscordApi,
     app_id: &str,
     token: &str,
+    fallback_channel_id: Option<&str>,
     reply: Reply,
     edit_first: bool,
     delete_on_empty: bool,
@@ -331,6 +363,7 @@ async fn deliver_interaction_reply_mode(
         api,
         app_id,
         token,
+        fallback_channel_id,
         &text,
         &embeds,
         &buttons,
@@ -345,13 +378,22 @@ async fn deliver_interaction_text_mode(
     api: &DiscordApi,
     app_id: &str,
     token: &str,
+    fallback_channel_id: Option<&str>,
     raw_text: &str,
     embeds: &[serde_json::Value],
     buttons: &[Vec<ActionButton>],
     edit_first: bool,
     delete_on_empty: bool,
 ) {
-    let mut chunks = split_discord_chunks(raw_text, SPLIT_BUDGET_CHARS);
+    let mut chunks = if edit_first && !delete_on_empty {
+        if raw_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![rb_core::media::truncate_chars(raw_text, MAX_DISCORD_CHARS).to_string()]
+        }
+    } else {
+        split_discord_chunks(raw_text, SPLIT_BUDGET_CHARS)
+    };
     if chunks.is_empty() && !embeds.is_empty() {
         chunks.push(String::new());
     }
@@ -362,18 +404,39 @@ async fn deliver_interaction_text_mode(
         return;
     }
     let last_idx = chunks.len().saturating_sub(1);
+    let mut webhook_expired = false;
     for (idx, body) in chunks.into_iter().enumerate() {
         let row_buttons: &[Vec<ActionButton>] = if idx == last_idx { buttons } else { &[] };
         let chunk_embeds: &[serde_json::Value] = if idx == 0 { embeds } else { &[] };
-        let res = if edit_first && idx == 0 {
-            api.edit_interaction_original(app_id, token, &body, chunk_embeds, row_buttons)
+        if !webhook_expired {
+            let res = if edit_first && idx == 0 {
+                api.edit_interaction_original(app_id, token, &body, chunk_embeds, row_buttons)
+                    .await
+            } else {
+                api.send_interaction_followup(app_id, token, &body, chunk_embeds, row_buttons)
+                    .await
+            };
+            match res {
+                Ok(()) => continue,
+                Err(err) => {
+                    if matches!(err.upstream_status(), Some(401 | 404))
+                        && fallback_channel_id.is_some_and(|c| !c.is_empty())
+                    {
+                        tracing::warn!(idx, %err, "discord interaction webhook expired; falling back to channel message");
+                        webhook_expired = true;
+                    } else {
+                        tracing::error!(idx, %err, "discord interaction send chunk failed");
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = fallback_channel_id.filter(|c| !c.is_empty())
+            && let Err(err) = api
+                .send_message(ch, None, &body, chunk_embeds, row_buttons)
                 .await
-        } else {
-            api.send_interaction_followup(app_id, token, &body, chunk_embeds, row_buttons)
-                .await
-        };
-        if let Err(err) = res {
-            tracing::error!(idx, %err, "discord interaction send chunk failed");
+        {
+            tracing::error!(channel_id = ch, idx, %err, "discord fallback channel send failed");
         }
     }
 }

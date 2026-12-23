@@ -23,8 +23,8 @@ use self::wire::{
 };
 use crate::config::Secret;
 use crate::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited_for,
-    resolve_mime_type, send_bytes,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, resolve_mime_type,
+    send_bytes,
 };
 use crate::providers::openai_compat::{
     classify_finish_reason, finalize_completion_text, post_chat_completions, unwrap_first_choice,
@@ -405,7 +405,13 @@ impl DeepSeekClient {
             req_bytes,
         )
         .await?;
-        let bytes = read_bytes_limited_for("DeepSeek", resp, MAX_DEEPSEEK_RESP_BYTES).await?;
+        let bytes = crate::http::read_bytes_limited_with_idle(
+            "DeepSeek",
+            resp,
+            MAX_DEEPSEEK_RESP_BYTES,
+            Duration::from_secs(180),
+        )
+        .await?;
 
         let parsed: DeepSeekCompletionResponse =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("DeepSeek", e))?;

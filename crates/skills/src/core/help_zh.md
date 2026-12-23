@@ -30,5 +30,5 @@
 3. 上下文与偏好切换
 • /x clear — 清空当前会话记忆
 • /x context [on|off|<N>|clear] — 查看当前记忆（#raw 看 JSON），或开启/关闭默认上下文、设置轮数（0~42）、清空记忆
-• /x lang [zh|en|reset] — 切换会话默认语言（默认 zh）；单次消息可用 /x#en / /x#zh 覆盖
+• /x lang [zh|en|reset] — 切换会话默认语言（默认 zh，Discord 默认 en）；单次消息可用 /x#en / /x#zh 覆盖
 • /x pref [context|cheerio|length|lang|reset] [值] — 查看或修改当前生效偏好（/x pref reset 重置，/x#raw pref 看 JSON）

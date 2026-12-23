@@ -21,12 +21,14 @@ use crate::discord::types::{
 };
 use rb_infra::http::shared_tls_config;
 
-// GUILDS (1 << 0) | GUILD_MESSAGES (1 << 9) | DIRECT_MESSAGES (1 << 12) | MESSAGE_CONTENT (1 << 15)
-const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
+// GUILD_MESSAGES (1 << 9) | DIRECT_MESSAGES (1 << 12) | MESSAGE_CONTENT (1 << 15)
+const DISCORD_INTENTS: u64 = (1 << 9) | (1 << 12) | (1 << 15);
+const DISCORD_INTENTS_NO_CONTENT: u64 = (1 << 9) | (1 << 12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+const HEALTHY_UPTIME_FOR_BACKOFF_RESET: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct GatewaySession {
@@ -57,7 +59,9 @@ enum LoopExit {
     Reconnect {
         reset_session: bool,
         was_healthy: bool,
+        uptime_healthy: bool,
     },
+    RetryWithoutMessageContent,
     Fatal(DomainError),
     Cancelled,
 }
@@ -204,6 +208,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
     let mut sess = GatewaySession::default();
     let mut budget = IdentifyBudget::default();
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    let mut fallback_no_content = false;
 
     loop {
         if cancel.is_cancelled() {
@@ -305,8 +310,30 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             }
         };
 
-        match drive_connection(&bot, ws_stream, &mut sess, &mut budget, &cancel).await {
+        let intents = if fallback_no_content {
+            DISCORD_INTENTS_NO_CONTENT
+        } else {
+            DISCORD_INTENTS
+        };
+        match drive_connection(
+            &bot,
+            ws_stream,
+            &mut sess,
+            &mut budget,
+            intents,
+            !fallback_no_content,
+            &cancel,
+        )
+        .await
+        {
             LoopExit::Cancelled => return Ok(()),
+            LoopExit::RetryWithoutMessageContent => {
+                tracing::error!(
+                    "discord disallowed MESSAGE_CONTENT intent (close 4014); retrying once without MESSAGE_CONTENT so slash commands and DMs still work"
+                );
+                fallback_no_content = true;
+                sess.on_reconnect(true, false);
+            }
             LoopExit::Fatal(err) => {
                 tracing::error!(%err, "discord gateway stopped with fatal error");
                 return Err(err);
@@ -314,16 +341,17 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             LoopExit::Reconnect {
                 reset_session,
                 was_healthy,
+                uptime_healthy,
             } => {
                 sess.on_reconnect(reset_session, was_healthy);
-                if was_healthy {
+                if uptime_healthy {
                     backoff.reset();
                 }
                 tokio::select! {
                     () = tokio::time::sleep(backoff.next_jittered()) => {}
                     () = cancel.cancelled() => return Ok(()),
                 }
-                if was_healthy {
+                if uptime_healthy {
                     backoff.reset();
                 }
             }
@@ -331,18 +359,24 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
     }
 }
 
+fn is_uptime_healthy(ready_at: Option<tokio::time::Instant>) -> bool {
+    ready_at.is_some_and(|t| t.elapsed() >= HEALTHY_UPTIME_FOR_BACKOFF_RESET)
+}
+
 async fn drive_connection<S>(
     bot: &Arc<DiscordBot>,
     ws_stream: WebSocketStream<S>,
     sess: &mut GatewaySession,
     budget: &mut IdentifyBudget,
+    intents: u64,
+    allow_content_fallback: bool,
     cancel: &CancellationToken,
 ) -> LoopExit
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (mut write, mut read) = ws_stream.split();
-    let mut was_healthy = false;
+    let mut ready_at: Option<tokio::time::Instant> = None;
 
     let hello_interval_ms = loop {
         let frame = tokio::select! {
@@ -352,7 +386,8 @@ where
                 tracing::warn!("discord gateway hello timed out");
                 return LoopExit::Reconnect {
                     reset_session: false,
-                    was_healthy,
+                    was_healthy: ready_at.is_some(),
+                    uptime_healthy: is_uptime_healthy(ready_at),
                 };
             },
             () = cancel.cancelled() => {
@@ -360,26 +395,44 @@ where
                 return LoopExit::Cancelled;
             }
         };
-        let Some(Ok(msg)) = frame else {
-            return LoopExit::Reconnect {
-                reset_session: false,
-                was_healthy,
-            };
+        let msg = match frame {
+            Some(Ok(msg)) => msg,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "discord gateway read error before hello");
+                return LoopExit::Reconnect {
+                    reset_session: false,
+                    was_healthy: ready_at.is_some(),
+                    uptime_healthy: is_uptime_healthy(ready_at),
+                };
+            }
+            None => {
+                tracing::warn!("discord gateway closed unexpectedly before hello");
+                return LoopExit::Reconnect {
+                    reset_session: false,
+                    was_healthy: ready_at.is_some(),
+                    uptime_healthy: is_uptime_healthy(ready_at),
+                };
+            }
         };
         if let WsMessage::Close(cf) = msg {
             if let Some(frame) = cf {
                 let code: u16 = frame.code.into();
+                if code == 4014 && allow_content_fallback {
+                    return LoopExit::RetryWithoutMessageContent;
+                }
                 if let Some(reason) = is_fatal_close_code(code) {
                     return LoopExit::Fatal(DomainError::unavailable(reason));
                 }
                 return LoopExit::Reconnect {
                     reset_session: is_reset_session_close_code(code),
-                    was_healthy,
+                    was_healthy: ready_at.is_some(),
+                    uptime_healthy: is_uptime_healthy(ready_at),
                 };
             }
             return LoopExit::Reconnect {
                 reset_session: false,
-                was_healthy,
+                was_healthy: ready_at.is_some(),
+                uptime_healthy: is_uptime_healthy(ready_at),
             };
         }
         if let WsMessage::Text(txt) = msg
@@ -411,7 +464,7 @@ where
             "op": 2,
             "d": {
                 "token": bot.raw_token(),
-                "intents": DISCORD_INTENTS,
+                "intents": intents,
                 "properties": {
                     "os": std::env::consts::OS,
                     "browser": "rachibot",
@@ -430,7 +483,8 @@ where
     ) {
         return LoopExit::Reconnect {
             reset_session: false,
-            was_healthy,
+            was_healthy: ready_at.is_some(),
+            uptime_healthy: is_uptime_healthy(ready_at),
         };
     }
     if !is_resume {
@@ -452,7 +506,11 @@ where
                 if !acked {
                     tracing::warn!("discord heartbeat ACK missed; reconnecting");
                     send_reconnect_close(&mut write).await;
-                    return LoopExit::Reconnect { reset_session: false, was_healthy };
+                    return LoopExit::Reconnect {
+                        reset_session: false,
+                        was_healthy: ready_at.is_some(),
+                        uptime_healthy: is_uptime_healthy(ready_at),
+                    };
                 }
                 acked = false;
                 let hb = HeartbeatPayload {
@@ -465,17 +523,41 @@ where
                         Ok(Ok(()))
                     )
                 {
-                    return LoopExit::Reconnect { reset_session: false, was_healthy };
+                    return LoopExit::Reconnect {
+                        reset_session: false,
+                        was_healthy: ready_at.is_some(),
+                        uptime_healthy: is_uptime_healthy(ready_at),
+                    };
                 }
             }
             frame = read.next() => {
-                let Some(Ok(msg)) = frame else {
-                    return LoopExit::Reconnect { reset_session: false, was_healthy };
+                let msg = match frame {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(err)) => {
+                        tracing::warn!(error = %err, "discord gateway read error");
+                        return LoopExit::Reconnect {
+                            reset_session: false,
+                            was_healthy: ready_at.is_some(),
+                            uptime_healthy: is_uptime_healthy(ready_at),
+                        };
+                    }
+                    None => {
+                        tracing::warn!("discord gateway stream ended unexpectedly");
+                        return LoopExit::Reconnect {
+                            reset_session: false,
+                            was_healthy: ready_at.is_some(),
+                            uptime_healthy: is_uptime_healthy(ready_at),
+                        };
+                    }
                 };
                 match msg {
                     WsMessage::Text(txt) => {
-                        let Ok(header) = serde_json::from_str::<GatewayHeader>(&txt) else {
-                            continue;
+                        let header = match serde_json::from_str::<GatewayHeader>(&txt) {
+                            Ok(h) => h,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "discord gateway header decode failed");
+                                continue;
+                            }
                         };
                         if let Some(seq) = header.s {
                             sess.seq = Some(seq);
@@ -488,13 +570,19 @@ where
                         {
                             continue;
                         }
-                        let Ok(payload) = serde_json::from_str::<GatewayPayload>(&txt) else {
-                            continue;
+                        let payload = match serde_json::from_str::<GatewayPayload>(&txt) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "discord gateway payload decode failed");
+                                continue;
+                            }
                         };
                         match payload.op {
                             0 => {
-                                if matches!(payload.t.as_deref(), Some("READY" | "RESUMED")) {
-                                    was_healthy = true;
+                                if matches!(payload.t.as_deref(), Some("READY" | "RESUMED"))
+                                    && ready_at.is_none()
+                                {
+                                    ready_at = Some(tokio::time::Instant::now());
                                 }
                                 handle_dispatch(bot, sess, payload.t.as_deref(), payload.d);
                             }
@@ -509,13 +597,21 @@ where
                                         Ok(Ok(()))
                                     )
                                 {
-                                    return LoopExit::Reconnect { reset_session: false, was_healthy };
+                                    return LoopExit::Reconnect {
+                                        reset_session: false,
+                                        was_healthy: ready_at.is_some(),
+                                        uptime_healthy: is_uptime_healthy(ready_at),
+                                    };
                                 }
                             }
                             7 => {
                                 tracing::info!("discord gateway requested reconnect");
                                 send_reconnect_close(&mut write).await;
-                                return LoopExit::Reconnect { reset_session: false, was_healthy };
+                                return LoopExit::Reconnect {
+                                    reset_session: false,
+                                    was_healthy: ready_at.is_some(),
+                                    uptime_healthy: is_uptime_healthy(ready_at),
+                                };
                             }
                             9 => {
                                 let resumable = payload.d.as_ref().and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -523,7 +619,11 @@ where
                                 if resumable {
                                     send_reconnect_close(&mut write).await;
                                 }
-                                return LoopExit::Reconnect { reset_session: !resumable, was_healthy };
+                                return LoopExit::Reconnect {
+                                    reset_session: !resumable,
+                                    was_healthy: ready_at.is_some(),
+                                    uptime_healthy: is_uptime_healthy(ready_at),
+                                };
                             }
                             11 => {
                                 acked = true;
@@ -535,20 +635,31 @@ where
                         let mut reset_session = false;
                         if let Some(frame) = cf {
                             let code: u16 = frame.code.into();
+                            if code == 4014 && allow_content_fallback {
+                                return LoopExit::RetryWithoutMessageContent;
+                            }
                             if let Some(reason) = is_fatal_close_code(code) {
                                 return LoopExit::Fatal(DomainError::unavailable(reason));
                             }
                             reset_session = is_reset_session_close_code(code);
                             tracing::warn!(code, reason = %frame.reason, reset_session, "discord gateway closed");
                         }
-                        return LoopExit::Reconnect { reset_session, was_healthy };
+                        return LoopExit::Reconnect {
+                            reset_session,
+                            was_healthy: ready_at.is_some(),
+                            uptime_healthy: is_uptime_healthy(ready_at),
+                        };
                     }
                     WsMessage::Ping(data) => {
                         if !matches!(
                             tokio::time::timeout(SEND_TIMEOUT, write.send(WsMessage::Pong(data))).await,
                             Ok(Ok(()))
                         ) {
-                            return LoopExit::Reconnect { reset_session: false, was_healthy };
+                            return LoopExit::Reconnect {
+                                reset_session: false,
+                                was_healthy: ready_at.is_some(),
+                                uptime_healthy: is_uptime_healthy(ready_at),
+                            };
                         }
                     }
                     _ => {}
@@ -568,8 +679,8 @@ fn handle_dispatch(
         return;
     };
     match event {
-        Some("READY") => {
-            if let Ok(ready) = serde_json::from_value::<ReadyData>(data) {
+        Some("READY") => match serde_json::from_value::<ReadyData>(data) {
+            Ok(ready) => {
                 sess.session_id = ready.session_id;
                 sess.resume_url = ready.resume_gateway_url;
                 let app_id = if ready.application.id.is_empty() {
@@ -585,20 +696,19 @@ fn handle_dispatch(
                 );
                 bot.on_ready(ready.user.id, app_id);
             }
-        }
+            Err(err) => tracing::warn!(error = %err, "discord READY decode failed"),
+        },
         Some("RESUMED") => {
             tracing::info!("discord gateway session resumed");
         }
-        Some("MESSAGE_CREATE") => {
-            if let Ok(msg) = serde_json::from_value::<DcMessage>(data) {
-                bot.spawn_message(msg);
-            }
-        }
-        Some("INTERACTION_CREATE") => {
-            if let Ok(inter) = serde_json::from_value::<DcInteraction>(data) {
-                bot.spawn_interaction(inter);
-            }
-        }
+        Some("MESSAGE_CREATE") => match serde_json::from_value::<DcMessage>(data) {
+            Ok(msg) => bot.spawn_message(msg),
+            Err(err) => tracing::warn!(error = %err, "discord MESSAGE_CREATE decode failed"),
+        },
+        Some("INTERACTION_CREATE") => match serde_json::from_value::<DcInteraction>(data) {
+            Ok(inter) => bot.spawn_interaction(inter),
+            Err(err) => tracing::warn!(error = %err, "discord INTERACTION_CREATE decode failed"),
+        },
         _ => {}
     }
 }

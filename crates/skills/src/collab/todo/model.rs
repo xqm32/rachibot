@@ -277,13 +277,6 @@ impl TodoBoard {
         self.items.retain(|it| !it.done);
         before - self.items.len()
     }
-
-    pub(crate) fn clear_all(&mut self) -> usize {
-        self.normalize();
-        let n = self.items.len();
-        self.items.clear();
-        n
-    }
 }
 
 fn clean_todo_tags(tags: &[String]) -> Vec<String> {
@@ -337,13 +330,12 @@ pub(crate) fn update_board<R>(
 ) -> Result<(TodoBoard, R)> {
     db.namespace::<TodoBoard>("todo")
         .mutate(scope, "board", now_unix, None, |existing| {
-            let had_row = existing.is_some();
             let mut board = existing.unwrap_or_default();
             board.normalize();
             let (changed, res) = mutate(&mut board)?;
             board.normalize();
             let ret = board.clone();
-            let op = if changed || !had_row {
+            let op = if changed {
                 KvMutation::Set(board)
             } else {
                 KvMutation::Unchanged

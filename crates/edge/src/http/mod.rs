@@ -41,7 +41,8 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub bot: Option<Arc<TelegramBot>>,
     pub command_sem: Arc<Semaphore>,
-    pub cancel: tokio_util::sync::CancellationToken,
+    pub accept_cancel: CancellationToken,
+    pub hard_cancel: CancellationToken,
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -59,11 +60,20 @@ impl FromRef<AppState> for Option<Arc<TelegramBot>> {
 impl AppState {
     /// Builds [`AppState`] from a shared [`Engine`], attaching [`TelegramBot`] when configured.
     pub fn new(engine: Arc<Engine>) -> Self {
-        Self::with_cancel(engine, tokio_util::sync::CancellationToken::new())
+        Self::with_cancel(engine, CancellationToken::new())
     }
 
     /// Builds [`AppState`] with a parent graceful-shutdown token for long-lived streams.
-    pub fn with_cancel(engine: Arc<Engine>, cancel: tokio_util::sync::CancellationToken) -> Self {
+    pub fn with_cancel(engine: Arc<Engine>, cancel: CancellationToken) -> Self {
+        Self::with_drain_tokens(engine, cancel.clone(), cancel)
+    }
+
+    /// Builds [`AppState`] with distinct accept-stop and hard-cancellation tokens for two-phase drain.
+    pub fn with_drain_tokens(
+        engine: Arc<Engine>,
+        accept_cancel: CancellationToken,
+        hard_cancel: CancellationToken,
+    ) -> Self {
         let bot = engine
             .config()
             .telegram
@@ -73,7 +83,8 @@ impl AppState {
             engine,
             bot,
             command_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)),
-            cancel,
+            accept_cancel,
+            hard_cancel,
         }
     }
 }
@@ -265,7 +276,7 @@ async fn handle_health() -> impl IntoResponse {
 async fn handle_ready(
     State(state): State<AppState>,
 ) -> std::result::Result<impl IntoResponse, HttpError> {
-    if state.cancel.is_cancelled() {
+    if state.accept_cancel.is_cancelled() {
         return Err(HttpError::service_unavailable("server shutting down"));
     }
     match state.engine.ready().await {
@@ -368,26 +379,41 @@ async fn serve_listener(
     cancel: CancellationToken,
     drain_budget: Duration,
 ) -> Result<()> {
-    let drain_cancel = cancel.child_token();
-    let state = AppState::with_cancel(Arc::clone(&engine), drain_cancel.clone());
+    let accept_cancel = cancel.child_token();
+    let hard_cancel = CancellationToken::new();
+    let state = AppState::with_drain_tokens(
+        Arc::clone(&engine),
+        accept_cancel.clone(),
+        hard_cancel.clone(),
+    );
     if let Some(bot) = state.bot.clone() {
         let tg_cancel = cancel.clone();
-        engine.tasks().spawn(async move {
-            tokio::select! {
-                biased;
-                () = tg_cancel.cancelled() => {}
-                () = bot.warmup() => {}
-            }
-        });
+        crate::common::spawn_guarded(
+            engine.tasks(),
+            tracing::info_span!("telegram.warmup"),
+            "telegram warmup task",
+            async move {
+                tokio::select! {
+                    biased;
+                    () = tg_cancel.cancelled() => {}
+                    () = bot.warmup() => {}
+                }
+            },
+        );
     }
     if engine.config().discord.configured() {
         let dc_bot = Arc::new(crate::discord::DiscordBot::new(Arc::clone(&engine)));
         let dc_cancel = cancel.clone();
-        engine.tasks().spawn(async move {
-            if let Err(err) = dc_bot.run_gateway(dc_cancel).await {
-                tracing::error!(%err, "discord gateway exited");
-            }
-        });
+        crate::common::spawn_guarded(
+            engine.tasks(),
+            tracing::info_span!("discord.gateway"),
+            "discord gateway task",
+            async move {
+                if let Err(err) = dc_bot.run_gateway(dc_cancel).await {
+                    tracing::error!(%err, "discord gateway exited");
+                }
+            },
+        );
     }
     let app = build_router(state);
 
@@ -448,11 +474,13 @@ async fn serve_listener(
         }
     }
 
-    drain_cancel.cancel();
+    accept_cancel.cancel();
+    engine.runtime().active_memo_jobs.begin_drain();
     drop(listener);
     if !drain_budget.is_zero() {
         let _ = tokio::time::timeout(drain_budget, graceful.shutdown()).await;
     }
+    hard_cancel.cancel();
     conns.abort_all();
     while conns.join_next().await.is_some() {}
     Ok(())
@@ -906,6 +934,101 @@ mod tests {
         drop(h2);
         cancel.cancel();
         let joined = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(joined.is_ok(), "serve_listener failed: {joined:?}");
+    }
+
+    #[tokio::test]
+    async fn serve_listener_two_phase_drain_finishes_inflight_and_rejects_new() {
+        use rb_infra::test_support::{MockHttpServer, MockResponse};
+
+        let mock = MockHttpServer::spawn_sequence(vec![
+            MockResponse::sse(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"drained ok\"}]}}]}\n\n",
+            )
+            .with_delay(Duration::from_millis(200)),
+        ])
+        .await
+        .unwrap();
+        let mock_url = mock.url().to_string();
+        let app = TestApp::with_config(|cfg| {
+            cfg.server.rate_limit_per_min = 60;
+            cfg.providers.google_api_key = Secret::from("test-key");
+            cfg.providers.gemini_base_url = mock_url;
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let cancel = CancellationToken::new();
+
+        let server = tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(app.engine()),
+            cancel.clone(),
+            Duration::from_secs(2),
+        ));
+
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        // Send an in-flight command on a dedicated keep-alive request, then trigger shutdown while it waits.
+        let base_req = base.clone();
+        let inflight_client = client.clone();
+        let inflight = tokio::spawn(async move {
+            inflight_client
+                .post(format!("{base_req}/"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(r#"{"qq":"u1","msg":"/gemini/gemini-2.5-flash hi"}"#)
+                .send()
+                .await
+        });
+
+        // Wait until MockHttpServer has accepted the upstream request so we know POST / is in-flight.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while mock.requests().is_empty() && tokio::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !mock.requests().is_empty(),
+            "upstream request never arrived"
+        );
+
+        // Trigger graceful shutdown: accept stops, listener drops, in-flight drains cleanly.
+        cancel.cancel();
+
+        // Router directly backed by accept_cancel rejects new /readyz and POST / with 503.
+        let drain_router = app.router_with_cancel(cancel.clone());
+        let ready_503 = drain_router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let cmd_503 = drain_router
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"qq":"u1","msg":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let inflight_resp = inflight.await.unwrap().unwrap();
+        assert_eq!(inflight_resp.status(), StatusCode::OK);
+        assert!(inflight_resp.text().await.unwrap().contains("drained ok"));
+        drop(client);
+
+        let joined = tokio::time::timeout(Duration::from_secs(3), server)
             .await
             .unwrap()
             .unwrap();

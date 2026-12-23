@@ -530,8 +530,18 @@ pub async fn send_bytes(
     req: reqwest::RequestBuilder,
     max_bytes: usize,
 ) -> Result<Bytes> {
+    send_bytes_with_idle(service, req, max_bytes, CHUNK_IDLE_TIMEOUT).await
+}
+
+/// Executes `req` with an explicit per-chunk idle timeout on the response body.
+pub async fn send_bytes_with_idle(
+    service: &str,
+    req: reqwest::RequestBuilder,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<Bytes> {
     let resp = send_raw(service, req).await?;
-    read_bytes_limited_for(service, resp, max_bytes).await
+    read_bytes_limited_with_idle(service, resp, max_bytes, idle_timeout).await
 }
 
 /// Executes `req` via [`send_bytes`] and JSON-decodes `T` with unified error localization.
@@ -540,7 +550,17 @@ pub async fn send_json<T: DeserializeOwned>(
     req: reqwest::RequestBuilder,
     max_bytes: usize,
 ) -> Result<T> {
-    let bytes = send_bytes(service, req, max_bytes).await?;
+    send_json_with_idle(service, req, max_bytes, CHUNK_IDLE_TIMEOUT).await
+}
+
+/// Executes `req` via [`send_bytes_with_idle`] and JSON-decodes `T` with unified error localization.
+pub async fn send_json_with_idle<T: DeserializeOwned>(
+    service: &str,
+    req: reqwest::RequestBuilder,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<T> {
+    let bytes = send_bytes_with_idle(service, req, max_bytes, idle_timeout).await?;
     serde_json::from_slice(&bytes).map_err(|e| map_decode_error(service, e))
 }
 
@@ -593,6 +613,16 @@ pub async fn read_bytes_limited_for(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Bytes> {
+    read_bytes_limited_with_idle(service, resp, max_bytes, CHUNK_IDLE_TIMEOUT).await
+}
+
+/// Streams a `reqwest::Response` body into `Bytes` using an explicit per-chunk `idle_timeout`.
+pub async fn read_bytes_limited_with_idle(
+    service: &str,
+    resp: reqwest::Response,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<Bytes> {
     let hinted_len = resp.content_length();
     if let Some(len) = hinted_len
         && u64::try_from(max_bytes).is_ok_and(|limit| len > limit)
@@ -603,7 +633,7 @@ pub async fn read_bytes_limited_for(
     }
 
     let mut stream = resp.bytes_stream();
-    let Some(first_res) = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next())
+    let Some(first_res) = tokio::time::timeout(idle_timeout, stream.next())
         .await
         .map_err(|_| chunk_timeout_err(service))?
     else {
@@ -616,7 +646,7 @@ pub async fn read_bytes_limited_for(
         )));
     }
 
-    let Some(second_res) = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next())
+    let Some(second_res) = tokio::time::timeout(idle_timeout, stream.next())
         .await
         .map_err(|_| chunk_timeout_err(service))?
     else {
@@ -636,7 +666,7 @@ pub async fn read_bytes_limited_for(
     let mut buf = BytesMut::with_capacity(initial_cap);
     buf.extend_from_slice(&first);
     buf.extend_from_slice(&second);
-    while let Some(chunk) = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next())
+    while let Some(chunk) = tokio::time::timeout(idle_timeout, stream.next())
         .await
         .map_err(|_| chunk_timeout_err(service))?
     {
@@ -769,12 +799,6 @@ pub fn build_otel_client() -> Result<Client> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| DomainError::unavailable(format!("build otel http client: {e}")))
-}
-
-/// Constant-time comparison for equal-length authentication tags or signatures.
-#[must_use]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 /// Zero-RNG constant-time secret comparison hashing both inputs with SHA-256 to eliminate
@@ -1045,10 +1069,6 @@ mod tests {
 
     #[test]
     fn secret_eq_magic_first_mime_and_backoff_jitter() {
-        assert!(constant_time_eq(b"abc123", b"abc123"));
-        assert!(!constant_time_eq(b"abc123", b"abc124"));
-        assert!(!constant_time_eq(b"abc123", b"abc12"));
-
         assert!(secret_eq(b"secret-token", b"secret-token"));
         assert!(!secret_eq(b"secret-token", b"secret-tokeN"));
         assert!(!secret_eq(b"secret-token", b"short"));

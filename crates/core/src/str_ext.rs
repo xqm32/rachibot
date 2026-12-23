@@ -37,11 +37,6 @@ pub fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
     strip_ascii_suffix_ignore_case(s, suffix).is_some()
 }
 
-/// Splits `s` at `idx` only if `idx` is a valid UTF-8 character boundary within `0..=s.len()`.
-pub fn split_at_boundary(s: &str, idx: usize) -> Option<(&str, &str)> {
-    s.split_at_checked(idx)
-}
-
 fn percent_encode_bytes(input: &str) -> String {
     const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
@@ -93,8 +88,6 @@ mod tests {
         assert_eq!(strip_ascii_suffix_ignore_case("你", ".pdf"), None);
         assert!(ends_with_ignore_ascii_case("2401.00001.Pdf", ".pdf"));
         assert!(!starts_with_ignore_ascii_case("你好", "hi"));
-        assert_eq!(split_at_boundary("你好", 1), None);
-        assert_eq!(split_at_boundary("你好", 3), Some(("你", "好")));
     }
 
     #[test]
@@ -113,12 +106,11 @@ mod tests {
 
     proptest! {
         #[test]
-        fn str_ext_never_panics_on_arbitrary_utf8(s in "\\PC*", pat in "[a-zA-Z0-9._:/ -]{0,8}", idx in 0usize..64) {
+        fn str_ext_never_panics_on_arbitrary_utf8(s in "\\PC*", pat in "[a-zA-Z0-9._:/ -]{0,8}") {
             let _ = strip_ascii_prefix_ignore_case(&s, &pat);
             let _ = strip_ascii_suffix_ignore_case(&s, &pat);
             let _ = starts_with_ignore_ascii_case(&s, &pat);
             let _ = ends_with_ignore_ascii_case(&s, &pat);
-            let _ = split_at_boundary(&s, idx);
             let _ = percent_encode_component(&s);
             let seg = percent_encode_path_segment(&s);
             prop_assert_ne!(seg.as_str(), ".");

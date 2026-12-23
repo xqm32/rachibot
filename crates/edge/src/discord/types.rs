@@ -120,6 +120,7 @@ json_struct! {
         pub author: DcUser,
         pub member: Option<DcMember>,
         pub content: String,
+        pub mentions: Vec<DcUser>,
         pub attachments: Vec<DcAttachment>,
         pub referenced_message: Option<Box<DcMessage>>,
     }
@@ -150,10 +151,18 @@ json_struct! {
 
 json_struct! {
     #[derive(Debug, Clone)]
+    pub struct DcResolvedData {
+        pub attachments: std::collections::HashMap<String, DcAttachment>,
+    }
+}
+
+json_struct! {
+    #[derive(Debug, Clone)]
     pub struct DcInteractionData {
         pub name: String,
         pub custom_id: String,
         pub options: Vec<DcCommandOption>,
+        pub resolved: Option<DcResolvedData>,
     }
 }
 

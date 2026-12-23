@@ -91,6 +91,7 @@ pub struct Engine {
     guards: Arc<Guards>,
     metrics: Arc<Metrics>,
     tasks: TaskTracker,
+    shutdown: CancellationToken,
     race_timeout_override: Option<Duration>,
 }
 
@@ -103,6 +104,7 @@ impl Engine {
             guards,
             metrics: Arc::new(Metrics::default()),
             tasks: TaskTracker::new(),
+            shutdown: CancellationToken::new(),
             race_timeout_override: None,
         }
     }
@@ -210,8 +212,19 @@ impl Engine {
         &self.tasks
     }
 
+    /// Signals detached background tasks to wind down gracefully.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Returns a clone of the engine's graceful shutdown token.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     /// Closes the task tracker and awaits all tracked background tasks to drain cleanly.
     pub async fn shutdown(&self) {
+        self.shutdown.cancel();
         self.tasks.close();
         self.tasks.wait().await;
     }
@@ -223,14 +236,10 @@ impl Engine {
 
     /// Resolves an alias chain against the coherent cache or SQLite and stamps errors with `loc`.
     pub async fn resolve_alias(&self, alias: &str, loc: Locale) -> Result<String> {
-        if let Some(hit) = self.rt.db.resolve_alias_cached(alias, 42) {
-            return hit.map(|r| r.target_spec).map_err(|e| e.with_locale(loc));
-        }
-        let alias_owned = alias.to_string();
         let resolved = self
             .rt
             .db
-            .read(move |db| db.entries().resolve_alias(&alias_owned, 42))
+            .resolve_alias(alias, 42)
             .await
             .map_err(|e| e.with_locale(loc))?;
         Ok(resolved.target_spec)
@@ -281,6 +290,7 @@ impl Engine {
                 race::execute_ai_with_race(
                     Arc::clone(&self.rt),
                     self.tasks.clone(),
+                    self.shutdown.clone(),
                     plan,
                     deadlines,
                 )
@@ -351,6 +361,7 @@ impl Engine {
                 let rt = Arc::clone(&self.rt);
                 let metrics = Arc::clone(&self.metrics);
                 let tasks = self.tasks.clone();
+                let shutdown = self.shutdown.clone();
                 let deadlines = Self::resolve_plan_timeouts(
                     &rt,
                     self.race_timeout_override,
@@ -360,7 +371,8 @@ impl Engine {
                 TurnStream::Channel(ChannelStream::spawn_channel(
                     STREAM_CHANNEL_CAPACITY,
                     move |tx| async move {
-                        if race::stream_ai_with_race(rt, tasks, plan, deadlines, tx).await {
+                        if race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx).await
+                        {
                             metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                         } else {
                             metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -609,6 +621,7 @@ mod tests {
         let res = race::execute_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             plan,
             TurnDeadlines {
                 detach_timeout: Duration::from_nanos(1),
@@ -917,6 +930,7 @@ mod tests {
         let reply = race::execute_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             dummy_ai_plan(target.clone(), Vec::new(), None),
             deadlines,
         )
@@ -928,6 +942,7 @@ mod tests {
         let ok = race::stream_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             dummy_ai_plan(target, Vec::new(), None),
             deadlines,
             tx,
@@ -1301,6 +1316,7 @@ mod tests {
         let ok = race::stream_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             dummy_ai_plan(target, Vec::new(), None),
             TurnDeadlines {
                 detach_timeout: Duration::from_millis(40),
@@ -1343,6 +1359,7 @@ mod tests {
         let err = race::execute_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             plan,
             TurnDeadlines {
                 detach_timeout: Duration::from_secs(5),
@@ -1373,6 +1390,7 @@ mod tests {
         let task = tokio::spawn(race::stream_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             dummy_ai_plan(
                 Target::parse("opencode/anthropic/claude-sonnet-4").unwrap(),
                 Vec::new(),
@@ -1421,6 +1439,7 @@ mod tests {
         let ok = race::stream_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
+            CancellationToken::new(),
             dummy_ai_plan(
                 Target::parse("opencode/anthropic/claude-sonnet-4").unwrap(),
                 Vec::new(),

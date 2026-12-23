@@ -104,6 +104,9 @@ pub(super) fn parse_lol_query(
         let Some((_, e1)) = shanghai_day_bounds(tokens[len - 1]) else {
             return Err(DomainError::bad_input(txt.invalid_end_date));
         };
+        if e1 < s0 || (e1 - s0) > 31 * 86_400 {
+            return Err(DomainError::bad_input(txt.date_span_too_large));
+        }
         return Ok((
             tokens[..len - 2].join(" ").to_ascii_lowercase(),
             true,

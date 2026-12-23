@@ -264,26 +264,26 @@ impl<'a> EntriesRepo<'a> {
         Ok(val)
     }
 
-    /// Checks whether a non-empty entry exists at `(kind, name)` without cloning the value.
+    /// Checks whether a non-empty entry exists at `(kind, name)` without cloning the value on cache hit.
     pub fn has_non_empty(&self, kind: EntryKind, name: &str) -> Result<bool> {
         if let crate::CacheLookup::Hit(hit) = self.db.cached_entry(kind, name) {
             return Ok(hit.is_some_and(|v| !v.trim().is_empty()));
         }
-        self.db.with_read_conn(|conn| {
+        let cache_gen = self.db.entries_cache_gen();
+        let val = self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(SQL_GET_ENTRY)
                 .map_err(sqlite_err("prepare has_non_empty entry"))?;
-            stmt.query_row(params![kind.as_str(), name], |row| {
-                let s = row.get_ref(0)?.as_str()?;
-                Ok(!s.trim().is_empty())
-            })
-            .optional()
-            .map_err(sqlite_err("has_non_empty entry"))
-            .map(|opt| opt.unwrap_or(false))
-        })
+            stmt.query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
+                .optional()
+                .map_err(sqlite_err("has_non_empty entry"))
+        })?;
+        let present = val.as_deref().is_some_and(|s| !s.trim().is_empty());
+        self.db.cache_entry_if_gen(cache_gen, kind, name, val);
+        Ok(present)
     }
 
-    /// Returns the first name in `names` whose entry exists and is non-whitespace, without copying values.
+    /// Returns the first name in `names` whose entry exists and is non-whitespace, populating cache on misses.
     pub fn find_first_non_empty<'n>(
         &self,
         kind: EntryKind,
@@ -292,38 +292,38 @@ impl<'a> EntriesRepo<'a> {
         if names.is_empty() {
             return Ok(None);
         }
-        let mut all_cached = true;
+        let mut misses = Vec::new();
         for &name in names {
             match self.db.cached_entry(kind, name) {
                 crate::CacheLookup::Hit(Some(v)) if !v.trim().is_empty() => return Ok(Some(name)),
                 crate::CacheLookup::Hit(_) => {}
-                crate::CacheLookup::Miss => {
-                    all_cached = false;
-                    break;
-                }
+                crate::CacheLookup::Miss => misses.push(name),
             }
         }
-        if all_cached {
+        if misses.is_empty() {
             return Ok(None);
         }
-        self.db.with_read_conn(|conn| {
+        let cache_gen = self.db.entries_cache_gen();
+        let mut fetched = Vec::with_capacity(misses.len());
+        let found = self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(SQL_GET_ENTRY)
                 .map_err(sqlite_err("prepare find_first_non_empty entry"))?;
-            for &name in names {
-                let found = stmt
-                    .query_row(params![kind.as_str(), name], |row| {
-                        let s = row.get_ref(0)?.as_str()?;
-                        Ok(!s.trim().is_empty())
-                    })
+            for &name in &misses {
+                let val = stmt
+                    .query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
                     .optional()
                     .map_err(sqlite_err("query find_first_non_empty entry"))?;
-                if found == Some(true) {
+                let non_empty = val.as_deref().is_some_and(|s| !s.trim().is_empty());
+                fetched.push((kind, name.to_string(), val));
+                if non_empty {
                     return Ok(Some(name));
                 }
             }
             Ok(None)
-        })
+        })?;
+        self.db.cache_entries_if_gen(cache_gen, fetched);
+        Ok(found)
     }
 
     /// Reads multiple entries of `kind` in order using the coherent cache and one SQLite pass for misses.
@@ -809,13 +809,6 @@ impl<'a> EntriesRepo<'a> {
     /// Resolves alias chains up to `max_hops` (`42`), short-circuiting direct `provider/model` specs
     /// and coherent cache hits before falling back to a SQLite read snapshot.
     pub fn resolve_alias(&self, start: &str, max_hops: usize) -> Result<ResolvedChain> {
-        if start.contains('/') {
-            let name = normalize_alias_name(start);
-            return Ok(ResolvedChain {
-                target_spec: name,
-                chain: vec![start.to_string()],
-            });
-        }
         if let Some(hit) = self.resolve_alias_cached(start, max_hops) {
             return hit;
         }

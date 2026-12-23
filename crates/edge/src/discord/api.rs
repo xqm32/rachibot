@@ -1,7 +1,9 @@
 //! Thin `reqwest`-based Discord REST v10 client reusing [`HttpClients`].
 
 use std::fmt;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rb_core::media::truncate_chars;
@@ -19,6 +21,38 @@ const MAX_DISCORD_RESP_BYTES: usize = 12 << 20;
 const DISCORD_API_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCORD_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const DISCORD_MAX_RATE_LIMIT_RETRIES: u8 = 2;
+const DISCORD_MAX_RETRY_WAIT_SECS: f64 = 35.0;
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn now_mono_ms() -> u64 {
+    let epoch = *MONO_EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Copy)]
+enum RequestPolicy {
+    BestEffort,
+    InteractionAck,
+    Delivery,
+}
+
+impl RequestPolicy {
+    const fn timeout(self) -> Duration {
+        match self {
+            Self::BestEffort => Duration::from_secs(5),
+            Self::InteractionAck => Duration::from_millis(3500),
+            Self::Delivery => DISCORD_API_TIMEOUT,
+        }
+    }
+
+    const fn max_retries(self) -> u8 {
+        match self {
+            Self::BestEffort | Self::InteractionAck => 0,
+            Self::Delivery => DISCORD_MAX_RATE_LIMIT_RETRIES,
+        }
+    }
+}
 
 locale_text!(TEXT => {
     file_too_big: {
@@ -74,6 +108,7 @@ pub struct DiscordApi {
     api_base: String,
     auth_header: String,
     http: HttpClients,
+    global_pause_until_ms: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for DiscordApi {
@@ -97,6 +132,7 @@ impl DiscordApi {
             api_base: DISCORD_API_BASE.to_string(),
             auth_header,
             http,
+            global_pause_until_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -110,6 +146,31 @@ impl DiscordApi {
         !self.auth_header.is_empty()
     }
 
+    fn record_global_pause(&self, wait: Duration) {
+        let wait_ms = u64::try_from(wait.as_millis())
+            .unwrap_or(35_000)
+            .min(35_000);
+        let until = now_mono_ms().saturating_add(wait_ms);
+        self.global_pause_until_ms
+            .fetch_max(until, Ordering::Relaxed);
+    }
+
+    async fn wait_global_pause(&self, policy: RequestPolicy) -> Result<()> {
+        let until = self.global_pause_until_ms.load(Ordering::Relaxed);
+        let now = now_mono_ms();
+        if until <= now {
+            return Ok(());
+        }
+        if matches!(policy, RequestPolicy::BestEffort) {
+            return Err(
+                DomainError::rate_limited("discord global rate limit active").with_http_status(429),
+            );
+        }
+        let rem = Duration::from_millis((until - now).min(35_000));
+        tokio::time::sleep(rem).await;
+        Ok(())
+    }
+
     /// Queries the recommended Gateway WebSocket URL and `session_start_limit` via `GET /gateway/bot`.
     pub async fn get_gateway_bot(&self) -> Result<GatewayBotResp> {
         let resp: GatewayBotResp = self
@@ -118,6 +179,7 @@ impl DiscordApi {
                 "/gateway/bot",
                 "/gateway/bot",
                 None::<&()>,
+                RequestPolicy::Delivery,
             )
             .await?;
         if resp.url.trim().is_empty() {
@@ -135,23 +197,39 @@ impl DiscordApi {
                 "name": "x",
                 "description": "AI chat or skill command (e.g. /g hello, news, match)",
                 "type": 1,
-                "options": [{
-                    "name": "input",
-                    "description": "DSL route, prompt, or command arguments",
-                    "type": 3,
-                    "required": false
-                }]
+                "options": [
+                    {
+                        "name": "input",
+                        "description": "DSL route, prompt, or command arguments",
+                        "type": 3,
+                        "required": false
+                    },
+                    {
+                        "name": "file",
+                        "description": "Optional image or PDF attachment",
+                        "type": 11,
+                        "required": false
+                    }
+                ]
             },
             {
                 "name": "todo",
                 "description": "View or manage todos in natural language",
                 "type": 1,
-                "options": [{
-                    "name": "input",
-                    "description": "Leave empty to view board, or enter natural language request",
-                    "type": 3,
-                    "required": false
-                }]
+                "options": [
+                    {
+                        "name": "input",
+                        "description": "Leave empty to view board, or enter natural language request",
+                        "type": 3,
+                        "required": false
+                    },
+                    {
+                        "name": "file",
+                        "description": "Optional image or PDF attachment",
+                        "type": 11,
+                        "required": false
+                    }
+                ]
             },
             {
                 "name": "vote",
@@ -181,7 +259,11 @@ impl DiscordApi {
                 "type": 1,
                 "options": [{
                     "name": "query",
-                    "description": "卡牌名称",
+                    "description": "Card name (ZH)",
+                    "description_localizations": {
+                        "zh-CN": "卡牌名称",
+                        "zh-TW": "卡牌名稱"
+                    },
                     "type": 3,
                     "required": true
                 }]
@@ -205,6 +287,7 @@ impl DiscordApi {
                 &path,
                 "/applications/{id}/commands",
                 Some(&commands),
+                RequestPolicy::Delivery,
             )
             .await?;
         Ok(())
@@ -219,6 +302,7 @@ impl DiscordApi {
                 &path,
                 "/channels/{id}/typing",
                 Some(&serde_json::json!({})),
+                RequestPolicy::BestEffort,
             )
             .await?;
         Ok(())
@@ -232,6 +316,46 @@ impl DiscordApi {
         content: &str,
         embeds: &[serde_json::Value],
         buttons: &[Vec<ActionButton>],
+    ) -> Result<String> {
+        self.send_message_with_policy(
+            channel_id,
+            reply_to,
+            content,
+            embeds,
+            buttons,
+            RequestPolicy::Delivery,
+        )
+        .await
+    }
+
+    /// Sends a best-effort streaming preview message with short timeout and no retries.
+    pub async fn send_message_best_effort(
+        &self,
+        channel_id: &str,
+        reply_to: Option<&str>,
+        content: &str,
+        embeds: &[serde_json::Value],
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<String> {
+        self.send_message_with_policy(
+            channel_id,
+            reply_to,
+            content,
+            embeds,
+            buttons,
+            RequestPolicy::BestEffort,
+        )
+        .await
+    }
+
+    async fn send_message_with_policy(
+        &self,
+        channel_id: &str,
+        reply_to: Option<&str>,
+        content: &str,
+        embeds: &[serde_json::Value],
+        buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
     ) -> Result<String> {
         let mut body = build_message_body(content, embeds, false, buttons, false);
         if let Some(mid) = reply_to.filter(|s| !s.is_empty()) {
@@ -247,6 +371,7 @@ impl DiscordApi {
                 &path,
                 "/channels/{id}/messages",
                 Some(&serde_json::Value::Object(body)),
+                policy,
             )
             .await?;
         Ok(sent.id)
@@ -261,6 +386,46 @@ impl DiscordApi {
         embeds: &[serde_json::Value],
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
+        self.edit_message_with_policy(
+            channel_id,
+            message_id,
+            content,
+            embeds,
+            buttons,
+            RequestPolicy::Delivery,
+        )
+        .await
+    }
+
+    /// Edits a channel preview message best-effort with short timeout and no retries.
+    pub async fn edit_message_best_effort(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+        embeds: &[serde_json::Value],
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        self.edit_message_with_policy(
+            channel_id,
+            message_id,
+            content,
+            embeds,
+            buttons,
+            RequestPolicy::BestEffort,
+        )
+        .await
+    }
+
+    async fn edit_message_with_policy(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+        embeds: &[serde_json::Value],
+        buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
+    ) -> Result<()> {
         let body = build_message_body(content, embeds, true, buttons, true);
         let path = format!("/channels/{channel_id}/messages/{message_id}");
         let _: serde_json::Value = self
@@ -269,6 +434,7 @@ impl DiscordApi {
                 &path,
                 "/channels/{id}/messages/{mid}",
                 Some(&serde_json::Value::Object(body)),
+                policy,
             )
             .await?;
         Ok(())
@@ -283,6 +449,7 @@ impl DiscordApi {
                 &path,
                 "/channels/{id}/messages/{mid}",
                 None::<&()>,
+                RequestPolicy::BestEffort,
             )
             .await?;
         Ok(())
@@ -340,6 +507,7 @@ impl DiscordApi {
                 &path,
                 "/interactions/{id}/callback",
                 Some(&body),
+                RequestPolicy::InteractionAck,
             )
             .await?;
         Ok(())
@@ -367,6 +535,7 @@ impl DiscordApi {
                 &path,
                 "/interactions/{id}/callback",
                 Some(&body),
+                RequestPolicy::InteractionAck,
             )
             .await?;
         Ok(())
@@ -381,6 +550,46 @@ impl DiscordApi {
         embeds: &[serde_json::Value],
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
+        self.edit_interaction_original_with_policy(
+            app_id,
+            token,
+            content,
+            embeds,
+            buttons,
+            RequestPolicy::Delivery,
+        )
+        .await
+    }
+
+    /// Edits the original deferred interaction response best-effort for streaming previews.
+    pub async fn edit_interaction_original_best_effort(
+        &self,
+        app_id: &str,
+        token: &str,
+        content: &str,
+        embeds: &[serde_json::Value],
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        self.edit_interaction_original_with_policy(
+            app_id,
+            token,
+            content,
+            embeds,
+            buttons,
+            RequestPolicy::BestEffort,
+        )
+        .await
+    }
+
+    async fn edit_interaction_original_with_policy(
+        &self,
+        app_id: &str,
+        token: &str,
+        content: &str,
+        embeds: &[serde_json::Value],
+        buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
+    ) -> Result<()> {
         let body = build_message_body(content, embeds, true, buttons, true);
         let path = format!("/webhooks/{app_id}/{token}/messages/@original");
         let _: serde_json::Value = self
@@ -389,6 +598,7 @@ impl DiscordApi {
                 &path,
                 "/webhooks/{id}/messages/@original",
                 Some(&serde_json::Value::Object(body)),
+                policy,
             )
             .await?;
         Ok(())
@@ -403,6 +613,7 @@ impl DiscordApi {
                 &path,
                 "/webhooks/{id}/messages/@original",
                 None::<&()>,
+                RequestPolicy::BestEffort,
             )
             .await?;
         Ok(())
@@ -454,6 +665,7 @@ impl DiscordApi {
                 &path,
                 "/webhooks/{id}",
                 Some(&serde_json::Value::Object(body)),
+                RequestPolicy::Delivery,
             )
             .await?;
         Ok(())
@@ -575,6 +787,9 @@ impl DiscordApi {
         let mut attempt = 0u8;
 
         loop {
+            if !webhook {
+                self.wait_global_pause(RequestPolicy::Delivery).await?;
+            }
             let form = Form::new().text("payload_json", payload_str.clone()).part(
                 "files[0]",
                 MultipartPart::stream_with_length(bytes.clone(), len)
@@ -600,13 +815,20 @@ impl DiscordApi {
             })?;
             let status = resp.status().as_u16();
             let header_retry = header_retry_after(&resp);
+            let header_global = header_is_global_rate_limit(&resp);
             let resp_bytes =
                 read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
 
-            if status == 429 && attempt < DISCORD_MAX_RATE_LIMIT_RETRIES {
-                attempt += 1;
-                sleep_retry_after(&resp_bytes, header_retry).await;
-                continue;
+            if status == 429 {
+                let wait = retry_after_wait(&resp_bytes, header_retry);
+                if header_global || body_is_global_rate_limit(&resp_bytes) {
+                    self.record_global_pause(wait);
+                }
+                if attempt < DISCORD_MAX_RATE_LIMIT_RETRIES {
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
             }
 
             decode_discord_json::<serde_json::Value>(status, &resp_bytes)?;
@@ -620,6 +842,7 @@ impl DiscordApi {
         path: &str,
         route: &'static str,
         body: Option<&P>,
+        policy: RequestPolicy,
     ) -> Result<T> {
         let url = format!("{}{path}", self.api_base);
         let is_public_interaction =
@@ -627,11 +850,14 @@ impl DiscordApi {
         let mut attempt = 0u8;
 
         loop {
+            if !is_public_interaction {
+                self.wait_global_pause(policy).await?;
+            }
             let mut req = self
                 .http
                 .trusted
                 .request(method.clone(), &url)
-                .timeout(DISCORD_API_TIMEOUT)
+                .timeout(policy.timeout())
                 .header(USER_AGENT, DISCORD_UA);
             if !is_public_interaction {
                 req = req.header(AUTHORIZATION, &self.auth_header);
@@ -649,12 +875,19 @@ impl DiscordApi {
             })?;
             let status = resp.status().as_u16();
             let header_retry = header_retry_after(&resp);
+            let header_global = header_is_global_rate_limit(&resp);
             let bytes = read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
 
-            if status == 429 && attempt < DISCORD_MAX_RATE_LIMIT_RETRIES {
-                attempt += 1;
-                sleep_retry_after(&bytes, header_retry).await;
-                continue;
+            if status == 429 {
+                let wait = retry_after_wait(&bytes, header_retry);
+                if header_global || body_is_global_rate_limit(&bytes) {
+                    self.record_global_pause(wait);
+                }
+                if attempt < policy.max_retries() {
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
             }
 
             return decode_discord_json(status, &bytes);
@@ -669,13 +902,26 @@ fn header_retry_after(resp: &reqwest::Response) -> Option<f64> {
         .and_then(|s| s.trim().parse::<f64>().ok())
 }
 
-async fn sleep_retry_after(bytes: &[u8], header_retry: Option<f64>) {
+fn header_is_global_rate_limit(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get("x-ratelimit-global")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+}
+
+fn body_is_global_rate_limit(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("global")?.as_bool())
+        .unwrap_or(false)
+}
+
+fn retry_after_wait(bytes: &[u8], header_retry: Option<f64>) -> Duration {
     let body_retry = serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
         .and_then(|v| v.get("retry_after")?.as_f64());
-    let wait = sanitize_retry_after_secs(body_retry, header_retry)
-        + rb_core::media::jitter_duration(Duration::ZERO, Duration::from_millis(250));
-    tokio::time::sleep(wait).await;
+    sanitize_retry_after_secs(body_retry, header_retry)
+        + rb_core::media::jitter_duration(Duration::ZERO, Duration::from_millis(250))
 }
 
 fn sanitize_retry_after_secs(body_retry: Option<f64>, header_retry: Option<f64>) -> Duration {
@@ -683,7 +929,7 @@ fn sanitize_retry_after_secs(body_retry: Option<f64>, header_retry: Option<f64>)
         .filter(|v| v.is_finite())
         .or_else(|| header_retry.filter(|v| v.is_finite()))
         .unwrap_or(1.0)
-        .clamp(0.1, 10.0);
+        .clamp(0.1, DISCORD_MAX_RETRY_WAIT_SECS);
     Duration::from_secs_f64(wait)
 }
 
@@ -841,7 +1087,7 @@ mod tests {
         );
         assert_eq!(
             sanitize_retry_after_secs(Some(99.0), None),
-            Duration::from_secs(10)
+            Duration::from_secs(35)
         );
     }
 

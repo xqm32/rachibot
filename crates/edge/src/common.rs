@@ -478,6 +478,26 @@ pub fn parse_card_slash_command(cmd: &str, tail: &str) -> Option<(bool, Locale, 
 
 const MAX_TYPING_DURATION: Duration = Duration::from_mins(15);
 
+rb_core::locale_text!(SAFE_ERR_TEXT => {
+    internal: {
+        zh: "❌ 服务内部错误，请稍后重试",
+        en: "❌ Internal server error; please try again later",
+    },
+});
+
+/// Renders a user-facing error message while redacting internal error details to chat surfaces.
+pub(crate) fn safe_user_error(err: &rb_core::DomainError, loc: Option<Locale>) -> Cow<'_, str> {
+    if err.kind() == rb_core::ErrorKind::Internal {
+        tracing::error!(error = %err, "internal error suppressed from chat reply");
+        let l = loc.unwrap_or_else(|| err.locale());
+        return Cow::Borrowed(SAFE_ERR_TEXT.get(l).internal);
+    }
+    match loc {
+        Some(l) => err.render(l),
+        None => err.user_message(),
+    }
+}
+
 /// Cancels the background typing indicator task when dropped.
 pub(crate) struct TypingHeartbeat {
     cancel: CancellationToken,
@@ -536,6 +556,7 @@ pub(crate) struct PreviewTracker {
     edit_throttle: Duration,
     max_chars: usize,
     utf16: bool,
+    dirty: bool,
     saturated_sent: bool,
 }
 
@@ -559,6 +580,7 @@ impl PreviewTracker {
             edit_throttle,
             max_chars,
             utf16: false,
+            dirty: false,
             saturated_sent: false,
         }
     }
@@ -567,6 +589,11 @@ impl PreviewTracker {
     pub(crate) const fn with_utf16(mut self, utf16: bool) -> Self {
         self.utf16 = utf16;
         self
+    }
+
+    /// Returns true once the preview buffer has hit `max_chars`.
+    pub(crate) const fn is_saturated(&self) -> bool {
+        self.buf_units >= self.max_chars
     }
 
     /// Appends a streamed text delta up to `max_chars` display units.
@@ -583,15 +610,17 @@ impl PreviewTracker {
         if slice.is_empty() {
             // Next character alone exceeds remaining 1-unit UTF-16 slot -> mark buffer saturated.
             self.buf_units = self.max_chars;
+            self.dirty = true;
             return;
         }
         self.buf.push_str(slice);
         self.buf_units += measure_units(slice, self.utf16);
+        self.dirty = true;
     }
 
     /// Returns true when timing, buffer length, and failure backoff allow sending a preview update.
     pub(crate) fn ready_to_flush(&self) -> bool {
-        if self.saturated_sent || self.buf.trim().is_empty() {
+        if self.saturated_sent || !self.dirty || self.buf.trim().is_empty() {
             return false;
         }
         if let Some(last) = self.last_edit {
@@ -600,12 +629,26 @@ impl PreviewTracker {
         self.started.elapsed() >= self.first_delay || self.buf_units >= self.first_chars
     }
 
+    /// Returns how long until buffered dirty text becomes eligible to flush.
+    pub(crate) fn next_flush_delay(&self) -> Option<Duration> {
+        if self.saturated_sent || !self.dirty || self.buf.trim().is_empty() {
+            return None;
+        }
+        if let Some(last) = self.last_edit {
+            return Some(self.effective_throttle().saturating_sub(last.elapsed()));
+        }
+        if self.buf_units >= self.first_chars {
+            return Some(Duration::ZERO);
+        }
+        Some(self.first_delay.saturating_sub(self.started.elapsed()))
+    }
+
     /// Returns a preview candidate truncated to `max_chars` if it changed since the last send.
     pub(crate) fn next_preview_text<F>(&self, format_fn: F) -> Option<String>
     where
-        F: FnOnce(&str) -> String,
+        F: FnOnce(&str, bool) -> String,
     {
-        let formatted = format_fn(&self.buf);
+        let formatted = format_fn(&self.buf, self.is_saturated());
         if formatted.is_empty() || formatted == self.last_sent {
             return None;
         }
@@ -617,6 +660,7 @@ impl PreviewTracker {
         self.last_edit = Some(Instant::now());
         self.last_sent = formatted;
         self.consecutive_failures = 0;
+        self.dirty = false;
         if self.buf_units >= self.max_chars {
             self.saturated_sent = true;
         }
@@ -743,12 +787,25 @@ pub(crate) trait PreviewSink {
     fn start_typing(&self) -> Option<TypingHeartbeat> {
         None
     }
-    fn format_preview(&self, raw: &str) -> String;
+    fn format_preview(&self, raw: &str, saturated: bool) -> String;
     async fn send_or_edit_preview(&mut self, preview: &str) -> bool;
     async fn deliver_detached(&mut self, memo_url: &str);
     async fn deliver_final(&mut self, reply: rb_core::Reply);
     async fn deliver_error(&mut self, msg: &str);
     async fn cleanup_empty(&mut self);
+}
+
+async fn flush_preview_if_ready<S: PreviewSink>(tracker: &mut PreviewTracker, sink: &mut S) {
+    if tracker.ready_to_flush()
+        && let Some(preview) =
+            tracker.next_preview_text(|raw, saturated| sink.format_preview(raw, saturated))
+    {
+        if sink.send_or_edit_preview(&preview).await {
+            tracker.record_success(preview);
+        } else {
+            tracker.record_failure();
+        }
+    }
 }
 
 /// Drives a [`rb_engine::TurnStream`] uniformly across Telegram and Discord, skipping
@@ -766,35 +823,44 @@ pub(crate) async fn drive_turn_stream<S: PreviewSink>(
     } else {
         sink.start_typing()
     };
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(TurnEvent::Delta(chunk)) => {
-                tracker.push_delta(&chunk);
-                if tracker.ready_to_flush()
-                    && let Some(preview) = tracker.next_preview_text(|raw| sink.format_preview(raw))
-                {
-                    if sink.send_or_edit_preview(&preview).await {
-                        tracker.record_success(preview);
-                    } else {
-                        tracker.record_failure();
+    loop {
+        let flush_delay = tracker.next_flush_delay();
+        let flush_fut = async {
+            match flush_delay {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            item = stream.next() => {
+                let Some(item) = item else { break; };
+                match item {
+                    Ok(TurnEvent::Delta(chunk)) => {
+                        tracker.push_delta(&chunk);
+                        flush_preview_if_ready(&mut tracker, sink).await;
+                    }
+                    Ok(TurnEvent::ImageUploaded(_)) => {}
+                    Ok(TurnEvent::Detached { memo_url }) => {
+                        drop(typing.take());
+                        sink.deliver_detached(&memo_url).await;
+                        return;
+                    }
+                    Ok(TurnEvent::Done(reply)) => {
+                        drop(typing.take());
+                        sink.deliver_final(*reply).await;
+                        return;
+                    }
+                    Err(err) => {
+                        drop(typing.take());
+                        let msg = safe_user_error(&err, None);
+                        sink.deliver_error(msg.as_ref()).await;
+                        return;
                     }
                 }
             }
-            Ok(TurnEvent::ImageUploaded(_)) => {}
-            Ok(TurnEvent::Detached { memo_url }) => {
-                drop(typing.take());
-                sink.deliver_detached(&memo_url).await;
-                return;
-            }
-            Ok(TurnEvent::Done(reply)) => {
-                drop(typing.take());
-                sink.deliver_final(*reply).await;
-                return;
-            }
-            Err(err) => {
-                drop(typing.take());
-                sink.deliver_error(&err.user_message()).await;
-                return;
+            () = flush_fut => {
+                flush_preview_if_ready(&mut tracker, sink).await;
             }
         }
     }
@@ -957,7 +1023,7 @@ mod tests {
             PreviewTracker::new(Duration::ZERO, 2, Duration::ZERO, 4).with_utf16(true);
         tracker.push_delta("🤖🤖");
         assert!(tracker.ready_to_flush());
-        let Some(first) = tracker.next_preview_text(|raw| format!("{raw}▌")) else {
+        let Some(first) = tracker.next_preview_text(|raw, _sat| format!("{raw}▌")) else {
             panic!("expected initial preview text");
         };
         assert_eq!(first, "🤖🤖▌");

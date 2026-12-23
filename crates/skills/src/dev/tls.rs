@@ -48,6 +48,12 @@ locale_text!(TLS_TEXT (TlsText) => {
     },
 });
 
+fn is_valid_tls_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.contains(char::is_whitespace)
+        && (host.contains('.') || host.parse::<IpAddr>().is_ok())
+}
+
 pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
     let s = raw.trim();
     if s.is_empty() {
@@ -60,7 +66,7 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
         }
         let host = u.host_str()?.trim_matches(['[', ']']).to_string();
         let port = u.port_or_known_default().unwrap_or(443);
-        return (port > 0).then_some((host, port));
+        return (port > 0 && is_valid_tls_host(&host)).then_some((host, port));
     }
     if let Some(rest) = s.strip_prefix('[') {
         let (h, after) = rest.split_once(']')?;
@@ -71,18 +77,16 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
         } else {
             return None;
         };
-        return (!h.is_empty() && !h.contains(char::is_whitespace))
-            .then_some((h.to_string(), port));
+        return is_valid_tls_host(h).then_some((h.to_string(), port));
     }
     if let Some((h, p_str)) = s.rsplit_once(':')
         && !h.contains(':')
         && p_str.bytes().all(|b| b.is_ascii_digit())
     {
         let port = p_str.parse::<u16>().ok().filter(|&p| p > 0)?;
-        return (!h.is_empty() && !h.contains(char::is_whitespace))
-            .then_some((h.to_string(), port));
+        return is_valid_tls_host(h).then_some((h.to_string(), port));
     }
-    (!s.is_empty() && !s.contains(char::is_whitespace)).then_some((s.to_string(), 443))
+    is_valid_tls_host(s).then_some((s.to_string(), 443))
 }
 
 #[derive(Debug)]
@@ -495,6 +499,7 @@ mod tests {
         assert_eq!(parse_tls_target("https://user:pass@example.com"), None);
         assert_eq!(parse_tls_target("https://example.com:0/path"), None);
         assert_eq!(parse_tls_target("[::1 2]:443"), None);
+        assert_eq!(parse_tls_target("hello"), None);
         assert_eq!(parse_der_time(0x17, b"261211000000Z"), Some(1_796_947_200));
         assert_eq!(parse_der_time(0x17, b"261311000000Z"), None);
         assert_eq!(parse_der_time(0x17, b"260229000000Z"), None);

@@ -188,15 +188,7 @@ fn build_opencode_prompt(system_notes: &[String], extra_parts: &[Part], user_msg
 }
 
 async fn resolve_alias_opt(rt: &Runtime, name: &str) -> Option<ResolvedChain> {
-    if let Some(hit) = rt.db.resolve_alias_cached(name, MAX_ALIAS_HOPS) {
-        return hit.ok();
-    }
-    let owned = name.to_string();
-    rt.db
-        .read(move |db| Ok(db.entries().resolve_alias(&owned, MAX_ALIAS_HOPS).ok()))
-        .await
-        .ok()
-        .flatten()
+    rt.db.resolve_alias(name, MAX_ALIAS_HOPS).await.ok()
 }
 
 async fn resolve_routing_chains(
@@ -586,32 +578,15 @@ fn is_reserved_route_tag(tag: &str) -> bool {
 }
 
 async fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
-    let keys: SmallVec<[String; 4]> = tags
+    let keys: SmallVec<[&str; 4]> = tags
         .bare_keys()
         .filter(|k| !k.is_empty() && !is_reserved_route_tag(k))
-        .map(str::to_string)
         .collect();
     if keys.is_empty() {
         return Ok(None);
     }
-    let cached = {
-        let key_refs: SmallVec<[&str; 4]> = keys.iter().map(String::as_str).collect();
-        rt.db.get_entries_batch_cached(EntryKind::Alias, &key_refs)
-    };
-    if let Some(vals) = cached {
-        return Ok(keys
-            .into_iter()
-            .zip(vals)
-            .find_map(|(k, v)| v.is_some_and(|s| !s.trim().is_empty()).then_some(k)));
-    }
     rt.db
-        .read(move |db| {
-            let key_refs: SmallVec<[&str; 4]> = keys.iter().map(String::as_str).collect();
-            Ok(db
-                .entries()
-                .find_first_non_empty(EntryKind::Alias, &key_refs)?
-                .map(str::to_string))
-        })
+        .find_first_non_empty_entry(EntryKind::Alias, &keys)
         .await
 }
 

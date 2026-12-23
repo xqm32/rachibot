@@ -133,10 +133,11 @@ impl GeminiClient {
             "{}/{}/models/{model}:generateContent",
             self.base_url, self.api_version
         );
-        let bytes = send_bytes(
+        let bytes = crate::http::send_bytes_with_idle(
             "Gemini",
             self.post_json(&url, req_bytes),
             MAX_GEMINI_RESP_BYTES,
+            Duration::from_secs(180),
         )
         .await?;
 

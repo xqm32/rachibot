@@ -144,19 +144,12 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 async fn resolve_custom_ua(ctx: SkillContext<'_>) -> Result<Option<String>> {
-    if let rb_store::CacheLookup::Hit(hit) =
-        ctx.rt.db.get_entry_cached(EntryKind::Cfg, "user-agent")
-    {
-        return Ok(hit.filter(|s| !s.trim().is_empty()));
-    }
-    ctx.db()
-        .read(|db| {
-            Ok(db
-                .entries()
-                .get(EntryKind::Cfg, "user-agent")?
-                .filter(|s| !s.trim().is_empty()))
-        })
-        .await
+    Ok(ctx
+        .rt
+        .db
+        .get_entry(EntryKind::Cfg, "user-agent")
+        .await?
+        .filter(|s| !s.trim().is_empty()))
 }
 
 async fn fetch_links_parallel(
@@ -182,10 +175,26 @@ async fn fetch_links_parallel(
             .await;
 
     let mut ordered: Vec<Option<(String, Part)>> = vec![None; urls.len()];
+    let mut first_err: Option<DomainError> = None;
     for (idx, url_str, res) in indexed_results {
-        ordered[idx] = res?.map(|part| (url_str, part));
+        match res {
+            Ok(Some(part)) => ordered[idx] = Some((url_str, part)),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(url = %url_str, %err, "link fetch failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
     }
-    Ok(ordered.into_iter().flatten().collect())
+    let collected: Vec<(String, Part)> = ordered.into_iter().flatten().collect();
+    if collected.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
+    Ok(collected)
 }
 
 fn extract_html_body(raw: String, is_wechat: bool) -> String {

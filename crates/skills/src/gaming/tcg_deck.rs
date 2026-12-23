@@ -16,8 +16,23 @@ use crate::SkillContext;
 
 const CATALOG_BASE_URL: &str = "https://static-data.piovium.org/api/v5";
 const CATALOG_TTL: Duration = Duration::from_secs(3600);
+const CATALOG_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_CATALOG_BYTES: usize = 8 << 20;
 const MAX_REF_HOPS: usize = 8;
+
+static BLOCK_WORDS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    include_str!("tcg_block_words.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+});
+
+fn contains_block_word(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    BLOCK_WORDS.iter().any(|w| lower.contains(w.as_str()))
+}
 
 locale_text!(DECK_TEXT => {
     no_deck: { zh: "（无卡组数据）", en: "(no deck data)" },
@@ -122,7 +137,7 @@ impl CardCatalog {
     /// Encodes a standard 3-character / 30-action-card deck into a 68-character GI-TCG share code.
     ///
     /// Preserves character slot order and sorts action card share IDs so shuffled match-log piles
-    /// yield canonical share codes.
+    /// yield canonical share codes, picking the first seed avoiding block-listed substrings.
     pub(crate) fn encode_deck_share_code(&self, deck: &RawDeck) -> Option<String> {
         if deck.characters.len() != 3 || deck.cards.len() != 30 {
             return None;
@@ -137,24 +152,42 @@ impl CardCatalog {
         }
         action_ids.sort_unstable();
         share_ids[3..].copy_from_slice(&action_ids);
+        for seed in 0u8..=255 {
+            if let Some(code) = encode_share_ids_to_code(&share_ids, seed)
+                && !contains_block_word(&code)
+            {
+                return Some(code);
+            }
+        }
         encode_share_ids_to_code(&share_ids, 0)
     }
 }
 
-type CatalogCacheEntry = Option<(Arc<CardCatalog>, Instant)>;
+#[derive(Default)]
+struct CatalogCacheState {
+    catalog: Option<(Arc<CardCatalog>, Instant)>,
+    retry_after: Option<Instant>,
+}
 
-static CATALOG_CACHE: LazyLock<Mutex<CatalogCacheEntry>> = LazyLock::new(|| Mutex::new(None));
+static CATALOG_CACHE: LazyLock<Mutex<CatalogCacheState>> =
+    LazyLock::new(|| Mutex::new(CatalogCacheState::default()));
 
 /// Lazily loads and caches the compact GI-TCG card catalog for 1 hour.
 ///
-/// Falls back to stale cached data or an empty catalog on upstream failure so callers degrade
-/// gracefully to `#<id>` display instead of failing the command.
+/// Falls back to stale cached data or an empty catalog on upstream failure or empty payloads
+/// with a 60-second failure cooldown so callers degrade gracefully to `#<id>` display.
 pub(crate) async fn load_catalog(ctx: SkillContext<'_>) -> Arc<CardCatalog> {
     let mut guard = CATALOG_CACHE.lock().await;
-    if let Some((cat, at)) = guard.as_ref()
+    if let Some((cat, at)) = guard.catalog.as_ref()
         && at.elapsed() < CATALOG_TTL
     {
         return Arc::clone(cat);
+    }
+    if guard.retry_after.is_some_and(|t| Instant::now() < t) {
+        return guard
+            .catalog
+            .as_ref()
+            .map_or_else(|| Arc::new(CardCatalog::default()), |(c, _)| Arc::clone(c));
     }
 
     let chars_url = format!("{CATALOG_BASE_URL}/data/beta/CHS/characters");
@@ -166,12 +199,27 @@ pub(crate) async fn load_catalog(ctx: SkillContext<'_>) -> Arc<CardCatalog> {
     match fetched {
         Ok((chars, entities)) => {
             let cat = Arc::new(CardCatalog::from_items(chars.data, entities.data));
-            *guard = Some((Arc::clone(&cat), Instant::now()));
+            if cat.characters.is_empty() || cat.action_share_ids.is_empty() {
+                tracing::warn!(
+                    characters = cat.characters.len(),
+                    action_share_ids = cat.action_share_ids.len(),
+                    "fetched empty GI-TCG card catalog; backing off for 60s"
+                );
+                guard.retry_after = Some(Instant::now() + CATALOG_FAILURE_COOLDOWN);
+                return guard
+                    .catalog
+                    .as_ref()
+                    .map_or_else(|| Arc::new(CardCatalog::default()), |(c, _)| Arc::clone(c));
+            }
+            guard.catalog = Some((Arc::clone(&cat), Instant::now()));
+            guard.retry_after = None;
             cat
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed to fetch GI-TCG card catalog");
+            guard.retry_after = Some(Instant::now() + CATALOG_FAILURE_COOLDOWN);
             guard
+                .catalog
                 .as_ref()
                 .map_or_else(|| Arc::new(CardCatalog::default()), |(c, _)| Arc::clone(c))
         }
@@ -444,6 +492,9 @@ mod tests {
         let c3 = cat.encode_deck_share_code(&d_reordered_chars).unwrap();
         assert_eq!(c1, c2);
         assert_ne!(c1, c3);
+        assert!(!contains_block_word(&c1));
+        assert!(!contains_block_word(&c3));
+        assert!(!BLOCK_WORDS.is_empty());
         let (decoded, _) = decode_share_code_for_test(&c1);
         assert_eq!(&decoded[..3], &[1, 2, 3]);
         assert_eq!(&decoded[3..], &(100u16..130).collect::<Vec<_>>()[..]);

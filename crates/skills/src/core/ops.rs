@@ -277,6 +277,7 @@ pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
     }
+    ctx.require_admin_if_configured()?;
     if ctx.has_tag("deepseek") {
         let bal = ctx.rt.providers.deepseek.get_balance().await?;
         if ctx.has_tag("raw") {

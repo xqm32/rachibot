@@ -46,6 +46,8 @@ jobs:
           context: .
           target: server
           platforms: linux/amd64
+          build-args: |
+            CARGO_PROFILE=dist
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

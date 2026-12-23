@@ -186,6 +186,15 @@ impl TelegramBot {
                         list
                     }
                     Err(err) => {
+                        if err.upstream_status() == Some(409)
+                            && err.user_message().to_ascii_lowercase().contains("webhook")
+                        {
+                            tracing::error!(
+                                %err,
+                                "telegram getUpdates conflict: an active webhook is configured; refusing to call deleteWebhook automatically"
+                            );
+                            return Err(err);
+                        }
                         tracing::error!(%err, "telegram getUpdates failed");
                         let wait = backoff.next_jittered();
                         tokio::select! {
@@ -314,6 +323,16 @@ impl TelegramBot {
                         .engine
                         .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
                         .await;
+                    if !self.engine.guards().limiter.would_allow(&req.qq)
+                        && let Err(err) = self.engine.check_rate_limit(&req.qq, loc)
+                    {
+                        if let Some(l) = lease {
+                            l.commit();
+                        }
+                        let msg = err.render(loc);
+                        let _ = self.api.send_message(target, &msg, false, &[]).await;
+                        return;
+                    }
                     match self
                         .api
                         .download_file(&fid, file_mime.as_deref(), MAX_TELEGRAM_FILE_BYTES)
@@ -327,8 +346,11 @@ impl TelegramBot {
                             if let Some(l) = lease {
                                 l.commit();
                             }
-                            let msg = err.render(loc);
-                            let _ = self.api.send_message(target, &msg, false, &[]).await;
+                            let msg = crate::common::safe_user_error(&err, Some(loc));
+                            let _ = self
+                                .api
+                                .send_message(target, msg.as_ref(), false, &[])
+                                .await;
                             return;
                         }
                     }
@@ -406,8 +428,11 @@ impl TelegramBot {
         if let Some((is_chs, loc, card_name)) = parse_card_callback(&data) {
             let _ = self.api.answer_callback_query(&query_id, "", false).await;
             if let Err(err) = self.handle_card(&qq, target, is_chs, card_name, loc).await {
-                let msg = err.render(loc);
-                let _ = self.api.send_message(target, &msg, false, &[]).await;
+                let msg = crate::common::safe_user_error(&err, Some(loc));
+                let _ = self
+                    .api
+                    .send_message(target, msg.as_ref(), false, &[])
+                    .await;
             }
             return;
         }
@@ -424,7 +449,7 @@ impl TelegramBot {
 
         let is_followup = action.is_followup();
         let is_todo_complete = matches!(action, CallbackAction::TodoComplete { .. });
-        if !is_todo_complete {
+        if is_followup {
             let _ = self.api.answer_callback_query(&query_id, "", false).await;
         }
 
@@ -438,6 +463,9 @@ impl TelegramBot {
         )
         .await
         else {
+            if !is_followup {
+                let _ = self.api.answer_callback_query(&query_id, "", false).await;
+            }
             return;
         };
 
@@ -467,23 +495,39 @@ impl TelegramBot {
                             false,
                         )
                     });
-                let _ = self
+                match self
                     .api
                     .edit_message_text(target.chat_id, target.message_id, &body, is_html, &buttons)
-                    .await;
-                if is_todo_complete {
-                    let _ = self.api.answer_callback_query(&query_id, "✅", false).await;
+                    .await
+                {
+                    Ok(()) => {
+                        let toast = if is_todo_complete { "✅" } else { "" };
+                        let _ = self
+                            .api
+                            .answer_callback_query(&query_id, toast, false)
+                            .await;
+                    }
+                    Err(err) => {
+                        let raw = crate::common::safe_user_error(&err, None);
+                        let _ = self
+                            .api
+                            .answer_callback_query(&query_id, raw.as_ref(), true)
+                            .await;
+                    }
                 }
             }
             Err(err) => {
-                let raw = err.user_message();
-                if is_todo_complete {
-                    let _ = self.api.answer_callback_query(&query_id, &raw, true).await;
-                } else {
+                let raw = crate::common::safe_user_error(&err, None);
+                if is_followup {
                     let msg = truncate_utf16(raw.as_ref(), MAX_TELEGRAM_CHARS);
                     let _ = self
                         .api
                         .send_message(target.without_reply(), msg, false, &[])
+                        .await;
+                } else {
+                    let _ = self
+                        .api
+                        .answer_callback_query(&query_id, raw.as_ref(), true)
                         .await;
                 }
             }

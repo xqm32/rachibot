@@ -31,9 +31,12 @@ fn is_valid_token(s: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackAction {
     VoteCast {
+        poll_id: Option<String>,
         option: usize,
     },
-    VoteStatus,
+    VoteStatus {
+        poll_id: Option<String>,
+    },
     TodoComplete {
         group_mode: bool,
         id: i64,
@@ -64,8 +67,14 @@ impl CallbackAction {
     /// Server-side admin gating for `HistoryRollback` is enforced by `history rollback`.
     pub fn into_verified_command(self, qq: &str, loc: Locale) -> Result<Option<String>> {
         match self {
-            Self::VoteCast { option } => Ok(Some(format!("vote {option}"))),
-            Self::VoteStatus => Ok(Some("vote status".to_string())),
+            Self::VoteCast { poll_id, option } => Ok(Some(match poll_id {
+                Some(id) => format!("#pid:{id} vote {option}"),
+                None => format!("vote {option}"),
+            })),
+            Self::VoteStatus { poll_id } => Ok(Some(match poll_id {
+                Some(id) => format!("#pid:{id} vote status"),
+                None => "vote status".to_string(),
+            })),
             Self::TodoList { group_mode, owner } => {
                 if !group_mode
                     && let Some(o) = owner.as_deref()
@@ -103,11 +112,29 @@ pub fn is_known_command(word: &str) -> bool {
 /// Decodes interactive button callback payloads into a typed [`CallbackAction`].
 pub fn decode_callback_action(data: &str) -> Option<CallbackAction> {
     if let Some(arg) = data.strip_prefix("v:") {
+        if let Some((pid, rest)) = arg.split_once(':') {
+            if !is_valid_token(pid) || pid.len() > 16 {
+                return None;
+            }
+            if rest == "status" {
+                return Some(CallbackAction::VoteStatus {
+                    poll_id: Some(pid.to_string()),
+                });
+            }
+            let option = rest.parse::<usize>().ok().filter(|&n| n >= 1)?;
+            return Some(CallbackAction::VoteCast {
+                poll_id: Some(pid.to_string()),
+                option,
+            });
+        }
         if arg == "status" {
-            return Some(CallbackAction::VoteStatus);
+            return Some(CallbackAction::VoteStatus { poll_id: None });
         }
         let option = arg.parse::<usize>().ok().filter(|&n| n >= 1)?;
-        return Some(CallbackAction::VoteCast { option });
+        return Some(CallbackAction::VoteCast {
+            poll_id: None,
+            option,
+        });
     }
     if let Some(rest) = data.strip_prefix("t:") {
         if rest == "ls" {
@@ -175,9 +202,93 @@ pub fn lookup_trigger_for_message(msg: &str) -> Option<(SkillId, &str, &str)> {
     SkillId::from_trigger(first).map(|id| (id, first, arg))
 }
 
+fn should_skip_in_conversation(skill: SkillId, word: &str, inv: &Invocation) -> bool {
+    inv.conversational
+        && (skill.explicit_only() || (skill == SkillId::Todo && word.eq_ignore_ascii_case("td")))
+}
+
+fn extract_skill_flags(arg: &str, allowed: &[&str]) -> Option<(rb_core::dsl::TagSet, String)> {
+    if allowed.is_empty() || !arg.contains('#') {
+        return None;
+    }
+    let mut builder = rb_core::dsl::TagSetBuilder::new();
+    let mut matched = false;
+    let mut out_lines = Vec::new();
+    for line in arg.split('\n') {
+        let mut kept = Vec::new();
+        for tok in line.split_whitespace() {
+            if let Some(after_hash) = tok.strip_prefix('#')
+                && !after_hash.is_empty()
+                && after_hash.split('#').all(|seg| {
+                    let key = seg.split_once(':').map_or(seg, |(k, _)| k);
+                    !key.is_empty() && allowed.iter().any(|f| f.eq_ignore_ascii_case(key))
+                })
+            {
+                for seg in after_hash.split('#') {
+                    if let Some((k, v)) = seg.split_once(':') {
+                        builder.add_label(k.to_ascii_lowercase(), v);
+                    } else {
+                        builder.add_bare(seg.to_ascii_lowercase());
+                    }
+                }
+                matched = true;
+                continue;
+            }
+            kept.push(tok);
+        }
+        out_lines.push(kept.join(" "));
+    }
+    matched.then(|| (builder.build(), out_lines.join("\n")))
+}
+
 async fn run_skill(skill: SkillId, ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let span = tracing::info_span!("skill.run", skill = skill.name());
-    skill.run(ctx).instrument(span).await
+    Box::pin(skill.run(ctx)).instrument(span).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_skill_with_flags(
+    skill: SkillId,
+    rt: &Runtime,
+    inv: &Invocation,
+    pref: &rb_store::UserPref,
+    word: &str,
+    arg: &str,
+    locale: Locale,
+    now_unix: i64,
+) -> Result<SkillOutcome> {
+    if let Some((extra_tags, cleaned_arg)) = extract_skill_flags(arg, skill.flags()) {
+        let mut eff_inv = inv.clone();
+        eff_inv.tags = eff_inv.tags.merge(&extra_tags);
+        run_skill(
+            skill,
+            SkillContext {
+                rt,
+                inv: &eff_inv,
+                pref,
+                trigger: TriggerKind::Command {
+                    word,
+                    arg: &cleaned_arg,
+                },
+                locale,
+                now_unix,
+            },
+        )
+        .await
+    } else {
+        run_skill(
+            skill,
+            SkillContext {
+                rt,
+                inv,
+                pref,
+                trigger: TriggerKind::Command { word, arg },
+                locale,
+                now_unix,
+            },
+        )
+        .await
+    }
 }
 
 async fn dispatch_pattern_skills(ctx: SkillContext<'_>, msg: &str) -> Result<SkillOutcome> {
@@ -188,7 +299,8 @@ async fn dispatch_pattern_skills(ctx: SkillContext<'_>, msg: &str) -> Result<Ski
         return market::fx::run_fx(ctx, &fx_q).await;
     }
     let trimmed = msg.trim();
-    if !ctx.inv.context.enabled()
+    if !ctx.inv.conversational
+        && !ctx.inv.context.enabled()
         && ctx.inv.ref_text.trim().is_empty()
         && ctx.inv.attachment.is_none()
         && dev::registry::is_http_cat_code(trimmed)
@@ -209,18 +321,10 @@ pub async fn dispatch_message(
     now_unix: i64,
 ) -> Result<SkillOutcome> {
     if let Some((skill, word, arg)) = lookup_trigger_for_message(msg) {
-        return run_skill(
-            skill,
-            SkillContext {
-                rt,
-                inv,
-                pref,
-                trigger: TriggerKind::Command { word, arg },
-                locale,
-                now_unix,
-            },
-        )
-        .await;
+        if should_skip_in_conversation(skill, word, inv) {
+            return Ok(SkillOutcome::Pass);
+        }
+        return run_skill_with_flags(skill, rt, inv, pref, word, arg, locale, now_unix).await;
     }
     if inv.name.is_empty() {
         let ctx = SkillContext {
@@ -285,19 +389,9 @@ pub async fn intercept_turn(
         (s1, executed)
     } else if let Some((skill, word, arg)) = lookup_trigger_for_message(&inv.msg)
         && skill.supports_prefixed_model()
+        && !should_skip_in_conversation(skill, word, inv)
     {
-        let s1 = run_skill(
-            skill,
-            SkillContext {
-                rt,
-                inv,
-                pref,
-                trigger: TriggerKind::Command { word, arg },
-                locale,
-                now_unix,
-            },
-        )
-        .await?;
+        let s1 = run_skill_with_flags(skill, rt, inv, pref, word, arg, locale, now_unix).await?;
         let executed = (!matches!(s1, SkillOutcome::Pass)).then_some(skill);
         (s1, executed)
     } else {
@@ -536,11 +630,44 @@ mod tests {
         );
         assert_eq!(
             decode_callback_action("v:2"),
-            Some(CallbackAction::VoteCast { option: 2 })
+            Some(CallbackAction::VoteCast {
+                poll_id: None,
+                option: 2,
+            })
         );
         assert_eq!(
             decode_callback_action("v:status"),
-            Some(CallbackAction::VoteStatus)
+            Some(CallbackAction::VoteStatus { poll_id: None })
+        );
+        assert_eq!(
+            decode_callback_action("v:abcd1234:3"),
+            Some(CallbackAction::VoteCast {
+                poll_id: Some("abcd1234".to_string()),
+                option: 3,
+            })
+        );
+        assert_eq!(
+            decode_callback_action("v:abcd1234:status"),
+            Some(CallbackAction::VoteStatus {
+                poll_id: Some("abcd1234".to_string()),
+            })
+        );
+        assert_eq!(
+            CallbackAction::VoteCast {
+                poll_id: Some("abcd1234".to_string()),
+                option: 3,
+            }
+            .into_verified_command("u1", Locale::En)
+            .unwrap(),
+            Some("#pid:abcd1234 vote 3".to_string())
+        );
+        assert_eq!(
+            CallbackAction::VoteStatus {
+                poll_id: Some("abcd1234".to_string()),
+            }
+            .into_verified_command("u1", Locale::En)
+            .unwrap(),
+            Some("#pid:abcd1234 vote status".to_string())
         );
         assert_eq!(
             decode_callback_action("log:1"),
@@ -555,6 +682,52 @@ mod tests {
         );
         assert_eq!(decode_callback_action("cmd:set /x /g"), None);
         assert_eq!(decode_callback_action("fcmd:log 1"), None);
+
+        let (rooms_tags, rooms_arg) = extract_skill_flags("#deck", SkillId::Rooms.flags()).unwrap();
+        assert!(rooms_tags.has_ignore_ascii_case("deck"));
+        assert_eq!(rooms_arg, "");
+
+        let (logs_tags, logs_arg) =
+            extract_skill_flags("prod #all #when:2026-01-01 #d", SkillId::Logs.flags()).unwrap();
+        assert!(logs_tags.has_ignore_ascii_case("all"));
+        assert_eq!(
+            logs_tags.first_ignore_ascii_case("when"),
+            Some("2026-01-01")
+        );
+        assert!(logs_tags.has_ignore_ascii_case("d"));
+        assert_eq!(logs_arg, "prod");
+
+        assert!(extract_skill_flags("#raw", SkillId::Echo.flags()).is_none());
+        assert_eq!(SkillId::Time.io_kind(), crate::registry::IoKind::Network);
+        assert_eq!(SkillId::Pick.io_kind(), crate::registry::IoKind::Db);
+    }
+
+    #[tokio::test]
+    async fn conversational_turns_skip_explicit_only_skills_and_td_alias() {
+        let rt = rb_infra::test_support::test_runtime().unwrap();
+        let pref = rb_store::UserPref::default();
+
+        for (msg, expected_pass) in [
+            ("echo hi", true),
+            ("td foo", true),
+            ("404", true),
+            ("ping", false),
+        ] {
+            let inv = rb_core::dsl::parse(rb_core::Request {
+                msg: msg.to_string(),
+                conversational: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let out = dispatch_message(&rt, &inv, &pref, &inv.msg, Locale::En, 1_796_947_200)
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(out, SkillOutcome::Pass),
+                expected_pass,
+                "msg={msg:?}, out={out:?}"
+            );
+        }
     }
 
     #[tokio::test]

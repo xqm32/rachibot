@@ -97,17 +97,32 @@ pub(super) fn build_chat_request<'a>(
     req: &'a OpenRouterRequest<'a>,
     stream: bool,
 ) -> Result<(ChatRequestPayload<'a>, usize)> {
-    let mut messages = Vec::with_capacity(req.instructions.len() + req.messages.len());
+    let mut messages = Vec::with_capacity(1 + req.messages.len());
     let mut text_est = 0usize;
     let mut media_est = 0usize;
     let mut remaining_media = DEFAULT_MAX_MEDIA_BYTES;
 
-    for inst in req.instructions {
-        if !inst.is_empty() {
-            text_est = text_est.saturating_add(inst.len());
+    let non_empty_inst: Vec<&str> = req
+        .instructions
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    match non_empty_inst.as_slice() {
+        [] => {}
+        [single] => {
+            text_est = text_est.saturating_add(single.len());
             messages.push(ChatMessageOut {
                 role: "system",
-                content: ChatMessageContentOut::Text(Cow::Borrowed(inst.as_str())),
+                content: ChatMessageContentOut::Text(Cow::Borrowed(single)),
+            });
+        }
+        many => {
+            let joined = many.join("\n\n");
+            text_est = text_est.saturating_add(joined.len());
+            messages.push(ChatMessageOut {
+                role: "system",
+                content: ChatMessageContentOut::Text(Cow::Owned(joined)),
             });
         }
     }
@@ -333,30 +348,54 @@ fn to_chat_message<'a>(
             Part::InlineFile(file) if !file.data.is_empty() => {
                 let data = &file.data;
                 let media_type = &file.media_type;
-                if data.len() > *remaining_media {
-                    return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                        HTTP_TEXT.get(loc).media_total_too_large
-                    }));
-                }
-                *remaining_media -= data.len();
-                *media_est = media_est.saturating_add(data.len());
                 let mt = resolve_mime_type("", media_type, data);
-                let is_pdf = mt == "application/pdf";
-                let payload = MediaPayloadOut::InlineDataUrl {
-                    media_type: mt,
-                    data: MediaBytes::Borrowed(data.as_ref()),
-                };
-                if is_pdf {
+                if mt == "application/pdf" {
+                    if data.len() > *remaining_media {
+                        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                            HTTP_TEXT.get(loc).media_total_too_large
+                        }));
+                    }
+                    *remaining_media -= data.len();
+                    *media_est = media_est.saturating_add(data.len());
+                    let payload = MediaPayloadOut::InlineDataUrl {
+                        media_type: mt,
+                        data: MediaBytes::Borrowed(data.as_ref()),
+                    };
                     items.push(ChatContentPartOut::File {
                         file: FileDataOut {
                             file_data: payload,
                             filename: Cow::Borrowed("document.pdf"),
                         },
                     });
-                } else {
+                } else if rb_core::media::is_safe_raster_mime(&mt) {
+                    if data.len() > *remaining_media {
+                        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                            HTTP_TEXT.get(loc).media_total_too_large
+                        }));
+                    }
+                    *remaining_media -= data.len();
+                    *media_est = media_est.saturating_add(data.len());
+                    let payload = MediaPayloadOut::InlineDataUrl {
+                        media_type: mt,
+                        data: MediaBytes::Borrowed(data.as_ref()),
+                    };
                     items.push(ChatContentPartOut::ImageUrl {
                         image_url: ImageUrlOut { url: payload },
                     });
+                } else if mt.starts_with("text/") || mt == "application/json" {
+                    let text = std::str::from_utf8(data.as_ref()).map_err(|_| {
+                        DomainError::bad_input(format!(
+                            "inline attachment with MIME type {mt} is not valid UTF-8"
+                        ))
+                    })?;
+                    if !text.is_empty() {
+                        *text_est = text_est.saturating_add(text.len());
+                        items.push(ChatContentPartOut::Text { text });
+                    }
+                } else {
+                    return Err(DomainError::bad_input(format!(
+                        "unsupported inline attachment MIME type: {mt}"
+                    )));
                 }
             }
             _ => {}

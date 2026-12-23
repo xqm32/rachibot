@@ -263,8 +263,9 @@ mod tests {
 
         let clear_raw = r#"{"reply": "All cleared.", "actions": [{"op": "clear_all"}]}"#;
         let clear_out = apply_todo_ai_response(db, "u1", false, false, Locale::En, "u1", clear_raw);
-        assert!(clear_out.contains("Cleared all 2 todos"));
-        assert!(clear_out.contains("0 pending / 0 done"));
+        assert!(clear_out.contains("clear_all is disabled"));
+        let still_there = load_board(db, "u1", 1_796_947_200).unwrap();
+        assert_eq!(still_there.counts(), (1, 1));
 
         let nested = r#"{{{ prefix {"reply": "ok", "actions": []} trailing"#;
         assert_eq!(

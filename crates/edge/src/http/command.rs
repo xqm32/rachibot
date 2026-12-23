@@ -83,7 +83,7 @@ impl FromRequestParts<AppState> for NotDraining {
         _parts: &mut Parts,
         state: &AppState,
     ) -> impl Future<Output = std::result::Result<Self, Self::Rejection>> + Send {
-        let res = if state.cancel.is_cancelled() {
+        let res = if state.accept_cancel.is_cancelled() {
             Err(HttpError::service_unavailable("server shutting down"))
         } else {
             Ok(Self)
@@ -201,14 +201,14 @@ pub async fn handle_command(
     CommandRequest(req): CommandRequest,
 ) -> std::result::Result<Response, HttpError> {
     if wants_sse(&headers) {
-        return Ok(handle_sse(&state.engine, req, state.cancel.clone(), permit).await);
+        return Ok(handle_sse(&state.engine, req, state.hard_cancel.clone(), permit).await);
     }
 
     let raw_md = wants_markdown(&headers);
     let _permit = permit;
     let reply = tokio::select! {
         biased;
-        () = state.cancel.cancelled() => {
+        () = state.hard_cancel.cancelled() => {
             return Err(HttpError::service_unavailable("server shutting down"));
         }
         res = state.engine.execute(req) => res?,
@@ -285,11 +285,21 @@ async fn handle_sse(
 ) -> Response {
     let raw_stream = engine.run_stream(req).await;
     let stream = futures_util::stream::unfold(
-        (raw_stream, cancel, permit),
-        |(mut inner, cancel, permit)| async move {
+        (raw_stream, cancel, permit, false),
+        |(mut inner, cancel, permit, terminated)| async move {
+            if terminated {
+                return None;
+            }
             let item = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return None,
+                () = cancel.cancelled() => {
+                    let ev = Event::default()
+                        .event("error")
+                        .data(to_json_line(&SseError {
+                            error: "server shutting down",
+                        }));
+                    return Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit, true)));
+                }
                 next = inner.next() => next?,
             };
             let ev = match item {
@@ -327,7 +337,7 @@ async fn handle_sse(
                         }))
                 }
             };
-            Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit)))
+            Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit, false)))
         },
     );
 

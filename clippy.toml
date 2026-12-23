@@ -1,3 +1,5 @@
+allow-unwrap-in-tests = true
+
 disallowed-methods = [
     { path = "std::env::var", reason = "centralize environment reads in crates/infra/src/config.rs" },
     { path = "std::env::var_os", reason = "centralize environment reads in crates/infra/src/config.rs" },

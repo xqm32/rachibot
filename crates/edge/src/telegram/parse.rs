@@ -89,7 +89,7 @@ pub fn parse_update(
 
         if is_compact_dsl_prefix(cmd) {
             let forwarded = crate::common::lower_x_slash_command(cmd, tail)?;
-            return Some(build_x_command(msg, target, forwarded));
+            return Some(build_x_command(msg, target, forwarded, false));
         }
 
         if let Some((is_chs, locale, query)) = crate::common::parse_card_slash_command(cmd, tail) {
@@ -111,7 +111,7 @@ pub fn parse_update(
         if let Some(forwarded) = crate::common::lower_x_slash_command(cmd, tail)
             .or_else(|| crate::common::rewrite_known_command_token(cmd, tail))
         {
-            return Some(build_x_command(msg, target, forwarded));
+            return Some(build_x_command(msg, target, forwarded, false));
         }
         if msg.chat.kind == "private" {
             let mut forwarded = format!("/{cmd}");
@@ -119,7 +119,7 @@ pub fn parse_update(
                 forwarded.push(' ');
                 forwarded.push_str(tail);
             }
-            return Some(build_x_command(msg, target, forwarded));
+            return Some(build_x_command(msg, target, forwarded, false));
         }
         return None;
     }
@@ -127,7 +127,13 @@ pub fn parse_update(
     if msg.chat.kind == "private" {
         let (fid, _) = pick_attachment(msg);
         if !raw_text.trim().is_empty() || !fid.is_empty() {
-            return Some(build_x_command(msg, target, raw_text.to_string()));
+            let conversational = !raw_text.trim_start().starts_with(['#', '>', '<']);
+            return Some(build_x_command(
+                msg,
+                target,
+                raw_text.to_string(),
+                conversational,
+            ));
         }
     }
     None
@@ -270,7 +276,12 @@ fn pick_attachment(msg: &TgMessage) -> (String, String) {
     (String::new(), String::new())
 }
 
-fn build_x_command(msg: &TgMessage, target: ReplyTarget, forwarded: String) -> BotCommand {
+fn build_x_command(
+    msg: &TgMessage,
+    target: ReplyTarget,
+    forwarded: String,
+    conversational: bool,
+) -> BotCommand {
     let qq = msg
         .from
         .as_ref()
@@ -294,6 +305,7 @@ fn build_x_command(msg: &TgMessage, target: ReplyTarget, forwarded: String) -> B
             msg: forwarded,
             ref_text,
             ref_author,
+            conversational,
             ..Default::default()
         },
         file_id: (!file_id.is_empty()).then_some(file_id),

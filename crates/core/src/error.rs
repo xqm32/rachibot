@@ -199,6 +199,11 @@ impl DomainError {
         self.0.kind
     }
 
+    /// Returns the deferred rendering locale stamped on this error.
+    pub fn locale(&self) -> Locale {
+        self.0.locale
+    }
+
     /// Constructs a raw [`DomainError`] with no wrapped cause.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self(Box::new(DomainErrorInner {

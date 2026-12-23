@@ -30,7 +30,10 @@ locale_text!(pub(super) TODO_AI_TEXT (TodoAiText) => {
     missing_edit: { zh: "待办 #{id} 不存在，跳过编辑操作", en: "Todo #{id} not found; skipped edit" },
     missing_remove: { zh: "待办 #{id} 不存在，跳过删除操作", en: "Todo #{id} not found; skipped remove" },
     cleared_done_log: { zh: "🧹 清理了 {n} 条已完成待办", en: "🧹 Cleared {n} completed todos" },
-    cleared_all_log: { zh: "🧹 已清空全部 {n} 条待办", en: "🧹 Cleared all {n} todos" },
+    clear_all_disabled: {
+        zh: "已禁用 AI 自动清空全部待办，如需删除请逐条操作或使用 clear_done",
+        en: "AI clear_all is disabled; remove items individually or use clear_done",
+    },
     unknown_action: { zh: "已忽略未知动作：{op}", en: "ignored unknown action: {op}" },
     changes_header: { zh: "📝 清单变更：", en: "📝 Changes:" },
     preview_header: { zh: "👀 预览变更（未保存）：", en: "👀 Preview (not saved):" },
@@ -44,8 +47,7 @@ locale_text!(pub(super) TODO_AI_TEXT (TodoAiText) => {
     {"op": "undone", "id": 1},
     {"op": "edit", "id": 1, "title": "新标题", "priority": "high|med|low|", "due": "YYYY-MM-DD", "tags": ["标签"]},
     {"op": "remove", "id": 1},
-    {"op": "clear_done"},
-    {"op": "clear_all"}
+    {"op": "clear_done"}
   ]
 }
 规则：
@@ -53,7 +55,7 @@ locale_text!(pub(super) TODO_AI_TEXT (TodoAiText) => {
 2. 结合 <current-time> 将“今天/明天/周五/下周一”等相对日期换算为标准 YYYY-MM-DD（精确到时间时用 YYYY-MM-DD HH:MM）。
 3. 如果用户是在提问、做规划/复盘或无需修改清单，actions 置为空数组 []，在 reply 中用简洁分点直接回答。
 4. 如果用户提供文本/引用消息/图片要求提取待办，提炼并去重后用 add 动作加入；要求拆解某项待办时，新增 3~6 个具体可执行子任务（除非明确要求，否则保留原待办）。
-5. edit 动作只传需要修改的字段；若要清空 due，传 ""。仅在用户明确要求“清空全部待办”时才使用 clear_all。"#,
+5. edit 动作只传需要修改的字段；若要清空 due，传 ""。不支持 clear_all，批量清理仅允许使用 clear_done。"#,
         en: r#"You are a smart Todo List assistant. You MUST output only one valid JSON object (no prose outside optional Markdown fences) with this exact schema:
 {
   "reply": "concise English reply for the user",
@@ -63,8 +65,7 @@ locale_text!(pub(super) TODO_AI_TEXT (TodoAiText) => {
     {"op": "undone", "id": 1},
     {"op": "edit", "id": 1, "title": "new title", "priority": "high|med|low|", "due": "YYYY-MM-DD", "tags": ["tag"]},
     {"op": "remove", "id": 1},
-    {"op": "clear_done"},
-    {"op": "clear_all"}
+    {"op": "clear_done"}
   ]
 }
 Rules:
@@ -72,7 +73,7 @@ Rules:
 2. Resolve relative dates ("today", "tomorrow", "next Monday") against <current-time> into YYYY-MM-DD (or YYYY-MM-DD HH:MM).
 3. If the user is asking a question, planning, reviewing, or no list change is needed, set actions to [] and answer concisely in reply.
 4. When asked to extract todos from text, replies, or images, deduplicate and add them via add actions; when asked to split a task, add 3-6 concrete subtasks while keeping the parent unless told to remove it.
-5. For edit actions, only include changed fields; pass "" to clear due. Only use clear_all when the user explicitly asks to wipe every todo."#,
+5. For edit actions, only include changed fields; pass "" to clear due. clear_all is unsupported; only clear_done is permitted for bulk cleanup."#,
     },
 });
 

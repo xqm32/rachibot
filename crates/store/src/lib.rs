@@ -289,6 +289,7 @@ impl Db {
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
 
         let read_conn = open_read_only_conn(path)?;
+        let opened_at = rb_core::time::now_unix_secs();
 
         Ok((
             Self {
@@ -299,7 +300,7 @@ impl Db {
                     entries_cache_gen: AtomicU64::new(0),
                     clear_seq: AtomicU64::new(0),
                     recent_clears: Mutex::new(HashMap::new()),
-                    last_optimize_unix: AtomicI64::new(0),
+                    last_optimize_unix: AtomicI64::new(opened_at),
                     is_memory: false,
                     read_only: false,
                     shutdown_done: AtomicBool::new(false),
@@ -613,7 +614,7 @@ impl Db {
                         EXISTS(SELECT 1 FROM sessions WHERE expires_at <= ?1),
                         EXISTS(SELECT 1 FROM session_usage WHERE expires_at <= ?1),
                         EXISTS(SELECT 1 FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1),
-                        (SELECT COUNT(*) FROM entry_revisions) > 5000",
+                        EXISTS(SELECT 1 FROM entry_revisions LIMIT 1 OFFSET 5000)",
                 )
                 .map_err(sqlite_err("prepare check expired rows"))?;
             stmt.query_row(params![now_unix], |row| {
@@ -627,7 +628,9 @@ impl Db {
             .map_err(sqlite_err("check expired rows"))
         })?;
         let mut active = [has_sess, has_usage, has_kv];
-        if !active.iter().any(|&v| v) && !has_excess_revisions {
+        let last_opt = self.inner.last_optimize_unix.load(Ordering::Relaxed);
+        let run_optimize = now_unix.saturating_sub(last_opt) >= OPTIMIZE_INTERVAL_SECS;
+        if !active.iter().any(|&v| v) && !has_excess_revisions && !run_optimize {
             return Ok(0);
         }
 
@@ -709,15 +712,16 @@ impl Db {
             }
         }
 
-        if deleted_expired > 0 || trimmed_revs > 0 {
-            let last_opt = self.inner.last_optimize_unix.load(Ordering::Relaxed);
-            let run_optimize = now_unix.saturating_sub(last_opt) >= OPTIMIZE_INTERVAL_SECS;
+        let did_delete = deleted_expired > 0 || trimmed_revs > 0;
+        if did_delete || run_optimize {
             let _ = self.with_conn(|conn| {
-                let freelist: i64 = conn
-                    .pragma_query_value(None, "freelist_count", |r| r.get(0))
-                    .unwrap_or(0);
-                if freelist > FREELIST_VACUUM_THRESHOLD {
-                    let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+                if did_delete {
+                    let freelist: i64 = conn
+                        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                        .unwrap_or(0);
+                    if freelist > FREELIST_VACUUM_THRESHOLD {
+                        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+                    }
                 }
                 if run_optimize {
                     let _ = conn.execute_batch("PRAGMA optimize = 0x10012;");
@@ -1011,6 +1015,38 @@ mod tests {
                 .has_non_empty(EntryKind::Alias, "empty")
                 .unwrap()
         );
+
+        let cold_db = Db::open_in_memory().unwrap();
+        cold_db
+            .entries()
+            .set(EntryKind::Alias, "fast", "openai/gpt-4o-mini", "u1", 10)
+            .unwrap();
+        cold_db
+            .entries()
+            .set(
+                EntryKind::Alias,
+                "default",
+                "google/gemini-2.5-flash",
+                "u1",
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            cold_db
+                .entries()
+                .resolve_alias("/fast", 42)
+                .unwrap()
+                .target_spec,
+            "openai/gpt-4o-mini"
+        );
+        assert_eq!(
+            cold_db
+                .entries()
+                .resolve_alias("/", 42)
+                .unwrap()
+                .target_spec,
+            "google/gemini-2.5-flash"
+        );
     }
 
     #[test]
@@ -1149,6 +1185,14 @@ mod tests {
             )
             .unwrap();
             conn.execute_batch(include_str!("schema.sql")).unwrap();
+            // Simulate actual legacy v1 indexes (with trailing id column) replaced by v2.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_entry_revisions_lookup;
+                 CREATE INDEX idx_entry_revisions_lookup ON entry_revisions(kind, name, id);
+                 DROP INDEX IF EXISTS idx_session_turns_session;
+                 CREATE INDEX idx_session_turns_session ON session_turns(session_id, id);",
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO entries (kind, name, value, updated_by, updated_at)
                  VALUES ('alias', 'g', 'gemini/gemini-2.5-flash', 'u1', 100)",

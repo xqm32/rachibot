@@ -30,5 +30,5 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 1.3 Context & Preferences
 • /x clear — Clear conversation memory in this chat
 • /x context [on|off|<N>|clear] — Inspect conversation memory (#raw for JSON), toggle auto-context, set turn limit (0–42), or clear memory
-• /x lang [zh|en|reset] — Show or switch session language (default zh); one-off override via /x#en or /x#zh
+• /x lang [zh|en|reset] — Show or switch session language (default zh; en on Discord); one-off override via /x#en or /x#zh
 • /x pref [context|cheerio|length|lang|reset] [val] — View or update active preferences (/x pref reset to clear, /x#raw pref for JSON)

@@ -34,8 +34,40 @@ locale_text!(TEXT => {
 
 const MAX_TG_RESP_BYTES: usize = 12 << 20;
 const TG_API_TIMEOUT: Duration = Duration::from_secs(20);
+const TG_BEST_EFFORT_TIMEOUT: Duration = Duration::from_secs(5);
 const TG_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const TG_MAX_RATE_LIMIT_RETRIES: u8 = 2;
+const TG_MAX_RETRY_WAIT_SECS: u64 = 35;
+
+#[derive(Clone, Copy)]
+enum RequestPolicy {
+    BestEffort,
+    Delivery,
+}
+
+impl RequestPolicy {
+    const fn timeout(self) -> Duration {
+        match self {
+            Self::BestEffort => TG_BEST_EFFORT_TIMEOUT,
+            Self::Delivery => TG_API_TIMEOUT,
+        }
+    }
+
+    const fn max_retries(self) -> u8 {
+        match self {
+            Self::BestEffort => 0,
+            Self::Delivery => TG_MAX_RATE_LIMIT_RETRIES,
+        }
+    }
+}
+
+fn should_disable_link_preview(text: &str, parse_html: bool) -> bool {
+    if parse_html {
+        count_http_urls(&telegram_html_to_plain(text)) >= 2
+    } else {
+        count_http_urls(text) >= 2
+    }
+}
 
 /// Thin async client for `https://api.telegram.org/bot<token>`.
 #[derive(Clone)]
@@ -92,6 +124,7 @@ impl TelegramApi {
                 "allowed_updates": ["message", "callback_query"],
             }),
             Duration::from_secs(timeout_secs.saturating_add(15)),
+            TG_MAX_RATE_LIMIT_RETRIES,
         )
         .await
     }
@@ -105,20 +138,45 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
+        self.send_message_with_policy(target, text, parse_html, buttons, RequestPolicy::Delivery)
+            .await
+    }
+
+    /// Sends a best-effort streaming preview message with short timeout and no retries.
+    pub async fn send_message_best_effort(
+        &self,
+        target: ReplyTarget,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<i64> {
+        self.send_message_with_policy(target, text, parse_html, buttons, RequestPolicy::BestEffort)
+            .await
+    }
+
+    async fn send_message_with_policy(
+        &self,
+        target: ReplyTarget,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
+    ) -> Result<i64> {
         let payload_text = if parse_html {
             text
         } else {
             rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
         };
         match self
-            .send_message_once(target, payload_text, parse_html, buttons)
+            .send_message_once(target, payload_text, parse_html, buttons, policy)
             .await
         {
             Ok(id) => Ok(id),
             Err(err) if parse_html && is_html_parse_error(&err) => {
                 let plain = telegram_html_to_plain(text);
                 let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
-                self.send_message_once(target, capped, false, buttons).await
+                self.send_message_once(target, capped, false, buttons, policy)
+                    .await
             }
             Err(err) => Err(err),
         }
@@ -130,6 +188,7 @@ impl TelegramApi {
         text: &str,
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
     ) -> Result<i64> {
         #[derive(Serialize)]
         struct SendMessageReq<'a> {
@@ -156,11 +215,18 @@ impl TelegramApi {
             message_thread_id: (target.thread_id > 0).then_some(target.thread_id),
             reply_to_message_id: (target.message_id > 0).then_some(target.message_id),
             allow_sending_without_reply: (target.message_id > 0).then_some(true),
-            link_preview_options: (count_http_urls(text) >= 2)
+            link_preview_options: should_disable_link_preview(text, parse_html)
                 .then_some(LinkPreviewOptions { is_disabled: true }),
             reply_markup: build_inline_keyboard(buttons),
         };
-        let sent: SentMessage = self.call_json("sendMessage", &payload).await?;
+        let sent: SentMessage = self
+            .call_json_with_timeout(
+                "sendMessage",
+                &payload,
+                policy.timeout(),
+                policy.max_retries(),
+            )
+            .await?;
         Ok(sent.message_id)
     }
 
@@ -173,13 +239,60 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
+        self.edit_message_text_with_policy(
+            chat_id,
+            message_id,
+            text,
+            parse_html,
+            buttons,
+            RequestPolicy::Delivery,
+        )
+        .await
+    }
+
+    /// Edits a streaming preview message best-effort with short timeout and no retries.
+    pub async fn edit_message_text_best_effort(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        self.edit_message_text_with_policy(
+            chat_id,
+            message_id,
+            text,
+            parse_html,
+            buttons,
+            RequestPolicy::BestEffort,
+        )
+        .await
+    }
+
+    async fn edit_message_text_with_policy(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
+    ) -> Result<()> {
         let payload_text = if parse_html {
             text
         } else {
             rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
         };
         match self
-            .edit_message_once(chat_id, message_id, payload_text, parse_html, buttons)
+            .edit_message_once(
+                chat_id,
+                message_id,
+                payload_text,
+                parse_html,
+                buttons,
+                policy,
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -188,7 +301,7 @@ impl TelegramApi {
                 let plain = telegram_html_to_plain(text);
                 let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
                 match self
-                    .edit_message_once(chat_id, message_id, capped, false, buttons)
+                    .edit_message_once(chat_id, message_id, capped, false, buttons, policy)
                     .await
                 {
                     Ok(()) => Ok(()),
@@ -207,6 +320,7 @@ impl TelegramApi {
         text: &str,
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
+        policy: RequestPolicy,
     ) -> Result<()> {
         #[derive(Serialize)]
         struct EditMessageReq<'a> {
@@ -225,13 +339,20 @@ impl TelegramApi {
             message_id,
             text,
             parse_mode: parse_html.then_some("HTML"),
-            link_preview_options: (count_http_urls(text) >= 2)
+            link_preview_options: should_disable_link_preview(text, parse_html)
                 .then_some(LinkPreviewOptions { is_disabled: true }),
             reply_markup: build_inline_keyboard(buttons).unwrap_or(InlineKeyboardMarkup {
                 inline_keyboard: Vec::new(),
             }),
         };
-        let _: serde_json::Value = self.call_json("editMessageText", &payload).await?;
+        let _: serde_json::Value = self
+            .call_json_with_timeout(
+                "editMessageText",
+                &payload,
+                policy.timeout(),
+                policy.max_retries(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -294,7 +415,7 @@ impl TelegramApi {
                 TgDecodeOutcome::Ok(_) => return Ok(()),
                 TgDecodeOutcome::RateLimited(secs) if attempt < TG_MAX_RATE_LIMIT_RETRIES => {
                     attempt += 1;
-                    let delay = Duration::from_secs(secs.clamp(1, 10))
+                    let delay = Duration::from_secs(secs.clamp(1, TG_MAX_RETRY_WAIT_SECS))
                         + rb_core::media::jitter_duration(
                             Duration::ZERO,
                             Duration::from_millis(250),
@@ -376,7 +497,12 @@ impl TelegramApi {
             );
         }
         let _: serde_json::Value = self
-            .call_json("sendChatAction", &serde_json::Value::Object(body))
+            .call_json_with_timeout(
+                "sendChatAction",
+                &serde_json::Value::Object(body),
+                TG_BEST_EFFORT_TIMEOUT,
+                0,
+            )
             .await?;
         Ok(())
     }
@@ -387,7 +513,9 @@ impl TelegramApi {
             "chat_id": chat_id,
             "message_id": message_id,
         });
-        let _: serde_json::Value = self.call_json("deleteMessage", &payload).await?;
+        let _: serde_json::Value = self
+            .call_json_with_timeout("deleteMessage", &payload, TG_BEST_EFFORT_TIMEOUT, 0)
+            .await?;
         Ok(())
     }
 
@@ -517,7 +645,7 @@ impl TelegramApi {
         method: &str,
         payload: &P,
     ) -> Result<T> {
-        self.call_json_with_timeout(method, payload, TG_API_TIMEOUT)
+        self.call_json_with_timeout(method, payload, TG_API_TIMEOUT, TG_MAX_RATE_LIMIT_RETRIES)
             .await
     }
 
@@ -526,6 +654,7 @@ impl TelegramApi {
         method: &str,
         payload: &P,
         timeout: Duration,
+        max_retries: u8,
     ) -> Result<T> {
         let url = format!("{}/{method}", self.api_base);
         let mut attempt = 0u8;
@@ -555,9 +684,9 @@ impl TelegramApi {
             let bytes = read_bytes_limited_for("Telegram", resp, MAX_TG_RESP_BYTES).await?;
             match decode_tg_response(status, retry_header, &bytes) {
                 TgDecodeOutcome::Ok(v) => return Ok(v),
-                TgDecodeOutcome::RateLimited(wait_secs) if attempt < TG_MAX_RATE_LIMIT_RETRIES => {
+                TgDecodeOutcome::RateLimited(wait_secs) if attempt < max_retries => {
                     attempt += 1;
-                    let delay = Duration::from_secs(wait_secs.clamp(1, 10))
+                    let delay = Duration::from_secs(wait_secs.clamp(1, TG_MAX_RETRY_WAIT_SECS))
                         + rb_core::media::jitter_duration(
                             Duration::ZERO,
                             Duration::from_millis(250),

@@ -16,20 +16,20 @@ RUN cargo chef prepare --recipe-path recipe.json --bin rachibot
 FROM chef AS builder
 ARG CARGO_PROFILE=release
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --profile "${CARGO_PROFILE}" --locked --target x86_64-unknown-linux-musl --bin rachibot --recipe-path recipe.json
 COPY .cargo ./.cargo
+RUN cargo chef cook --profile "${CARGO_PROFILE}" --locked --target x86_64-unknown-linux-musl --bin rachibot --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --profile "${CARGO_PROFILE}" --locked --target x86_64-unknown-linux-musl --bin rachibot \
     && cp "target/x86_64-unknown-linux-musl/${CARGO_PROFILE}/rachibot" /out-rachibot
 
 FROM scratch AS server
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /out-rachibot /rachibot
 ENV DB_PATH=/data/rachibot.db \
+    SQLITE_TMPDIR=/data \
     PORT=3000 \
     TOKIO_WORKER_THREADS=0 \
-    MIMALLOC_PURGE_DELAY=0 \
+    MIMALLOC_PURGE_DELAY=100 \
     MIMALLOC_ARENA_EAGER_COMMIT=0 \
     MIMALLOC_ALLOW_LARGE_OS_PAGES=0
 EXPOSE 3000

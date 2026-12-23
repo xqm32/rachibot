@@ -686,8 +686,9 @@ pub fn prepare_telegram_chunks(raw_text: &str, format: TextFormat) -> Vec<(Strin
     let mut out = Vec::with_capacity(md_chunks.len());
     for md in md_chunks {
         let html = markdown_to_telegram_html(&md);
-        if html_has_visible_text(&html)
-            && utf16_len(&html) <= MAX_TELEGRAM_CHARS
+        let plain = telegram_html_to_plain(&html);
+        if !plain.trim().is_empty()
+            && utf16_len(&plain) <= MAX_TELEGRAM_CHARS
             && html.len() <= MAX_TELEGRAM_HTML_BYTES
         {
             out.push((html, true));

@@ -26,15 +26,17 @@ json_struct! {
     }
 }
 
+fn is_valid_wire_response(s: &str) -> bool {
+    serde_json::from_str::<WireResponse>(s)
+        .is_ok_and(|w| w.actions.is_some() || !w.reply.trim().is_empty())
+}
+
 pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with('{')
-        && trimmed.ends_with('}')
-        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
-    {
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && is_valid_wire_response(trimmed) {
         return Some(trimmed);
     }
     let mut search = trimmed;
@@ -48,13 +50,13 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
             block = body;
         }
         let cand = block.trim();
-        if cand.starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(cand).is_ok() {
+        if cand.starts_with('{') && is_valid_wire_response(cand) {
             return Some(cand);
         }
         search = after_end;
     }
 
-    for (start, _) in trimmed.match_indices('{') {
+    for (start, _) in trimmed.match_indices('{').take(32) {
         let Some(sub) = trimmed.get(start..) else {
             continue;
         };
@@ -62,8 +64,11 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<&str> {
             serde_json::Deserializer::from_str(sub).into_iter::<serde::de::IgnoredAny>();
         if let Some(Ok(_)) = stream.next() {
             let end = start + stream.byte_offset();
-            if end > start {
-                return trimmed.get(start..end);
+            if end > start
+                && let Some(cand) = trimmed.get(start..end)
+                && is_valid_wire_response(cand)
+            {
+                return Some(cand);
             }
         }
     }
@@ -264,12 +269,7 @@ fn apply_actions(
                 }
             }
             "clear_all" => {
-                let n = board.clear_all();
-                if n > 0 {
-                    changed = true;
-                    let n_s = n.to_string();
-                    logs.push(i18n::render(ai.cleared_all_log, &[("n", &n_s)]));
-                }
+                warnings.push(ai.clear_all_disabled.to_string());
             }
             "" => {}
             other => warnings.push(i18n::render(ai.unknown_action, &[("op", other)])),

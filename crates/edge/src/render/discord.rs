@@ -159,9 +159,25 @@ fn scan_line_bare_urls(line: &str, base: usize, out: &mut Vec<(usize, usize)>) {
             continue;
         }
         if rest.starts_with("http://") || rest.starts_with("https://") {
-            let end_rel = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '>' | ')' | ']'))
-                .unwrap_or(rest.len());
+            let mut paren_depth = 0usize;
+            let mut end_rel = rest.len();
+            for (rel, ch) in rest.char_indices() {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => {
+                        if paren_depth == 0 {
+                            end_rel = rel;
+                            break;
+                        }
+                        paren_depth -= 1;
+                    }
+                    c if c.is_whitespace() || matches!(c, '>' | ']') => {
+                        end_rel = rel;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             let trimmed_end = rest
                 .get(..end_rel)
                 .unwrap_or("")
@@ -200,6 +216,13 @@ mod tests {
                 TextFormat::Markdown
             ),
             "See <https://a.example> and <https://b.example>."
+        );
+        assert_eq!(
+            format_for_discord(
+                "See https://en.wikipedia.org/wiki/Rust_(programming_language) and (https://b.example).",
+                TextFormat::Markdown
+            ),
+            "See <https://en.wikipedia.org/wiki/Rust_(programming_language)> and (<https://b.example>)."
         );
         assert_eq!(
             format_for_discord("#### keep **raw**", TextFormat::Plain),

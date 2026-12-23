@@ -1,17 +1,13 @@
-//! Streaming HTML5 text and metadata extraction via `html5gum` (zero DOM allocation).
-
-use std::io::Read;
+//! Streaming HTML5 text extraction via `html5gum` (zero DOM allocation).
 
 use html5gum::emitters::callback::{CallbackEmitter, CallbackEvent};
-use html5gum::{IoReader, Span, Tokenizer};
+use html5gum::{Span, Tokenizer};
 use smallvec::SmallVec;
 
 const MAX_HTML_STACK_DEPTH: usize = 64;
 const MAX_HTML_OVERFLOW_DEPTH: usize = 64;
 const MAX_HTML_TAG_BYTES: usize = 64;
 const MAX_HTML_OUT_BYTES: usize = 1 << 20;
-const MAX_OG_CONTENT_BYTES: usize = 8192;
-const MAX_OG_HEADER_TOKENS: usize = 4096;
 type TagName = SmallVec<[u8; 16]>;
 
 fn push_utf8_lossy(out: &mut String, bytes: &[u8]) {
@@ -26,34 +22,6 @@ fn push_utf8_lossy(out: &mut String, bytes: &[u8]) {
         let lossy = String::from_utf8_lossy(bytes);
         let cap = lossy.floor_char_boundary(avail);
         out.push_str(lossy.get(..cap).unwrap_or(""));
-    }
-}
-
-fn push_compact_utf8_lossy(out: &mut String, bytes: &[u8]) {
-    if out.len() >= MAX_HTML_OUT_BYTES {
-        return;
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => {
-            for ch in s.chars() {
-                if !ch.is_whitespace() {
-                    if out.len() + ch.len_utf8() > MAX_HTML_OUT_BYTES {
-                        break;
-                    }
-                    out.push(ch);
-                }
-            }
-        }
-        Err(_) => {
-            for ch in String::from_utf8_lossy(bytes).chars() {
-                if !ch.is_whitespace() {
-                    if out.len() + ch.len_utf8() > MAX_HTML_OUT_BYTES {
-                        break;
-                    }
-                    out.push(ch);
-                }
-            }
-        }
     }
 }
 
@@ -133,7 +101,6 @@ struct TextExtractState {
     skip_tag: Option<TagName>,
     skip_depth: usize,
     pending_break: bool,
-    compact: bool,
 }
 
 impl TextExtractState {
@@ -157,7 +124,7 @@ impl TextExtractState {
                 {
                     self.skip_tag = Some(self.cur_tag.clone());
                     self.skip_depth = 1;
-                } else if !self.compact && !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
+                } else if !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
                     self.pending_break = true;
                 }
                 self.cur_tag.clear();
@@ -173,7 +140,7 @@ impl TextExtractState {
                             self.skip_tag = None;
                         }
                     }
-                } else if !self.compact && is_block_break_tag(name) {
+                } else if is_block_break_tag(name) {
                     self.pending_break = true;
                 }
             }
@@ -181,22 +148,18 @@ impl TextExtractState {
                 if self.out.len() >= MAX_HTML_OUT_BYTES {
                     return;
                 }
-                if self.compact {
-                    push_compact_utf8_lossy(&mut self.out, value);
-                } else {
-                    if self.pending_break {
-                        self.pending_break = false;
-                        let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
-                        if !starts_ws
-                            && !self.out.is_empty()
-                            && !self.out.ends_with(char::is_whitespace)
-                            && self.out.len() < MAX_HTML_OUT_BYTES
-                        {
-                            self.out.push('\n');
-                        }
+                if self.pending_break {
+                    self.pending_break = false;
+                    let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
+                    if !starts_ws
+                        && !self.out.is_empty()
+                        && !self.out.ends_with(char::is_whitespace)
+                        && self.out.len() < MAX_HTML_OUT_BYTES
+                    {
+                        self.out.push('\n');
                     }
-                    push_utf8_lossy(&mut self.out, value);
                 }
+                push_utf8_lossy(&mut self.out, value);
             }
             _ => {}
         }
@@ -219,26 +182,10 @@ where
     let _ = Tokenizer::new_with_emitter(html, emitter).next();
 }
 
-fn run_reader_tokenizer<R: Read, F>(reader: R, mut on_event: F) -> std::io::Result<()>
-where
-    F: FnMut(&CallbackEvent<'_>) -> bool,
-{
-    let mut emitter =
-        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
-            on_event(&event).then_some(())
-        });
-    emitter.naively_switch_states(true);
-    if let Some(res) = Tokenizer::new_with_emitter(IoReader::new(reader), emitter).next() {
-        res?;
-    }
-    Ok(())
-}
-
 /// Streams HTML from `html` and concatenates all visible text node contents without materializing a DOM tree.
 pub fn extract_text(html: &str) -> String {
     let mut state = TextExtractState {
         out: String::with_capacity((html.len() / 4).min(64 * 1024)),
-        compact: false,
         ..Default::default()
     };
     run_str_tokenizer(html, |event| {
@@ -246,43 +193,6 @@ pub fn extract_text(html: &str) -> String {
         state.is_full()
     });
     state.out
-}
-
-/// Streams HTML from a [`Read`] source and concatenates all visible text node contents.
-pub fn extract_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
-    let mut state = TextExtractState::default();
-    run_reader_tokenizer(reader, |event| {
-        state.handle_event(event);
-        state.is_full()
-    })?;
-    Ok(state.out)
-}
-
-/// Streams HTML from `html` and concatenates all visible non-whitespace characters directly during tokenization.
-pub fn extract_compact_text(html: &str) -> String {
-    let mut state = TextExtractState {
-        out: String::with_capacity((html.len() / 4).min(64 * 1024)),
-        compact: true,
-        ..Default::default()
-    };
-    run_str_tokenizer(html, |event| {
-        state.handle_event(event);
-        state.is_full()
-    });
-    state.out
-}
-
-/// Streams HTML from a [`Read`] source and concatenates all visible non-whitespace characters.
-pub fn extract_compact_text_reader<R: Read>(reader: R) -> std::io::Result<String> {
-    let mut state = TextExtractState {
-        compact: true,
-        ..Default::default()
-    };
-    run_reader_tokenizer(reader, |event| {
-        state.handle_event(event);
-        state.is_full()
-    })?;
-    Ok(state.out)
 }
 
 #[derive(Default)]
@@ -491,150 +401,6 @@ pub fn extract_element_text_by_id(html: &str, id: &str) -> String {
     state.out
 }
 
-/// Streams HTML from a [`Read`] source and extracts text inside the first element with matching `id`.
-pub fn extract_element_text_by_id_reader<R: Read>(reader: R, id: &str) -> std::io::Result<String> {
-    let mut state = ByIdState {
-        target_id: id.as_bytes(),
-        stack: Vec::with_capacity(16),
-        ..Default::default()
-    };
-    let mut emitter =
-        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
-            state.handle_event(&event);
-            state.done.then_some(())
-        });
-    emitter.naively_switch_states(true);
-    if let Some(res) = Tokenizer::new_with_emitter(IoReader::new(reader), emitter).next() {
-        res?;
-    }
-    Ok(state.out)
-}
-
-#[derive(Clone, Copy, Default)]
-enum MetaAttr {
-    #[default]
-    None,
-    Property,
-    Name,
-    Content,
-}
-
-#[derive(Default)]
-struct OgImageState {
-    in_meta: bool,
-    cur_attr: MetaAttr,
-    saw_prop: bool,
-    saw_name: bool,
-    saw_content: bool,
-    matched_og: bool,
-    content_overflow: bool,
-    content: Vec<u8>,
-    tokens: usize,
-    result: Option<String>,
-    done: bool,
-}
-
-impl OgImageState {
-    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
-        if self.done {
-            return;
-        }
-        match event {
-            CallbackEvent::OpenStartTag { name } => {
-                self.tokens += 1;
-                if self.tokens > MAX_OG_HEADER_TOKENS {
-                    self.done = true;
-                    return;
-                }
-                self.in_meta = name.eq_ignore_ascii_case(b"meta");
-                self.cur_attr = MetaAttr::None;
-                self.saw_prop = false;
-                self.saw_name = false;
-                self.saw_content = false;
-                self.matched_og = false;
-                self.content_overflow = false;
-                self.content.clear();
-            }
-            CallbackEvent::AttributeName { name } if self.in_meta => {
-                if name.eq_ignore_ascii_case(b"property") && !self.saw_prop {
-                    self.saw_prop = true;
-                    self.cur_attr = MetaAttr::Property;
-                } else if name.eq_ignore_ascii_case(b"name") && !self.saw_name {
-                    self.saw_name = true;
-                    self.cur_attr = MetaAttr::Name;
-                } else if name.eq_ignore_ascii_case(b"content") && !self.saw_content {
-                    self.saw_content = true;
-                    self.cur_attr = MetaAttr::Content;
-                } else {
-                    self.cur_attr = MetaAttr::None;
-                }
-            }
-            CallbackEvent::AttributeValue { value } if self.in_meta => {
-                match self.cur_attr {
-                    MetaAttr::Property | MetaAttr::Name => {
-                        if *value == b"og:image" {
-                            self.matched_og = true;
-                        }
-                    }
-                    MetaAttr::Content => {
-                        let avail = MAX_OG_CONTENT_BYTES.saturating_sub(self.content.len());
-                        if value.len() > avail {
-                            self.content_overflow = true;
-                        } else if !self.content_overflow {
-                            self.content.extend_from_slice(value);
-                        }
-                    }
-                    MetaAttr::None => {}
-                }
-                self.cur_attr = MetaAttr::None;
-            }
-            CallbackEvent::CloseStartTag { .. } => {
-                if self.in_meta
-                    && self.matched_og
-                    && !self.content_overflow
-                    && !self.content.is_empty()
-                {
-                    self.result = Some(String::from_utf8_lossy(&self.content).into_owned());
-                    self.done = true;
-                }
-                self.in_meta = false;
-                self.cur_attr = MetaAttr::None;
-            }
-            CallbackEvent::EndTag { name } if name.eq_ignore_ascii_case(b"head") => {
-                self.done = true;
-            }
-            CallbackEvent::EndTag { .. } => {
-                self.tokens += 1;
-                if self.tokens > MAX_OG_HEADER_TOKENS {
-                    self.done = true;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Streams HTML from `html` and returns the `content` attribute of `<meta property="og:image" content="...">`,
-/// stopping early on match or `</head>`.
-pub fn extract_og_image(html: &str) -> Option<String> {
-    let mut state = OgImageState::default();
-    run_str_tokenizer(html, |event| {
-        state.handle_event(event);
-        state.done
-    });
-    state.result
-}
-
-/// Streams HTML from a [`Read`] source and returns the `og:image` content URL if found before `</head>`.
-pub fn extract_og_image_reader<R: Read>(reader: R) -> std::io::Result<Option<String>> {
-    let mut state = OgImageState::default();
-    run_reader_tokenizer(reader, |event| {
-        state.handle_event(event);
-        state.done
-    })?;
-    Ok(state.result)
-}
-
 fn is_block_closable_for_p(tag: &[u8]) -> bool {
     matches!(
         tag,
@@ -675,23 +441,15 @@ fn is_void_html_tag(tag: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
-    use std::io::Cursor;
-
     use proptest::prelude::*;
 
     use super::*;
 
     #[test]
-    fn extract_text_and_compact() {
+    fn extract_text_handles_inline_and_cjk() {
         let html = "<div>Hello <b>World</b>!\n<span>  你好 </span></div>";
         assert_eq!(extract_text(html), "Hello World!\n  你好 ");
-        assert_eq!(extract_compact_text(html), "HelloWorld!你好");
-        assert_eq!(
-            extract_text_reader(Cursor::new(html.as_bytes())).unwrap(),
-            "Hello World!\n  你好 "
-        );
     }
 
     #[test]
@@ -721,18 +479,6 @@ mod tests {
             extract_element_text_by_id(r#"<div id="first" id="second">Ignore</div>"#, "second"),
             ""
         );
-    }
-
-    #[test]
-    fn extract_og_image_stops_at_head() {
-        let html = r#"<html><head><meta property="og:image" content="https://imgs.xkcd.com/comics/test.png"></head><body><meta property="og:image" content="https://bad.example/x.png"></body></html>"#;
-        assert_eq!(
-            extract_og_image(html).as_deref(),
-            Some("https://imgs.xkcd.com/comics/test.png")
-        );
-
-        let after_head = r#"<html><head></head><body><meta property="og:image" content="https://bad.example/x.png"></body></html>"#;
-        assert_eq!(extract_og_image(after_head), None);
     }
 
     #[test]
@@ -782,29 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_og_image_ignores_duplicate_empty_attrs() {
-        assert_eq!(
-            extract_og_image(
-                r#"<html><head><meta property="" property="og:image" content="https://bad.example/x.png"></head></html>"#
-            ),
-            None
-        );
-        assert_eq!(
-            extract_og_image(
-                r#"<html><head><meta property="og:image" content="" content="https://bad.example/x.png"></head></html>"#
-            ),
-            None
-        );
-        assert_eq!(
-            extract_og_image(
-                r#"<html><head><meta name="og:image" content="https://example.com/name-og.png"></head></html>"#
-            )
-            .as_deref(),
-            Some("https://example.com/name-og.png")
-        );
-    }
-
-    #[test]
     fn html_extractors_enforce_nesting_tag_and_output_bounds() {
         let mut deep = String::from("<div id=\"root\">");
         for _ in 0..200 {
@@ -829,9 +552,7 @@ mod tests {
         #[test]
         fn html_extractors_never_panic_on_arbitrary_utf8(html in "\\PC{0,160}", id in "[a-z_]{1,8}") {
             let _ = extract_text(&html);
-            let _ = extract_compact_text(&html);
             let _ = extract_element_text_by_id(&html, &id);
-            let _ = extract_og_image(&html);
         }
     }
 }

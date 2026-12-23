@@ -171,12 +171,31 @@ fn find_simple_pair<'a>(s: &'a str, start: usize, delim: &str) -> Option<(&'a st
     if tail.is_empty() || tail.starts_with(char::is_whitespace) {
         return None;
     }
-    let rel = tail.find(delim)?;
-    let inner = tail.get(..rel)?;
-    if inner.is_empty() || inner.ends_with(char::is_whitespace) {
-        return None;
+    let bytes = s.as_bytes();
+    let mut pos = body_start;
+    while pos < bytes.len() {
+        if bytes.get(pos) == Some(&b'`') {
+            if let Some((_, next)) = find_inline_code_span(s, pos) {
+                pos = next;
+                continue;
+            }
+            pos += bytes
+                .get(pos..)
+                .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
+            continue;
+        }
+        let cur = s.get(pos..).unwrap_or("");
+        if cur.starts_with(delim) {
+            let inner = s.get(body_start..pos).unwrap_or("");
+            if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                return Some((inner, pos + delim.len()));
+            }
+            pos += delim.len();
+            continue;
+        }
+        pos += cur.chars().next().map_or(1, char::len_utf8);
     }
-    Some((inner, body_start + rel + delim.len()))
+    None
 }
 
 #[cfg(test)]
@@ -197,5 +216,10 @@ mod tests {
         assert!(out.contains("https://cdn.example.com/a.png"));
         assert!(out.contains("let x = **raw**;"));
         assert!(out.contains("A │ B"));
+        assert_eq!(
+            format_for_qq("**Run `cargo *test*` now**"),
+            "Run cargo *test* now"
+        );
+        assert_eq!(format_for_qq("***bold italic***"), "bold italic");
     }
 }

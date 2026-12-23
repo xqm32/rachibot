@@ -19,8 +19,8 @@ use self::wire::{
 };
 use crate::config::Secret;
 use crate::http::{
-    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, read_bytes_limited_for,
-    resolve_mime_type, send_bytes,
+    DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, HttpClients, fetch_media_limited, resolve_mime_type,
+    send_bytes,
 };
 use crate::providers::openai_compat::{
     classify_finish_reason, finalize_completion_text, post_chat_completions, resolve_model_id,
@@ -263,7 +263,13 @@ impl OpenRouterClient {
             req_bytes,
         )
         .await?;
-        let bytes = read_bytes_limited_for("OpenRouter", resp, MAX_OPENROUTER_RESP_BYTES).await?;
+        let bytes = crate::http::read_bytes_limited_with_idle(
+            "OpenRouter",
+            resp,
+            MAX_OPENROUTER_RESP_BYTES,
+            Duration::from_secs(180),
+        )
+        .await?;
 
         let parsed: ChatCompletionResponse<'_> =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;
@@ -435,7 +441,13 @@ impl OpenRouterClient {
             .post(&url)
             .bearer_auth(self.api_key.as_str().trim())
             .json(&req_body);
-        let bytes = send_bytes("OpenRouter", req, MAX_OPENROUTER_RESP_BYTES).await?;
+        let bytes = crate::http::send_bytes_with_idle(
+            "OpenRouter",
+            req,
+            MAX_OPENROUTER_RESP_BYTES,
+            Duration::from_secs(180),
+        )
+        .await?;
 
         let parsed: DecisionsResp =
             serde_json::from_slice(&bytes).map_err(|e| map_decode_error("OpenRouter", e))?;

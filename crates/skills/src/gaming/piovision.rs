@@ -120,14 +120,7 @@ fn parse_mode(arg: &str, force_tag: bool) -> Option<Mode> {
 }
 
 async fn resolve_base_url(ctx: SkillContext<'_>, txt: &PiovisionText) -> Result<String> {
-    let custom = match ctx.rt.db.get_entry_cached(EntryKind::Cfg, "piovision_url") {
-        rb_store::CacheLookup::Hit(hit) => hit,
-        rb_store::CacheLookup::Miss => {
-            ctx.db()
-                .read(|db| db.entries().get(EntryKind::Cfg, "piovision_url"))
-                .await?
-        }
-    };
+    let custom = ctx.rt.db.get_entry(EntryKind::Cfg, "piovision_url").await?;
     let Some(raw) = custom else {
         return Ok(DEFAULT_PIOVISION_URL.to_string());
     };

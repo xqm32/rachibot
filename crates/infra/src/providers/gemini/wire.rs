@@ -289,6 +289,7 @@ pub(super) struct SseChunkState {
     pub(super) guard: StreamFinishGuard,
     pub(super) last_usage: Option<Usage>,
     pub(super) last_finish_reason: Option<String>,
+    pub(super) remaining_image_bytes: usize,
 }
 
 impl SseChunkState {
@@ -300,6 +301,7 @@ impl SseChunkState {
             guard: StreamFinishGuard::default(),
             last_usage: None,
             last_finish_reason: None,
+            remaining_image_bytes: crate::http::DEFAULT_MAX_MEDIA_BYTES,
         }
     }
 
@@ -372,6 +374,7 @@ pub(super) fn parse_full_response(
 
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut remaining_image_bytes = crate::http::DEFAULT_MAX_MEDIA_BYTES;
     if let Some(content) = &cand.content {
         for part in &content.parts {
             if part.thought {
@@ -388,6 +391,12 @@ pub(super) fn parse_full_response(
             {
                 let ct = crate::http::resolve_mime_type(&inline.mime_type, "image", &decoded);
                 if rb_core::media::is_safe_raster_mime(&ct) {
+                    if decoded.len() > remaining_image_bytes {
+                        return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                            crate::http::HTTP_TEXT.get(loc).media_total_too_large
+                        }));
+                    }
+                    remaining_image_bytes -= decoded.len();
                     images.push(ImageFile {
                         media_type: ct,
                         data: Bytes::from(decoded),
@@ -470,6 +479,12 @@ pub(super) fn parse_sse_chunk(
                 {
                     let ct = crate::http::resolve_mime_type(&inline.mime_type, "image", &decoded);
                     if rb_core::media::is_safe_raster_mime(&ct) {
+                        if decoded.len() > st.remaining_image_bytes {
+                            return Err(DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                                crate::http::HTTP_TEXT.get(loc).media_total_too_large
+                            }));
+                        }
+                        st.remaining_image_bytes -= decoded.len();
                         st.guard.record_image();
                         events.push(ProviderEvent::Image(ImageFile {
                             media_type: ct,
@@ -482,7 +497,17 @@ pub(super) fn parse_sse_chunk(
     }
 
     if let Some(u) = chunk.usage_metadata {
-        st.last_usage = Some(u.into_domain());
+        let next = u.into_domain();
+        st.last_usage = Some(match st.last_usage.take() {
+            Some(prev) => Usage {
+                input_tokens: prev.input_tokens.max(next.input_tokens),
+                output_tokens: prev.output_tokens.max(next.output_tokens),
+                reasoning_tokens: prev.reasoning_tokens.max(next.reasoning_tokens),
+                total_tokens: prev.total_tokens.max(next.total_tokens),
+                cost: next.cost.or(prev.cost),
+            },
+            None => next,
+        });
     }
     Ok(())
 }

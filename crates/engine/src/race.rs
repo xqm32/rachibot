@@ -9,6 +9,7 @@ use futures_util::FutureExt as _;
 use rb_core::i18n::MEMO_PENDING;
 use rb_core::{DomainError, ErrorKind, Reply, Result, TurnEvent, locale_text};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
@@ -21,6 +22,10 @@ locale_text!(TIMEOUT_TEXT (TimeoutText) => {
         zh: "请求处理超时，请稍后重试",
         en: "Request timed out; please try again later",
     },
+    interrupted: {
+        zh: "服务重启中断了当前任务，请稍后重试",
+        en: "Task interrupted by server restart; please try again later",
+    },
 });
 
 /// Default foreground wait ceiling before detaching generation to a Memos link.
@@ -29,6 +34,7 @@ pub const DEFAULT_RACE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const DEFAULT_AI_TIMEOUT: Duration = Duration::from_secs(3600);
 const MEMO_DETACH_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 const MEMO_OP_TIMEOUT: Duration = Duration::from_secs(35);
+const SHUTDOWN_PATCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -59,6 +65,10 @@ fn timeout_err(loc: rb_core::i18n::Locale) -> DomainError {
     DomainError::i18n(ErrorKind::Unavailable, |l| TIMEOUT_TEXT.get(l).unavailable).with_locale(loc)
 }
 
+fn interrupted_err(loc: rb_core::i18n::Locale) -> DomainError {
+    DomainError::i18n(ErrorKind::Unavailable, |l| TIMEOUT_TEXT.get(l).interrupted).with_locale(loc)
+}
+
 /// Effective foreground, detach, and detached-background execution ceilings for an AI turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnDeadlines {
@@ -72,12 +82,13 @@ pub struct TurnDeadlines {
 pub(crate) async fn execute_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
+    shutdown: CancellationToken,
     plan: ExecutionPlan,
     deadlines: TurnDeadlines,
 ) -> Result<Reply> {
     let loc = plan.locale();
     let (tx, mut rx) = mpsc::channel::<Result<TurnEvent>>(STREAM_CHANNEL_CAPACITY);
-    let drive = stream_ai_with_race(rt, tasks, plan, deadlines, tx);
+    let drive = stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx);
     let collect = async {
         while let Some(item) = rx.recv().await {
             match item {
@@ -99,6 +110,7 @@ enum StreamDrainOutcome {
     ClientClosed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_inner_event(
     rt: &Arc<Runtime>,
     tasks: &TaskTracker,
@@ -107,6 +119,7 @@ async fn handle_inner_event(
     item: Option<Result<TurnEvent>>,
     abort_guard: &mut AbortOnDrop,
     tx: &mpsc::Sender<Result<TurnEvent>>,
+    pending_ev: Option<&mut Option<Result<TurnEvent>>>,
 ) -> StreamDrainOutcome {
     match item {
         Some(Ok(TurnEvent::Done(reply))) => {
@@ -128,10 +141,17 @@ async fn handle_inner_event(
             StreamDrainOutcome::Finished(false)
         }
         Some(other) => {
-            if tx.send(other).await.is_err() {
-                StreamDrainOutcome::ClientClosed
-            } else {
-                StreamDrainOutcome::Pending
+            let Some(slot) = pending_ev else {
+                // During timeout/detach drain, discard non-terminal deltas so slow clients cannot stall transition.
+                return StreamDrainOutcome::Pending;
+            };
+            match tx.try_send(other) {
+                Ok(()) => StreamDrainOutcome::Pending,
+                Err(mpsc::error::TrySendError::Closed(_)) => StreamDrainOutcome::ClientClosed,
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    *slot = Some(ev);
+                    StreamDrainOutcome::Pending
+                }
             }
         }
         None => {
@@ -157,7 +177,7 @@ async fn drain_ready_stream_events(
             Err(mpsc::error::TryRecvError::Empty) => return StreamDrainOutcome::Pending,
             Err(mpsc::error::TryRecvError::Disconnected) => None,
         };
-        match handle_inner_event(rt, tasks, loc, want_memo, item, abort_guard, tx).await {
+        match handle_inner_event(rt, tasks, loc, want_memo, item, abort_guard, tx, None).await {
             StreamDrainOutcome::Pending => {}
             terminal => return terminal,
         }
@@ -169,6 +189,7 @@ async fn drain_ready_stream_events(
 pub(crate) async fn stream_ai_with_race(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
+    shutdown: CancellationToken,
     plan: ExecutionPlan,
     deadlines: TurnDeadlines,
     tx: mpsc::Sender<Result<TurnEvent>>,
@@ -207,22 +228,14 @@ pub(crate) async fn stream_ai_with_race(
     let fg_hard_sleep = tokio::time::sleep_until(fg_hard_at);
     tokio::pin!(detach_sleep);
     tokio::pin!(fg_hard_sleep);
+    let mut pending_ev: Option<Result<TurnEvent>> = None;
 
     loop {
         tokio::select! {
+            biased;
             () = tx.closed() => {
                 drop(abort_guard);
                 return false;
-            }
-            item = inner_rx.recv() => {
-                match handle_inner_event(&rt, &tasks, loc, want_memo, item, &mut abort_guard, &tx).await {
-                    StreamDrainOutcome::Pending => {}
-                    StreamDrainOutcome::Finished(ok) => return ok,
-                    StreamDrainOutcome::ClientClosed => {
-                        drop(abort_guard);
-                        return false;
-                    }
-                }
             }
             () = &mut detach_sleep, if !detach_attempted => {
                 detach_attempted = true;
@@ -234,18 +247,39 @@ pub(crate) async fn stream_ai_with_race(
                     }
                     StreamDrainOutcome::Pending => {}
                 }
-                if let Some(memo_guard) = rt.active_memo_jobs.acquire() {
+                if !shutdown.is_cancelled()
+                    && let Some(memo_guard) = rt.active_memo_jobs.acquire()
+                {
                     let placeholder = *MEMO_PENDING.get(loc);
-                    if let Ok(Ok(memo_name)) = tokio::time::timeout(
-                        MEMO_DETACH_CREATE_TIMEOUT,
-                        rt.memos.create(placeholder),
-                    )
-                    .await
-                    {
+                    let create_res = tokio::select! {
+                        biased;
+                        () = tx.closed() => {
+                            drop(memo_guard);
+                            drop(abort_guard);
+                            return false;
+                        }
+                        () = shutdown.cancelled() => {
+                            drop(memo_guard);
+                            drop(abort_guard);
+                            let _ = tx.try_send(Err(interrupted_err(loc)));
+                            return false;
+                        }
+                        res = tokio::time::timeout(
+                            MEMO_DETACH_CREATE_TIMEOUT,
+                            rt.memos.create(placeholder),
+                        ) => res,
+                    };
+                    if let Ok(Ok(memo_name)) = create_res {
                         rt.record_bot_memo(&memo_name);
+                        if tx.is_closed() {
+                            drop(memo_guard);
+                            drop(abort_guard);
+                            return false;
+                        }
                         let mut bg_guard = AbortOnDrop(abort_guard.0.take());
                         let memo_url = rt.memos.memo_url(&memo_name);
                         let rt_drain = Arc::clone(&rt);
+                        let shutdown_bg = shutdown.clone();
                         tasks.spawn(
                             AssertUnwindSafe(async move {
                                 let _memo_guard = memo_guard;
@@ -254,6 +288,16 @@ pub(crate) async fn stream_ai_with_race(
                                 loop {
                                     tokio::select! {
                                         biased;
+                                        () = shutdown_bg.cancelled() => {
+                                            drop(bg_guard);
+                                            let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).interrupted);
+                                            let _ = tokio::time::timeout(
+                                                SHUTDOWN_PATCH_TIMEOUT,
+                                                rt_drain.memos.patch_content(&memo_name, &err_msg),
+                                            )
+                                            .await;
+                                            break;
+                                        }
                                         () = &mut bg_hard_sleep => {
                                             drop(bg_guard);
                                             let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).unavailable);
@@ -305,6 +349,34 @@ pub(crate) async fn stream_ai_with_race(
             }
             () = &mut fg_hard_sleep, if detach_attempted => {
                 break;
+            }
+            permit = tx.reserve(), if pending_ev.is_some() => {
+                let Ok(permit) = permit else {
+                    drop(abort_guard);
+                    return false;
+                };
+                if let Some(ev) = pending_ev.take() {
+                    permit.send(ev);
+                }
+            }
+            item = inner_rx.recv(), if pending_ev.is_none() => {
+                match handle_inner_event(
+                    &rt,
+                    &tasks,
+                    loc,
+                    want_memo,
+                    item,
+                    &mut abort_guard,
+                    &tx,
+                    Some(&mut pending_ev),
+                ).await {
+                    StreamDrainOutcome::Pending => {}
+                    StreamDrainOutcome::Finished(ok) => return ok,
+                    StreamDrainOutcome::ClientClosed => {
+                        drop(abort_guard);
+                        return false;
+                    }
+                }
             }
         }
     }

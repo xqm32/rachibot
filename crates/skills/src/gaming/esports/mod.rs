@@ -28,6 +28,10 @@ locale_text!(pub(super) ESPORTS_TEXT (EsportsText) => {
         zh: "结束日期格式有误，请用 YYYY-MM-DD（如 2026-12-10）",
         en: "Invalid end date format; use YYYY-MM-DD (e.g. 2026-12-10)",
     },
+    date_span_too_large: {
+        zh: "日期跨度无效或超过 31 天上限",
+        en: "Invalid date range or exceeds 31-day limit",
+    },
     bili_api_err: {
         zh: "B站赛程接口返回错误 (code {code})",
         en: "Bilibili esports API error (code {code})",
@@ -162,7 +166,7 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
     let (filter, has_start, start_day_start, end_unix, end_day_end) =
         parse_lol_query(rest, ctx.now_unix, txt)?;
     let raw_brief = fetch_lol_brief(ctx).await?;
-    let active_games: Vec<_> = decode_lol_brief_games(&raw_brief)?
+    let mut active_games: Vec<_> = decode_lol_brief_games(&raw_brief)?
         .into_iter()
         .filter(|g| {
             shanghai_day_bounds(g.s_date.trim())
@@ -170,6 +174,7 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
                 .is_some_and(|((gs, _), (_, ge))| gs < end_day_end && ge > start_day_start)
         })
         .collect();
+    active_games.truncate(8);
 
     if ctx.has_tag("gaming") {
         if active_games.is_empty() {
@@ -237,14 +242,7 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
         .trim()
         .to_string();
     if auth.is_empty()
-        && let Some(val) = match ctx.rt.db.get_entry_cached(EntryKind::Cfg, "lol") {
-            rb_store::CacheLookup::Hit(hit) => hit,
-            rb_store::CacheLookup::Miss => {
-                ctx.db()
-                    .read(|db| db.entries().get(EntryKind::Cfg, "lol"))
-                    .await?
-            }
-        }
+        && let Some(val) = ctx.rt.db.get_entry(EntryKind::Cfg, "lol").await?
     {
         auth = val.trim().to_string();
     }
@@ -259,21 +257,16 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
     if ctx.has_tag("detail") {
         return ctx.reply(detail);
     }
-    let custom_lol = match ctx.rt.db.get_entry_cached(EntryKind::Prompt, "lol") {
-        rb_store::CacheLookup::Hit(hit) => hit.is_some_and(|v| !v.trim().is_empty()),
-        rb_store::CacheLookup::Miss => {
-            ctx.db()
-                .read(|db| {
-                    Ok(db
-                        .entries()
-                        .get(EntryKind::Prompt, "lol")?
-                        .is_some_and(|v| !v.trim().is_empty()))
-                })
-                .await?
-        }
-    };
+    let custom_lol = ctx
+        .rt
+        .db
+        .get_entry(EntryKind::Prompt, "lol")
+        .await?
+        .is_some_and(|v| !v.trim().is_empty());
+    let cut = detail.floor_char_boundary(32 * 1024);
+    let detail_for_llm = detail.get(..cut).unwrap_or(&detail).to_string();
     let mut patch = PromptPatch {
-        extra_parts: vec![Part::text(detail)],
+        extra_parts: vec![Part::text(detail_for_llm)],
         consumed_tags: vec!["gaming", "last", "news", "detail", "grade"]
             .into_iter()
             .map(str::to_string)

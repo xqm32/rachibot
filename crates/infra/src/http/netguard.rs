@@ -242,8 +242,19 @@ impl Drop for InFlightGuard {
     }
 }
 
-async fn perform_dns_lookup(normalized_host: String) -> DnsOutcome {
+const MAX_DNS_IN_FLIGHT: usize = 128;
+const MIN_DNS_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
+
+async fn perform_dns_lookup(
+    normalized_host: String,
+    tx: &watch::Sender<Option<DnsOutcome>>,
+) -> DnsOutcome {
     let deadline = Instant::now() + PUBLIC_DNS_TIMEOUT;
+    if tx.receiver_count() == 0 {
+        return Err(DnsResolveError::Unavailable(
+            "dns lookup cancelled".to_string(),
+        ));
+    }
     let permit = tokio::time::timeout(
         PUBLIC_DNS_TIMEOUT,
         Arc::clone(public_dns_sem()).acquire_owned(),
@@ -257,8 +268,19 @@ async fn perform_dns_lookup(normalized_host: String) -> DnsOutcome {
     })?
     .map_err(|e| DnsResolveError::Unavailable(format!("dns semaphore closed: {e}")))?;
 
-    let host_lookup = normalized_host.clone();
+    if tx.receiver_count() == 0 {
+        return Err(DnsResolveError::Unavailable(
+            "dns lookup cancelled".to_string(),
+        ));
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < MIN_DNS_LOOKUP_BUDGET {
+        return Err(DnsResolveError::Timeout(format!(
+            "dns lookup timed out after {}s",
+            PUBLIC_DNS_TIMEOUT.as_secs()
+        )));
+    }
+    let host_lookup = normalized_host.clone();
     let join_res = tokio::time::timeout(
         remaining,
         tokio::task::spawn_blocking(move || {
@@ -349,6 +371,9 @@ async fn resolve_public_ips(host: &str) -> Result<Arc<[IpAddr]>> {
         if let Some(existing_rx) = in_flight.get(&key) {
             existing_rx.clone()
         } else {
+            if in_flight.len() >= MAX_DNS_IN_FLIGHT {
+                return Err(DomainError::unavailable("too many concurrent dns lookups"));
+            }
             let (tx, rx) = watch::channel(None);
             in_flight.insert(key.clone(), rx.clone());
             let task_key = key.clone();
@@ -357,7 +382,12 @@ async fn resolve_public_ips(host: &str) -> Result<Arc<[IpAddr]>> {
                     key: task_key.clone(),
                     tx: Some(tx),
                 };
-                let outcome = perform_dns_lookup(task_key).await;
+                let outcome = match guard.tx.as_ref() {
+                    Some(sender) => perform_dns_lookup(task_key, sender).await,
+                    None => Err(DnsResolveError::Unavailable(
+                        "dns lookup cancelled".to_string(),
+                    )),
+                };
                 if let Some(sender) = guard.tx.take() {
                     let _ = sender.send(Some(outcome));
                 }

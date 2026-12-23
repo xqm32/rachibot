@@ -130,6 +130,21 @@ impl GcraInner {
         }
     }
 
+    fn would_allow_at(&self, key: &str, now: Instant) -> bool {
+        if self.interval.is_zero() {
+            return true;
+        }
+        let hashed = self.key_hash(key);
+        let Some(&idx) = self.index.get(&hashed) else {
+            return true;
+        };
+        let Some(Some(node)) = self.nodes.get(idx) else {
+            return true;
+        };
+        now.checked_add(self.delay_variation)
+            .is_none_or(|limit| node.tat <= limit)
+    }
+
     fn allow_at(&mut self, key: &str, now: Instant) -> bool {
         if self.interval.is_zero() {
             return true;
@@ -218,6 +233,11 @@ impl RateLimiter {
                 DEFAULT_MAX_ENTRIES,
             ))),
         }
+    }
+
+    /// Reports whether `key` would pass the rate limit without consuming quota.
+    pub fn would_allow(&self, key: &str) -> bool {
+        !self.enabled || self.inner.lock().would_allow_at(key, Instant::now())
     }
 
     /// Reports whether `key` is permitted to issue a request at the current instant.
@@ -515,9 +535,13 @@ mod tests {
         assert!(inner.index.contains_key(&inner.key_hash("u3")));
 
         let mut tight = GcraInner::new(12, 16);
+        assert!(tight.would_allow_at("flood", t0));
+        assert!(tight.would_allow_at("flood", t0));
         for _ in 0..3 {
+            assert!(tight.would_allow_at("flood", t0));
             assert!(tight.allow_at("flood", t0));
         }
+        assert!(!tight.would_allow_at("flood", t0));
         assert!(!tight.allow_at("flood", t0));
 
         // Rate=1/min => interval=60s, burst=3, delay_variation=120s.

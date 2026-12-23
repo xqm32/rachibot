@@ -1,7 +1,6 @@
 //! Pure zero-I/O, zero-regex LL(1) DSL parser and URL extractor.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
 use url::Url;
 
@@ -190,18 +189,6 @@ impl TagSet {
         b.build()
     }
 
-    /// Returns a new [`TagSet`] excluding any entries whose key appears in `omit`.
-    pub fn without(&self, omit: &[&str]) -> Self {
-        Self {
-            entries: self
-                .entries
-                .iter()
-                .filter(|e| !omit.contains(&e.key.as_str()))
-                .cloned()
-                .collect(),
-        }
-    }
-
     /// Resolves the last explicit locale tag (`#zh`, `#en`, or `#lang:<val>`) in order.
     pub fn locale(&self) -> Option<Locale> {
         let mut found = None;
@@ -371,6 +358,7 @@ pub struct Invocation {
     pub context: ContextDirective,
     pub escaped: bool,
     pub trusted_cli: bool,
+    pub conversational: bool,
 }
 
 /// Lightweight value object unifying `(qq, group)` preference and board scoping.
@@ -477,6 +465,7 @@ pub fn parse(req: Request) -> Result<Invocation> {
         context: ContextDirective::Off,
         escaped: false,
         trusted_cli: req.trusted_cli,
+        conversational: req.conversational,
     };
     if raw_msg.is_empty() {
         return Ok(inv);
@@ -595,7 +584,9 @@ fn parse_supported_image_url(raw: &str, hint_mime: &str) -> Option<String> {
 }
 
 /// Renders the canonical whitespace-free DSL header for `inv`.
+#[cfg(test)]
 pub fn format_header(inv: &Invocation) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     if !inv.name.is_empty() {
         out.push('/');
@@ -621,6 +612,7 @@ pub fn format_header(inv: &Invocation) -> String {
 }
 
 /// Renders `inv` back into canonical DSL text satisfying `parse(format_invocation(inv)) == inv`.
+#[cfg(test)]
 pub fn format_invocation(inv: &Invocation) -> String {
     let hdr = format_header(inv);
     if hdr.is_empty() {
@@ -880,6 +872,8 @@ fn trim_trailing_url_punct(mut raw: &str) -> &str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::fmt::Write as _;
+
     use proptest::prelude::*;
 
     use super::*;

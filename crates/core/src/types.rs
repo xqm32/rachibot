@@ -129,6 +129,8 @@ pub struct Request {
     pub image_mime: Option<String>,
     #[serde(skip)]
     pub trusted_cli: bool,
+    #[serde(skip)]
+    pub conversational: bool,
 }
 
 /// Interactive inline action button attached to a Telegram or Discord reply.

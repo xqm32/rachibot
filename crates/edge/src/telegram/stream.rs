@@ -15,7 +15,8 @@ const FIRST_PREVIEW_CHARS: usize = 40;
 const EDIT_THROTTLE: Duration = Duration::from_secs(1);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 const STREAM_CURSOR: &str = " ▌";
-const PREVIEW_MAX_CHARS: usize = MAX_TELEGRAM_CHARS - 8;
+const SATURATED_SUFFIX: &str = "\n…";
+const PREVIEW_MAX_CHARS: usize = MAX_TELEGRAM_CHARS - 16;
 
 struct TgPreviewSink<'a> {
     api: &'a TelegramApi,
@@ -35,19 +36,23 @@ impl PreviewSink for TgPreviewSink<'_> {
         }))
     }
 
-    fn format_preview(&self, raw: &str) -> String {
-        format!("{raw}{STREAM_CURSOR}")
+    fn format_preview(&self, raw: &str, saturated: bool) -> String {
+        if saturated {
+            format!("{raw}{SATURATED_SUFFIX}")
+        } else {
+            format!("{raw}{STREAM_CURSOR}")
+        }
     }
 
     async fn send_or_edit_preview(&mut self, preview: &str) -> bool {
         if let Some(msg_id) = self.sent_msg_id {
             self.api
-                .edit_message_text(self.target.chat_id, msg_id, preview, false, &[])
+                .edit_message_text_best_effort(self.target.chat_id, msg_id, preview, false, &[])
                 .await
                 .is_ok()
         } else if let Ok(msg_id) = self
             .api
-            .send_message(self.target, preview, false, &[])
+            .send_message_best_effort(self.target, preview, false, &[])
             .await
         {
             self.sent_msg_id = Some(msg_id);
@@ -120,7 +125,7 @@ pub(crate) async fn deliver_final_reply(
     reply: Reply,
 ) {
     match reply {
-        Reply::Images { urls, text, .. } => {
+        Reply::Images { urls, text, format } => {
             if !urls.is_empty() {
                 let _ = api.send_chat_action(target, "upload_photo").await;
             }
@@ -144,8 +149,7 @@ pub(crate) async fn deliver_final_reply(
                 } else {
                     target.without_reply()
                 };
-                deliver_text_chunks(api, txt_target, sent_msg_id, &text, TextFormat::Plain, &[])
-                    .await;
+                deliver_text_chunks(api, txt_target, sent_msg_id, &text, format, &[]).await;
             } else if let Some(msg_id) = sent_msg_id {
                 let _ = api.delete_message(target.chat_id, msg_id).await;
             }

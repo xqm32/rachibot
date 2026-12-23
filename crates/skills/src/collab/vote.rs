@@ -85,6 +85,10 @@ locale_text!(VOTE_TEXT (VoteText) => {
         zh: "当前投票为单选模式，只能选择 1 个选项",
         en: "This is a single-choice poll; choose only 1 option",
     },
+    poll_expired: {
+        zh: "该投票已结束或已被新投票替换",
+        en: "This poll has expired or been replaced",
+    },
     anon_badge: { zh: "🔒匿名", en: "🔒Anon" },
     multi_badge: { zh: "☑️多选", en: "☑️Multi" },
 });
@@ -228,19 +232,28 @@ fn parse_poll_spec(raw: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn poll_buttons(txt: &VoteText, poll: &GroupPoll) -> Vec<Vec<ActionButton>> {
+    let id8 = poll.id.get(..8).unwrap_or(&poll.id);
     let items: Vec<ActionButton> = poll
         .options
         .iter()
         .enumerate()
         .map(|(i, opt)| ActionButton {
             label: format!("{}. {}", i + 1, truncate_chars(opt, 14)),
-            data: format!("v:{}", i + 1),
+            data: if id8.is_empty() {
+                format!("v:{}", i + 1)
+            } else {
+                format!("v:{id8}:{}", i + 1)
+            },
         })
         .collect();
     let mut rows = rb_core::ui::pack_button_rows(items, 2);
     rows.push(vec![ActionButton {
         label: txt.refresh_btn.to_string(),
-        data: "v:status".to_string(),
+        data: if id8.is_empty() {
+            "v:status".to_string()
+        } else {
+            format!("v:{id8}:status")
+        },
     }]);
     rows
 }
@@ -396,10 +409,16 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let now = ctx.now_unix;
     let owner = ctx.owner().to_string();
 
+    let expected_pid = ctx.tag("pid").map(str::to_string);
     if trimmed.is_empty() || lower == "status" {
         let Some(poll) = load_poll_with_votes(ctx, &scope).await? else {
             return ctx.reply(txt.none_active);
         };
+        if let Some(ref pid) = expected_pid
+            && !poll.id.starts_with(pid.as_str())
+        {
+            return Err(DomainError::not_found(txt.poll_expired));
+        }
         if ctx.has_tag("raw") {
             return ctx.reply_json(poll_raw_json(&poll)?);
         }
@@ -449,6 +468,11 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         if topic.is_empty() || !(2..=8).contains(&options.len()) {
             return Err(ctx.usage(txt.create_syntax, txt.create_example));
         }
+        let topic = truncate_chars(&topic, 160).to_string();
+        let options: Vec<String> = options
+            .into_iter()
+            .map(|opt| truncate_chars(&opt, 100).to_string())
+            .collect();
         let force = ctx.has_tag("force");
         let anon = ctx.has_tag("anon");
         let multi = ctx.has_tag("multi");
@@ -523,7 +547,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         );
     }
 
-    let picks: Vec<usize> = match trimmed
+    let mut picks: Vec<usize> = match trimmed
         .split_whitespace()
         .map(str::parse::<usize>)
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -531,6 +555,8 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         Ok(v) if !v.is_empty() => v,
         _ => return Ok(SkillOutcome::Pass),
     };
+    picks.sort_unstable();
+    picks.dedup();
 
     let exp = Some(now.saturating_add(VOTE_TTL_SECS));
     let sender_label = ctx.sender_label().trim().to_string();
@@ -544,6 +570,11 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                     let Some(mut poll) = poll_from_entries(&entries)? else {
                         return Err(DomainError::not_found(txt.none_active_start));
                     };
+                    if let Some(ref pid) = expected_pid
+                        && !poll.id.starts_with(pid.as_str())
+                    {
+                        return Err(DomainError::not_found(txt.poll_expired));
+                    }
                     if !poll.multi && picks.len() > 1 {
                         return Err(DomainError::bad_input(txt.single_choice_only));
                     }
@@ -645,10 +676,20 @@ mod tests {
                 assert!(text.contains("🔒Anon") && text.contains("☑️Multi"));
                 // Public close button must not be exposed on inline keyboard.
                 assert!(!buttons.iter().flatten().any(|b| b.data == "v:close"));
-                assert!(buttons.iter().flatten().any(|b| b.data == "v:status"));
+                assert!(
+                    buttons
+                        .iter()
+                        .flatten()
+                        .any(|b| b.data.ends_with(":status"))
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        let stale_err = run_vote(&rt, "u2", "#pid:deadbeef vote 1")
+            .await
+            .unwrap_err();
+        assert_eq!(stale_err.kind(), ErrorKind::NotFound);
 
         // Overwriting an active poll without #force is blocked.
         let overwrite_err = run_vote(&rt, "u2", "vote Another | A | B")

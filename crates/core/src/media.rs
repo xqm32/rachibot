@@ -320,12 +320,6 @@ pub fn random_u128() -> u128 {
     uuid::Uuid::new_v4().as_u128()
 }
 
-/// Generates a random 64-bit unsigned integer via `UUIDv4` entropy.
-#[allow(clippy::cast_possible_truncation)]
-pub fn random_u64() -> u64 {
-    random_u128() as u64
-}
-
 /// Returns a random [`std::time::Duration`] uniformly distributed in `[min, max]`.
 pub fn jitter_duration(min: std::time::Duration, max: std::time::Duration) -> std::time::Duration {
     if max <= min {
@@ -477,7 +471,6 @@ mod tests {
         assert_eq!(uuid_v4().len(), 36);
         assert_eq!(uuid_v7().len(), 36);
         assert!(random_u128() != 0 || random_u128() != 0);
-        assert!(random_u64() != 0 || random_u64() != 0);
         let lo = std::time::Duration::from_millis(10);
         let hi = std::time::Duration::from_millis(50);
         let j = jitter_duration(lo, hi);

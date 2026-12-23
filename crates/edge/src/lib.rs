@@ -75,10 +75,14 @@ pub async fn run_bot(engine: Arc<Engine>, cancel: CancellationToken) -> Result<(
                     r2
                 }
                 r2 = &mut dc_fut => {
-                    tg_cancel.cancel();
+                    if let Err(ref err) = r2 {
+                        tracing::error!(%err, "discord gateway exited; keeping telegram polling alive");
+                    } else {
+                        tracing::warn!("discord gateway exited; keeping telegram polling alive");
+                    }
                     let r1 = tg_fut.await;
-                    r2?;
-                    r1
+                    r1?;
+                    r2
                 }
             }
         }

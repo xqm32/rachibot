@@ -25,7 +25,9 @@ pub enum DiscordCommand {
     SlashX {
         interaction_id: String,
         token: String,
+        channel_id: String,
         req: Request,
+        attachment: Option<(String, Option<String>, u64)>,
     },
     SlashCard {
         interaction_id: String,
@@ -144,6 +146,28 @@ fn parse_slash_command_text(raw: &str) -> Option<String> {
         .or_else(|| crate::common::rewrite_known_command_token(cmd, tail))
 }
 
+fn normalize_slash_x_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return trimmed.to_string();
+    };
+    let (cmd, tail) = match rest.find(char::is_whitespace) {
+        Some(idx) => (
+            rest.get(..idx).unwrap_or(""),
+            rest.get(idx..).unwrap_or("").trim_start(),
+        ),
+        None => (rest, ""),
+    };
+    let is_pasted_x = cmd.eq_ignore_ascii_case("x")
+        || cmd
+            .strip_prefix(['x', 'X'])
+            .is_some_and(|after| after.starts_with(['/', '#', '>', '<', '$', '\\']));
+    if is_pasted_x && let Some(lowered) = crate::common::lower_x_slash_command(cmd, tail) {
+        return lowered;
+    }
+    trimmed.to_string()
+}
+
 fn parse_card_message(msg: &DcMessage, raw: &str) -> Option<DiscordCommand> {
     let after_slash = raw.trim().strip_prefix('/')?;
     let (cmd, tail) = match after_slash.find(char::is_whitespace) {
@@ -182,25 +206,59 @@ fn is_dsl_header_token(tok: &str) -> bool {
         })
 }
 
+fn is_hoistable_hash_token(tok: &str) -> bool {
+    let Some(after) = tok.strip_prefix('#') else {
+        return false;
+    };
+    let first_seg = after.split('#').next().unwrap_or("");
+    first_seg
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+}
+
+fn split_first_word(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (
+            s.get(..idx).unwrap_or(""),
+            s.get(idx..).unwrap_or("").trim_start(),
+        ),
+        None => (s, ""),
+    }
+}
+
 fn combine_slash_cmd_and_input(cmd: &str, input: &str, mode: SlashPrefixMode) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return cmd.to_string();
     }
-    let (first, rest) = match trimmed.find(char::is_whitespace) {
-        Some(idx) => (
-            trimmed.get(..idx).unwrap_or(""),
-            trimmed.get(idx..).unwrap_or("").trim_start(),
-        ),
-        None => (trimmed, ""),
-    };
-    let should_hoist = first.starts_with('#')
-        || (is_dsl_header_token(first)
-            && match mode {
-                SlashPrefixMode::TagsOnly => false,
-                SlashPrefixMode::RouteIfArgs => !rest.is_empty(),
-                SlashPrefixMode::All => true,
-            });
+    let mut hoisted_tags = String::new();
+    let mut rest = trimmed;
+    loop {
+        let (first, tail) = split_first_word(rest);
+        if is_hoistable_hash_token(first) {
+            hoisted_tags.push_str(first);
+            rest = tail;
+            continue;
+        }
+        break;
+    }
+    if !hoisted_tags.is_empty() {
+        return if rest.is_empty() {
+            format!("{hoisted_tags} {cmd}")
+        } else {
+            format!("{hoisted_tags} {cmd} {rest}")
+        };
+    }
+
+    let (first, rest) = split_first_word(trimmed);
+    let should_hoist = !first.starts_with('#')
+        && is_dsl_header_token(first)
+        && match mode {
+            SlashPrefixMode::TagsOnly => false,
+            SlashPrefixMode::RouteIfArgs => !rest.is_empty(),
+            SlashPrefixMode::All => true,
+        };
     if should_hoist {
         if rest.is_empty() {
             format!("{first} {cmd}")
@@ -212,7 +270,7 @@ fn combine_slash_cmd_and_input(cmd: &str, input: &str, mode: SlashPrefixMode) ->
     }
 }
 
-fn build_msg_x(msg: &DcMessage, forwarded: String) -> DiscordCommand {
+fn build_msg_x(msg: &DcMessage, forwarded: String, conversational: bool) -> DiscordCommand {
     let attachment = pick_attachment(msg);
     let (ref_text, ref_author) = match &msg.referenced_message {
         Some(r) => (
@@ -232,9 +290,17 @@ fn build_msg_x(msg: &DcMessage, forwarded: String) -> DiscordCommand {
             msg: forwarded,
             ref_text,
             ref_author,
+            conversational,
             ..Default::default()
         },
         attachment,
+    }
+}
+
+fn bare_forward_and_flag(text: &str) -> (String, bool) {
+    match parse_slash_command_text(text) {
+        Some(forwarded) => (forwarded, false),
+        None => (text.to_string(), !text.starts_with(['/', '#', '>', '<'])),
     }
 }
 
@@ -250,7 +316,7 @@ pub fn parse_message(msg: &DcMessage, bot_user_id: &str) -> Option<DiscordComman
             return Some(card);
         }
         if let Some(forwarded) = parse_slash_command_text(trimmed) {
-            return Some(build_msg_x(msg, forwarded));
+            return Some(build_msg_x(msg, forwarded, false));
         }
     }
 
@@ -258,14 +324,27 @@ pub fn parse_message(msg: &DcMessage, bot_user_id: &str) -> Option<DiscordComman
         if let Some(card) = parse_card_message(msg, after_mention) {
             return Some(card);
         }
-        let forwarded =
-            parse_slash_command_text(after_mention).unwrap_or_else(|| after_mention.to_string());
-        return Some(build_msg_x(msg, forwarded));
+        let (forwarded, conversational) = bare_forward_and_flag(after_mention);
+        return Some(build_msg_x(msg, forwarded, conversational));
+    }
+
+    let is_reply_to_bot = !bot_user_id.is_empty()
+        && msg
+            .referenced_message
+            .as_deref()
+            .is_some_and(|r| r.author.id == bot_user_id)
+        && msg.mentions.iter().any(|u| u.id == bot_user_id);
+    if is_reply_to_bot && (!trimmed.is_empty() || pick_attachment(msg).is_some()) {
+        if let Some(card) = parse_card_message(msg, trimmed) {
+            return Some(card);
+        }
+        let (forwarded, conversational) = bare_forward_and_flag(trimmed);
+        return Some(build_msg_x(msg, forwarded, conversational));
     }
 
     if msg.guild_id.is_none() && (!trimmed.is_empty() || pick_attachment(msg).is_some()) {
-        let forwarded = parse_slash_command_text(trimmed).unwrap_or_else(|| trimmed.to_string());
-        return Some(build_msg_x(msg, forwarded));
+        let (forwarded, conversational) = bare_forward_and_flag(trimmed);
+        return Some(build_msg_x(msg, forwarded, conversational));
     }
 
     None
@@ -285,6 +364,17 @@ fn option_string(inter: &DcInteraction, name: &str) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
+}
+
+fn option_attachment(inter: &DcInteraction, name: &str) -> Option<(String, Option<String>, u64)> {
+    let data = inter.data.as_ref()?;
+    let id = data.options.iter().find_map(|opt| {
+        (opt.name == name)
+            .then(|| opt.value.as_ref().and_then(|v| v.as_str()))
+            .flatten()
+    })?;
+    let att = data.resolved.as_ref()?.attachments.get(id)?;
+    is_supported_attachment(att)
 }
 
 /// Parses an `INTERACTION_CREATE` payload into a [`DiscordCommand`].
@@ -316,8 +406,13 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
                     locale,
                 });
             }
+            let attachment = if cmd == "x" || cmd == "todo" {
+                option_attachment(inter, "file")
+            } else {
+                None
+            };
             let arg = match cmd.as_str() {
-                "x" => option_string(inter, "input"),
+                "x" => normalize_slash_x_input(&option_string(inter, "input")),
                 "help" => combine_slash_cmd_and_input(
                     "help",
                     &option_string(inter, "topic"),
@@ -337,6 +432,7 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
             Some(DiscordCommand::SlashX {
                 interaction_id: inter.id.clone(),
                 token: inter.token.clone(),
+                channel_id: channel_id.to_string(),
                 req: Request {
                     qq: user_qq(&actor.id),
                     user_name: actor_name,
@@ -345,6 +441,7 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
                     msg: arg,
                     ..Default::default()
                 },
+                attachment,
             })
         }
         // Message Component (Button)
@@ -654,6 +751,130 @@ mod tests {
                 DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, expected),
                 other => panic!("unexpected {other:?}"),
             }
+        }
+
+        // #digits must not be hoisted; consecutive alpha #flags join as #a#b.
+        match parse_interaction(&slash("todo", "input", "#1 done")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "todo #1 done"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("todo", "input", "#en #group list")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "#en#group todo list"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // /x input only strips pasted /x or /x/...; keeps /xkcd, /g, etc.
+        match parse_interaction(&slash("x", "input", "/x ping")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "ping"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("x", "input", "/X/g hello")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "/g hello"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("x", "input", "/xkcd")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "/xkcd"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_interaction(&slash("x", "input", "/g hello")).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.msg, "/g hello"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Slash attachment extracted from resolved.attachments.
+        let mut att_map = std::collections::HashMap::new();
+        att_map.insert(
+            "att1".to_string(),
+            DcAttachment {
+                id: "att1".to_string(),
+                filename: "note.png".to_string(),
+                content_type: Some("image/png".to_string()),
+                size: 123,
+                url: "https://cdn.discordapp.com/attachments/1/note.png".to_string(),
+            },
+        );
+        let slash_with_file = DcInteraction {
+            id: "i10".to_string(),
+            kind: 2,
+            application_id: "app1".to_string(),
+            token: "tok10".to_string(),
+            channel_id: Some("ch1".to_string()),
+            guild_id: Some("g1".to_string()),
+            user: Some(DcUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            }),
+            data: Some(DcInteractionData {
+                name: "x".to_string(),
+                options: vec![
+                    DcCommandOption {
+                        name: "input".to_string(),
+                        value: Some(serde_json::Value::String("describe".to_string())),
+                    },
+                    DcCommandOption {
+                        name: "file".to_string(),
+                        value: Some(serde_json::Value::String("att1".to_string())),
+                    },
+                ],
+                resolved: Some(crate::discord::types::DcResolvedData {
+                    attachments: att_map,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match parse_interaction(&slash_with_file).unwrap() {
+            DiscordCommand::SlashX {
+                channel_id,
+                attachment,
+                ..
+            } => {
+                assert_eq!(channel_id, "ch1");
+                assert_eq!(
+                    attachment.as_ref().map(|a| a.0.as_str()),
+                    Some("https://cdn.discordapp.com/attachments/1/note.png")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Reply-to-bot triggers only when bot is also in msg.mentions; sets conversational appropriately.
+        let mut reply_ping = channel_msg("follow up");
+        reply_ping.referenced_message = Some(Box::new(DcMessage {
+            author: DcUser {
+                id: "bot9".to_string(),
+                bot: true,
+                ..Default::default()
+            },
+            content: "previous answer".to_string(),
+            ..Default::default()
+        }));
+        assert!(parse_message(&reply_ping, "bot9").is_none());
+        reply_ping.mentions.push(DcUser {
+            id: "bot9".to_string(),
+            bot: true,
+            ..Default::default()
+        });
+        match parse_message(&reply_ping, "bot9").unwrap() {
+            DiscordCommand::MessageX { req, .. } => {
+                assert!(req.conversational);
+                assert_eq!(req.msg, "follow up");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mut dm_tag = channel_msg("#en ping");
+        dm_tag.guild_id = None;
+        match parse_message(&dm_tag, "bot9").unwrap() {
+            DiscordCommand::MessageX { req, .. } => assert!(!req.conversational),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut dm_bare = channel_msg("hello there");
+        dm_bare.guild_id = None;
+        match parse_message(&dm_bare, "bot9").unwrap() {
+            DiscordCommand::MessageX { req, .. } => assert!(req.conversational),
+            other => panic!("unexpected {other:?}"),
         }
     }
 }

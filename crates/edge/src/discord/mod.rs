@@ -242,6 +242,18 @@ impl DiscordBot {
                         .engine
                         .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
                         .await;
+                    if !self.engine.guards().limiter.would_allow(&req.qq)
+                        && let Err(err) = self.engine.check_rate_limit(&req.qq, loc)
+                    {
+                        let msg = err.render(loc);
+                        let _ = self
+                            .api
+                            .send_message(&channel_id, Some(&message_id), &msg, &[], &[])
+                            .await;
+                        lease.commit();
+                        return;
+                    }
+                    let _ = self.api.trigger_typing(&channel_id).await;
                     match self
                         .api
                         .download_attachment(
@@ -258,10 +270,16 @@ impl DiscordBot {
                         }
                         Err(err) => {
                             lease.commit();
-                            let err_msg = err.render(loc);
+                            let err_msg = crate::common::safe_user_error(&err, Some(loc));
                             let _ = self
                                 .api
-                                .send_message(&channel_id, Some(&message_id), &err_msg, &[], &[])
+                                .send_message(
+                                    &channel_id,
+                                    Some(&message_id),
+                                    err_msg.as_ref(),
+                                    &[],
+                                    &[],
+                                )
                                 .await;
                             return;
                         }
@@ -296,21 +314,79 @@ impl DiscordBot {
             DiscordCommand::SlashX {
                 interaction_id,
                 token,
-                req,
+                channel_id,
+                mut req,
+                attachment,
             } => {
-                if self
+                if let Err(err) = self
                     .api
                     .defer_interaction(&interaction_id, &token, false)
                     .await
-                    .is_ok()
                 {
-                    let turn_stream = self
-                        .engine
-                        .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)))
-                        .await;
-                    stream::deliver_interaction_stream(&self.api, &app_id, &token, turn_stream)
-                        .await;
+                    tracing::warn!(%err, interaction_id, "discord defer_interaction failed");
+                    lease.commit();
+                    return;
                 }
+                if let Some((att_url, hint_mime, att_size)) = attachment {
+                    let loc = self
+                        .engine
+                        .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
+                        .await;
+                    if !self.engine.guards().limiter.would_allow(&req.qq)
+                        && let Err(err) = self.engine.check_rate_limit(&req.qq, loc)
+                    {
+                        let msg = err.render(loc);
+                        let _ = self
+                            .api
+                            .edit_interaction_original(&app_id, &token, &msg, &[], &[])
+                            .await;
+                        lease.commit();
+                        return;
+                    }
+                    match self
+                        .api
+                        .download_attachment(
+                            &att_url,
+                            hint_mime.as_deref(),
+                            Some(att_size),
+                            MAX_DISCORD_FILE_BYTES,
+                        )
+                        .await
+                    {
+                        Ok((bytes, mime)) => {
+                            req.image_data = Some(bytes);
+                            req.image_mime = Some(mime);
+                        }
+                        Err(err) => {
+                            let err_msg = crate::common::safe_user_error(&err, Some(loc));
+                            let _ = self
+                                .api
+                                .edit_interaction_original(
+                                    &app_id,
+                                    &token,
+                                    err_msg.as_ref(),
+                                    &[],
+                                    &[],
+                                )
+                                .await;
+                            lease.commit();
+                            return;
+                        }
+                    }
+                }
+                let turn_stream = self
+                    .engine
+                    .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)))
+                    .await;
+                let fallback_ch = (!channel_id.is_empty()).then_some(channel_id.as_str());
+                stream::deliver_interaction_stream(
+                    &self.api,
+                    &app_id,
+                    &token,
+                    fallback_ch,
+                    turn_stream,
+                )
+                .await;
             }
             DiscordCommand::SlashCard {
                 interaction_id,
@@ -320,15 +396,17 @@ impl DiscordBot {
                 query,
                 locale,
             } => {
-                if self
+                if let Err(err) = self
                     .api
                     .defer_interaction(&interaction_id, &token, false)
                     .await
-                    .is_ok()
                 {
-                    self.handle_interaction_card(&qq, &app_id, &token, is_chs, &query, locale)
-                        .await;
+                    tracing::warn!(%err, interaction_id, "discord defer_interaction failed");
+                    lease.commit();
+                    return;
                 }
+                self.handle_interaction_card(&qq, &app_id, &token, is_chs, &query, locale)
+                    .await;
             }
             DiscordCommand::Button {
                 interaction_id,
@@ -340,23 +418,25 @@ impl DiscordBot {
                 custom_id,
             } => {
                 let is_card = custom_id.starts_with("c:") || custom_id.starts_with("card:");
-                if self
+                if let Err(err) = self
                     .api
                     .defer_interaction(&interaction_id, &token, !is_card)
                     .await
-                    .is_ok()
                 {
-                    self.handle_button(
-                        &app_id,
-                        &token,
-                        &channel_id,
-                        guild_id.as_deref(),
-                        &user_id,
-                        user_name,
-                        &custom_id,
-                    )
-                    .await;
+                    tracing::warn!(%err, interaction_id, "discord defer_interaction failed");
+                    lease.commit();
+                    return;
                 }
+                self.handle_button(
+                    &app_id,
+                    &token,
+                    &channel_id,
+                    guild_id.as_deref(),
+                    &user_id,
+                    user_name,
+                    &custom_id,
+                )
+                .await;
             }
             DiscordCommand::MessageX { .. } | DiscordCommand::MessageCard { .. } => {}
         }
@@ -507,15 +587,10 @@ impl DiscordBot {
                 stream::deliver_interaction_update_reply(&self.api, app_id, token, reply).await;
             }
             Err(err) => {
+                let msg = crate::common::safe_user_error(&err, None);
                 let _ = self
                     .api
-                    .send_interaction_ephemeral_followup(
-                        app_id,
-                        token,
-                        &err.user_message(),
-                        &[],
-                        &[],
-                    )
+                    .send_interaction_ephemeral_followup(app_id, token, msg.as_ref(), &[], &[])
                     .await;
             }
         }

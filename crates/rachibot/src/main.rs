@@ -365,6 +365,12 @@ async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) ->
     let cancel = CancellationToken::new();
     edge::spawn_shutdown_listener(cancel.clone());
     engine.start_janitor(cancel.clone());
+    let drain_cancel = cancel.clone();
+    let drain_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        drain_cancel.cancelled().await;
+        drain_engine.runtime().active_memo_jobs.begin_drain();
+    });
 
     let res = if is_serve {
         edge::http::serve_with_drain_budget(Arc::clone(&engine), cancel.clone(), http_drain).await
@@ -374,9 +380,12 @@ async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) ->
 
     cancel.cancel();
     engine.runtime().active_memo_jobs.begin_drain();
+    engine.begin_shutdown();
     let shutdown_deadline = tokio::time::Instant::now() + post_http_budget;
-    let _ = tokio::time::timeout_at(
-        shutdown_deadline,
+    let db_reserve = Duration::from_secs(1).min(post_http_budget);
+    let task_budget = post_http_budget.saturating_sub(db_reserve);
+    let _ = tokio::time::timeout(
+        task_budget,
         futures_util::future::join(
             engine.runtime().active_memo_jobs.wait_idle(),
             engine.shutdown(),

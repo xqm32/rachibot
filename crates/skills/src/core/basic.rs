@@ -13,8 +13,8 @@ locale_text!(TEXT => {
     },
     tags_empty: { zh: "📭 当前消息未携带任何标签", en: "📭 No tags on this message" },
     lang_status: {
-        zh: "🌐 当前语言：{code}（默认 zh）\n切换：/x lang zh | /x lang en | /x lang reset\n单次覆盖：/x#<lang>",
-        en: "🌐 Current language: {code} (default zh)\nSwitch: /x lang zh | /x lang en | /x lang reset\nOne-off override: /x#<lang>",
+        zh: "🌐 当前语言：{code}（默认 {default}）\n切换：/x lang zh | /x lang en | /x lang reset\n单次覆盖：/x#<lang>",
+        en: "🌐 Current language: {code} (default {default})\nSwitch: /x lang zh | /x lang en | /x lang reset\nOne-off override: /x#<lang>",
     },
     lang_reset: {
         zh: "🌐 已恢复默认语言：{code}（{name}）",
@@ -126,7 +126,13 @@ pub(crate) async fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
     let arg = ctx.arg().trim().to_ascii_lowercase();
     if arg.is_empty() {
-        return ctx.reply(ctx.render(txt.lang_status, &[("code", ctx.locale.as_str())]));
+        return ctx.reply(ctx.render(
+            txt.lang_status,
+            &[
+                ("code", ctx.locale.as_str()),
+                ("default", ctx.surface().default_locale().as_str()),
+            ],
+        ));
     }
 
     let qq = ctx.inv.qq.clone();
