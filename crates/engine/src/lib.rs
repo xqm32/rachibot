@@ -17,7 +17,7 @@ use futures_util::{FutureExt as _, Stream};
 use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
 use rb_core::time::now_unix_secs;
-use rb_core::{Reply, Request, Result, SessionKey, TurnEvent};
+use rb_core::{Reply, Request, Result, SessionKey, Surface, TurnEvent};
 use rb_store::Db;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -296,8 +296,14 @@ impl Engine {
         res
     }
 
-    /// Resolves effective locale for `(qq, group, msg)`, skipping SQLite when `msg` has an explicit `#en`/`#zh` tag.
-    pub async fn effective_locale(&self, qq: &str, group: &str, msg: &str) -> Locale {
+    /// Resolves effective locale for `(qq, group, msg, surface)`, skipping SQLite when `msg` has an explicit `#en`/`#zh` tag.
+    pub async fn effective_locale(
+        &self,
+        qq: &str,
+        group: &str,
+        msg: &str,
+        surface: Surface,
+    ) -> Locale {
         if let Some(loc) = peek_raw_header_locale(msg) {
             return loc;
         }
@@ -317,7 +323,7 @@ impl Engine {
             .await
             .ok()
             .flatten()
-            .unwrap_or_default()
+            .unwrap_or_else(|| surface.default_locale())
     }
 
     /// Runs `req` and yields incremental [`TurnEvent`]s for `curl` SSE and Telegram/Discord progressive editing.
@@ -1445,5 +1451,91 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn discord_surface_defaults_to_english_and_preserves_overrides() {
+        use rb_infra::test_support::shared_http;
+        let rt = Runtime::with_http(
+            Config::default(),
+            Db::open_in_memory().unwrap(),
+            shared_http().unwrap(),
+        );
+        let engine = Engine::new(rt);
+
+        assert_eq!(
+            engine
+                .effective_locale("u_dc", "g_dc", "", Surface::Discord)
+                .await,
+            Locale::En
+        );
+        assert_eq!(
+            engine
+                .effective_locale("u_dc", "g_dc", "", Surface::Http)
+                .await,
+            Locale::Zh
+        );
+        assert_eq!(
+            engine
+                .effective_locale("u_dc", "g_dc", "", Surface::Telegram)
+                .await,
+            Locale::Zh
+        );
+
+        let dc_labels = engine
+            .execute(Request {
+                qq: "u_dc".to_string(),
+                group: "g_dc".to_string(),
+                surface: Surface::Discord,
+                msg: "labels".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(dc_labels, Reply::text("📭 No tags on this message"));
+
+        let dc_zh = engine
+            .execute(Request {
+                qq: "u_dc".to_string(),
+                group: "g_dc".to_string(),
+                surface: Surface::Discord,
+                msg: "#zh lang".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(dc_zh, Reply::Text { text, .. } if text.contains("zh")));
+
+        let set_zh = engine
+            .execute(Request {
+                qq: "u_dc".to_string(),
+                group: "g_dc".to_string(),
+                surface: Surface::Discord,
+                msg: "lang zh".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(set_zh, Reply::Text { text, .. } if text.contains("简体中文")));
+        assert_eq!(
+            engine
+                .effective_locale("u_dc", "g_dc", "", Surface::Discord)
+                .await,
+            Locale::Zh
+        );
+
+        let reset_en = engine
+            .execute(Request {
+                qq: "u_dc".to_string(),
+                group: "g_dc".to_string(),
+                surface: Surface::Discord,
+                msg: "lang reset".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(reset_en, Reply::Text { text, .. } if text.contains("en") && text.contains("English"))
+        );
     }
 }

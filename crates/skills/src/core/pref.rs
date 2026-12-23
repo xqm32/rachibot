@@ -238,23 +238,24 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if ctx.has_tag("raw") {
         return ctx.reply_json(pref_to_json(&pref));
     }
-    ctx.reply(format_effective_pref_lines(&pref).join("\n"))
+    ctx.reply(format_effective_pref_lines(&pref, ctx.surface().default_locale()).join("\n"))
 }
 
 fn inspect_single_pref(ctx: SkillContext<'_>, pref: &UserPref, key: &str) -> Result<SkillOutcome> {
+    let default_loc = ctx.surface().default_locale();
     let (canonical, line, raw_val) = match key {
         "lang" => (
             "lang",
             format!(
                 "lang: {}{}",
-                pref.lang.unwrap_or_default().as_str(),
+                pref.lang.unwrap_or(default_loc).as_str(),
                 if pref.lang.is_none() {
                     " (default)"
                 } else {
                     ""
                 }
             ),
-            serde_json::json!(pref.lang.unwrap_or_default().as_str()),
+            serde_json::json!(pref.lang.unwrap_or(default_loc).as_str()),
         ),
         "context" => {
             let v = pref.context_enabled.unwrap_or(false);
@@ -409,11 +410,11 @@ fn pref_to_json(pref: &UserPref) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-fn format_effective_pref_lines(pref: &UserPref) -> Vec<String> {
+fn format_effective_pref_lines(pref: &UserPref, default_loc: Locale) -> Vec<String> {
     let mut out = vec![
         format!(
             "lang: {}{}",
-            pref.lang.unwrap_or_default().as_str(),
+            pref.lang.unwrap_or(default_loc).as_str(),
             if pref.lang.is_none() {
                 " (default)"
             } else {
@@ -576,5 +577,58 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(raw_out, SkillOutcome::Reply(Reply::Json(_))));
+
+        let http_pref = dispatch_req(&rt, "u_def", "g_def", "pref lang", Locale::Zh)
+            .await
+            .unwrap();
+        assert_eq!(
+            http_pref,
+            SkillOutcome::Reply(Reply::text("lang: zh (default)"))
+        );
+
+        let dc_inv = rb_core::dsl::parse(rb_core::Request {
+            qq: "u_def".to_string(),
+            group: "g_def".to_string(),
+            surface: rb_core::Surface::Discord,
+            msg: "pref lang".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let dc_pref_single = dispatch_message(
+            &rt,
+            &dc_inv,
+            &rb_store::UserPref::default(),
+            &dc_inv.msg,
+            Locale::En,
+            1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dc_pref_single,
+            SkillOutcome::Reply(Reply::text("lang: en (default)"))
+        );
+        let dc_all_inv = rb_core::dsl::parse(rb_core::Request {
+            qq: "u_def".to_string(),
+            group: "g_def".to_string(),
+            surface: rb_core::Surface::Discord,
+            msg: "pref".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let dc_pref_all = dispatch_message(
+            &rt,
+            &dc_all_inv,
+            &rb_store::UserPref::default(),
+            &dc_all_inv.msg,
+            Locale::En,
+            1000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            dc_pref_all,
+            SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("lang: en (default)")
+        ));
     }
 }

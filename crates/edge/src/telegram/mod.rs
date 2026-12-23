@@ -280,7 +280,10 @@ impl TelegramBot {
                 } else {
                     String::new()
                 };
-                let loc = self.engine.effective_locale(&qq, &group, "").await;
+                let loc = self
+                    .engine
+                    .effective_locale(&qq, &group, "", Surface::Telegram)
+                    .await;
                 let welcome = TEXT.get(loc).welcome;
                 if let Err(err) = self.api.send_message(target, welcome, false, &[]).await {
                     tracing::error!(chat_id = target.chat_id, %err, "send welcome failed");
@@ -309,7 +312,7 @@ impl TelegramBot {
                 if let Some(fid) = file_id {
                     let loc = self
                         .engine
-                        .effective_locale(&req.qq, &req.group, &req.msg)
+                        .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
                         .await;
                     match self
                         .api

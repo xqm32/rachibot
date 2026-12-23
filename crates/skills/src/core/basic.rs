@@ -132,6 +132,7 @@ pub(crate) async fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let qq = ctx.inv.qq.clone();
     let group = ctx.inv.group.clone();
     let pref_scope = ctx.scope().pref_scope().to_string();
+    let default_loc = ctx.surface().default_locale();
     if matches!(arg.as_str(), "reset" | "clear" | "default") {
         let eff = ctx
             .db()
@@ -146,7 +147,7 @@ pub(crate) async fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                         group: &group,
                     })?
                     .lang
-                    .unwrap_or_default())
+                    .unwrap_or(default_loc))
             })
             .await?;
         return ctx.reply(ctx.render(
@@ -260,6 +261,20 @@ mod tests {
         let reset_out = run_msg(&rt, req("u_inh", "g_inh", "lang reset"), Locale::Zh, 1003).await;
         assert!(matches!(
             reset_out,
+            SkillOutcome::Reply(Reply::Text { text, .. })
+                if text.contains("en") && text.contains("English")
+        ));
+
+        let dc_req = Request {
+            qq: "u_dc_reset".to_string(),
+            group: "g_dc_reset".to_string(),
+            surface: rb_core::Surface::Discord,
+            msg: "lang reset".to_string(),
+            ..Default::default()
+        };
+        let dc_reset = run_msg(&rt, dc_req, Locale::Zh, 1004).await;
+        assert!(matches!(
+            dc_reset,
             SkillOutcome::Reply(Reply::Text { text, .. })
                 if text.contains("en") && text.contains("English")
         ));

@@ -68,6 +68,15 @@ impl Surface {
     pub const fn supports_buttons(self) -> bool {
         matches!(self, Self::Telegram | Self::Discord)
     }
+
+    /// Returns the default UI/reply [`crate::i18n::Locale`] for this surface when no user/session
+    /// preference or `#zh`/`#en` tag override is active (`En` on Discord, `Zh` elsewhere).
+    pub const fn default_locale(self) -> crate::i18n::Locale {
+        match self {
+            Self::Discord => crate::i18n::Locale::En,
+            Self::Http | Self::Telegram => crate::i18n::Locale::Zh,
+        }
+    }
 }
 
 /// Incoming bot or HTTP command request.
@@ -968,6 +977,9 @@ mod tests {
         let req: Request = serde_json::from_str(json).unwrap();
         assert!(!req.trusted_cli);
         assert_eq!(req, Request::default());
+        assert_eq!(Surface::Discord.default_locale(), crate::i18n::Locale::En);
+        assert_eq!(Surface::Http.default_locale(), crate::i18n::Locale::Zh);
+        assert_eq!(Surface::Telegram.default_locale(), crate::i18n::Locale::Zh);
     }
 
     proptest! {

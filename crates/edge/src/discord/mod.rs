@@ -171,11 +171,12 @@ impl DiscordBot {
             let loc = match &cmd {
                 DiscordCommand::SlashCard { locale, .. } => *locale,
                 DiscordCommand::SlashX { req, .. } => {
-                    rb_core::dsl::peek_raw_header_locale(&req.msg).unwrap_or_default()
+                    rb_core::dsl::peek_raw_header_locale(&req.msg)
+                        .unwrap_or_else(|| req.surface.default_locale())
                 }
                 DiscordCommand::Button { .. }
                 | DiscordCommand::MessageX { .. }
-                | DiscordCommand::MessageCard { .. } => Locale::default(),
+                | DiscordCommand::MessageCard { .. } => rb_core::Surface::Discord.default_locale(),
             };
             let span = tracing::info_span!("discord.interaction_busy");
             spawn_guarded(
@@ -239,7 +240,7 @@ impl DiscordBot {
                 if let Some((att_url, hint_mime, att_size)) = attachment {
                     let loc = self
                         .engine
-                        .effective_locale(&req.qq, &req.group, &req.msg)
+                        .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
                         .await;
                     match self
                         .api

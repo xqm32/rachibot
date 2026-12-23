@@ -386,7 +386,9 @@ pub async fn complete_todo_callback(
     group_mode: bool,
     id: i64,
     owner: Option<String>,
+    surface: rb_core::Surface,
 ) -> Result<rb_core::Reply> {
+    let default_loc = surface.default_locale();
     if !group_mode && owner.as_deref().is_none_or(|o| o.is_empty() || o != qq) {
         let qq_loc = qq.clone();
         let group_loc = group.clone();
@@ -401,10 +403,10 @@ pub async fn complete_todo_callback(
                     })
                     .ok()
                     .and_then(|p| p.lang)
-                    .unwrap_or_default())
+                    .unwrap_or(default_loc))
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or(default_loc);
         return Err(
             DomainError::i18n(ErrorKind::Forbidden, |l| CALLBACK_TEXT.get(l).not_owner)
                 .with_locale(loc),
@@ -421,7 +423,7 @@ pub async fn complete_todo_callback(
                 })
                 .ok()
                 .and_then(|p| p.lang)
-                .unwrap_or_default();
+                .unwrap_or(default_loc);
             crate::collab::todo::complete_from_button(
                 db,
                 &qq,

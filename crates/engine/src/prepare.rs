@@ -66,13 +66,15 @@ pub(crate) async fn prepare_turn(
 ) -> Result<TurnPreparation> {
     if !guards.limiter.allow(&req.qq) {
         metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-        let raw_loc = peek_raw_header_locale(&req.msg).unwrap_or_default();
+        let raw_loc =
+            peek_raw_header_locale(&req.msg).unwrap_or_else(|| req.surface.default_locale());
         return Err(DomainError::i18n(ErrorKind::RateLimited, |loc| {
             PREPARE_TEXT.get(loc).rate_limited
         })
         .with_locale(raw_loc));
     }
 
+    let default_loc = req.surface.default_locale();
     let raw_loc_hint = peek_raw_header_locale(&req.msg);
     let err_scope = raw_loc_hint
         .is_none()
@@ -96,8 +98,8 @@ pub(crate) async fn prepare_turn(
                     .await
                     .ok()
                     .flatten()
-                    .unwrap_or_default(),
-                (None, None) => Locale::default(),
+                    .unwrap_or(default_loc),
+                (None, None) => default_loc,
             };
             return Err(err.with_locale(loc));
         }
@@ -573,7 +575,10 @@ async fn prepare_turn_localized(
 }
 
 fn resolve_invocation_locale(inv: &Invocation, pref: &UserPref) -> Locale {
-    inv.tags.locale().or(pref.lang).unwrap_or_default()
+    inv.tags
+        .locale()
+        .or(pref.lang)
+        .unwrap_or_else(|| inv.surface.default_locale())
 }
 
 fn is_reserved_route_tag(tag: &str) -> bool {

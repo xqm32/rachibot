@@ -874,11 +874,12 @@ pub(crate) async fn execute_callback_action(
                 group_mode,
                 id,
                 owner,
+                surface,
             )
             .await,
         ),
         other => {
-            let loc = engine.effective_locale(&qq, &group, "").await;
+            let loc = engine.effective_locale(&qq, &group, "", surface).await;
             match other.into_verified_command(&qq, loc) {
                 Ok(Some(cmd_text)) => Some(
                     engine

@@ -232,6 +232,7 @@ mod tests {
             group_mode,
             id,
             owner.clone(),
+            rb_core::Surface::Http,
         )
         .await
         .unwrap_err();
@@ -247,6 +248,7 @@ mod tests {
             group_mode,
             id,
             owner,
+            rb_core::Surface::Http,
         )
         .await
         .unwrap();
