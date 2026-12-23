@@ -14,8 +14,8 @@ locale_text!(TEXT (LogsText) => {
         en: "Logs S3 storage is not configured",
     },
     syntax: {
-        zh: "/x logs <环境名>（可选 #all / #when:<日期>）",
-        en: "/x logs <env> (optional #all / #when:<date>)",
+        zh: "/x logs <环境名>（可选 #all / #when:<日期> / #deck）",
+        en: "/x logs <env> (optional #all / #when:<date> / #deck)",
     },
     footer: { zh: "\n\n💡 下载链接：/x log <序号>", en: "\n\n💡 Presign URL: /x log <index>" },
     log_syntax: {
@@ -59,8 +59,16 @@ fn is_valid_logs_env(env: &str) -> bool {
 }
 
 json_struct! { struct MatchLogDoc { m: MatchLogMeta } }
+json_struct! {
+    struct MatchLogDocWithState {
+        m: MatchLogMeta,
+        store: Vec<serde_json::Value>,
+        log: Vec<MatchLogEntryRef>,
+    }
+}
+json_struct! { struct MatchLogEntryRef { s: serde_json::Value } }
 json_struct! { #[serde(rename_all = "camelCase")] struct MatchLogMeta { room_id: i64, players: Vec<MatchLogPlayer> } }
-json_struct! { struct MatchLogPlayer { name: String } }
+json_struct! { struct MatchLogPlayer { who: Option<u64>, name: String } }
 
 fn parse_logs_when(ctx: SkillContext<'_>, txt: &LogsText) -> Result<i64> {
     if !ctx.has_tag("when") {
@@ -130,22 +138,72 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         })
         .await?;
 
+    let show_decks = crate::gaming::tcg_deck::wants_decks(ctx);
+    let catalog = if show_decks {
+        Some(crate::gaming::tcg_deck::load_catalog(ctx).await)
+    } else {
+        None
+    };
+
     let mut indexed_rows: Vec<(usize, String)> = stream::iter(all_logs.into_iter().enumerate())
-        .map(|(idx, (obj, ts))| async move {
-            let doc: MatchLogDoc = ctx.rt.logs_s3.get_json(&obj.key).await?;
-            let names: Vec<&str> = doc.m.players.iter().map(|p| p.name.as_str()).collect();
-            #[allow(clippy::cast_precision_loss)]
-            let kib = (obj.size as f64) / 1024.0;
-            Ok::<(usize, String), DomainError>((
-                idx,
-                format!(
-                    "{}. {} 👉 {}\n⏱️ {} ({kib:.2} KiB)",
-                    idx + 1,
-                    doc.m.room_id,
-                    names.join(" 🆚 "),
-                    format_shanghai_datetime(ts),
-                ),
-            ))
+        .map(|(idx, (obj, ts))| {
+            let catalog = catalog.as_ref().map(std::sync::Arc::clone);
+            async move {
+                #[allow(clippy::cast_precision_loss)]
+                let kib = (obj.size as f64) / 1024.0;
+                if let Some(catalog) = catalog {
+                    let doc: MatchLogDocWithState = ctx.rt.logs_s3.get_json(&obj.key).await?;
+                    let names: Vec<&str> = doc.m.players.iter().map(|p| p.name.as_str()).collect();
+                    let extracted = doc.log.first().map_or_default(|e| {
+                        crate::gaming::tcg_deck::extract_log_decks(&doc.store, &e.s)
+                    });
+                    let player_decks: Vec<(&str, Option<&crate::gaming::tcg_deck::RawDeck>)> = doc
+                        .m
+                        .players
+                        .iter()
+                        .enumerate()
+                        .map(|(p_idx, p)| {
+                            let deck = p
+                                .who
+                                .and_then(|who| {
+                                    extracted
+                                        .iter()
+                                        .find(|(w, _)| *w == Some(who))
+                                        .map(|(_, d)| d)
+                                })
+                                .or_else(|| extracted.get(p_idx).map(|(_, d)| d));
+                            (p.name.as_str(), deck)
+                        })
+                        .collect();
+                    let mut lines = vec![format!(
+                        "{}. {} 👉 {}\n⏱️ {} ({kib:.2} KiB)",
+                        idx + 1,
+                        doc.m.room_id,
+                        names.join(" 🆚 "),
+                        format_shanghai_datetime(ts),
+                    )];
+                    crate::gaming::tcg_deck::append_player_decks(
+                        &mut lines,
+                        &player_decks,
+                        &catalog,
+                        ctx.locale,
+                    );
+                    Ok::<(usize, String), DomainError>((idx, lines.join("\n")))
+                } else {
+                    let doc: MatchLogDoc = ctx.rt.logs_s3.get_json(&obj.key).await?;
+                    let names: Vec<&str> = doc.m.players.iter().map(|p| p.name.as_str()).collect();
+                    Ok::<(usize, String), DomainError>((
+                        idx,
+                        format!(
+                            "{}. {} 👉 {}\n⏱️ {} ({kib:.2} KiB)",
+                            idx + 1,
+                            doc.m.room_id,
+                            names.join(" 🆚 "),
+                            format_shanghai_datetime(ts),
+                        ),
+                    ))
+                }
+            }
         })
         .buffer_unordered(6)
         .try_collect()
@@ -265,5 +323,43 @@ mod tests {
         let null_doc: MatchLogDoc =
             serde_json::from_str(r#"{"m":{"roomId":null,"players":null}}"#).unwrap();
         assert_eq!((null_doc.m.room_id, null_doc.m.players.len()), (0, 0));
+
+        let with_state: MatchLogDocWithState = serde_json::from_str(
+            r#"{
+                "m": {"roomId": 99, "players": [{"who": 1, "name": "Bob"}, {"who": 0, "name": "Alice"}]},
+                "store": [
+                    {"players": [{"$": 1}, {"$": 2}]},
+                    {"who": 0, "characters": [{"definition": {"id": 1101}}], "initialPile": [{"id": 300001}]},
+                    {"who": 1, "characters": [{"definition": {"id": 1203}}], "initialPile": [{"id": 300002}]}
+                ],
+                "log": [{"s": {"$": 0}}]
+            }"#,
+        )
+        .unwrap();
+        let extracted =
+            crate::gaming::tcg_deck::extract_log_decks(&with_state.store, &with_state.log[0].s);
+        let find_by_who = |who: Option<u64>| {
+            who.and_then(|w| extracted.iter().find(|(ew, _)| *ew == Some(w)))
+                .map(|(_, d)| d)
+                .unwrap()
+        };
+        assert_eq!(with_state.m.players[0].name, "Bob");
+        assert_eq!(
+            find_by_who(with_state.m.players[0].who).characters,
+            vec![1203]
+        );
+        assert_eq!(
+            find_by_who(with_state.m.players[0].who).cards,
+            vec![300_002]
+        );
+        assert_eq!(with_state.m.players[1].name, "Alice");
+        assert_eq!(
+            find_by_who(with_state.m.players[1].who).characters,
+            vec![1101]
+        );
+        assert_eq!(
+            find_by_who(with_state.m.players[1].who).cards,
+            vec![300_001]
+        );
     }
 }

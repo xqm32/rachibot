@@ -301,7 +301,7 @@ define_skills! {
     Balance  => "balance",  Ops,     Network, async, core::ops::run_balance,  ["balance", "ly", "yy", "💰💰"],
         "查询阿里云账户可用余额", "Query Aliyun account balance";
     Logs     => "logs",     Ops,     Network, async, core::ops::run_logs,     ["logs"] usage: "<env>",
-        "检索日志 S3 中的对局日志列表", "Search match logs in Logs S3";
+        "检索日志 S3 中的对局日志列表（支持 #all / #when:<日期> / #deck）", "Search match logs in Logs S3 (#all / #when:<date> / #deck)";
     LogItem  => "log_item", Ops,     Network, async, core::ops::run_log_item, ["log"] usage: "<index>",
         "获取缓存日志列表第 N 项的预签名下载链接", "Generate presigned URL for cached log item N";
 
@@ -382,7 +382,7 @@ define_skills! {
     Hoyo         => "hoyo",  Gaming, Network, async, gaming::hoyo::run,         ["hoyo", "mhy", "米哈游日历", "米游日历"] usage: "[game] [cat] [days]",
         "米哈游全系游戏活动、大月卡与卡池倒计时日历", "HoYoverse event, BP, and banner countdowns";
     Rooms        => "rooms", Gaming, Network, async, gaming::tcg::run_rooms,     ["rooms", "r"],
-        "查询七圣召唤在线对战房间", "List active Genius Invokation TCG rooms";
+        "查询七圣召唤在线对战房间（支持 #deck / #raw）", "List active Genius Invokation TCG rooms (#deck / #raw)";
     Decks        => "decks", Gaming, Network, async, gaming::tcg::run_decks,     ["decks", "d", "牌组", "来点牌组", "来点儿牌组"],
         "查询七圣召唤热门/推荐卡组", "Browse recommended Genius Invokation TCG decks";
     Guyu         => "guyu",  Gaming, Network, async, gaming::tcg::run_guyu,      ["guyu", "gy"],

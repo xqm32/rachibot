@@ -5,3 +5,4 @@ pub mod hoyo;
 pub mod piovision;
 pub mod store;
 pub mod tcg;
+pub(crate) mod tcg_deck;

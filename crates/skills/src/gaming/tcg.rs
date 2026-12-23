@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 use url::Url;
 
+use crate::gaming::tcg_deck::{self, RawDeck};
 use crate::{SkillContext, SkillOutcome};
 
 const DECKS_API_URL: &str = "https://api-takumi.mihoyo.com/event/cardsquare/index";
@@ -69,6 +70,7 @@ json_struct! {
 json_struct! {
     struct RoomPlayer {
         name: String,
+        deck: Option<RawDeck>,
     }
 }
 
@@ -197,17 +199,33 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         }
     }
 
+    let show_decks = tcg_deck::wants_decks(ctx);
+    let has_non_empty_rooms = results.iter().any(|(_, _, rooms, _, _)| !rooms.is_empty());
+    let catalog = if show_decks && has_non_empty_rooms {
+        Some(tcg_deck::load_catalog(ctx).await)
+    } else {
+        None
+    };
+
     let mut has_room_section = false;
     for (_, label, rooms, _, had_err) in results {
         if rooms.is_empty() && !had_err {
             continue;
         }
         has_room_section = true;
-        let mut block = Vec::with_capacity(1 + rooms.len());
+        let mut block = Vec::with_capacity(1 + rooms.len() * if catalog.is_some() { 5 } else { 1 });
         block.push(format!("🎮 【{label}】"));
         for r in rooms {
             let sides: Vec<&str> = r.players.iter().map(|p| p.name.as_str()).collect();
             block.push(format!("{:04} 👉 {}", r.id, sides.join(" 🆚 ")));
+            if let Some(ref catalog) = catalog {
+                let player_decks: Vec<(&str, Option<&RawDeck>)> = r
+                    .players
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.deck.as_ref()))
+                    .collect();
+                tcg_deck::append_player_decks(&mut block, &player_decks, catalog, ctx.locale);
+            }
         }
         sections.push(block.join("\n"));
     }
@@ -320,5 +338,27 @@ mod tests {
         let room: RoomItem = serde_json::from_str(r#"{"id": 42, "players": null}"#).unwrap();
         assert_eq!(room.id, 42);
         assert!(room.players.is_empty());
+
+        let room_with_decks: RoomItem = serde_json::from_str(
+            r#"{
+                "id": 7,
+                "players": [
+                    {"name": "Alice", "deck": {"characters": [1101, 1203, 1102], "cards": [300001]}},
+                    {"name": "Bob", "deck": null},
+                    {"name": "Carol"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(room_with_decks.players.len(), 3);
+        assert_eq!(
+            room_with_decks.players[0].deck,
+            Some(RawDeck {
+                characters: vec![1101, 1203, 1102],
+                cards: vec![300_001],
+            })
+        );
+        assert_eq!(room_with_decks.players[1].deck, None);
+        assert_eq!(room_with_decks.players[2].deck, None);
     }
 }
