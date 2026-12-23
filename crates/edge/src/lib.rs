@@ -65,22 +65,33 @@ pub async fn run_bot(engine: Arc<Engine>, cancel: CancellationToken) -> Result<(
             let dc = Arc::new(DiscordBot::new(engine));
             let tg_cancel = cancel.child_token();
             let dc_cancel = cancel.child_token();
-            let mut tg_fut = Box::pin(tg.run_polling(tg_cancel.clone()));
-            let mut dc_fut = Box::pin(dc.run_gateway(dc_cancel.clone()));
+            let mut tg_fut = Box::pin(rb_infra::task::catch_unwind_logged(
+                "telegram polling loop",
+                tg.run_polling(tg_cancel.clone()),
+            ));
+            let mut dc_fut = Box::pin(rb_infra::task::catch_unwind_logged(
+                "discord gateway loop",
+                dc.run_gateway(dc_cancel.clone()),
+            ));
+            let flatten = |res: std::result::Result<Result<()>, String>, label: &str| match res {
+                Ok(inner) => inner,
+                Err(msg) => Err(DomainError::internal(format!("{label} panicked: {msg}"))),
+            };
             tokio::select! {
                 r1 = &mut tg_fut => {
                     dc_cancel.cancel();
-                    let r2 = dc_fut.await;
-                    r1?;
+                    let r2 = flatten(dc_fut.await, "discord gateway loop");
+                    flatten(r1, "telegram polling loop")?;
                     r2
                 }
                 r2 = &mut dc_fut => {
+                    let r2 = flatten(r2, "discord gateway loop");
                     if let Err(ref err) = r2 {
-                        tracing::error!(%err, "discord gateway exited; keeping telegram polling alive");
+                        tracing::error!(error = %err, "discord gateway exited; keeping telegram polling alive");
                     } else {
                         tracing::warn!("discord gateway exited; keeping telegram polling alive");
                     }
-                    let r1 = tg_fut.await;
+                    let r1 = flatten(tg_fut.await, "telegram polling loop");
                     r1?;
                     r2
                 }
@@ -88,11 +99,31 @@ pub async fn run_bot(engine: Arc<Engine>, cancel: CancellationToken) -> Result<(
         }
         (true, false) => {
             let tg = Arc::new(TelegramBot::new(engine));
-            Box::pin(tg.run_polling(cancel)).await
+            match rb_infra::task::catch_unwind_logged(
+                "telegram polling loop",
+                tg.run_polling(cancel),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(msg) => Err(DomainError::internal(format!(
+                    "telegram polling loop panicked: {msg}"
+                ))),
+            }
         }
         (false, true) => {
             let dc = Arc::new(DiscordBot::new(engine));
-            Box::pin(dc.run_gateway(cancel)).await
+            match rb_infra::task::catch_unwind_logged(
+                "discord gateway loop",
+                dc.run_gateway(cancel),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(msg) => Err(DomainError::internal(format!(
+                    "discord gateway loop panicked: {msg}"
+                ))),
+            }
         }
         (false, false) => Err(DomainError::unavailable(
             "neither BOT_TOKEN nor DISCORD_BOT_TOKEN is set",

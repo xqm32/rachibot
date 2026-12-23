@@ -25,6 +25,7 @@ locale_text!(TEXT (HelpText) => {
     cat_header: { zh: "📂 {label}（{slug}）", en: "📂 {label} ({slug})" },
     triggers_label: { zh: "触发词", en: "Triggers" },
     tags_label: { zh: "标签", en: "Tags" },
+    flags_label: { zh: "开关", en: "Flags" },
     prefixed_label: { zh: "支持带 /模型 前缀 enrich", en: "Supports /model prefix" },
     yes: { zh: "是", en: "yes" },
     no: { zh: "否", en: "no" },
@@ -116,6 +117,10 @@ fn render_skill_detail(skill: SkillId, loc: Locale, txt: &HelpText) -> String {
         let tags: Vec<String> = skill.tags().iter().map(|t| format!("#{t}")).collect();
         let _ = write!(out, "\n• {}{colon}{}", txt.tags_label, tags.join(" · "));
     }
+    if !skill.flags().is_empty() {
+        let flags: Vec<String> = skill.flags().iter().map(|f| format!("#{f}")).collect();
+        let _ = write!(out, "\n• {}{colon}{}", txt.flags_label, flags.join(" · "));
+    }
     let prefixed = if skill.supports_prefixed_model() {
         txt.yes
     } else {
@@ -196,7 +201,6 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::{Reply, Request};
@@ -291,5 +295,33 @@ mod tests {
             SkillOutcome::Reply(Reply::Text { text, .. })
                 if text.contains("rachibot Guide") && text.contains("/x status")
         ));
+    }
+
+    #[test]
+    fn help_detail_renders_flags_for_all_flagged_skills() {
+        let txt_en = TEXT.get(Locale::En);
+        let txt_zh = TEXT.get(Locale::Zh);
+        let mut saw_flagged = false;
+        for &skill in SkillId::ALL {
+            if skill.flags().is_empty() {
+                continue;
+            }
+            saw_flagged = true;
+            let detail_en = render_skill_detail(skill, Locale::En, txt_en);
+            let detail_zh = render_skill_detail(skill, Locale::Zh, txt_zh);
+            for flag in skill.flags() {
+                assert!(
+                    detail_en.contains(&format!("#{flag}")),
+                    "missing flag #{flag} in EN help for {}",
+                    skill.name()
+                );
+                assert!(
+                    detail_zh.contains(&format!("#{flag}")),
+                    "missing flag #{flag} in ZH help for {}",
+                    skill.name()
+                );
+            }
+        }
+        assert!(saw_flagged, "expected at least one skill declaring flags");
     }
 }

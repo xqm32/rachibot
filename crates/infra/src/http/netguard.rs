@@ -473,7 +473,6 @@ pub fn is_blocked_fetch_error(err: &reqwest::Error) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

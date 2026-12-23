@@ -334,7 +334,6 @@ fn is_english_time_prose(raw: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::i18n::Locale;

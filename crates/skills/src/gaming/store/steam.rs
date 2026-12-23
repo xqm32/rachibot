@@ -156,7 +156,10 @@ pub(crate) async fn run_steam(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         && !rev.query_summary.review_score_desc.is_empty()
     {
         if rev.query_summary.total_reviews > 0 {
-            #[allow(clippy::cast_precision_loss)]
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "Steam review percentage display"
+            )]
             let pct = (rev.query_summary.total_positive as f64)
                 / (rev.query_summary.total_reviews as f64)
                 * 100.0;

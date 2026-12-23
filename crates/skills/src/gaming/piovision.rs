@@ -171,7 +171,7 @@ json_struct! {
 }
 
 json_struct! {
-    #[allow(clippy::struct_field_names)]
+    #[allow(clippy::struct_field_names, reason = "matches PioVision refresh timing JSON schema")]
     struct RefreshTimingResp {
         metadata_ms: f64,
         download_ms: f64,
@@ -209,7 +209,10 @@ json_struct! {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "human-readable byte size formatting"
+)]
 fn format_bytes(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -545,7 +548,6 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::{ErrorKind, Request};

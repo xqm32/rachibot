@@ -270,7 +270,6 @@ pub(crate) async fn run_ls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 pub(super) mod tests {
     use rb_core::dsl::parse;
     use rb_core::i18n::Locale;

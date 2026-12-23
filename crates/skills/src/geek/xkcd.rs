@@ -188,7 +188,6 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::{XkcdComic, format_card_caption, xkcd_image_mime};
 

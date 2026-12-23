@@ -22,6 +22,14 @@ pub struct ChannelStream<T> {
     abort: Option<AbortHandle>,
 }
 
+impl<T> std::fmt::Debug for ChannelStream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelStream")
+            .field("has_producer", &self.abort.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Send + 'static> ChannelStream<T> {
     /// Spawns `producer` feeding a bounded `mpsc` channel of size `capacity`.
     /// Dropping the returned [`ChannelStream`] aborts the producer task automatically.
@@ -30,20 +38,18 @@ impl<T: Send + 'static> ChannelStream<T> {
         F: FnOnce(mpsc::Sender<Result<T>>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        use futures_util::FutureExt as _;
-        use std::panic::AssertUnwindSafe;
-
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let panic_tx = tx.clone();
         let fut = producer(tx);
         let handle = tokio::spawn(
             async move {
-                if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
-                    tracing::error!("channel stream producer panicked");
+                if let Err(msg) =
+                    crate::task::catch_unwind_logged("channel stream producer", fut).await
+                {
                     let _ = panic_tx
-                        .send(Err(rb_core::DomainError::internal(
-                            "stream producer panicked",
-                        )))
+                        .send(Err(rb_core::DomainError::internal(format!(
+                            "stream producer panicked: {msg}"
+                        ))))
                         .await;
                 }
             }
@@ -88,7 +94,6 @@ impl<T> Drop for ChannelStream<T> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use futures_util::StreamExt;
     use rb_core::ErrorKind;

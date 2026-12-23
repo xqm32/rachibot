@@ -261,7 +261,7 @@ struct SseImage<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum SseDone<'a> {
+pub(super) enum SseDone<'a> {
     Text { text: &'a str },
     Detached { text: &'a str },
     Json { value: &'a serde_json::Value },
@@ -273,7 +273,7 @@ struct SseError<'a> {
     error: &'a str,
 }
 
-fn to_json_line<T: Serialize>(v: &T) -> String {
+pub(super) fn to_json_line<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -323,13 +323,17 @@ async fn handle_sse(
                     Event::default().event("done").data(to_json_line(&payload))
                 }
                 Err(ref err) => {
-                    let err_msg: std::borrow::Cow<'_, str> =
-                        if err.kind() == rb_core::ErrorKind::Internal {
-                            tracing::error!(error = %err, "internal error in SSE stream");
-                            std::borrow::Cow::Borrowed("internal server error")
-                        } else {
-                            err.user_message()
-                        };
+                    let err_msg: std::borrow::Cow<'_, str> = if err.kind()
+                        == rb_core::ErrorKind::Internal
+                    {
+                        tracing::error!(error = %err, "internal error in SSE stream");
+                        std::borrow::Cow::Borrowed("internal server error")
+                    } else {
+                        if err.has_diagnostic() {
+                            tracing::warn!(error = %err, "diagnostic error redacted in SSE stream");
+                        }
+                        err.user_message()
+                    };
                     Event::default()
                         .event("error")
                         .data(to_json_line(&SseError {

@@ -6,14 +6,13 @@ pub mod plan;
 mod prepare;
 pub mod race;
 
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::{FutureExt as _, Stream};
+use futures_util::Stream;
 use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
 use rb_core::time::now_unix_secs;
@@ -39,6 +38,49 @@ const JANITOR_INTERVAL: Duration = Duration::from_secs(600);
 pub enum TurnStream {
     Ready(Option<Result<TurnEvent>>),
     Channel(ChannelStream<TurnEvent>),
+}
+
+impl std::fmt::Debug for TurnStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(item) => f
+                .debug_tuple("Ready")
+                .field(&item.as_ref().map(std::result::Result::is_ok))
+                .finish(),
+            Self::Channel(ch) => f.debug_tuple("Channel").field(ch).finish(),
+        }
+    }
+}
+
+struct TurnOutcomeGuard {
+    metrics: Arc<Metrics>,
+    finished: bool,
+}
+
+impl TurnOutcomeGuard {
+    fn new(metrics: Arc<Metrics>) -> Self {
+        Self {
+            metrics,
+            finished: false,
+        }
+    }
+
+    fn record(mut self, ok: bool) {
+        self.finished = true;
+        if ok {
+            self.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for TurnOutcomeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl TurnStream {
@@ -256,7 +298,7 @@ impl Engine {
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        let res = AssertUnwindSafe(async {
+                        let _ = rb_infra::task::catch_unwind_logged("engine janitor", async {
                             let now = now_unix_secs();
                             match rt.db.write(move |db| db.purge_expired(now)).await {
                                 Ok(purged) if purged > 0 => {
@@ -264,16 +306,12 @@ impl Engine {
                                 }
                                 Ok(_) => {}
                                 Err(err) => {
-                                    tracing::warn!(%err, "janitor purge_expired failed");
+                                    tracing::warn!(error = %err, "janitor purge_expired failed");
                                 }
                             }
                             guards.prune();
                         })
-                        .catch_unwind()
                         .await;
-                        if res.is_err() {
-                            tracing::error!("janitor tick panicked");
-                        }
                     }
                 }
             }
@@ -283,6 +321,7 @@ impl Engine {
     /// Executes `req` via the streaming core, racing against the 90s Memos async fallback.
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        let outcome = TurnOutcomeGuard::new(Arc::clone(&self.metrics));
         let res = match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
             Ok(TurnPreparation::Immediate(reply)) => Ok(reply),
             Ok(TurnPreparation::Ai(plan)) => {
@@ -298,11 +337,7 @@ impl Engine {
             }
             Err(err) => Err(err),
         };
-        if res.is_ok() {
-            self.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-        }
+        outcome.record(res.is_ok());
         res
     }
 
@@ -348,18 +383,18 @@ impl Engine {
         max_hard_timeout: Option<Duration>,
     ) -> TurnStream {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        let outcome = TurnOutcomeGuard::new(Arc::clone(&self.metrics));
         match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
             Ok(TurnPreparation::Immediate(reply)) => {
-                self.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+                outcome.record(true);
                 TurnStream::Ready(Some(Ok(TurnEvent::done(reply))))
             }
             Err(err) => {
-                self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                outcome.record(false);
                 TurnStream::Ready(Some(Err(err)))
             }
             Ok(TurnPreparation::Ai(plan)) => {
                 let rt = Arc::clone(&self.rt);
-                let metrics = Arc::clone(&self.metrics);
                 let tasks = self.tasks.clone();
                 let shutdown = self.shutdown.clone();
                 let deadlines = Self::resolve_plan_timeouts(
@@ -371,12 +406,10 @@ impl Engine {
                 TurnStream::Channel(ChannelStream::spawn_channel(
                     STREAM_CHANNEL_CAPACITY,
                     move |tx| async move {
-                        if race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx).await
-                        {
-                            metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-                        }
+                        let ok =
+                            race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx)
+                                .await;
+                        outcome.record(ok);
                     },
                 ))
             }
@@ -385,7 +418,6 @@ impl Engine {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use futures_util::StreamExt;
     use rb_core::dsl::TagSet;
@@ -399,8 +431,7 @@ mod tests {
     fn test_engine() -> Engine {
         let mut cfg = Config::default();
         cfg.server.rate_limit_per_min = 60;
-        let db = Db::open_in_memory().unwrap();
-        Engine::from_config(cfg, db).unwrap()
+        Engine::new(rb_infra::test_support::runtime_with_config(cfg).unwrap())
     }
 
     #[tokio::test]
@@ -607,30 +638,82 @@ mod tests {
 
     #[tokio::test]
     async fn race_timeout_without_memos_returns_localized_timeout_unavailable() {
+        use rb_infra::test_support::{MockHttpServer, MockResponse};
+
+        let srv = MockHttpServer::spawn_sequence(vec![
+            MockResponse::sse("data: [DONE]\n\n").with_delay(Duration::from_secs(5)),
+        ])
+        .await
+        .unwrap();
+
         let mut cfg = Config::default();
         cfg.server.rate_limit_per_min = 60;
-        let db = Db::open_in_memory().unwrap();
-        let rt = Runtime::new(cfg, db).unwrap();
-        let engine = Engine::new(rt).with_race_timeout(Duration::from_nanos(1));
+        cfg.providers.openrouter_api_key = rb_infra::config::Secret::from("or-key");
+        cfg.providers.openrouter_base_url = srv.url().to_string();
+        let rt = rb_infra::test_support::runtime_with_config(cfg).unwrap();
+        let engine = Engine::new(rt).with_race_timeout(Duration::from_millis(50));
 
         let plan = dummy_ai_plan(
-            Target::parse("gemini/gemini-2.5-flash").unwrap(),
+            Target::parse("openrouter/openai/gpt-5").unwrap(),
             Vec::new(),
             None,
         );
-        let res = race::execute_ai_with_race(
+        let err = race::execute_ai_with_race(
             Arc::clone(engine.runtime()),
             engine.tasks().clone(),
             CancellationToken::new(),
             plan,
             TurnDeadlines {
-                detach_timeout: Duration::from_nanos(1),
-                foreground_hard: Duration::from_nanos(1),
-                background_hard: Duration::from_nanos(1),
+                detach_timeout: Duration::from_millis(50),
+                foreground_hard: Duration::from_millis(50),
+                background_hard: Duration::from_millis(50),
             },
         )
-        .await;
-        assert!(res.is_err());
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), rb_core::ErrorKind::Unavailable);
+        let msg = err.render(Locale::En).to_ascii_lowercase();
+        assert!(
+            msg.contains("timed out"),
+            "expected timeout msg, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_stream_keeps_metrics_balanced() {
+        use rb_infra::test_support::{MockHttpServer, MockResponse};
+
+        let srv = MockHttpServer::spawn_sequence(vec![
+            MockResponse::sse("data: [DONE]\n\n").with_delay(Duration::from_secs(5)),
+        ])
+        .await
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.server.rate_limit_per_min = 60;
+        cfg.providers.openrouter_api_key = rb_infra::config::Secret::from("or-key");
+        cfg.providers.openrouter_base_url = srv.url().to_string();
+        let engine = Engine::new(rb_infra::test_support::runtime_with_config(cfg).unwrap());
+        engine
+            .db()
+            .sync_db()
+            .entries()
+            .set(EntryKind::Alias, "g", "openrouter/openai/gpt-5", "u1", 1)
+            .unwrap();
+
+        let stream = engine
+            .run_stream(Request {
+                qq: "u1".to_string(),
+                msg: "/g slow question".to_string(),
+                ..Default::default()
+            })
+            .await;
+        assert!(!stream.is_ready());
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap = engine.metrics();
+        assert_eq!(snap.requests_total, 1);
+        assert_eq!(snap.requests_ok + snap.requests_err, snap.requests_total);
     }
 
     #[tokio::test]
@@ -759,8 +842,7 @@ mod tests {
     fn plan_timeouts_defaults_override_and_opencode_routes() {
         let mut cfg = Config::default();
         cfg.server.rate_limit_per_min = 60;
-        let db = Db::open_in_memory().unwrap();
-        let engine = Engine::from_config(cfg, db).unwrap();
+        let engine = Engine::new(rb_infra::test_support::runtime_with_config(cfg).unwrap());
 
         let gemini = Target::parse("gemini/gemini-2.5-flash").unwrap();
         let deepseek = Target::parse("deepseek/deepseek-reasoner").unwrap();
@@ -850,7 +932,8 @@ mod tests {
         let mut memos_cfg = Config::default();
         memos_cfg.memos.url = "https://memos.example.invalid".to_string();
         memos_cfg.memos.token = rb_infra::config::Secret::from("memos-tok");
-        let memos_engine = Engine::from_config(memos_cfg, Db::open_in_memory().unwrap()).unwrap();
+        let memos_engine =
+            Engine::new(rb_infra::test_support::runtime_with_config(memos_cfg).unwrap());
         assert_eq!(
             Engine::resolve_plan_timeouts(
                 memos_engine.runtime(),
@@ -867,7 +950,8 @@ mod tests {
 
         let mut custom_cfg = Config::default();
         custom_cfg.providers.opencode_timeout_secs = 7200;
-        let custom_engine = Engine::from_config(custom_cfg, Db::open_in_memory().unwrap()).unwrap();
+        let custom_engine =
+            Engine::new(rb_infra::test_support::runtime_with_config(custom_cfg).unwrap());
         assert_eq!(
             custom_engine.plan_timeouts(&direct_oc),
             TurnDeadlines {

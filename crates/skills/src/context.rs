@@ -170,7 +170,6 @@ pub struct SkillContext<'a> {
 
 #[cfg(test)]
 pub(crate) fn test_rt() -> Arc<Runtime> {
-    #[allow(clippy::unwrap_used)]
     rb_infra::test_support::test_runtime().unwrap()
 }
 
@@ -315,19 +314,28 @@ impl<'a> SkillContext<'a> {
     }
 
     /// Short-circuits with a plain text reply.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic SkillOutcome helper matching Result<SkillOutcome> handlers"
+    )]
     pub fn reply(self, text: impl Into<Cow<'static, str>>) -> Result<SkillOutcome> {
         Ok(SkillOutcome::Reply(Reply::text(text)))
     }
 
     /// Short-circuits with a Markdown-formatted reply.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic SkillOutcome helper matching Result<SkillOutcome> handlers"
+    )]
     pub fn reply_markdown(self, text: impl Into<Cow<'static, str>>) -> Result<SkillOutcome> {
         Ok(SkillOutcome::Reply(Reply::markdown(text)))
     }
 
     /// Short-circuits with a text reply and inline action buttons.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic SkillOutcome helper matching Result<SkillOutcome> handlers"
+    )]
     pub fn reply_buttons(
         self,
         text: impl Into<Cow<'static, str>>,
@@ -337,19 +345,28 @@ impl<'a> SkillContext<'a> {
     }
 
     /// Short-circuits with a JSON payload reply.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic SkillOutcome helper matching Result<SkillOutcome> handlers"
+    )]
     pub const fn reply_json(self, val: serde_json::Value) -> Result<SkillOutcome> {
         Ok(SkillOutcome::Reply(Reply::Json(val)))
     }
 
     /// Short-circuits with one or more image URLs and an optional text caption.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic SkillOutcome helper matching Result<SkillOutcome> handlers"
+    )]
     pub fn reply_images(self, urls: Vec<String>, text: impl Into<String>) -> Result<SkillOutcome> {
         Ok(SkillOutcome::Reply(Reply::images(urls, text.into())))
     }
 
     /// Emits a Stage-2 prompt enrichment patch.
-    #[allow(clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic SkillOutcome helper matching Result<SkillOutcome> handlers"
+    )]
     pub fn prompt(self, patch: PromptPatch) -> Result<SkillOutcome> {
         Ok(SkillOutcome::prompt(patch))
     }

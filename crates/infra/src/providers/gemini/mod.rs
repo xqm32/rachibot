@@ -347,7 +347,6 @@ impl GeminiClient {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use futures_util::StreamExt;
 

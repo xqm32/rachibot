@@ -214,6 +214,9 @@ pub fn format_versus_result(
     for e in entries {
         let hdr = format!("▸ {} · {:.2}s", e.label, e.latency.as_secs_f64());
         let body = if let Some(err) = &e.err {
+            if err.kind() == ErrorKind::Internal || err.has_diagnostic() {
+                tracing::error!(label = %e.label, error = %err, "versus contender failed");
+            }
             i18n::render(
                 eng.versus_contender_error,
                 &[("msg", err.render(loc).as_ref())],
@@ -292,7 +295,6 @@ impl ExecutionPlan {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

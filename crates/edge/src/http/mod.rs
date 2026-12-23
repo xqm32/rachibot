@@ -5,17 +5,15 @@ pub mod error;
 pub mod webhooks;
 
 use std::net::{IpAddr, SocketAddr};
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRef, State};
-use axum::http::{HeaderValue, Request as HttpRequest, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Request as HttpRequest, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures_util::FutureExt as _;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
@@ -34,6 +32,8 @@ use rb_engine::Engine;
 
 const MAX_HTTP_BODY_BYTES: usize = 12 << 20; // 12 MiB
 const MAX_CONCURRENT_COMMANDS: usize = 64;
+const MAX_REQUEST_ID_LEN: usize = 128;
+static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Shared Axum handler state with `FromRef` sub-state extractors.
 #[derive(Clone)]
@@ -43,6 +43,14 @@ pub struct AppState {
     pub command_sem: Arc<Semaphore>,
     pub accept_cancel: CancellationToken,
     pub hard_cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("has_telegram_bot", &self.bot.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -106,8 +114,21 @@ fn redacted_http_uri(uri: &axum::http::Uri, bot_token: &str) -> String {
     path.to_string()
 }
 
+fn sanitize_or_generate_request_id(headers: &axum::http::HeaderMap) -> String {
+    if let Some(raw) = headers.get(&X_REQUEST_ID).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= MAX_REQUEST_ID_LEN
+            && trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return trimmed.to_string();
+        }
+    }
+    rb_core::media::uuid_v7()
+}
+
 /// Builds the full Axum [`Router`] with `12 MiB` body limit, structured tracing (with secret token
-/// redaction), and `X-Content-Type-Options: nosniff`.
+/// redaction), `x-request-id` propagation, and `X-Content-Type-Options: nosniff`.
 pub fn build_router(state: AppState) -> Router {
     let bot_token = state
         .engine
@@ -123,6 +144,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let mut router = Router::new()
         .route("/", get(handle_health).post(handle_command))
+        .route("/healthz", get(handle_health))
         .route("/readyz", get(handle_ready));
 
     if has_bot_route {
@@ -133,24 +155,19 @@ pub fn build_router(state: AppState) -> Router {
     let trace = TraceLayer::new_for_http()
         .make_span_with(move |req: &HttpRequest<axum::body::Body>| {
             if req.method() == axum::http::Method::GET
-                && matches!(req.uri().path(), "/" | "/readyz")
+                && matches!(req.uri().path(), "/" | "/healthz" | "/readyz")
             {
                 return tracing::Span::none();
             }
             let safe_path = redacted_http_uri(req.uri(), &trace_token);
             let span_name = format!("{} {safe_path}", req.method());
-            let request_id = req
-                .headers()
-                .get("x-request-id")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
             let span = tracing::info_span!(
                 "http_request",
                 otel.name = %span_name,
                 otel.kind = "server",
                 otel.status_code = tracing::field::Empty,
                 trace_id = tracing::field::Empty,
-                request_id = %request_id,
+                request_id = tracing::field::Empty,
                 http.request.method = %req.method(),
                 url.path = %safe_path,
                 version = ?req.version(),
@@ -197,6 +214,8 @@ async fn access_log_and_nosniff_middleware(
 ) -> Response {
     let method = req.method().clone();
     let safe_path = redacted_http_uri(req.uri(), &trace_token);
+    let request_id = sanitize_or_generate_request_id(req.headers());
+    tracing::Span::current().record("request_id", request_id.as_str());
     let is_health = method == axum::http::Method::GET
         && matches!(safe_path.as_str(), "/" | "/readyz" | "/healthz");
     let incoming_tid = if is_health {
@@ -208,17 +227,19 @@ async fn access_log_and_nosniff_middleware(
     };
     let start = std::time::Instant::now();
 
-    let mut resp = AssertUnwindSafe(next.run(req))
-        .catch_unwind()
+    let mut resp = rb_infra::task::catch_unwind_logged("http request handler", next.run(req))
         .await
-        .unwrap_or_else(|_| {
-            tracing::error!(method = %method, path = %safe_path, "http request handler panicked");
+        .unwrap_or_else(|panic| {
+            tracing::error!(method = %method, path = %safe_path, request_id = %request_id, panic, "http request handler panicked");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
         });
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if let Ok(hdr_val) = HeaderValue::from_str(&request_id) {
+        resp.headers_mut().insert(X_REQUEST_ID.clone(), hdr_val);
+    }
 
     let status = resp.status().as_u16();
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -231,6 +252,7 @@ async fn access_log_and_nosniff_middleware(
             path = %safe_path,
             status,
             latency_ms,
+            request_id = %request_id,
             trace_id = tid,
             "http request failed"
         );
@@ -240,6 +262,7 @@ async fn access_log_and_nosniff_middleware(
             path = %safe_path,
             status,
             latency_ms,
+            request_id = %request_id,
             trace_id = tid,
             "http request rejected"
         );
@@ -249,6 +272,7 @@ async fn access_log_and_nosniff_middleware(
             path = %safe_path,
             status,
             latency_ms,
+            request_id = %request_id,
             trace_id = tid,
             "http health check"
         );
@@ -258,6 +282,7 @@ async fn access_log_and_nosniff_middleware(
             path = %safe_path,
             status,
             latency_ms,
+            request_id = %request_id,
             trace_id = tid,
             "http request"
         );
@@ -286,7 +311,7 @@ async fn handle_ready(
             "ok",
         )),
         Err(err) => {
-            tracing::warn!(%err, "readiness check failed");
+            tracing::warn!(error = %err, "readiness check failed");
             Err(HttpError::service_unavailable("storage unavailable"))
         }
     }
@@ -406,11 +431,11 @@ async fn serve_listener(
         let dc_cancel = cancel.clone();
         crate::common::spawn_guarded(
             engine.tasks(),
-            tracing::info_span!("discord.gateway"),
+            tracing::Span::none(),
             "discord gateway task",
             async move {
                 if let Err(err) = dc_bot.run_gateway(dc_cancel).await {
-                    tracing::error!(%err, "discord gateway exited");
+                    tracing::error!(error = %err, "discord gateway exited");
                 }
             },
         );
@@ -458,9 +483,7 @@ async fn serve_listener(
                 let conn = conn_builder.serve_connection_with_upgrades(TokioIo::new(tcp), svc);
                 let fut = graceful.watch(conn.into_owned());
                 conns.spawn(async move {
-                    if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
-                        tracing::error!("http connection task panicked");
-                    }
+                    let _ = rb_infra::task::catch_unwind_logged("http connection task", fut).await;
                 });
             }
             Err(err) => {
@@ -487,7 +510,6 @@ async fn serve_listener(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Method;
@@ -706,7 +728,10 @@ mod tests {
                 "/panic",
                 get(|| async {
                     panic!("simulated handler panic");
-                    #[allow(unreachable_code)]
+                    #[allow(
+                        unreachable_code,
+                        reason = "return type annotation for intentional panic handler in test"
+                    )]
                     StatusCode::OK
                 }),
             )
@@ -1033,5 +1058,85 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(joined.is_ok(), "serve_listener failed: {joined:?}");
+    }
+
+    #[tokio::test]
+    async fn healthz_request_id_sse_detached_and_error_redaction() {
+        let app_fixture = TestApp::new();
+        let router = app_fixture.router();
+
+        // /healthz returns 200 and generates an x-request-id when omitted.
+        let hz = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+        let gen_id = hz
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_ne!(gen_id, "");
+
+        // Valid incoming x-request-id is echoed back; invalid header falls back to generated ID.
+        let echoed = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/healthz")
+                    .header("x-request-id", "req-trace-abc123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            echoed
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("req-trace-abc123")
+        );
+        let bad_hdr = router
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/healthz")
+                    .header("x-request-id", "bad id with spaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let fallback_id = bad_hdr
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(!fallback_id.is_empty() && fallback_id != "bad id with spaces");
+
+        // SSE detached wire contract: {"type":"detached","text":"<memo_url>"}.
+        // End-to-end detach + PATCH + shutdown is covered in rb_engine::race tests.
+        let detached_json = command::to_json_line(&command::SseDone::Detached {
+            text: "https://memo.example/memos/55",
+        });
+        assert_eq!(
+            detached_json,
+            r#"{"type":"detached","text":"https://memo.example/memos/55"}"#
+        );
+
+        // Diagnostic error redaction in HttpError.
+        let diag_err = DomainError::unavailable("Storage temporarily unavailable")
+            .with_diagnostic("sqlite SQLITE_CORRUPT /data/secret.db");
+        let diag_resp = HttpError::from(diag_err).into_response();
+        let diag_body = to_bytes(diag_resp.into_body(), 4096).await.unwrap();
+        let diag_text = std::str::from_utf8(&diag_body).unwrap();
+        assert!(!diag_text.contains("SQLITE_CORRUPT"));
+        assert!(!diag_text.contains("/data/secret.db"));
     }
 }

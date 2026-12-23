@@ -313,7 +313,6 @@ pub(crate) async fn run_guyu(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

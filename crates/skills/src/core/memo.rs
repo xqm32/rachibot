@@ -163,7 +163,6 @@ pub(crate) async fn run_poll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::i18n::Locale;
@@ -347,23 +346,31 @@ mod tests {
         })
         .unwrap();
         let non_admin_ctx = SkillContext::for_test(&rt, &non_admin_inv, "m", "", Locale::En, 100);
-        let use_auth_1 = non_admin_ctx.rt.is_admin_inv(non_admin_ctx.inv)
-            || non_admin_ctx.rt.is_bot_memo("memos/unrecorded");
-        assert_eq!(
-            fetch_memo_content(&rt, "memos/unrecorded", use_auth_1)
-                .await
-                .unwrap(),
-            "memo body"
-        );
+        assert!(matches!(
+            poll_memo_status_with(
+                non_admin_ctx,
+                "memos/unrecorded",
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::Text { ref text, .. }) if text == "memo body"
+        ));
 
         rt.record_bot_memo("memos/bot1");
-        let use_auth_2 = rt.is_admin_inv(&non_admin_inv) || rt.is_bot_memo("memos/bot1");
-        assert_eq!(
-            fetch_memo_content(&rt, "memos/bot1", use_auth_2)
-                .await
-                .unwrap(),
-            "memo body"
-        );
+        let bot_ctx = SkillContext::for_test(&rt, &non_admin_inv, "m", "", Locale::En, 100);
+        assert!(matches!(
+            poll_memo_status_with(
+                bot_ctx,
+                "memos/bot1",
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::Text { ref text, .. }) if text == "memo body"
+        ));
 
         let admin_inv = parse(Request {
             qq: "admin1".to_string(),
@@ -371,13 +378,18 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let use_auth_3 = rt.is_admin_inv(&admin_inv) || rt.is_bot_memo("memos/unrecorded");
-        assert_eq!(
-            fetch_memo_content(&rt, "memos/unrecorded", use_auth_3)
-                .await
-                .unwrap(),
-            "memo body"
-        );
+        let admin_ctx = SkillContext::for_test(&rt, &admin_inv, "m", "", Locale::En, 100);
+        assert!(matches!(
+            poll_memo_status_with(
+                admin_ctx,
+                "memos/unrecorded",
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap(),
+            SkillOutcome::Reply(rb_core::Reply::Text { ref text, .. }) if text == "memo body"
+        ));
 
         let reqs = srv.requests();
         assert_eq!(reqs.len(), 3);

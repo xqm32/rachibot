@@ -153,7 +153,17 @@ impl MockResponse {
 pub struct MockHttpServer {
     url: String,
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
+    notify: Arc<tokio::sync::Notify>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for MockHttpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockHttpServer")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MockHttpServer {
@@ -169,11 +179,13 @@ impl MockHttpServer {
         .await
     }
 
-    /// Spawns a server delegating each incoming request to `handler`.
+    /// Spawns a server delegating each incoming request to `handler` concurrently.
     pub async fn spawn_handler<F>(handler: F) -> Result<Self>
     where
         F: Fn(usize, &CapturedRequest) -> MockResponse + Send + Sync + 'static,
     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| DomainError::internal(format!("bind mock server: {e}")))?;
@@ -181,42 +193,74 @@ impl MockHttpServer {
             .local_addr()
             .map_err(|e| DomainError::internal(format!("mock local_addr: {e}")))?;
         let captured = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+
         let captured_bg = Arc::clone(&captured);
+        let notify_bg = Arc::clone(&notify);
 
         let task = tokio::spawn(async move {
-            let mut idx = 0usize;
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let req = read_http_request(&mut sock).await;
-                let resp = handler(idx, &req);
-                idx = idx.saturating_add(1);
-                if let Ok(mut guard) = captured_bg.lock() {
-                    guard.push(req);
-                }
-                if !resp.delay.is_zero() {
-                    tokio::time::sleep(resp.delay).await;
-                }
-                let mut raw = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
-                    resp.status,
-                    resp.reason,
-                    resp.content_type,
-                    resp.body.len()
-                );
-                for (k, v) in &resp.extra_headers {
-                    raw.push_str(k);
-                    raw.push_str(": ");
-                    raw.push_str(v);
-                    raw.push_str("\r\n");
-                }
-                raw.push_str("Connection: close\r\n\r\n");
-                raw.push_str(&resp.body);
-                let _ = sock.write_all(raw.as_bytes()).await;
+            let mut children = Vec::new();
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else {
+                    break;
+                };
+                let handler_c = Arc::clone(&handler);
+                let captured_c = Arc::clone(&captured_bg);
+                let notify_c = Arc::clone(&notify_bg);
+                let idx_c = Arc::clone(&next_idx);
+                let mut child_cancel = cancel_rx.clone();
+                children.retain(|h: &JoinHandle<()>| !h.is_finished());
+                children.push(tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let idx = idx_c.fetch_add(1, Ordering::AcqRel);
+                    let resp = handler_c(idx, &req);
+                    if let Ok(mut guard) = captured_c.lock() {
+                        guard.push(req);
+                    }
+                    notify_c.notify_waiters();
+                    if !resp.delay.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = child_cancel.changed() => return,
+                            () = tokio::time::sleep(resp.delay) => {}
+                        }
+                    }
+                    let mut raw = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+                        resp.status,
+                        resp.reason,
+                        resp.content_type,
+                        resp.body.len()
+                    );
+                    for (k, v) in &resp.extra_headers {
+                        raw.push_str(k);
+                        raw.push_str(": ");
+                        raw.push_str(v);
+                        raw.push_str("\r\n");
+                    }
+                    raw.push_str("Connection: close\r\n\r\n");
+                    raw.push_str(&resp.body);
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                }));
+            }
+            for child in children {
+                child.abort();
             }
         });
 
         Ok(Self {
             url: format!("http://{addr}"),
             captured,
+            notify,
+            cancel_tx,
             task,
         })
     }
@@ -232,10 +276,34 @@ impl MockHttpServer {
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.captured.lock().map_or_default(|g| g.clone())
     }
+
+    /// Waits until at least `count` requests have been captured or `timeout` elapses.
+    pub async fn wait_for_requests(&self, count: usize, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.captured.lock().is_ok_and(|g| g.len() >= count) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                return self.captured.lock().is_ok_and(|g| g.len() >= count);
+            }
+        }
+    }
 }
 
 impl Drop for MockHttpServer {
     fn drop(&mut self) {
+        let _ = self.cancel_tx.send(true);
         self.task.abort();
     }
 }

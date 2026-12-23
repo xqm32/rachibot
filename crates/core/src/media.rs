@@ -349,7 +349,10 @@ pub fn is_safe_raster_mime(mime: &str) -> bool {
 }
 
 /// Generates a random index in `0..bound` (returns `0` when `bound == 0`).
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "bounded by target platform usize width"
+)]
 pub fn random_usize(bound: usize) -> usize {
     if bound == 0 {
         0
@@ -403,7 +406,6 @@ pub fn split_first_word(s: &str) -> (&str, &str) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use proptest::prelude::*;
 

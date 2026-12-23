@@ -330,7 +330,6 @@ impl OpenCodeClient {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::time::Duration;
 
@@ -352,10 +351,7 @@ mod tests {
         .await
         .unwrap();
 
-        let http = shared_http().unwrap();
-        let long_http = http
-            .build_long_running_client(Duration::from_secs(5))
-            .unwrap();
+        let long_http = crate::http::build_long_running_client(Duration::from_secs(5)).unwrap();
         let client =
             OpenCodeClient::new(srv.url(), "pw", long_http).with_timeout(Duration::from_secs(5));
 
@@ -397,9 +393,8 @@ mod tests {
         .await
         .unwrap();
 
-        let http = shared_http().unwrap();
         let timeout = Duration::from_millis(80);
-        let long_http = http.build_long_running_client(timeout).unwrap();
+        let long_http = crate::http::build_long_running_client(timeout).unwrap();
         let client = OpenCodeClient::new(srv.url(), "", long_http).with_timeout(timeout);
 
         let err = client

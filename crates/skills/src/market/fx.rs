@@ -170,7 +170,6 @@ pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOu
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

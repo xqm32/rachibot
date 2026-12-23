@@ -741,7 +741,6 @@ impl CompletionUsage {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1045,7 +1044,9 @@ mod tests {
             let _ = done_rx.await;
         });
 
-        let resp = reqwest::Client::new()
+        let resp = crate::test_support::shared_http()
+            .unwrap()
+            .trusted
             .get(format!("http://{addr}/stream"))
             .send()
             .await

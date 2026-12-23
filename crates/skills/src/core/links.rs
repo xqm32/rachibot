@@ -7,9 +7,8 @@ use rb_core::dsl::extract_urls;
 use rb_core::html::{extract_element_text_by_id, extract_text};
 use rb_core::media::{collapse_whitespace, truncate_chars};
 use rb_core::{DomainError, ErrorKind, Part, Result, locale_text};
-use rb_infra::{Runtime, read_bytes_limited};
+use rb_infra::{PublicFetchOutcome, Runtime};
 use rb_store::EntryKind;
-use reqwest::header::USER_AGENT;
 use url::Url;
 
 use crate::{PromptPatch, SkillContext, SkillOutcome, TriggerKind};
@@ -181,7 +180,8 @@ async fn fetch_links_parallel(
             Ok(Some(part)) => ordered[idx] = Some((url_str, part)),
             Ok(None) => {}
             Err(err) => {
-                tracing::warn!(url = %url_str, %err, "link fetch failed");
+                let safe_url = redacted_url_for_log(&url_str);
+                tracing::warn!(url = %safe_url, error = %err, "link fetch failed");
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -195,6 +195,20 @@ async fn fetch_links_parallel(
         return Err(err);
     }
     Ok(collected)
+}
+
+fn redacted_url_for_log(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return "<invalid-url>".to_string();
+    };
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("");
+    let path = parsed.path();
+    if let Some(port) = parsed.port() {
+        format!("{scheme}://{host}:{port}{path}")
+    } else {
+        format!("{scheme}://{host}{path}")
+    }
 }
 
 fn extract_html_body(raw: String, is_wechat: bool) -> String {
@@ -229,61 +243,43 @@ async fn fetch_single_link(
     }
     let is_wechat = host.eq_ignore_ascii_case("mp.weixin.qq.com");
 
-    let mut req = rt.http.public_get_url(parsed)?.timeout(LINK_REQ_TIMEOUT);
-    let _permit = rt.http.acquire_link_permit().await?;
-    if let Some(ua) = custom_ua {
-        req = req.header(USER_AGENT, ua);
-    }
-    let resp = req.send().await.map_err(|e| {
-        let clean = e.without_url();
-        let err_str = clean.to_string();
-        DomainError::i18n_wrap(
-            ErrorKind::Unavailable,
-            |loc| TEXT.get(loc).fetch_failed,
-            &[("url", raw_url), ("err", &err_str)],
-            clean,
-        )
-    })?;
-    let status = resp.status();
-    if !status.is_success() {
-        let code = status.as_u16();
-        let code_str = code.to_string();
-        return Err(DomainError::i18n_tpl(
-            ErrorKind::from_http_status(code).kind,
-            |loc| TEXT.get(loc).fetch_status,
-            &[("status", &code_str), ("url", raw_url)],
-        )
-        .with_http_status(code));
-    }
-
     let max_bytes = if use_cheerio {
         MAX_ENRICH_RESP_BYTES
     } else {
         MAX_RAW_LINK_BYTES
     };
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let body = read_bytes_limited(resp, max_bytes).await.map_err(|e| {
-        if e.kind() == ErrorKind::InvalidInput {
-            DomainError::i18n_tpl(
+    let page = match rt
+        .http
+        .public_fetch_page(parsed, custom_ua, LINK_REQ_TIMEOUT, max_bytes)
+        .await?
+    {
+        PublicFetchOutcome::Ok(page) => page,
+        PublicFetchOutcome::HttpStatus(code) => {
+            let code_str = code.to_string();
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::from_http_status(code).kind,
+                |loc| TEXT.get(loc).fetch_status,
+                &[("status", &code_str), ("url", raw_url)],
+            )
+            .with_http_status(code));
+        }
+        PublicFetchOutcome::TooLarge => {
+            return Err(DomainError::i18n_tpl(
                 ErrorKind::InvalidInput,
                 |loc| TEXT.get(loc).too_large,
                 &[("url", raw_url)],
-            )
-        } else {
-            let err_str = e.to_string();
-            DomainError::i18n_wrap(
+            ));
+        }
+        PublicFetchOutcome::Transport(err_str) => {
+            return Err(DomainError::i18n_tpl(
                 ErrorKind::Unavailable,
                 |loc| TEXT.get(loc).fetch_failed,
                 &[("url", raw_url), ("err", &err_str)],
-                e,
-            )
+            ));
         }
-    })?;
+    };
+    let content_type = page.content_type;
+    let body = page.body;
 
     if content_type.starts_with("application/pdf") {
         return Ok(Some(Part::inline_file(body, "application/pdf")));
@@ -293,7 +289,7 @@ async fn fetch_single_link(
     let raw_text = String::from_utf8_lossy(&body).into_owned();
     let extracted = if use_cheerio || content_type.contains("html") {
         if raw_len > HTML_BLOCKING_THRESHOLD_BYTES {
-            tokio::task::spawn_blocking(move || extract_html_body(raw_text, is_wechat))
+            rb_infra::task::spawn_blocking_traced(move || extract_html_body(raw_text, is_wechat))
                 .await
                 .map_err(|e| DomainError::internal(format!("html extract task failed: {e}")))?
         } else {
@@ -309,5 +305,82 @@ async fn fetch_single_link(
         ))))
     } else {
         Ok(Some(Part::text(clipped)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_core::i18n::Locale;
+    use rb_infra::config::{Config, Secret};
+
+    #[test]
+    fn redacted_url_for_log_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redacted_url_for_log("https://user:pass@example.com:8443/path?token=secret#frag"),
+            "https://example.com:8443/path"
+        );
+        assert_eq!(
+            redacted_url_for_log("https://example.com/a/b?k=v"),
+            "https://example.com/a/b"
+        );
+        assert_eq!(redacted_url_for_log("not-a-url"), "<invalid-url>");
+    }
+
+    #[test]
+    fn extract_html_body_handles_wechat_and_regular_html() {
+        let regular = "<html><head><title>T</title><script>bad()</script></head><body><h1>Hello</h1><p>World</p></body></html>";
+        let out = extract_html_body(regular.to_string(), false);
+        assert!(out.contains("Hello") && out.contains("World"));
+        assert!(!out.contains("bad()"));
+
+        let wechat = r#"<html><body><div>nav</div><div id="js_content"><p>Article Body</p></div></body></html>"#;
+        let wx_out = extract_html_body(wechat.to_string(), true);
+        assert!(wx_out.contains("Article Body"));
+        assert!(!wx_out.contains("nav"));
+    }
+
+    #[tokio::test]
+    async fn links_rejects_loopback_rfc1918_and_memos_urls() {
+        let mut cfg = Config::default();
+        cfg.memos.url = "http://127.0.0.1:5230".to_string();
+        cfg.memos.token = Secret::from("tok");
+        let rt = rb_infra::test_support::runtime_with_config(cfg).unwrap();
+
+        for blocked in [
+            "http://127.0.0.1:8080/secret",
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/status",
+            "http://127.0.0.1:5230/memos/1",
+        ] {
+            let err = fetch_single_link(&rt, blocked, None, true, true)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "expected SSRF block for {blocked}, got {err:?}"
+            );
+        }
+
+        // All blocked URLs -> fetch_links_parallel returns the first error instead of silently succeeding.
+        let inv = rb_core::dsl::parse(rb_core::Request {
+            qq: "u1".to_string(),
+            msg: "#links".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ctx = SkillContext::for_test(&rt, &inv, "links", "", Locale::En, 100);
+        let batch_err = fetch_links_parallel(
+            ctx,
+            &[
+                "http://127.0.0.1:8080/a".to_string(),
+                "http://10.0.0.2/b".to_string(),
+            ],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(batch_err.kind(), ErrorKind::InvalidInput);
     }
 }

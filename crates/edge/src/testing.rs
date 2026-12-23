@@ -1,6 +1,10 @@
 //! Shared `TestApp` fixture for `rb-edge` HTTP router tests.
 
-#![allow(dead_code, clippy::unwrap_used)]
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "shared test fixture helpers used across edge tests"
+)]
 
 use std::sync::Arc;
 

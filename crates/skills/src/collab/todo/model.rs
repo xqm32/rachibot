@@ -67,7 +67,10 @@ pub(crate) enum TodoPriority {
 }
 
 impl TodoPriority {
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if predicate requires &T"
+    )]
     const fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }

@@ -239,7 +239,7 @@ fn row_to_pref_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resul
             Ok(m) if !m.is_empty() => Some(Arc::new(m)),
             Ok(_) => None,
             Err(err) => {
-                tracing::warn!(%err, "ignoring corrupt user_prefs extra_json");
+                tracing::warn!(error = %err, "ignoring corrupt user_prefs extra_json");
                 None
             }
         }

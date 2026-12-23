@@ -2,10 +2,8 @@
 //! streaming preview throttling, and card suggestion layout).
 
 use std::borrow::Cow;
-use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
-use futures_util::FutureExt as _;
 use rb_core::ActionButton;
 use rb_core::i18n::Locale;
 use rb_core::media::{truncate_chars, truncate_utf16, utf16_len};
@@ -485,12 +483,15 @@ rb_core::locale_text!(SAFE_ERR_TEXT => {
     },
 });
 
-/// Renders a user-facing error message while redacting internal error details to chat surfaces.
+/// Renders a user-facing error message while redacting internal/diagnostic details to chat surfaces.
 pub(crate) fn safe_user_error(err: &rb_core::DomainError, loc: Option<Locale>) -> Cow<'_, str> {
     if err.kind() == rb_core::ErrorKind::Internal {
         tracing::error!(error = %err, "internal error suppressed from chat reply");
         let l = loc.unwrap_or_else(|| err.locale());
         return Cow::Borrowed(SAFE_ERR_TEXT.get(l).internal);
+    }
+    if err.has_diagnostic() {
+        tracing::warn!(error = %err, "diagnostic error redacted for chat reply");
     }
     match loc {
         Some(l) => err.render(l),
@@ -505,33 +506,40 @@ pub(crate) struct TypingHeartbeat {
 
 impl TypingHeartbeat {
     /// Spawns a background task invoking `tick` on `period` with delayed missed-tick handling,
-    /// panic containment, and a 15-minute ceiling so orphaned heartbeats self-terminate.
+    /// panic containment, span propagation, and a 15-minute ceiling so orphaned heartbeats self-terminate.
     pub(crate) fn spawn<F, Fut>(period: Duration, mut tick: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
+        use tracing::Instrument as _;
+
         let cancel = CancellationToken::new();
         let child = cancel.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(period);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let deadline = tokio::time::sleep(MAX_TYPING_DURATION);
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = child.cancelled() => break,
-                    () = &mut deadline => break,
-                    _ = interval.tick() => {
-                        if AssertUnwindSafe(tick()).catch_unwind().await.is_err() {
-                            tracing::warn!("typing heartbeat tick panicked");
-                            break;
+        tokio::spawn(
+            async move {
+                let mut interval = tokio::time::interval(period);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let deadline = tokio::time::sleep(MAX_TYPING_DURATION);
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = child.cancelled() => break,
+                        () = &mut deadline => break,
+                        _ = interval.tick() => {
+                            if rb_infra::task::catch_unwind_logged("typing heartbeat tick", tick())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
             }
-        });
+            .in_current_span(),
+        );
         Self { cancel }
     }
 }
@@ -735,7 +743,7 @@ pub(crate) fn build_card_suggestion_rows(
     pack_button_rows(items, 2)
 }
 
-/// Spawns a future on `tasks` inside an `tracing` span with `catch_unwind` panic containment.
+/// Spawns a future on `tasks` inside a `tracing` span with logged panic containment.
 pub(crate) fn spawn_guarded<F>(
     tasks: &tokio_util::task::TaskTracker,
     span: tracing::Span,
@@ -747,9 +755,7 @@ pub(crate) fn spawn_guarded<F>(
     use tracing::Instrument as _;
     tasks.spawn(
         async move {
-            if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
-                tracing::error!("{label} panicked");
-            }
+            let _ = rb_infra::task::catch_unwind_logged(label, fut).await;
         }
         .instrument(span),
     );

@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +20,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -31,18 +32,23 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run clippy
+      - name: Run clippy (all features)
         env:
           CARGO_INCREMENTAL: "0"
         run: cargo clippy --workspace --all-targets --all-features --profile ci --locked -- -D warnings
+      - name: Run clippy (default features)
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo clippy --workspace --lib --bins --profile ci --locked -- -D warnings
       - name: Check docs
         env:
           RUSTDOCFLAGS: "-D warnings"
           CARGO_INCREMENTAL: "0"
-        run: cargo doc --workspace --no-deps --all-features --locked
+        run: cargo doc --workspace --no-deps --all-features --profile ci --locked
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -66,6 +72,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -79,12 +86,14 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release
+          prefix-key: v1-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build release binary
         env:
           CARGO_INCREMENTAL: "0"

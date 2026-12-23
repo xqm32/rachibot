@@ -245,7 +245,10 @@ pub(crate) fn encode_share_ids_to_code(share_ids: &[u16], seed: u8) -> Option<St
         let right = padded[i * 2 + 1];
         reordered[i * 3] = u8::try_from(left >> 4).ok()?;
         reordered[i * 3 + 1] = u8::try_from(((left & 0x0F) << 4) | (right >> 8)).ok()?;
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "masked with & 0xFF before narrowing to u8"
+        )]
         {
             reordered[i * 3 + 2] = (right & 0xFF) as u8;
         }
@@ -378,7 +381,6 @@ pub(crate) fn append_player_decks(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::Request;
     use rb_core::dsl::parse;

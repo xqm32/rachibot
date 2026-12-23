@@ -106,7 +106,12 @@ pub(crate) fn apply_todo_ai_response(
                 (logs, warnings, _) = apply_actions(loc, ai, &mut b, &actions, actor, now);
                 b
             }
-            Err(e) => return e.render(loc).into_owned(),
+            Err(e) => {
+                if e.kind() == rb_core::ErrorKind::Internal || e.has_diagnostic() {
+                    tracing::error!(error = %e, "todo ai preview load_board failed");
+                }
+                return e.render(loc).into_owned();
+            }
         }
     } else {
         match update_board(db, scope, now, |b| {
@@ -116,7 +121,12 @@ pub(crate) fn apply_todo_ai_response(
             Ok((changed, ()))
         }) {
             Ok((b, ())) => b,
-            Err(e) => return e.render(loc).into_owned(),
+            Err(e) => {
+                if e.kind() == rb_core::ErrorKind::Internal || e.has_diagnostic() {
+                    tracing::error!(error = %e, "todo ai update_board failed");
+                }
+                return e.render(loc).into_owned();
+            }
         }
     };
 
@@ -279,7 +289,6 @@ fn apply_actions(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::i18n::Locale;
     use rb_store::Db;

@@ -40,7 +40,10 @@ enum CalcVal {
 }
 
 impl CalcVal {
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "floating-point arithmetic fallback in expression evaluator"
+    )]
     fn as_f64(self) -> f64 {
         match self {
             Self::Int(n) => n as f64,
@@ -57,7 +60,10 @@ impl CalcVal {
                 if !v.is_finite() || v.fract() != 0.0 || v < -9_223_372_036_854_775_808.0 {
                     return Err(DomainError::bad_input(txt.out_of_range));
                 }
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "guarded by integer range check before cast"
+                )]
                 let n = v as i128;
                 n
             }
@@ -106,7 +112,10 @@ fn unit_factor_int(suf: &str) -> Option<i128> {
 }
 
 fn unit_factor(suf: &str) -> Option<f64> {
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "floating-point arithmetic fallback in expression evaluator"
+    )]
     unit_factor_int(suf).map(|v| v as f64)
 }
 
@@ -333,7 +342,10 @@ impl CalcParser<'_> {
             Tok::Float(v) => CalcVal::Float(v),
             Tok::Plus => self.parse_expr(7)?,
             Tok::Minus => match self.parse_expr(7)? {
-                #[allow(clippy::cast_precision_loss)]
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "floating-point arithmetic fallback in expression evaluator"
+                )]
                 CalcVal::Int(n) => n
                     .checked_neg()
                     .map_or_else(|| CalcVal::Float(-(n as f64)), CalcVal::Int),
@@ -413,7 +425,11 @@ fn factorial(txt: &CalcText, val: CalcVal) -> Result<CalcVal> {
             u64::try_from(i).map_err(|_| DomainError::bad_input(txt.out_of_range))?
         }
         CalcVal::Float(v) if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 170.0 => {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "guarded by finite non-negative integer range check"
+            )]
             let n = v as u64;
             n
         }
@@ -428,7 +444,10 @@ fn factorial(txt: &CalcText, val: CalcVal) -> Result<CalcVal> {
     }
     let mut acc = 1.0_f64;
     for k in 2..=n {
-        #[allow(clippy::cast_precision_loss)]
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "floating-point arithmetic fallback in expression evaluator"
+        )]
         {
             acc *= k as f64;
         }
@@ -655,7 +674,11 @@ pub(crate) fn run_calc(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             } else {
                 format!("{f}")
             };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "guarded by finite non-negative integer range check"
+            )]
             let u = (f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f))
                 .then_some(f as u64);
             (formatted, u)
@@ -671,7 +694,6 @@ pub(crate) fn run_calc(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::Request;
     use rb_core::dsl::parse;

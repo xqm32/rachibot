@@ -1,8 +1,10 @@
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 
 disallowed-methods = [
     { path = "std::env::var", reason = "centralize environment reads in crates/infra/src/config.rs" },
     { path = "std::env::var_os", reason = "centralize environment reads in crates/infra/src/config.rs" },
     { path = "std::env::vars", reason = "centralize environment reads in crates/infra/src/config.rs" },
     { path = "std::env::vars_os", reason = "centralize environment reads in crates/infra/src/config.rs" },
+    { path = "reqwest::Client::new", reason = "reuse rb_infra::HttpClients (or rb_infra::test_support::shared_http in tests)" },
 ]

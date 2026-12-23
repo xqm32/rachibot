@@ -100,6 +100,10 @@ impl DiscordBot {
         &self.raw_token
     }
 
+    pub(crate) fn close_timeout(&self) -> std::time::Duration {
+        self.engine.config().server.shutdown_budget().gateway_close
+    }
+
     /// Starts the Discord Gateway v10 loop until `cancel` triggers.
     pub async fn run_gateway(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
         if !self.configured() {
@@ -117,7 +121,7 @@ impl DiscordBot {
         if !app_id.is_empty() && !self.commands_registered.swap(true, Ordering::AcqRel) {
             let api = self.api.clone();
             let flag = Arc::clone(&self.commands_registered);
-            let span = tracing::info_span!("discord.register_commands");
+            let span = tracing::info_span!(parent: None, "discord.register_commands");
             spawn_guarded(
                 self.engine.tasks(),
                 span,
@@ -125,7 +129,7 @@ impl DiscordBot {
                 async move {
                     if let Err(err) = api.register_global_commands(&app_id).await {
                         flag.store(false, Ordering::Release);
-                        tracing::warn!(%err, "discord register global slash commands failed");
+                        tracing::warn!(error = %err, "discord register global slash commands failed");
                     }
                 },
             );
@@ -141,6 +145,7 @@ impl DiscordBot {
             return;
         };
         let span = tracing::info_span!(
+            parent: None,
             "discord.message",
             otel.kind = "consumer",
             trace_id = tracing::field::Empty,
@@ -178,7 +183,7 @@ impl DiscordBot {
                 | DiscordCommand::MessageX { .. }
                 | DiscordCommand::MessageCard { .. } => rb_core::Surface::Discord.default_locale(),
             };
-            let span = tracing::info_span!("discord.interaction_busy");
+            let span = tracing::info_span!(parent: None, "discord.interaction_busy");
             spawn_guarded(
                 self.engine.tasks(),
                 span,
@@ -192,6 +197,7 @@ impl DiscordBot {
             return;
         };
         let span = tracing::info_span!(
+            parent: None,
             "discord.interaction",
             otel.kind = "consumer",
             trace_id = tracing::field::Empty,
@@ -323,7 +329,7 @@ impl DiscordBot {
                     .defer_interaction(&interaction_id, &token, false)
                     .await
                 {
-                    tracing::warn!(%err, interaction_id, "discord defer_interaction failed");
+                    tracing::warn!(error = %err, interaction_id, "discord defer_interaction failed");
                     lease.commit();
                     return;
                 }
@@ -401,7 +407,7 @@ impl DiscordBot {
                     .defer_interaction(&interaction_id, &token, false)
                     .await
                 {
-                    tracing::warn!(%err, interaction_id, "discord defer_interaction failed");
+                    tracing::warn!(error = %err, interaction_id, "discord defer_interaction failed");
                     lease.commit();
                     return;
                 }
@@ -423,7 +429,7 @@ impl DiscordBot {
                     .defer_interaction(&interaction_id, &token, !is_card)
                     .await
                 {
-                    tracing::warn!(%err, interaction_id, "discord defer_interaction failed");
+                    tracing::warn!(error = %err, interaction_id, "discord defer_interaction failed");
                     lease.commit();
                     return;
                 }
@@ -444,7 +450,10 @@ impl DiscordBot {
         lease.commit();
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal Discord interaction/card handler mirrors event fields"
+    )]
     async fn handle_channel_card(
         &self,
         qq: &str,
@@ -471,10 +480,10 @@ impl DiscordBot {
                     .send_file_bytes(channel_id, Some(reply_to), "card.webp", bytes, "")
                     .await
                 {
-                    let msg = err.render(loc);
+                    let msg = crate::common::safe_user_error(&err, Some(loc));
                     let _ = self
                         .api
-                        .send_message(channel_id, Some(reply_to), &msg, &[], &[])
+                        .send_message(channel_id, Some(reply_to), msg.as_ref(), &[], &[])
                         .await;
                 }
             }
@@ -485,10 +494,10 @@ impl DiscordBot {
                     .await;
             }
             Err(err) => {
-                let msg = err.render(loc);
+                let msg = crate::common::safe_user_error(&err, Some(loc));
                 let _ = self
                     .api
-                    .send_message(channel_id, Some(reply_to), &msg, &[], &[])
+                    .send_message(channel_id, Some(reply_to), msg.as_ref(), &[], &[])
                     .await;
             }
         }
@@ -520,10 +529,10 @@ impl DiscordBot {
                     .edit_interaction_original_file(app_id, token, "card.webp", bytes, "")
                     .await
                 {
-                    let msg = err.render(loc);
+                    let msg = crate::common::safe_user_error(&err, Some(loc));
                     let _ = self
                         .api
-                        .edit_interaction_original(app_id, token, &msg, &[], &[])
+                        .edit_interaction_original(app_id, token, msg.as_ref(), &[], &[])
                         .await;
                 }
             }
@@ -534,16 +543,19 @@ impl DiscordBot {
                     .await;
             }
             Err(err) => {
-                let msg = err.render(loc);
+                let msg = crate::common::safe_user_error(&err, Some(loc));
                 let _ = self
                     .api
-                    .edit_interaction_original(app_id, token, &msg, &[], &[])
+                    .edit_interaction_original(app_id, token, msg.as_ref(), &[], &[])
                     .await;
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal Discord interaction/card handler mirrors event fields"
+    )]
     async fn handle_button(
         &self,
         app_id: &str,

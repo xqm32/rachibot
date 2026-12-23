@@ -340,7 +340,6 @@ pub(crate) fn extract_hoyo_events(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

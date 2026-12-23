@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-trixie AS chef
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates musl-tools pkg-config \
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-trixie@sha256:885f118718e924b191b9e413a1607351f9d15d94f37ac06e8c26bf8c27708ad6 AS chef
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools pkg-config \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-musl
 ENV AWS_LC_SYS_CMAKE_BUILDER=0 \

@@ -26,7 +26,10 @@ locale_text!(TEXT => {
     },
 });
 
-#[allow(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "define_skills! sync handler signature returns Result<SkillOutcome>"
+)]
 pub(crate) fn run_ping(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
@@ -64,7 +67,10 @@ pub(crate) fn run_echo(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(arg.to_string())
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "define_skills! sync handler signature returns Result<SkillOutcome>"
+)]
 pub(crate) fn run_tags(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
@@ -82,7 +88,10 @@ pub(crate) fn run_tags(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(out)
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "define_skills! sync handler signature returns Result<SkillOutcome>"
+)]
 pub(crate) fn run_labels(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
@@ -104,7 +113,10 @@ pub(crate) fn run_labels(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     ctx.reply(lines.join("\n"))
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "define_skills! sync handler signature returns Result<SkillOutcome>"
+)]
 pub(crate) fn run_snapshot(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
@@ -184,7 +196,6 @@ pub(crate) async fn run_lang(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::{Reply, Request};

@@ -258,6 +258,16 @@ pub struct ScopeTx<'a, 'conn> {
     now_unix: i64,
 }
 
+impl std::fmt::Debug for ScopeTx<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeTx")
+            .field("ns", &self.ns)
+            .field("scope", &self.scope)
+            .field("now_unix", &self.now_unix)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ScopeTx<'_, '_> {
     pub fn list_scope(&self) -> Result<Vec<PluginEntry>> {
         let mut stmt = self
@@ -465,7 +475,7 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
                         ns = self.raw.ns,
                         scope,
                         key = entry.key,
-                        %err,
+                        error = %err,
                         "skipping corrupt plugin_kv entry"
                     );
                 }

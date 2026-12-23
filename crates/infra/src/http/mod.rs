@@ -214,7 +214,7 @@ impl HttpClients {
                 .trusted
                 .get(current.clone())
                 .timeout(Duration::from_secs(30))
-                .header(reqwest::header::USER_AGENT, "rachibot/3.0")
+                .header(reqwest::header::USER_AGENT, rb_core::APP_USER_AGENT)
                 .header(reqwest::header::ACCEPT, "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
             if !token.trim().is_empty() {
@@ -338,24 +338,136 @@ impl HttpClients {
         Ok(self.public.post(parsed).timeout(timeout))
     }
 
-    /// Builds a dedicated pooled HTTP client without a per-read idle timeout for long-running
-    /// upstream tasks (e.g., `OpenCode` wait endpoints), reusing the shared TLS configuration.
-    #[allow(clippy::unused_self)]
-    pub fn build_long_running_client(&self, timeout: Duration) -> Result<Client> {
-        Client::builder()
-            .tls_backend_preconfigured(shared_http_tls_config())
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(20))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_adaptive_window(true)
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(timeout)
-            .build()
-            .map_err(|e| DomainError::unavailable(format!("build long-running http client: {e}")))
+    /// Builds a validated `HeaderMap` from string header pairs.
+    fn build_header_map(headers: &[(&str, &str)]) -> Result<reqwest::header::HeaderMap> {
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        for &(k, v) in headers {
+            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| DomainError::internal(format!("invalid header name {k:?}: {e}")))?;
+            let val = reqwest::header::HeaderValue::from_str(v)
+                .map_err(|e| DomainError::internal(format!("invalid header value: {e}")))?;
+            hdrs.insert(name, val);
+        }
+        Ok(hdrs)
     }
+
+    /// Executes a bounded SSRF-validated GET returning raw response bytes.
+    pub async fn public_get_bytes(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Bytes> {
+        let hdrs = Self::build_header_map(headers)?;
+        let req = self.public_get(url)?.headers(hdrs).timeout(timeout);
+        send_bytes("Upstream URL", req, max_bytes).await
+    }
+
+    /// Executes a bounded SSRF-validated GET and JSON-decodes `T`.
+    pub async fn public_get_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<T> {
+        let hdrs = Self::build_header_map(headers)?;
+        let req = self.public_get(url)?.headers(hdrs).timeout(timeout);
+        send_json("Upstream URL", req, max_bytes).await
+    }
+
+    /// Executes a bounded SSRF-validated POST and JSON-decodes `T`.
+    pub async fn public_post_json<B: serde::Serialize, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&B>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<T> {
+        let hdrs = Self::build_header_map(headers)?;
+        let mut req = self.public_post_timeout(url, timeout)?.headers(hdrs);
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        send_json("Upstream URL", req, max_bytes).await
+    }
+
+    /// Fetches an untrusted web page using the SSRF-guarded `public` pool and link semaphore,
+    /// returning typed outcomes so callers can render surface-specific localized errors without
+    /// depending on `reqwest`.
+    pub async fn public_fetch_page(
+        &self,
+        parsed: Url,
+        custom_ua: Option<&str>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<PublicFetchOutcome> {
+        let mut req = self.public_get_url(parsed)?.timeout(timeout);
+        let _permit = self.acquire_link_permit().await?;
+        if let Some(ua) = custom_ua {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let clean = e.without_url();
+                return Ok(PublicFetchOutcome::Transport(clean.to_string()));
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok(PublicFetchOutcome::HttpStatus(status.as_u16()));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match read_bytes_limited(resp, max_bytes).await {
+            Ok(body) => Ok(PublicFetchOutcome::Ok(PublicPage { content_type, body })),
+            Err(e) if e.kind() == ErrorKind::InvalidInput => Ok(PublicFetchOutcome::TooLarge),
+            Err(e) => Ok(PublicFetchOutcome::Transport(e.to_string())),
+        }
+    }
+}
+
+/// Fetched public page payload returned by [`HttpClients::public_fetch_page`].
+#[derive(Debug, Clone)]
+pub struct PublicPage {
+    pub content_type: String,
+    pub body: Bytes,
+}
+
+/// Typed outcome returned by [`HttpClients::public_fetch_page`] so downstream crates do not
+/// need a direct `reqwest` dependency.
+#[derive(Debug)]
+pub enum PublicFetchOutcome {
+    Ok(PublicPage),
+    HttpStatus(u16),
+    TooLarge,
+    Transport(String),
+}
+
+/// Builds a dedicated pooled HTTP client without a per-read idle timeout for long-running
+/// upstream tasks (e.g., `OpenCode` wait endpoints), reusing the shared TLS configuration.
+pub(crate) fn build_long_running_client(timeout: Duration) -> Result<Client> {
+    Client::builder()
+        .tls_backend_preconfigured(shared_http_tls_config())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_adaptive_window(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| DomainError::unavailable(format!("build long-running http client: {e}")))
 }
 
 fn shared_root_store() -> &'static Arc<rustls::RootCertStore> {
@@ -787,7 +899,7 @@ pub async fn fetch_media_limited(
 }
 
 /// Builds an isolated short-timeout HTTPS client for OpenTelemetry OTLP trace export.
-pub fn build_otel_client() -> Result<Client> {
+pub(crate) fn build_otel_client() -> Result<Client> {
     Client::builder()
         .tls_backend_preconfigured(shared_http_tls_config())
         .tcp_nodelay(true)
@@ -917,7 +1029,6 @@ pub fn sniff_magic_mime(data: &[u8]) -> &'static str {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -941,13 +1052,8 @@ mod tests {
     async fn build_long_running_client_enforces_total_timeout() {
         use crate::test_support::{MockHttpServer, MockResponse};
 
-        let clients = crate::test_support::shared_http().unwrap();
-        let ok_client = clients
-            .build_long_running_client(Duration::from_secs(2))
-            .unwrap();
-        let short_client = clients
-            .build_long_running_client(Duration::from_millis(60))
-            .unwrap();
+        let ok_client = build_long_running_client(Duration::from_secs(2)).unwrap();
+        let short_client = build_long_running_client(Duration::from_millis(60)).unwrap();
 
         let server = MockHttpServer::spawn_sequence(vec![
             MockResponse::text("ok").with_delay(Duration::from_millis(200)),

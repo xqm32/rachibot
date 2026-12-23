@@ -78,8 +78,8 @@ impl Providers {
                 let client = if cfg.providers.opencode_url.is_empty() {
                     http.trusted.clone()
                 } else {
-                    http.build_long_running_client(timeout).unwrap_or_else(|err| {
-                        tracing::warn!(%err, "failed to build long-running OpenCode HTTP client, falling back to shared client");
+                    crate::http::build_long_running_client(timeout).unwrap_or_else(|err| {
+                        tracing::warn!(error = %err, "failed to build long-running OpenCode HTTP client, falling back to shared client");
                         http.trusted.clone()
                     })
                 };

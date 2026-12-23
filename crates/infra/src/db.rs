@@ -41,7 +41,7 @@ impl AsyncDb {
             .await
             .map_err(|e| DomainError::unavailable(format!("db read gate closed: {e}")))?;
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::task::spawn_blocking_traced(move || {
             let _permit = permit;
             f(&db)
         })
@@ -62,7 +62,7 @@ impl AsyncDb {
             .await
             .map_err(|e| DomainError::unavailable(format!("db write gate closed: {e}")))?;
         let db = self.db.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::task::spawn_blocking_traced(move || {
             let _permit = permit;
             f(&db)
         })
@@ -83,8 +83,10 @@ impl AsyncDb {
         self.read_gate.close();
         self.write_gate.close();
         let db = self.db.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            db.shutdown();
+        let _ = crate::task::spawn_blocking_traced(move || {
+            if let Err(err) = db.shutdown_checked() {
+                tracing::warn!(error = %err, "async db shutdown checkpoint returned error");
+            }
             drop((read_permits, write_permit));
         })
         .await;
@@ -197,12 +199,102 @@ impl AsyncDb {
     pub fn sync_shutdown(&self) {
         self.read_gate.close();
         self.write_gate.close();
-        self.db.shutdown();
+        if let Err(err) = self.db.shutdown_checked() {
+            tracing::warn!(error = %err, "sync db shutdown checkpoint returned error");
+        }
     }
 
     /// Returns a reference to the underlying synchronous [`Db`] handle (tests only).
     #[cfg(any(test, feature = "test-support"))]
     pub fn sync_db(&self) -> &Db {
         &self.db
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use rb_core::ErrorKind;
+    use rb_store::EntryKind;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn async_db_serializes_writes_caches_reads_and_rejects_after_shutdown() {
+        let adb = AsyncDb::new(Db::open_in_memory().unwrap());
+
+        // Concurrent writes are serialized by write_gate.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let adb_c = adb.clone();
+            let in_c = Arc::clone(&in_flight);
+            let max_c = Arc::clone(&max_seen);
+            handles.push(tokio::spawn(async move {
+                adb_c
+                    .write(move |db| {
+                        let cur = in_c.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_c.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::sleep(Duration::from_millis(10));
+                        db.entries()
+                            .set(EntryKind::Kv, &format!("k{i}"), "v", "u1", 10)?;
+                        in_c.fetch_sub(1, Ordering::AcqRel);
+                        Ok(())
+                    })
+                    .await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::Acquire), 1);
+
+        // Cache hit after DB read fallback.
+        assert_eq!(
+            adb.get_entry_cached(EntryKind::Kv, "k0"),
+            rb_store::CacheLookup::Miss
+        );
+        assert_eq!(
+            adb.get_entry(EntryKind::Kv, "k0").await.unwrap().as_deref(),
+            Some("v")
+        );
+        assert_eq!(
+            adb.get_entry_cached(EntryKind::Kv, "k0"),
+            rb_store::CacheLookup::Hit(Some("v".to_string()))
+        );
+        assert_eq!(
+            adb.find_first_non_empty_entry(EntryKind::Kv, &["missing", "k1"])
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("k1")
+        );
+
+        // Shutdown drains an in-flight write before closing gates, then rejects subsequent ops.
+        let finished = Arc::new(AtomicBool::new(false));
+        let fin_c = Arc::clone(&finished);
+        let adb_w = adb.clone();
+        let inflight_write = tokio::spawn(async move {
+            adb_w
+                .write(move |db| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    db.entries().set(EntryKind::Kv, "final", "ok", "u1", 20)?;
+                    fin_c.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        adb.shutdown().await;
+        assert!(finished.load(Ordering::Acquire));
+        inflight_write.await.unwrap().unwrap();
+
+        let post_read = adb.read(|_| Ok(())).await.unwrap_err();
+        assert_eq!(post_read.kind(), ErrorKind::Unavailable);
+        let post_write = adb.write(|_| Ok(())).await.unwrap_err();
+        assert_eq!(post_write.kind(), ErrorKind::Unavailable);
     }
 }

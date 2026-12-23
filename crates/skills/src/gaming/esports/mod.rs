@@ -284,7 +284,6 @@ async fn run_lol_inner(ctx: SkillContext<'_>, rest: &str) -> Result<SkillOutcome
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::api::*;
     use super::*;

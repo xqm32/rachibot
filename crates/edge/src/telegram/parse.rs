@@ -314,7 +314,6 @@ fn build_x_command(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::telegram::types::{TgUser, Update};

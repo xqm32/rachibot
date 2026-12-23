@@ -8,6 +8,7 @@ pub mod http;
 pub mod otel;
 pub mod providers;
 pub mod stream;
+pub mod task;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -20,7 +21,7 @@ pub use clients::{
 pub use db::AsyncDb;
 pub use http::netguard;
 pub use http::{
-    DEFAULT_MAX_MEDIA_BYTES, HttpClients, build_otel_client, fetch_media_limited,
+    DEFAULT_MAX_MEDIA_BYTES, HttpClients, PublicFetchOutcome, PublicPage, fetch_media_limited,
     read_bytes_limited, read_bytes_limited_for, resolve_mime_type, secret_eq, shared_tls_verifier,
 };
 use parking_lot::Mutex;
@@ -235,14 +236,17 @@ impl Runtime {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn runtime_tracks_bot_memos_ring_and_drains_active_jobs() {
         let db = Db::open_in_memory().unwrap();
-        let rt = Runtime::new(Config::default(), db).unwrap();
+        let rt = Runtime::with_http(
+            Config::default(),
+            db,
+            crate::test_support::shared_http().unwrap(),
+        );
         assert!(!rt.is_bot_memo("memos/0"));
         for i in 0..(BOT_MEMOS_RING_CAP + 5) {
             rt.record_bot_memo(&format!("memos/{i}"));

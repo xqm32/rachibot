@@ -100,6 +100,21 @@ impl TelegramApi {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_bases(
+        token: impl Into<String>,
+        api_base: impl Into<String>,
+        file_base: impl Into<String>,
+        http: HttpClients,
+    ) -> Self {
+        Self {
+            token: token.into(),
+            api_base: api_base.into().trim_end_matches('/').to_string(),
+            file_base: file_base.into().trim_end_matches('/').to_string(),
+            http,
+        }
+    }
+
     pub fn configured(&self) -> bool {
         !self.token.trim().is_empty()
     }

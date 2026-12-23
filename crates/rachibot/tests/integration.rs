@@ -1,7 +1,10 @@
 //! End-to-end integration tests for `OpenCode` route isolation, context re-enablement,
 //! callback boundaries, and admin authorization.
 
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration test helpers use unwrap for concise assertions"
+)]
 
 use rb_core::i18n::Locale;
 use rb_core::{Message, Part, Reply, Request, Role, SessionKey};

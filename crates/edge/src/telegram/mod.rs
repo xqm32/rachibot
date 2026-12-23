@@ -64,6 +64,17 @@ impl TelegramBot {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_api(engine: Arc<Engine>, api: TelegramApi) -> Self {
+        Self {
+            engine,
+            api,
+            semaphore: Arc::new(Semaphore::new(MAX_BOT_CONCURRENT_JOBS)),
+            bot_username: Arc::new(RwLock::new(None)),
+            get_me_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
     pub fn configured(&self) -> bool {
         self.api.configured()
     }
@@ -118,7 +129,7 @@ impl TelegramBot {
             return;
         }
         if let Err(err) = self.api.set_my_commands().await {
-            tracing::warn!(%err, "telegram setMyCommands failed");
+            tracing::warn!(error = %err, "telegram setMyCommands failed");
         }
     }
 
@@ -145,7 +156,7 @@ impl TelegramBot {
             }
             Ok(_) => String::new(),
             Err(err) => {
-                tracing::warn!(%err, "telegram getMe failed");
+                tracing::warn!(error = %err, "telegram getMe failed");
                 String::new()
             }
         }
@@ -190,12 +201,12 @@ impl TelegramBot {
                             && err.user_message().to_ascii_lowercase().contains("webhook")
                         {
                             tracing::error!(
-                                %err,
+                                error = %err,
                                 "telegram getUpdates conflict: an active webhook is configured; refusing to call deleteWebhook automatically"
                             );
                             return Err(err);
                         }
-                        tracing::error!(%err, "telegram getUpdates failed");
+                        tracing::warn!(error = %err, "telegram getUpdates failed");
                         let wait = backoff.next_jittered();
                         tokio::select! {
                             () = tokio::time::sleep(wait) => {}
@@ -234,7 +245,7 @@ impl TelegramBot {
                     })
                     .await
             {
-                tracing::warn!(%err, "failed to persist telegram polling offset");
+                tracing::warn!(error = %err, "failed to persist telegram polling offset");
             }
             if cancelled {
                 return Ok(());
@@ -295,7 +306,7 @@ impl TelegramBot {
                     .await;
                 let welcome = TEXT.get(loc).welcome;
                 if let Err(err) = self.api.send_message(target, welcome, false, &[]).await {
-                    tracing::error!(chat_id = target.chat_id, %err, "send welcome failed");
+                    tracing::warn!(chat_id = target.chat_id, error = %err, "send welcome failed");
                 }
             }
             BotCommand::Card {
@@ -308,8 +319,11 @@ impl TelegramBot {
                 let qq = from_user_id.to_string();
                 let _ = self.api.send_chat_action(target, "typing").await;
                 if let Err(err) = self.handle_card(&qq, target, is_chs, &query, locale).await {
-                    let msg = err.render(locale);
-                    let _ = self.api.send_message(target, &msg, false, &[]).await;
+                    let msg = crate::common::safe_user_error(&err, Some(locale));
+                    let _ = self
+                        .api
+                        .send_message(target, msg.as_ref(), false, &[])
+                        .await;
                 }
             }
             BotCommand::X {
@@ -532,5 +546,159 @@ impl TelegramBot {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_infra::config::{Config, Secret};
+    use rb_infra::test_support::{MockHttpServer, MockResponse, runtime_with_config};
+
+    fn test_tg_bot(srv_url: &str) -> Arc<TelegramBot> {
+        let mut cfg = Config::default();
+        cfg.telegram.bot_token = Secret::from("123:TEST");
+        let rt = runtime_with_config(cfg).unwrap();
+        let http = rt.http.clone();
+        let engine = Arc::new(Engine::new(rt));
+        let api = TelegramApi::with_bases("123:TEST", srv_url, srv_url, http);
+        Arc::new(TelegramBot::with_api(engine, api))
+    }
+
+    #[tokio::test]
+    async fn run_polling_fails_fast_on_409_webhook_conflict_without_delete_webhook() {
+        let srv = MockHttpServer::spawn_handler(|_, req| {
+            if req.path().contains("getMe") {
+                MockResponse::json(r#"{"ok":true,"result":{"id":1,"username":"rachi_test_bot"}}"#)
+            } else if req.path().contains("setMyCommands") {
+                MockResponse::json(r#"{"ok":true,"result":true}"#)
+            } else {
+                MockResponse::status(
+                    409,
+                    "Conflict",
+                    "application/json",
+                    r#"{"ok":false,"error_code":409,"description":"Conflict: can't use getUpdates method while webhook is active"}"#,
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+        let bot = test_tg_bot(srv.url());
+        let err = bot.run_polling(CancellationToken::new()).await.unwrap_err();
+        assert_eq!(err.upstream_status(), Some(409));
+        let reqs = srv.requests();
+        assert!(reqs.iter().all(|r| !r.path().contains("deleteWebhook")));
+    }
+
+    #[tokio::test]
+    async fn run_polling_persists_offset_and_api_retries_429_and_falls_back_html() {
+        let srv = MockHttpServer::spawn_sequence(vec![
+            MockResponse::status(
+                429,
+                "Too Many Requests",
+                "application/json",
+                r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":0}}"#,
+            ),
+            MockResponse::status(
+                400,
+                "Bad Request",
+                "application/json",
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#,
+            ),
+            MockResponse::json(r#"{"ok":true,"result":{"message_id":7,"chat":{"id":99,"type":"private"}}}"#),
+        ])
+        .await
+        .unwrap();
+
+        let bot = test_tg_bot(srv.url());
+        // Direct API checks: 429 retry + HTML parse fallback -> plain sendMessage.
+        let sent = bot
+            .api
+            .send_message(
+                ReplyTarget {
+                    chat_id: 99,
+                    thread_id: 0,
+                    message_id: 0,
+                },
+                "<b>broken",
+                true,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent, 7);
+        let reqs = srv.requests();
+        assert!(reqs.iter().any(|r| r.body.contains("<b>broken")));
+
+        // Callback error path responds with answerCallbackQuery toast.
+        let toast_srv = MockHttpServer::spawn_handler(|_, req| {
+            if req.path().contains("editMessageText") {
+                MockResponse::status(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    r#"{"ok":false,"error_code":400,"description":"message is not modified"}"#,
+                )
+            } else {
+                MockResponse::json(r#"{"ok":true,"result":true}"#)
+            }
+        })
+        .await
+        .unwrap();
+        let cb_bot = test_tg_bot(toast_srv.url());
+        cb_bot
+            .handle_callback(
+                "cb1".to_string(),
+                ReplyTarget {
+                    chat_id: 99,
+                    thread_id: 0,
+                    message_id: 10,
+                },
+                "private".to_string(),
+                1,
+                "u1".to_string(),
+                "t:d:999".to_string(),
+            )
+            .await;
+        assert!(
+            toast_srv
+                .requests()
+                .iter()
+                .any(|r| r.path().contains("answerCallbackQuery"))
+        );
+
+        // Offset persistence across polling batch (cancel cleanly on second poll after batch persists).
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let off_srv = MockHttpServer::spawn_handler(move |_, req| {
+            if req.path().contains("getMe") {
+                MockResponse::json(r#"{"ok":true,"result":{"id":1,"username":"rachi_test_bot"}}"#)
+            } else if req.path().contains("setMyCommands") {
+                MockResponse::json(r#"{"ok":true,"result":true}"#)
+            } else if req.path().contains("getUpdates") {
+                if polls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                    MockResponse::json(r#"{"ok":true,"result":[{"update_id":41}]}"#)
+                } else {
+                    cancel_bg.cancel();
+                    MockResponse::json(r#"{"ok":true,"result":[]}"#)
+                }
+            } else {
+                MockResponse::json(r#"{"ok":true,"result":true}"#)
+            }
+        })
+        .await
+        .unwrap();
+        let off_bot = test_tg_bot(off_srv.url());
+        off_bot.run_polling(cancel).await.unwrap();
+        let stored = off_bot
+            .engine
+            .db()
+            .sync_db()
+            .namespace::<i64>("_sys")
+            .get("telegram", "polling_offset", 0)
+            .unwrap();
+        assert_eq!(stored, Some(42));
     }
 }

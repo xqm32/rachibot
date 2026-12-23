@@ -28,6 +28,21 @@ where
     <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
+/// Workspace package version string (`env!("CARGO_PKG_VERSION")`).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Canonical application `User-Agent` string derived from [`APP_VERSION`].
+pub const APP_USER_AGENT: &str = concat!("rachibot/", env!("CARGO_PKG_VERSION"));
+
+/// Extracts a concise human-readable message from a `std::panic::catch_unwind` payload.
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
 /// Declares a serde `Deserialize + Default` DTO struct with `#[serde(default)]` and automatic
 /// `deserialize_null_default` on every field.
 #[macro_export]

@@ -214,7 +214,6 @@ pub fn validate_memo_name(name: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::i18n::Locale;
 
@@ -233,7 +232,8 @@ mod tests {
         assert!(validate_memo_name("memos/%2fetc%2fpasswd").is_err());
         assert!(validate_memo_name("memos/123\x07").is_err());
 
-        let c = MemosClient::new("https://memos.example.com/", "tok", Client::new());
+        let http = crate::test_support::shared_http().unwrap().trusted;
+        let c = MemosClient::new("https://memos.example.com/", "tok", http);
         assert!(c.configured());
         assert_eq!(c.memo_url("memos/42"), "https://memos.example.com/memos/42");
     }
@@ -246,7 +246,8 @@ mod tests {
         .await
         .unwrap();
 
-        let c = MemosClient::new(srv.url(), "secret-tok", Client::new());
+        let http = crate::test_support::shared_http().unwrap().trusted;
+        let c = MemosClient::new(srv.url(), "secret-tok", http.clone());
         assert_eq!(
             c.get_public_content("memos/42").await.unwrap(),
             "public memo"
@@ -255,7 +256,49 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert!(!reqs[0].header_contains_ci("authorization:"));
 
-        let no_tok = MemosClient::new(srv.url(), "", Client::new());
+        let no_tok = MemosClient::new(srv.url(), "", http);
         assert!(no_tok.get_content("memos/42").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn memos_wire_contract_create_patch_and_auth_get() {
+        let srv = MockHttpServer::spawn_sequence(vec![
+            MockResponse::json(r#"{"name":"memos/99","content":"pending"}"#),
+            MockResponse::json(r#"{"name":"memos/99","content":"done"}"#),
+            MockResponse::json(r#"{"name":"memos/99","content":"done"}"#),
+        ])
+        .await
+        .unwrap();
+
+        let http = crate::test_support::shared_http().unwrap().trusted;
+        let c = MemosClient::new(srv.url(), "secret-tok", http);
+
+        let name = c.create("pending").await.unwrap();
+        assert_eq!(name, "memos/99");
+        c.patch_content(&name, "done").await.unwrap();
+        assert_eq!(c.get_content(&name).await.unwrap(), "done");
+
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 3);
+
+        assert_eq!(reqs[0].method(), "POST");
+        assert_eq!(reqs[0].path(), "/api/memos");
+        assert!(reqs[0].header_contains_ci("authorization: bearer secret-tok"));
+        let create_body: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(create_body["state"], "NORMAL");
+        assert_eq!(create_body["visibility"], "PUBLIC");
+        assert_eq!(create_body["content"], "pending");
+
+        assert_eq!(reqs[1].method(), "PATCH");
+        assert_eq!(reqs[1].path(), "/api/memos/99?updateMask=content");
+        assert!(reqs[1].header_contains_ci("authorization: bearer secret-tok"));
+        let patch_body: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(patch_body["content"], "done");
+        assert!(patch_body.get("state").is_none());
+        assert!(patch_body.get("visibility").is_none());
+
+        assert_eq!(reqs[2].method(), "GET");
+        assert_eq!(reqs[2].path(), "/api/memos/99");
+        assert!(reqs[2].header_contains_ci("authorization: bearer secret-tok"));
     }
 }

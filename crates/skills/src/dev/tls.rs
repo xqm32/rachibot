@@ -478,7 +478,6 @@ fn parse_x509_der(der: &[u8]) -> Option<X509Info> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

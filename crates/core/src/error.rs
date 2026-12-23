@@ -165,22 +165,35 @@ impl fmt::Debug for ErrorMessage {
     }
 }
 
+crate::locale_text!(CORE_ERR_TEXT => {
+    internal: {
+        zh: "服务内部错误，请稍后重试",
+        en: "Internal server error; please try again later",
+    },
+});
+
 #[derive(Debug)]
 struct DomainErrorInner {
     kind: ErrorKind,
     message: ErrorMessage,
+    diagnostic: Option<Box<str>>,
     locale: Locale,
     upstream_status: Option<u16>,
     source: Option<BoxError>,
 }
 
-/// Thin pointer-sized (8-byte) domain error with deferred i18n rendering and optional cause.
+/// Thin pointer-sized (8-byte) domain error with deferred i18n rendering, optional operator
+/// diagnostic, and optional cause.
+///
+/// `Display` emits [`DomainError::diagnostic`] for operator logs and CLI stderr, while
+/// [`DomainError::render`] and [`DomainError::user_message`] are safe-by-default for chat/HTTP
+/// surfaces (redacting [`ErrorKind::Internal`] details to localized generic copy).
 #[derive(Debug)]
 pub struct DomainError(Box<DomainErrorInner>);
 
 impl fmt::Display for DomainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.render(self.0.locale))
+        f.write_str(&self.diagnostic())
     }
 }
 
@@ -209,6 +222,7 @@ impl DomainError {
         Self(Box::new(DomainErrorInner {
             kind,
             message: ErrorMessage::Raw(message.into().into_boxed_str()),
+            diagnostic: None,
             locale: Locale::default(),
             upstream_status: None,
             source: None,
@@ -223,6 +237,7 @@ impl DomainError {
         Self(Box::new(DomainErrorInner {
             kind,
             message: ErrorMessage::Raw(message.into().into_boxed_str()),
+            diagnostic: None,
             locale: Locale::default(),
             upstream_status: None,
             source: Some(Box::new(source)),
@@ -234,6 +249,7 @@ impl DomainError {
         Self(Box::new(DomainErrorInner {
             kind,
             message: ErrorMessage::Static(select),
+            diagnostic: None,
             locale: Locale::default(),
             upstream_status: None,
             source: None,
@@ -250,6 +266,7 @@ impl DomainError {
         Self(Box::new(DomainErrorInner {
             kind,
             message: ErrorMessage::Template(select, boxed),
+            diagnostic: None,
             locale: Locale::default(),
             upstream_status: None,
             source: None,
@@ -274,10 +291,41 @@ impl DomainError {
         Self(Box::new(DomainErrorInner {
             kind,
             message: ErrorMessage::Template(select, boxed),
+            diagnostic: None,
             locale: Locale::default(),
             upstream_status: None,
             source: Some(Box::new(source)),
         }))
+    }
+
+    /// Attaches an operator-only diagnostic string emitted by [`std::fmt::Display`] and
+    /// [`DomainError::diagnostic`], without exposing it to chat/HTTP replies.
+    pub fn with_diagnostic(mut self, diag: impl Into<String>) -> Self {
+        self.0.diagnostic = Some(diag.into().into_boxed_str());
+        self
+    }
+
+    /// Attaches an underlying error source cause.
+    pub fn with_source<E>(mut self, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.0.source = Some(Box::new(source));
+        self
+    }
+
+    /// Returns `true` when this error carries an explicit operator diagnostic distinct from user copy.
+    pub fn has_diagnostic(&self) -> bool {
+        self.0.diagnostic.is_some()
+    }
+
+    /// Returns the unredacted operator diagnostic string (or rendered message if none was attached).
+    pub fn diagnostic(&self) -> Cow<'_, str> {
+        if let Some(ref diag) = self.0.diagnostic {
+            Cow::Borrowed(diag)
+        } else {
+            self.render_unredacted(self.0.locale)
+        }
     }
 
     /// Stamps `loc` onto this error so boundary `user_message()` / `Display` renders in `loc`.
@@ -339,8 +387,7 @@ impl DomainError {
         spec
     }
 
-    /// Renders a clean plain-text message localized to `loc` (never raw JSON).
-    pub fn render(&self, loc: Locale) -> Cow<'_, str> {
+    fn render_unredacted(&self, loc: Locale) -> Cow<'_, str> {
         match &self.0.message {
             ErrorMessage::Static(select) => Cow::Borrowed(select(loc)),
             ErrorMessage::Template(select, args) => {
@@ -363,6 +410,17 @@ impl DomainError {
                 Cow::Borrowed(self.0.kind.label())
             }
         }
+    }
+
+    /// Renders a clean plain-text message localized to `loc` (never raw JSON).
+    ///
+    /// [`ErrorKind::Internal`] details are always redacted to localized generic copy;
+    /// use [`DomainError::diagnostic`] or `Display` for operator logs and CLI stderr.
+    pub fn render(&self, loc: Locale) -> Cow<'_, str> {
+        if self.0.kind == ErrorKind::Internal {
+            return Cow::Borrowed(CORE_ERR_TEXT.get(loc).internal);
+        }
+        self.render_unredacted(loc)
     }
 
     /// Returns a clean plain-text message using `self.locale`.
@@ -647,6 +705,24 @@ mod tests {
             err.with_locale(Locale::En).user_message(),
             "Key /fast not found"
         );
+    }
+
+    #[test]
+    fn internal_redacts_user_render_and_diagnostic_channel_separates_logs() {
+        let internal = DomainError::internal("sqlite /secret/path/db failed");
+        assert!(!internal.render(Locale::En).contains("/secret/path"));
+        assert!(!internal.render(Locale::Zh).contains("/secret/path"));
+        assert!(!internal.user_message().contains("/secret/path"));
+        assert_eq!(internal.diagnostic(), "sqlite /secret/path/db failed");
+        assert_eq!(internal.to_string(), "sqlite /secret/path/db failed");
+        assert!(!internal.has_diagnostic());
+
+        let diag = DomainError::unavailable("Storage temporarily unavailable")
+            .with_diagnostic("open sqlite: SQLITE_CANTOPEN /data/rachibot.db");
+        assert!(diag.has_diagnostic());
+        assert_eq!(diag.user_message(), "Storage temporarily unavailable");
+        assert!(diag.to_string().contains("SQLITE_CANTOPEN"));
+        assert!(diag.diagnostic().contains("/data/rachibot.db"));
     }
 
     proptest! {

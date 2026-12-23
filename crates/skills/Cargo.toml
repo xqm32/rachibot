@@ -17,7 +17,6 @@ quick-xml.workspace = true
 rb-core.workspace = true
 rb-infra.workspace = true
 rb-store.workspace = true
-reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

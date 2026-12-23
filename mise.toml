@@ -1,6 +1,9 @@
 [tools]
 rust = "1.100.1"
 
+[env]
+_.file = ".env"
+
 [tasks.fmt]
 description = "Check workspace formatting"
 run = "cargo fmt --all -- --check"
@@ -18,9 +21,13 @@ description = "Check dependency advisories, licenses, bans, and unused deps"
 run = "cargo deny --locked check && cargo shear"
 
 [tasks.ci]
-description = "Run full local CI quality gate (fmt, clippy, tests, audit)"
+description = "Run full local CI quality gate (fmt, clippy, rustdoc, tests, audit)"
 depends = ["check", "test", "audit"]
 
 [tasks.release]
-description = "Build LTO-optimized stripped release binary"
+description = "Build fast stripped release binary (LTO off)"
 run = "cargo build --workspace --release --locked"
+
+[tasks.dist]
+description = "Build fat-LTO stripped release binary for distribution"
+run = "cargo build --profile dist --locked --bin rachibot"

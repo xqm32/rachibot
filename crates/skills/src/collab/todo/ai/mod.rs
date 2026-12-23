@@ -9,8 +9,9 @@ use rb_core::time::{SHANGHAI_OFFSET_SECS, unix_secs_to_utc_parts, weekday_from_d
 use rb_core::{Part, Result, locale_text};
 use rb_store::EntryKind;
 
-#[allow(unused_imports)]
-pub(crate) use self::apply::{apply_todo_ai_response, extract_json_object};
+pub(crate) use self::apply::apply_todo_ai_response;
+#[cfg(test)]
+pub(crate) use self::apply::extract_json_object;
 use super::{TodoBoard, load_board, sorted_items};
 use crate::{PromptPatch, SkillContext, SkillId, SkillOutcome};
 

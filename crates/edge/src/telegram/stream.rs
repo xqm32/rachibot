@@ -89,7 +89,7 @@ impl PreviewSink for TgPreviewSink<'_> {
             return;
         }
         if let Err(err) = self.api.send_message(self.target, msg, false, &[]).await {
-            tracing::error!(chat_id = self.target.chat_id, %err, "telegram send error failed");
+            tracing::error!(chat_id = self.target.chat_id, error = %err, "telegram send error failed");
         }
     }
 
@@ -139,7 +139,7 @@ pub(crate) async fn deliver_final_reply(
                     target.without_reply()
                 };
                 if let Err(err) = api.send_photo_url(photo_target, url, "").await {
-                    tracing::warn!(chat_id = target.chat_id, %err, "sendPhotoUrl failed; falling back to text");
+                    tracing::warn!(chat_id = target.chat_id, error = %err, "sendPhotoUrl failed; falling back to text");
                     let _ = api.send_message(photo_target, url, false, &[]).await;
                 }
             }
@@ -206,7 +206,7 @@ async fn deliver_text_chunks(
             .send_message(chunk_target, &body, is_html, row_buttons)
             .await
         {
-            tracing::error!(chat_id = target.chat_id, idx, %err, "telegram send chunk failed");
+            tracing::error!(chat_id = target.chat_id, idx, error = %err, "telegram send chunk failed");
         }
     }
 }

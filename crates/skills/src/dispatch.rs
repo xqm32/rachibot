@@ -246,7 +246,10 @@ async fn run_skill(skill: SkillId, ctx: SkillContext<'_>) -> Result<SkillOutcome
     Box::pin(skill.run(ctx)).instrument(span).await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal skill dispatch helper threads request and locale context"
+)]
 async fn run_skill_with_flags(
     skill: SkillId,
     rt: &Runtime,
@@ -532,7 +535,6 @@ pub async fn complete_todo_callback(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::HashSet;
 

@@ -12,11 +12,11 @@ Designed for single-container cloud deployment with embedded SQLite (WAL, cohere
 
 ```bash
 mise install
-cp .env.example .env
+cp .env.example .env # `mise` loads `.env` automatically
 
 # Inspect read-only SQLite readiness, schema version, and configured capabilities (never creates or mutates DB, never prints secrets)
 cargo run -p rachibot -- doctor
-cargo run -p rachibot -- doctor --json
+cargo run -p rachibot -- doctor --json --strict --integrity
 
 # Execute a single local command or DSL prompt against SQLite
 cargo run -p rachibot -- exec "ping"
@@ -33,7 +33,8 @@ BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
 
 1. Attach a persistent Volume mounted at `/data`.
 2. Set `DB_PATH=/data/rachibot.db` (defaults to `./data/rachibot.db`).
-3. Deploy from the [Dockerfile](Dockerfile) (`FROM scratch` minimal image containing the static `musl` binary `/rachibot` + CA bundle, default `serve` binding dual-stack `[::]:$PORT` (`3000`) for Railway IPv4/IPv6 compatibility, zero shell wrapper). Pass `--build-arg CARGO_PROFILE=dist` for full fat-LTO binary size minimization.
+3. Deploy from the [Dockerfile](Dockerfile) (`FROM scratch` minimal image containing the static `musl` binary `/rachibot` with TLS root certificates compiled in via `webpki-roots`, default `serve` binding dual-stack `[::]:$PORT` (`3000`) for Railway IPv4/IPv6 compatibility, zero shell wrapper). Pass `--build-arg CARGO_PROFILE=dist` for full fat-LTO binary size minimization.
+4. Configure health probes: `/healthz` for lightweight liveness, and `/readyz` for readiness (returns `503` while draining or if SQLite is unreachable).
 
 ### Database & Schema Migrations
 
@@ -43,8 +44,8 @@ BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
 # Run SQLite schema migrations only
 /rachibot migrate --db-path /data/rachibot.db
 
-# Verify DB + runtime capability matrix in container (read-only)
-/rachibot doctor --db-path /data/rachibot.db
+# Verify DB integrity + runtime capability matrix in container (read-only)
+/rachibot doctor --db-path /data/rachibot.db --strict --integrity
 ```
 
 ## DSL Syntax
@@ -72,13 +73,13 @@ Dependencies follow a strictly acyclic 7-crate DAG enforced by Cargo (non-DAG ru
 
 ```text
 crates/
-├── core/      (rb-core)    Zero-I/O ADTs, `locale_text!`, `json_struct!`, `LocaleTable<T>`, deferred `DomainError`, LL(1) DSL, HTML5, DST calendar time, `ui` primitives
+├── core/      (rb-core)    Zero-I/O ADTs, `APP_VERSION`/`APP_USER_AGENT`, safe-by-default `DomainError` redaction, `locale_text!`, `json_struct!`, `LocaleTable<T>`, LL(1) DSL, HTML5, DST calendar time, `ui` primitives
 ├── store/     (rb-store)   SQLite WAL repository (`STRICT` + `WITHOUT ROWID`, dual reader/writer handles, frozen `user_version` migrations, `EntriesCache` / `CacheLookup<T>`, `entries`/`prefs`/`sessions`/`plugin_kv`)
-├── infra/     (rb-infra)   Centralized `Config`, `AsyncDb` bridge, SSRF-guarded `HttpClients`, OTel traces, S3/Memos/Aliyun/Card clients, unified AI providers (`openrouter/`, `deepseek/`, `gemini/`, `opencode.rs`, `transport.rs`), `test-support` (`MockHttpServer`)
-├── skills/    (rb-skills)  Declarative `define_skills!` registry, `dispatch.rs`, `SkillContext`, closed `CallbackAction`, vertical slices (`core/`, `collab/`, `market/`, `geek/`, `dev/`, `gaming/`)
+├── infra/     (rb-infra)   Centralized `Config` (`ShutdownBudget`, `SecretBytes`), `task` (`catch_unwind_logged`, `spawn_blocking_traced`), `AsyncDb`, SSRF-guarded `HttpClients`, OTel traces & panic hook, S3/Memos/Aliyun/Card clients, unified AI providers, `test-support` (`MockHttpServer`)
+├── skills/    (rb-skills)  Declarative `define_skills!` registry (`flags`, `explicit_only`), `dispatch.rs`, `SkillContext`, closed `CallbackAction`, zero direct `reqwest` dep, vertical slices (`core/`, `collab/`, `market/`, `geek/`, `dev/`, `gaming/`)
 ├── engine/    (rb-engine)  Streaming-first pipeline (`run_stream`), `OpenCode` route isolation, `prepare`, `eval`, `plan`, single-flight Memos detach `race`, `RandomState`/GCRA/LRU `guards`
-├── edge/      (rb-edge)    Axum + Hyper HTTP/SSE with dual-stack `[::]` bind & bounded graceful drain, Telegram & Discord adapters, shared `common.rs` (`PreviewSink`, `spawn_guarded`, `Backoff`), multi-surface `render/` (`qq`, `telegram`, `discord`, `table`)
-└── rachibot/  (rachibot)   CLI binary (`serve`, `bot`, `exec`, `migrate`, `doctor`), MiMalloc, integration & architecture tests
+├── edge/      (rb-edge)    Axum + Hyper HTTP/SSE with dual-stack `[::]` bind, `/healthz` + `/readyz`, `x-request-id`, bounded graceful drain, Telegram & Discord adapters, shared `common.rs` (`PreviewSink`, `spawn_guarded`, `Backoff`), multi-surface `render/`
+└── rachibot/  (rachibot)   CLI binary (`serve`, `bot`, `exec`, `migrate`, `doctor`), MiMalloc, CLI/integration/architecture tests
 ```
 
 ### Extending i18n Languages
@@ -94,7 +95,7 @@ Every crate and module owns its own co-located user-facing copy via `locale_text
 
 ## Environment Variables
 
-See [`.env.example`](.env.example) for a ready-to-copy template.
+See [`.env.example`](.env.example) for a ready-to-copy template (verified against `crates/infra/src/config.rs` by `architecture.rs`).
 
 | Variable | Description | Default |
 |---|---|---|
@@ -105,14 +106,16 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `LOG_FORMAT` | Log format (`auto` = compact on TTY / JSON when piped, or force `pretty`/`json`) | `auto` |
 | `TOKIO_WORKER_THREADS` | `0` = single-threaded `current_thread` runtime; `>0` = multi-thread workers | `0` |
 | `OPENROUTER_API_KEY` | OpenRouter API key | — |
+| `OPENROUTER_BASE_URL` | OpenRouter API base URL override | `https://openrouter.ai/api/v1` |
 | `DEEPSEEK_API_KEY` | Official DeepSeek API key | — |
 | `DEEPSEEK_BASE_URL` | Official DeepSeek API base URL override | `https://api.deepseek.com` |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Google AI Studio key (fallback `GEMINI_API_KEY` / `GOOGLE_API_KEY`) | — |
 | `GOOGLE_GENAI_API_VERSION` | Gemini API version | `v1beta` |
+| `GEMINI_BASE_URL` / `GOOGLE_GENAI_BASE_URL` | Gemini base URL override (`GEMINI_BASE_URL` takes precedence) | — |
 | `OPENCODE_URL` / `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server base URL & Basic auth password | — |
 | `OPENCODE_TIMEOUT_SECS` | Per-task timeout in seconds for OpenCode runs (clamped `10`–`86400`) | `3600` |
 | `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` | — |
-| `ADMIN_USER_IDS` | Comma-separated user IDs allowed to run admin mutations (`set`/`del`/rollback, `balance`/`logs`, cross-user `vote #force`) | open when unset |
+| `ADMIN_USER_IDS` | Comma-separated admin user IDs (Discord uses `dc_<user_id>`) gating `set`/`del`/rollback, `credits`/`balance`, `logs`/`log`, `piovision force`, cross-user `vote #force`, and unrecorded `/xm` Bearer auth; pair with `API_TOKEN` when exposing HTTP `POST /` | open when unset |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check | — |
 | `SHUTDOWN_TIMEOUT_SECS` | Default graceful drain budget in seconds on `SIGINT`/`SIGTERM` | `8` |
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | Railway platform draining window override (`0` skips HTTP grace period) | — |
@@ -123,8 +126,8 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `MEMOS_URL` / `MEMOS_TOKEN` | Memos instance URL & Bearer token | — |
 | `GITHUB_TOKEN` | GitHub PAT token | — |
 | `LOL_API_TOKEN` | Optional LOL esports match API token | — |
-| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_FORCE_PATH_STYLE` | Main S3 bucket for generated images (`S3_REGION` defaults to `auto`) | — |
-| `LOGS_S3_ACCESS_KEY_ID`, `LOGS_S3_SECRET_ACCESS_KEY`, `LOGS_S3_BUCKET`, `LOGS_S3_ENDPOINT`, `LOGS_S3_REGION`, `LOGS_S3_FORCE_PATH_STYLE` | Logs S3 bucket (`LOGS_S3_REGION` defaults to `auto`) | — |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_FORCE_PATH_STYLE` | Main S3 bucket for generated images (`S3_REGION` defaults to `auto`; `S3_FORCE_PATH_STYLE` auto-detects when unset) | — |
+| `LOGS_S3_ACCESS_KEY_ID`, `LOGS_S3_SECRET_ACCESS_KEY`, `LOGS_S3_BUCKET`, `LOGS_S3_ENDPOINT`, `LOGS_S3_REGION`, `LOGS_S3_FORCE_PATH_STYLE` | Logs S3 bucket (`LOGS_S3_REGION` defaults to `auto`; `LOGS_S3_FORCE_PATH_STYLE` auto-detects when unset) | — |
 | `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `ALIBABA_CLOUD_SECURITY_TOKEN` | Alibaba Cloud BSS credentials (`ly` / `yy` / `💰💰`) | — |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_EXPORTER`, `OTEL_SERVICE_NAME`, `OTEL_SERVICE_VERSION`, `OTEL_SDK_DISABLED` | Optional OpenTelemetry traces export (`http/protobuf`, disabled when unset) | — |
 
@@ -133,6 +136,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --lib --bins --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo test --doc --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked

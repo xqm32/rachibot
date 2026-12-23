@@ -10,11 +10,21 @@ docs
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+# Do not add explicit `[[test]]` entries in Cargo.toml while crates/*/tests is excluded.
+crates/*/tests
 Dockerfile*
 README.md
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md
 AGENTS.md
 CLAUDE.md
 LICENSE
+clippy.toml
+rustfmt.toml
+rust-toolchain.toml
+.env.example
 deny.toml
 mise.toml
 .DS_Store

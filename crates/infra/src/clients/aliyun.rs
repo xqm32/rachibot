@@ -181,7 +181,6 @@ pub async fn query_account_balance(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

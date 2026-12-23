@@ -63,6 +63,44 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Redacted, zeroized fixed-size byte array for derived cryptographic keys.
+///
+/// `Debug` always prints `"[REDACTED]"`; `PartialEq` is omitted to avoid accidental
+/// non-constant-time comparisons.
+#[derive(Clone)]
+pub struct SecretBytes<const N: usize>(Zeroizing<[u8; N]>);
+
+impl<const N: usize> SecretBytes<N> {
+    /// Wraps raw key bytes in a zeroizing, redacted container.
+    #[must_use]
+    pub fn new(bytes: [u8; N]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Exposes the underlying secret byte slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl<const N: usize> fmt::Debug for SecretBytes<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+/// Derived graceful-shutdown budgets so sub-tasks finish before outer drain deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownBudget {
+    pub http_drain: Duration,
+    pub task_drain: Duration,
+    pub memo_patch: Duration,
+    pub gateway_close: Duration,
+    pub db_checkpoint: Duration,
+    pub otel_flush: Duration,
+}
+
 /// Output format for structured `tracing_subscriber` logs (`LOG_FORMAT`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogFormat {
@@ -136,6 +174,42 @@ impl ServerConfig {
             Some(0) => (Duration::ZERO, true),
             Some(secs) => (Duration::from_secs(secs), false),
             None => (Duration::from_secs(self.shutdown_timeout_secs), false),
+        }
+    }
+
+    /// Computes consistent sub-budgets so memo `PATCH` requests and gateway close frames finish inside
+    /// `task_drain` and before DB checkpointing.
+    #[must_use]
+    pub fn shutdown_budget(&self) -> ShutdownBudget {
+        let (total_drain, is_zero_drain) = self.effective_shutdown_budget();
+        if is_zero_drain {
+            return ShutdownBudget {
+                http_drain: Duration::ZERO,
+                task_drain: Duration::from_millis(1500),
+                memo_patch: Duration::from_millis(1200),
+                gateway_close: Duration::from_millis(1200),
+                db_checkpoint: Duration::from_secs(1),
+                otel_flush: Duration::from_secs(1),
+            };
+        }
+        let db_checkpoint = Duration::from_secs(1).min(total_drain / 2);
+        let task_drain = if total_drain >= Duration::from_secs(5) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(2).min(total_drain.saturating_sub(db_checkpoint))
+        };
+        let post_http = task_drain.saturating_add(db_checkpoint);
+        let http_drain = total_drain.saturating_sub(post_http);
+        let memo_patch = Duration::from_millis(1200).min(task_drain);
+        let gateway_close = Duration::from_millis(1500).min(task_drain);
+        let otel_flush = Duration::from_millis(1500).min(total_drain.max(Duration::from_secs(1)));
+        ShutdownBudget {
+            http_drain,
+            task_drain,
+            memo_patch,
+            gateway_close,
+            db_checkpoint,
+            otel_flush,
         }
     }
 }
@@ -454,7 +528,7 @@ impl<F: Fn(&str) -> Option<String>> Env<'_, F> {
 impl Config {
     /// Loads configuration from process environment variables.
     #[must_use]
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_methods, reason = "centralized environment reader")]
     pub fn from_env() -> Self {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
@@ -489,7 +563,18 @@ impl Config {
         };
 
         let port = env.parse_or("PORT", 3000u16);
-        let log_level = env.opt("LOG_LEVEL").unwrap_or_else(|| "info".to_string());
+        let log_level = match env.opt("LOG_LEVEL") {
+            None => "info".to_string(),
+            Some(raw) => {
+                if raw.parse::<tracing_subscriber::filter::Targets>().is_err() {
+                    env.warnings
+                        .push(format!("invalid LOG_LEVEL={raw:?}; using info"));
+                    "info".to_string()
+                } else {
+                    raw
+                }
+            }
+        };
         let log_format = match env.get("LOG_FORMAT") {
             raw if raw.is_empty() => LogFormat::Auto,
             raw => LogFormat::parse(&raw).unwrap_or_else(|| {
@@ -532,10 +617,10 @@ impl Config {
             .unwrap_or_else(|| "rachibot".to_string());
         let otel_service_version = env
             .opt("OTEL_SERVICE_VERSION")
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            .unwrap_or_else(|| rb_core::APP_VERSION.to_string());
 
         let bind_addr = env.opt("BIND_ADDR");
-        let admin_user_ids = env
+        let admin_user_ids: Vec<String> = env
             .get("ADMIN_USER_IDS")
             .split(',')
             .map(str::trim)
@@ -550,21 +635,28 @@ impl Config {
 
         let opencode_timeout_secs = match env.get("OPENCODE_TIMEOUT_SECS") {
             raw if raw.is_empty() => DEFAULT_OPENCODE_TIMEOUT_SECS,
-            raw => raw.parse::<u64>().ok().map_or_else(
-                || {
+            raw => match raw.parse::<u64>() {
+                Err(_) => {
                     env.warnings.push(format!(
                         "invalid OPENCODE_TIMEOUT_SECS={raw:?}; using {DEFAULT_OPENCODE_TIMEOUT_SECS}"
                     ));
                     DEFAULT_OPENCODE_TIMEOUT_SECS
-                },
-                |secs| {
-                    if secs == 0 {
-                        DEFAULT_OPENCODE_TIMEOUT_SECS
-                    } else {
-                        secs
-                    }
-                },
-            ),
+                }
+                Ok(0) => DEFAULT_OPENCODE_TIMEOUT_SECS,
+                Ok(secs) if secs < MIN_OPENCODE_TIMEOUT_SECS => {
+                    env.warnings.push(format!(
+                        "OPENCODE_TIMEOUT_SECS={secs} below minimum; clamping to {MIN_OPENCODE_TIMEOUT_SECS}"
+                    ));
+                    MIN_OPENCODE_TIMEOUT_SECS
+                }
+                Ok(secs) if secs > MAX_OPENCODE_TIMEOUT_SECS => {
+                    env.warnings.push(format!(
+                        "OPENCODE_TIMEOUT_SECS={secs} above maximum; clamping to {MAX_OPENCODE_TIMEOUT_SECS}"
+                    ));
+                    MAX_OPENCODE_TIMEOUT_SECS
+                }
+                Ok(secs) => secs,
+            },
         };
 
         let cer = {
@@ -616,6 +708,45 @@ impl Config {
         };
         let api_token = Secret::new(env.first(&["API_TOKEN", "RACHIBOT_API_TOKEN"]));
 
+        if !admin_user_ids.is_empty() && api_token.is_empty() {
+            env.warnings.push(
+                "ADMIN_USER_IDS is set while API_TOKEN is empty; HTTP POST / callers can spoof admin qq IDs".to_string(),
+            );
+        }
+        let s3_partial = !s3.configured()
+            && (!s3.access_key_id.is_empty()
+                || !s3.secret_access_key.is_empty()
+                || !s3.bucket.is_empty()
+                || !s3.endpoint.is_empty());
+        if s3_partial {
+            env.warnings.push(
+                "S3 configuration is incomplete (need S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET)".to_string(),
+            );
+        }
+        let logs_s3_partial = !logs_s3.configured()
+            && (!logs_s3.access_key_id.is_empty()
+                || !logs_s3.secret_access_key.is_empty()
+                || !logs_s3.bucket.is_empty()
+                || !logs_s3.endpoint.is_empty());
+        if logs_s3_partial {
+            env.warnings.push(
+                "LOGS_S3 configuration is incomplete (need LOGS_S3_ACCESS_KEY_ID, LOGS_S3_SECRET_ACCESS_KEY, LOGS_S3_BUCKET)".to_string(),
+            );
+        }
+        if memos.url.is_empty() != memos.token.is_empty() {
+            env.warnings.push(
+                "Memos configuration is incomplete (set both MEMOS_URL and MEMOS_TOKEN)"
+                    .to_string(),
+            );
+        }
+        if integrations.aliyun_access_key_id.is_empty()
+            != integrations.aliyun_access_key_secret.is_empty()
+        {
+            env.warnings.push(
+                "Alibaba Cloud configuration is incomplete (set both ALIBABA_CLOUD_ACCESS_KEY_ID and ALIBABA_CLOUD_ACCESS_KEY_SECRET)".to_string(),
+            );
+        }
+
         Self {
             server: ServerConfig {
                 port,
@@ -659,6 +790,8 @@ mod tests {
         env_map.insert("RACHIBOT_API_TOKEN", "api-tok");
         env_map.insert("MEMOS_URL", "https://memos.example.com///");
         env_map.insert("ALIBABA_CLOUD_ACCESS_KEY_Id", " ak-id ");
+        env_map.insert("MEMOS_TOKEN", "memos-tok");
+        env_map.insert("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ak-sec");
         env_map.insert("RATE_LIMIT_PER_MIN", "-5");
         env_map.insert("LOG_FORMAT", "json");
         env_map.insert("OTEL_SERVICE_NAME", "my-bot");
@@ -782,6 +915,26 @@ mod tests {
         let zero = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
         assert_eq!(zero.providers.opencode_timeout(), Duration::from_secs(3600));
 
+        env_map.insert("OPENCODE_TIMEOUT_SECS", "3");
+        let clamped_low = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(clamped_low.providers.opencode_timeout_secs, 10);
+        assert!(
+            clamped_low
+                .warnings
+                .iter()
+                .any(|w| w.contains("OPENCODE_TIMEOUT_SECS"))
+        );
+
+        env_map.insert("OPENCODE_TIMEOUT_SECS", "200000");
+        let clamped_high = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(clamped_high.providers.opencode_timeout_secs, 86_400);
+        assert!(
+            clamped_high
+                .warnings
+                .iter()
+                .any(|w| w.contains("OPENCODE_TIMEOUT_SECS"))
+        );
+
         let too_low = ProvidersConfig {
             opencode_timeout_secs: 3,
             ..Default::default()
@@ -798,6 +951,56 @@ mod tests {
             ProvidersConfig::default().opencode_timeout(),
             Duration::from_secs(3600)
         );
+    }
+
+    #[test]
+    fn hazard_warnings_and_shutdown_budget_invariants() {
+        let hazard_map = HashMap::from([
+            ("ADMIN_USER_IDS", "12345"),
+            ("LOG_LEVEL", "not=valid=filter[unclosed"),
+            ("S3_BUCKET", "orphan-bucket"),
+            ("LOGS_S3_ENDPOINT", "https://orphan.example.com"),
+            ("MEMOS_URL", "https://memos.example.com"),
+            ("ALIBABA_CLOUD_ACCESS_KEY_ID", "orphan-ak"),
+        ]);
+        let cfg = Config::from_lookup(|k| hazard_map.get(k).map(|v| (*v).to_string()));
+        assert_eq!(cfg.server.log_level, "info");
+        assert!(cfg.warnings.iter().any(|w| w.contains("ADMIN_USER_IDS")));
+        assert!(cfg.warnings.iter().any(|w| w.contains("LOG_LEVEL")));
+        assert!(cfg.warnings.iter().any(|w| w.contains("S3 configuration")));
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains("LOGS_S3 configuration"))
+        );
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains("Memos configuration"))
+        );
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains("Alibaba Cloud configuration"))
+        );
+
+        for secs in [0u64, 2, 5, 8, 10, 30] {
+            let srv = ServerConfig {
+                railway_draining_secs: Some(secs),
+                ..Default::default()
+            };
+            let b = srv.shutdown_budget();
+            assert!(b.task_drain >= b.memo_patch);
+            assert!(b.task_drain >= b.gateway_close);
+            if secs > 0 {
+                assert!(
+                    b.http_drain + b.task_drain + b.db_checkpoint <= Duration::from_secs(secs),
+                    "budget exceeded for {secs}s: {b:?}"
+                );
+            } else {
+                assert_eq!(b.http_drain, Duration::ZERO);
+            }
+        }
     }
 
     #[test]

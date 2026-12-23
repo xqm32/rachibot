@@ -16,7 +16,11 @@ use crate::discord::types::{DcSentMessage, GatewayBotResp};
 use rb_infra::{HttpClients, read_bytes_limited_for, resolve_mime_type};
 
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
-const DISCORD_UA: &str = "DiscordBot (https://github.com/xqm32/rachibot, 3.0.0)";
+const DISCORD_UA: &str = concat!(
+    "DiscordBot (https://github.com/xqm32/rachibot, ",
+    env!("CARGO_PKG_VERSION"),
+    ")"
+);
 const MAX_DISCORD_RESP_BYTES: usize = 12 << 20;
 const DISCORD_API_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCORD_FILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -770,7 +774,10 @@ impl DiscordApi {
         Ok((data, mime))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal Discord multipart upload helper mirrors REST parameters"
+    )]
     async fn send_multipart_file(
         &self,
         method: reqwest::Method,
@@ -1027,7 +1034,6 @@ pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value>
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use rb_infra::test_support::{MockHttpServer, MockResponse, shared_http};
@@ -1131,5 +1137,50 @@ mod tests {
         assert!(req.body.contains("\"attachments\""), "body={}", req.body);
         assert!(req.body.contains("\"card.webp\""), "body={}", req.body);
         assert!(req.body.contains("RIFFwebp"), "body={}", req.body);
+    }
+
+    #[tokio::test]
+    async fn send_message_429_retry_and_allowed_mentions_and_defer_edit() {
+        let server = MockHttpServer::spawn_sequence(vec![
+            MockResponse::status(
+                429,
+                "Too Many Requests",
+                "application/json",
+                r#"{"retry_after":0.01}"#,
+            ),
+            MockResponse::json(r#"{"id":"m1","channel_id":"c1"}"#),
+            MockResponse::json("{}"),
+            MockResponse::json("{}"),
+        ])
+        .await
+        .unwrap();
+        let api =
+            DiscordApi::new("secret-bot-token", shared_http().unwrap()).with_api_base(server.url());
+        let sent = api
+            .send_message("c1", Some("orig"), "hello @everyone", &[], &[])
+            .await
+            .unwrap();
+        assert_eq!(sent, "m1");
+        api.defer_interaction("int1", "tok1", false).await.unwrap();
+        api.edit_interaction_original("app1", "tok1", "updated", &[], &[])
+            .await
+            .unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].path(), "/channels/c1/messages");
+        assert_eq!(reqs[1].path(), "/channels/c1/messages");
+        let send_body: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(
+            send_body["allowed_mentions"]["parse"],
+            serde_json::json!([])
+        );
+        assert!(
+            reqs[2]
+                .path()
+                .starts_with("/interactions/int1/tok1/callback")
+        );
+        assert_eq!(reqs[3].method(), "PATCH");
+        assert_eq!(reqs[3].path(), "/webhooks/app1/tok1/messages/@original");
     }
 }

@@ -46,7 +46,8 @@ impl Bar {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            clippy::cast_precision_loss
+            clippy::cast_precision_loss,
+            reason = "progress bar ratio is clamped to 0.0..=1.0 before scaling to bar width"
         )]
         let filled = ((clamped * width as f64).round() as usize).min(width);
         Self { filled, width }
@@ -80,7 +81,10 @@ pub fn bar(ratio: f64, width: usize) -> String {
 pub fn compact_count(loc: Locale, n: i64) -> String {
     let abs = n.unsigned_abs();
     let sign = if n < 0 { "-" } else { "" };
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "display formatting rounds large counts to one decimal"
+    )]
     if TEXT.get(loc).use_cjk_units {
         if abs >= 99_995_000 {
             return format!("{sign}{:.1}亿", abs as f64 / 100_000_000.0);
@@ -97,7 +101,10 @@ pub fn compact_count(loc: Locale, n: i64) -> String {
 pub fn compact_metric(n: i64) -> String {
     let abs = n.unsigned_abs();
     let sign = if n < 0 { "-" } else { "" };
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "display formatting rounds large counts to one decimal"
+    )]
     if abs >= 999_950 {
         format!("{sign}{:.1}m", abs as f64 / 1_000_000.0)
     } else if abs >= 1_000 {

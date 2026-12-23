@@ -225,7 +225,10 @@ async fn stream_single_target(
                 text.push_str(&chunk);
             }
             Ok(ProviderEvent::Image(img)) => {
-                upload_handles.push(tokio::spawn(upload_single_image(Arc::clone(rt), img)));
+                use tracing::Instrument as _;
+                upload_handles.push(tokio::spawn(
+                    upload_single_image(Arc::clone(rt), img).in_current_span(),
+                ));
             }
             Ok(ProviderEvent::Usage(u)) => {
                 usage.input_tokens = usage.input_tokens.max(u.input_tokens);
@@ -400,7 +403,7 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result
                 judge_usage = j_out.usage;
             }
             Err(err) => {
-                tracing::warn!(judge = %judge_label, %err, "versus judge failed");
+                tracing::warn!(judge = %judge_label, error = %err, "versus judge failed");
             }
         }
     }
@@ -537,7 +540,7 @@ async fn persist_turn_state(rt: &Runtime, input: PersistTurnInput<'_>) {
         match rb_store::SessionsRepo::prepare_turn_json(&turn) {
             Ok(json) => json,
             Err(err) => {
-                tracing::warn!(%err, qq = %qq, "serialize turn state failed");
+                tracing::warn!(error = %err, qq = %qq, "serialize turn state failed");
                 None
             }
         }
@@ -570,6 +573,84 @@ async fn persist_turn_state(rt: &Runtime, input: PersistTurnInput<'_>) {
         })
         .await
     {
-        tracing::warn!(%err, "persist turn state failed");
+        tracing::warn!(error = %err, "persist turn state failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_core::dsl::TagSet;
+    use rb_core::{Locale, Target};
+    use rb_infra::config::{Config, Secret};
+    use rb_infra::test_support::{MockHttpServer, MockResponse, runtime_with_config};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn versus_fanout_partial_failure_and_judge_verdict() {
+        let srv = MockHttpServer::spawn_handler(|_, req| {
+            if req.body.contains("\"model\":\"model-bad\"") {
+                MockResponse::status(
+                    500,
+                    "Internal Server Error",
+                    "application/json",
+                    r#"{"error":{"message":"boom"}}"#,
+                )
+            } else if req.body.contains("\"model\":\"judge-model\"") {
+                MockResponse::json(r#"{"choices":[{"message":{"content":"Winner: model-good"}}]}"#)
+            } else {
+                MockResponse::json(r#"{"choices":[{"message":{"content":"Good answer"}}]}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.openrouter_api_key = Secret::from("or-key");
+        cfg.providers.openrouter_base_url = srv.url().to_string();
+        let rt = runtime_with_config(cfg).unwrap();
+
+        let user_msg = Message {
+            role: Role::User,
+            parts: smallvec![Part::text("Compare A vs B")],
+        };
+        let plan = ExecutionPlan::Standard(Box::new(crate::plan::StandardPlan {
+            qq: "u1".to_string(),
+            group: String::new(),
+            locale: Locale::En,
+            target: Target::parse("openrouter/model-good").unwrap(),
+            image_opts: None,
+            jev_rule_yaml: None,
+            versus: vec![
+                Target::parse("openrouter/model-good-2").unwrap(),
+                Target::parse("openrouter/model-bad").unwrap(),
+            ],
+            judge: Some(Target::parse("openrouter/judge-model").unwrap()),
+            effective_tags: TagSet::new(),
+            instructions: Arc::from([]),
+            all_messages: Arc::from([user_msg.clone()]),
+            turn_messages: vec![user_msg],
+            raw_msg: "Compare A vs B".to_string(),
+            raw_ref: String::new(),
+            judge_question: "Compare A vs B".to_string(),
+            want_memo: false,
+            skip_context: true,
+            explicit_len: None,
+            clear_epoch: 0,
+            post_process: None,
+        }));
+
+        let (tx, mut rx) = mpsc::channel(8);
+        stream_ai_plan(rt, plan, tx).await;
+        let ev = rx.recv().await.unwrap().unwrap();
+        match ev {
+            TurnEvent::Done(reply) => {
+                let text = reply.plain_text();
+                assert!(text.contains("Good answer"), "got: {text}");
+                assert!(text.contains("boom"), "got: {text}");
+                assert!(text.contains("Winner: model-good"), "got: {text}");
+            }
+            other => panic!("expected Done event, got {other:?}"),
+        }
     }
 }

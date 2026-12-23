@@ -81,7 +81,7 @@ impl<'a> SessionsRepo<'a> {
             match serde_json::from_str::<Vec<Message>>(&raw) {
                 Ok(turn) => out.extend(turn),
                 Err(err) => {
-                    tracing::warn!(qq = session.qq, group = session.group, %err, "skipping corrupt context turn");
+                    tracing::warn!(qq = session.qq, group = session.group, error = %err, "skipping corrupt context turn");
                 }
             }
         }
@@ -154,7 +154,10 @@ impl<'a> SessionsRepo<'a> {
     }
 
     /// Atomically persists optional explicit context length, pre-serialized turn JSON, and usage stats.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "atomic turn-state persistence API mirrors SQLite columns"
+    )]
     pub fn persist_turn_state_json(
         &self,
         session: SessionKey<'_>,
@@ -185,7 +188,10 @@ impl<'a> SessionsRepo<'a> {
 
     /// Atomically persists turn state only if `session` was not cleared since `expected_clear_epoch`.
     /// Usage metrics are always recorded even if history resurrection was skipped.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "atomic turn-state persistence API mirrors SQLite columns"
+    )]
     pub fn persist_turn_state_json_guarded(
         &self,
         session: SessionKey<'_>,
@@ -225,7 +231,10 @@ impl<'a> SessionsRepo<'a> {
 
     /// Atomically persists optional explicit context length, conversation turn, and usage stats
     /// in a single `BEGIN IMMEDIATE` transaction (pre-serializing JSON before locking SQLite).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "atomic turn-state persistence API mirrors SQLite columns"
+    )]
     pub fn persist_turn_state(
         &self,
         session: SessionKey<'_>,

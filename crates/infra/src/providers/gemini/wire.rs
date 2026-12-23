@@ -236,7 +236,7 @@ struct GeminiInlineDataIn<'a> {
 
 json_struct! {
     #[serde(rename_all = "camelCase")]
-    #[allow(clippy::struct_field_names)]
+    #[allow(clippy::struct_field_names, reason = "matches Gemini usageMetadata JSON schema")]
     struct GeminiUsageMetadata {
         prompt_token_count: u64,
         candidates_token_count: u64,
@@ -542,7 +542,6 @@ pub(super) fn classify_finish_reason(reason: &str) -> DomainError {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

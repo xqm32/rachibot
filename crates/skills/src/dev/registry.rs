@@ -612,7 +612,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn decodes_nullable_pypi_and_crates_metadata() {
         let pypi: super::PyPiResp = serde_json::from_str(
             r#"{"info":{"name":"demo","version":"1.0.0","summary":null,"license":null,"home_page":null,"package_url":"https://pypi.org/project/demo/"}}"#,

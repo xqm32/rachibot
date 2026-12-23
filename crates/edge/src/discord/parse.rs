@@ -464,7 +464,6 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::discord::types::{DcCommandOption, DcInteractionData};

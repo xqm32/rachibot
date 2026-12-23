@@ -4,6 +4,7 @@
 //! `GetObject`, `PutObject`, and query-string `PresignGet`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +21,9 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tracing::Instrument as _;
 use url::Url;
+use zeroize::Zeroizing;
 
-use crate::config::S3Config;
+use crate::config::{S3Config, SecretBytes};
 use crate::http::{
     map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited_for,
     read_bytes_prefix, service_not_configured,
@@ -40,14 +42,24 @@ pub struct ObjectInfo {
     pub size: i64,
 }
 
-type DailyKeyCache = Option<(String, String, [u8; 32])>;
+type DailyKeyCache = Option<(String, String, SecretBytes<32>)>;
 
 /// Thin S3-compatible object storage adapter.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Client {
     cfg: S3Config,
     http: Client,
     signing_key_cache: Arc<Mutex<DailyKeyCache>>,
+}
+
+impl fmt::Debug for S3Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_cached_signing_key = self.signing_key_cache.lock().is_some();
+        f.debug_struct("S3Client")
+            .field("cfg", &self.cfg)
+            .field("has_cached_signing_key", &has_cached_signing_key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl S3Client {
@@ -237,24 +249,24 @@ impl S3Client {
         )
     }
 
-    fn cached_signing_key(&self, date_stamp: &str, region: &str) -> Result<[u8; 32]> {
+    fn cached_signing_key(&self, date_stamp: &str, region: &str) -> Result<SecretBytes<32>> {
         {
             let guard = self.signing_key_cache.lock();
             if let Some((d, r, key)) = guard.as_ref()
                 && d == date_stamp
                 && r == region
             {
-                return Ok(*key);
+                return Ok(key.clone());
             }
         }
-        let derived = derive_signing_key(
+        let derived = SecretBytes::new(*derive_signing_key(
             self.cfg.secret_access_key.as_str(),
             date_stamp,
             region,
             "s3",
-        )?;
+        )?);
         *self.signing_key_cache.lock() =
-            Some((date_stamp.to_string(), region.to_string(), derived));
+            Some((date_stamp.to_string(), region.to_string(), derived.clone()));
         Ok(derived)
     }
 
@@ -270,7 +282,7 @@ impl S3Client {
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashed_request}");
         let signing_key = self.cached_signing_key(date_stamp, region)?;
         Ok(encode_hex_lower(&hmac_sha256(
-            &signing_key,
+            signing_key.as_slice(),
             string_to_sign.as_bytes(),
         )?))
     }
@@ -684,14 +696,14 @@ fn derive_signing_key(
     date_stamp: &str,
     region: &str,
     service: &str,
-) -> Result<[u8; 32]> {
-    let mut k_secret = Vec::with_capacity(4 + secret.len());
+) -> Result<Zeroizing<[u8; 32]>> {
+    let mut k_secret = Zeroizing::new(Vec::with_capacity(4 + secret.len()));
     k_secret.extend_from_slice(b"AWS4");
     k_secret.extend_from_slice(secret.as_bytes());
-    let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
-    hmac_sha256(&k_service, b"aws4_request")
+    let k_date = Zeroizing::new(hmac_sha256(&k_secret, date_stamp.as_bytes())?);
+    let k_region = Zeroizing::new(hmac_sha256(&*k_date, region.as_bytes())?);
+    let k_service = Zeroizing::new(hmac_sha256(&*k_region, service.as_bytes())?);
+    Ok(Zeroizing::new(hmac_sha256(&*k_service, b"aws4_request")?))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -763,7 +775,6 @@ fn parse_list_objects_xml(xml_bytes: &[u8]) -> Result<ListBucketResultXml> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -798,7 +809,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: None,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         let url = client
             .presign_get("img/abc.png", Duration::from_secs(3600))
@@ -820,7 +831,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: None,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         assert_eq!(
             tigris.object_url("img/a:b c~d.png").unwrap().as_str(),
@@ -848,7 +859,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: None,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         assert_eq!(
             pre_vhost.object_url("img/abc.png").unwrap().as_str(),
@@ -865,7 +876,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: Some(true),
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         assert_eq!(
             forced_path.object_url("img/abc.png").unwrap().as_str(),
@@ -885,7 +896,7 @@ mod tests {
                 region: "us-east-1".to_string(),
                 force_path_style: None,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         let url = Url::parse("https://examplebucket.s3.amazonaws.com/test.txt").unwrap();
         let headers = client
@@ -932,7 +943,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: None,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         client
             .put("img/hero.png", Bytes::from_static(b"pngbytes"), "image/png")
@@ -977,7 +988,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: Some(true),
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         let (url, append_bucket) = client.build_base_url().unwrap();
         assert_eq!(url.as_str(), "https://assets.r2.example.com/");
@@ -996,7 +1007,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style: None,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         );
         assert_eq!(aws_auto.region(), "us-east-1");
         assert_eq!(
@@ -1020,7 +1031,7 @@ mod tests {
                 region: "auto".to_string(),
                 force_path_style,
             },
-            Client::new(),
+            crate::test_support::shared_http().unwrap().trusted,
         )
     }
 
@@ -1186,5 +1197,18 @@ mod tests {
         let html_err =
             map_s3_status_error("S3 GetObject", 502, html).with_locale(rb_core::Locale::En);
         assert!(!html_err.user_message().contains("internal-ip"));
+    }
+
+    #[test]
+    fn s3_client_debug_redacts_cached_signing_key() {
+        let client = test_s3_client("assets", "https://r2.example.com", None);
+        let key = client.cached_signing_key("20261223", "auto").unwrap();
+        let key_hex = encode_hex_lower(key.as_slice());
+        let rendered = format!("{client:?}");
+        assert!(rendered.contains("has_cached_signing_key: true"));
+        assert!(!rendered.contains("wJalrXUtnFEMI"));
+        assert!(!rendered.contains(&key_hex));
+        assert!(!rendered.contains(&format!("{:?}", key.as_slice())));
+        assert_eq!(format!("{key:?}"), "\"[REDACTED]\"");
     }
 }

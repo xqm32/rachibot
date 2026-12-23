@@ -67,21 +67,56 @@ impl TelemetryGuard {
         self.provider.is_some()
     }
 
-    /// Flushes pending spans with a bounded timeout on a blocking worker so single-threaded
+    /// Flushes pending spans with the default bounded timeout on a blocking worker.
+    pub async fn shutdown(self) {
+        self.shutdown_with_timeout(OTEL_SHUTDOWN_TIMEOUT).await;
+    }
+
+    /// Flushes pending spans within `timeout` on a blocking worker so single-threaded
     /// runtimes (`TOKIO_WORKER_THREADS=0`) cannot deadlock during shutdown.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown_with_timeout(mut self, timeout: Duration) {
         OTEL_ACTIVE.store(false, Ordering::Release);
         let Some(provider) = self.provider.take() else {
             return;
         };
-        let _ = tokio::time::timeout(
-            OTEL_SHUTDOWN_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                let _ = provider.shutdown();
-            }),
+        match tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || provider.shutdown()),
         )
-        .await;
+        .await
+        {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                tracing::warn!(error = %err, "opentelemetry tracer provider shutdown error");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "opentelemetry shutdown worker join failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "opentelemetry tracer provider shutdown timed out"
+                );
+            }
+        }
     }
+}
+
+fn install_panic_hook_once() {
+    static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+    PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("unnamed");
+            let location = info
+                .location()
+                .map_or_else(|| "unknown".to_string(), ToString::to_string);
+            let panic = rb_core::panic_payload_message(info.payload());
+            tracing::error!(thread = thread_name, location = %location, panic, "panic occurred");
+            prev(info);
+        }));
+    });
 }
 
 fn fmt_layer<S>(use_json: bool) -> Box<dyn Layer<S> + Send + Sync>
@@ -157,6 +192,7 @@ fn init_fmt_only(use_json: bool, targets: Targets) -> TelemetryGuard {
 ///
 /// Must be called inside a Tokio runtime context when `enable_otel` is `true`.
 pub fn init_tracing(server: &ServerConfig, enable_otel: bool) -> TelemetryGuard {
+    install_panic_hook_once();
     let targets = server
         .log_level
         .trim()
@@ -175,10 +211,12 @@ pub fn init_tracing(server: &ServerConfig, enable_otel: bool) -> TelemetryGuard 
     let client = match build_otel_client() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!(
-                "WARN: OpenTelemetry HTTP client init failed; falling back to fmt-only logs: {err}"
+            let guard = init_fmt_only(use_json, targets);
+            tracing::warn!(
+                error = %err,
+                "OpenTelemetry HTTP client init failed; falling back to fmt-only logs"
             );
-            return init_fmt_only(use_json, targets);
+            return guard;
         }
     };
 
@@ -212,10 +250,12 @@ pub fn init_tracing(server: &ServerConfig, enable_otel: bool) -> TelemetryGuard 
             }
         }
         Err(err) => {
-            eprintln!(
-                "WARN: OpenTelemetry traces init failed; falling back to fmt-only logs: {err}"
+            let guard = init_fmt_only(use_json, targets);
+            tracing::warn!(
+                error = %err,
+                "OpenTelemetry traces init failed; falling back to fmt-only logs"
             );
-            init_fmt_only(use_json, targets)
+            guard
         }
     }
 }
@@ -290,7 +330,6 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

@@ -52,7 +52,7 @@ impl FromRequestParts<AppState> for TelegramWebhookAuth {
 /// Validates that `token` is safe to register as an Axum HTTP webhook path segment.
 pub fn is_valid_bot_webhook_token(token: &str) -> bool {
     !token.is_empty()
-        && token != "readyz"
+        && !matches!(token, "readyz" | "healthz")
         && !token.contains(['/', '{', '}'])
         && !token.chars().any(char::is_whitespace)
 }

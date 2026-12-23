@@ -54,6 +54,9 @@ impl From<DomainError> for HttpError {
                 message: Cow::Borrowed("internal server error"),
             };
         }
+        if err.has_diagnostic() {
+            tracing::warn!(error = %err, "domain error diagnostic redacted from HTTP response");
+        }
         let status = StatusCode::from_u16(err.spec().http_status)
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         Self {

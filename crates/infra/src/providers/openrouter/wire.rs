@@ -500,7 +500,6 @@ pub(super) fn extract_assistant_text(content: Option<&Value>) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

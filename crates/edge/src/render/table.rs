@@ -205,7 +205,6 @@ pub fn render_table_compact(table: &PipeTable, max_width: usize) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

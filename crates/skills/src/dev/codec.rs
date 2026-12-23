@@ -130,7 +130,10 @@ fn json_unix_timestamp(v: &serde_json::Value) -> Option<i64> {
             && f.fract() == 0.0
             && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
         {
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "guarded by i64 range check before cast"
+            )]
             Some(f as i64)
         } else {
             None
@@ -292,7 +295,6 @@ pub(crate) fn run_uuid(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::Request;
     use rb_core::dsl::parse;

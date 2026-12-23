@@ -464,7 +464,6 @@ fn format_pref_lines(pref: &UserPref) -> Vec<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::{Reply, Request};

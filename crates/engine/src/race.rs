@@ -1,11 +1,9 @@
 //! 90-second Memos async timeout race and best-effort archive/patch helpers.
 
 use std::borrow::Cow;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
 use rb_core::i18n::MEMO_PENDING;
 use rb_core::{DomainError, ErrorKind, Reply, Result, TurnEvent, locale_text};
 use tokio::sync::mpsc;
@@ -34,7 +32,6 @@ pub const DEFAULT_RACE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const DEFAULT_AI_TIMEOUT: Duration = Duration::from_secs(3600);
 const MEMO_DETACH_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 const MEMO_OP_TIMEOUT: Duration = Duration::from_secs(35);
-const SHUTDOWN_PATCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -110,7 +107,10 @@ enum StreamDrainOutcome {
     ClientClosed,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal event drain helper threads race state without extra heap indirection"
+)]
 async fn handle_inner_event(
     rt: &Arc<Runtime>,
     tasks: &TaskTracker,
@@ -202,16 +202,17 @@ pub(crate) async fn stream_ai_with_race(
     let handle = tasks.spawn(
         async move {
             let tx_panic = inner_tx.clone();
-            if AssertUnwindSafe(stream_ai_plan(rt_bg, plan, inner_tx))
-                .catch_unwind()
-                .await
-                .is_err()
+            if let Err(msg) = rb_infra::task::catch_unwind_logged(
+                "ai execution task",
+                stream_ai_plan(rt_bg, plan, inner_tx),
+            )
+            .await
             {
-                tracing::error!("ai execution task panicked");
                 let _ = tx_panic
-                    .send(Err(
-                        DomainError::internal("ai execution task panicked").with_locale(loc)
+                    .send(Err(DomainError::internal(format!(
+                        "ai execution task panicked: {msg}"
                     ))
+                    .with_locale(loc)))
                     .await;
             }
         }
@@ -280,62 +281,66 @@ pub(crate) async fn stream_ai_with_race(
                         let memo_url = rt.memos.memo_url(&memo_name);
                         let rt_drain = Arc::clone(&rt);
                         let shutdown_bg = shutdown.clone();
+                        let shutdown_patch_timeout = rt_drain.cfg.server.shutdown_budget().memo_patch;
                         tasks.spawn(
-                            AssertUnwindSafe(async move {
-                                let _memo_guard = memo_guard;
-                                let bg_hard_sleep = tokio::time::sleep_until(bg_hard_at);
-                                tokio::pin!(bg_hard_sleep);
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        () = shutdown_bg.cancelled() => {
-                                            drop(bg_guard);
-                                            let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).interrupted);
-                                            let _ = tokio::time::timeout(
-                                                SHUTDOWN_PATCH_TIMEOUT,
-                                                rt_drain.memos.patch_content(&memo_name, &err_msg),
-                                            )
-                                            .await;
-                                            break;
-                                        }
-                                        () = &mut bg_hard_sleep => {
-                                            drop(bg_guard);
-                                            let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).unavailable);
-                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
-                                            break;
-                                        }
-                                        item = inner_rx.recv() => {
-                                            match item {
-                                                Some(Ok(TurnEvent::Done(reply))) => {
-                                                    bg_guard.disarm();
-                                                    let body = detached_memo_body(&reply);
-                                                    let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &body).await;
+                            async move {
+                                let _ = rb_infra::task::catch_unwind_logged(
+                                    "detached memo background task",
+                                    async move {
+                                        let _memo_guard = memo_guard;
+                                        let bg_hard_sleep = tokio::time::sleep_until(bg_hard_at);
+                                        tokio::pin!(bg_hard_sleep);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                () = shutdown_bg.cancelled() => {
+                                                    drop(bg_guard);
+                                                    let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).interrupted);
+                                                    let _ = tokio::time::timeout(
+                                                        shutdown_patch_timeout,
+                                                        rt_drain.memos.patch_content(&memo_name, &err_msg),
+                                                    )
+                                                    .await;
                                                     break;
                                                 }
-                                                Some(Err(err)) => {
-                                                    bg_guard.disarm();
-                                                    let err_msg = format!("❌ {}", err.render(loc));
-                                                    let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
-                                                    break;
-                                                }
-                                                Some(Ok(_)) => {}
-                                                None => {
-                                                    bg_guard.disarm();
+                                                () = &mut bg_hard_sleep => {
+                                                    drop(bg_guard);
                                                     let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).unavailable);
                                                     let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
                                                     break;
                                                 }
+                                                item = inner_rx.recv() => {
+                                                    match item {
+                                                        Some(Ok(TurnEvent::Done(reply))) => {
+                                                            bg_guard.disarm();
+                                                            let body = detached_memo_body(&reply);
+                                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &body).await;
+                                                            break;
+                                                        }
+                                                        Some(Err(err)) => {
+                                                            bg_guard.disarm();
+                                                            if err.kind() == ErrorKind::Internal || err.has_diagnostic() {
+                                                                tracing::error!(memo = memo_name, error = %err, "detached memo turn failed");
+                                                            }
+                                                            let err_msg = format!("❌ {}", err.render(loc));
+                                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
+                                                            break;
+                                                        }
+                                                        Some(Ok(_)) => {}
+                                                        None => {
+                                                            bg_guard.disarm();
+                                                            let err_msg = format!("❌ {}", TIMEOUT_TEXT.get(loc).unavailable);
+                                                            let _ = patch_memo_with_retry(&rt_drain.memos, &memo_name, &err_msg).await;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-                                }
-                            })
-                            .catch_unwind()
-                            .map(|res| {
-                                if res.is_err() {
-                                    tracing::error!("detached memo background task panicked");
-                                }
-                            })
+                                    },
+                                )
+                                .await;
+                            }
                             .in_current_span(),
                         );
                         return tx.send(Ok(TurnEvent::Detached { memo_url })).await.is_ok();
@@ -421,16 +426,16 @@ async fn finalize_in_time(
         }
     } else if let Some(memo_guard) = rt.active_memo_jobs.acquire() {
         tasks.spawn(
-            AssertUnwindSafe(async move {
-                let _memo_guard = memo_guard;
-                let _ = create_memo_once(&rt, &memo_body).await;
-            })
-            .catch_unwind()
-            .map(|res| {
-                if res.is_err() {
-                    tracing::error!("archive memo background task panicked");
-                }
-            })
+            async move {
+                let _ = rb_infra::task::catch_unwind_logged(
+                    "archive memo background task",
+                    async move {
+                        let _memo_guard = memo_guard;
+                        let _ = create_memo_once(&rt, &memo_body).await;
+                    },
+                )
+                .await;
+            }
             .in_current_span(),
         );
     }
@@ -508,7 +513,7 @@ async fn create_memo_once(rt: &Runtime, content: &str) -> Option<String> {
             Some(name)
         }
         Err(err) => {
-            tracing::warn!(%err, "create archive memo failed");
+            tracing::warn!(error = %err, "create archive memo failed");
             None
         }
     }
@@ -525,23 +530,52 @@ async fn patch_memo_with_retry(memos: &MemosClient, memo_name: &str, content: &s
         return false;
     };
     if let Err(err) = res {
-        tracing::error!(memo = memo_name, %err, "patch detached memo failed");
+        tracing::error!(memo = memo_name, error = %err, "patch detached memo failed");
         return false;
     }
     true
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use rb_core::i18n::Locale;
-    use rb_infra::config::Config;
-    use rb_store::Db;
+    use rb_core::{Target, TextFormat};
+    use rb_infra::config::{Config, Secret};
+    use rb_infra::test_support::{MockHttpServer, MockResponse, runtime_with_config};
+
+    fn slow_openrouter_plan(prompt: &str, loc: Locale) -> ExecutionPlan {
+        let user_msg = rb_core::Message {
+            role: rb_core::Role::User,
+            parts: smallvec::smallvec![rb_core::Part::text(prompt)],
+        };
+        ExecutionPlan::Standard(Box::new(crate::plan::StandardPlan {
+            qq: "u1".to_string(),
+            group: String::new(),
+            locale: loc,
+            target: Target::parse("openrouter/openai/gpt-5").unwrap(),
+            image_opts: None,
+            jev_rule_yaml: None,
+            versus: Vec::new(),
+            judge: None,
+            effective_tags: rb_core::dsl::TagSet::new(),
+            instructions: Arc::from([]),
+            all_messages: Arc::from([user_msg.clone()]),
+            turn_messages: vec![user_msg],
+            raw_msg: prompt.to_string(),
+            raw_ref: String::new(),
+            judge_question: prompt.to_string(),
+            want_memo: false,
+            skip_context: true,
+            explicit_len: None,
+            clear_epoch: 0,
+            post_process: None,
+        }))
+    }
 
     #[tokio::test]
     async fn drain_ready_stream_events_reports_disconnected_producer_as_finished_error() {
-        let rt = Runtime::new(Config::default(), Db::open_in_memory().unwrap()).unwrap();
+        let rt = runtime_with_config(Config::default()).unwrap();
         let tasks = TaskTracker::new();
         let (inner_tx, mut inner_rx) = mpsc::channel::<Result<TurnEvent>>(4);
         drop(inner_tx);
@@ -567,9 +601,172 @@ mod tests {
     async fn race_skips_detach_when_active_memo_jobs_is_draining() {
         let mut cfg = Config::default();
         cfg.memos.url = "http://127.0.0.1:9".to_string();
-        cfg.memos.token = rb_infra::config::Secret::from("tok");
-        let rt = Runtime::new(cfg, Db::open_in_memory().unwrap()).unwrap();
+        cfg.memos.token = Secret::from("tok");
+        let rt = runtime_with_config(cfg).unwrap();
         rt.active_memo_jobs.begin_drain();
         assert!(rt.active_memo_jobs.acquire().is_none());
+    }
+
+    #[tokio::test]
+    async fn memo_prefix_preserves_text_format() {
+        let srv = MockHttpServer::spawn_sequence(vec![MockResponse::json(
+            r#"{"name":"memos/77","content":"hello"}"#,
+        )])
+        .await
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.memos.url = srv.url().to_string();
+        cfg.memos.token = Secret::from("tok");
+        let rt = runtime_with_config(cfg).unwrap();
+        let tasks = TaskTracker::new();
+        let reply = Reply::Text {
+            text: Cow::Borrowed("body"),
+            buttons: Vec::new(),
+            format: TextFormat::Plain,
+        };
+        let out = finalize_in_time(rt, tasks, true, Ok(reply)).await.unwrap();
+        match out {
+            Reply::Text { text, format, .. } => {
+                assert_eq!(format, TextFormat::Plain);
+                assert_eq!(text, format!("📝 {}/memos/77\n\nbody", srv.url()));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_memo_patch_retries_5xx_and_stops_on_4xx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts_5xx = AtomicUsize::new(0);
+        let ok = retry_memo_patch(|| {
+            let n = attempts_5xx.fetch_add(1, Ordering::AcqRel);
+            async move {
+                if n == 0 {
+                    Err(DomainError::unavailable("transient").with_http_status(503))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(ok.is_ok());
+        assert_eq!(attempts_5xx.load(Ordering::Acquire), 2);
+
+        let attempts_4xx = AtomicUsize::new(0);
+        let err = retry_memo_patch(|| {
+            attempts_4xx.fetch_add(1, Ordering::AcqRel);
+            async move { Err(DomainError::bad_input("bad").with_http_status(400)) }
+        })
+        .await;
+        assert!(err.is_err());
+        assert_eq!(attempts_4xx.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn race_detach_patches_on_completion_and_on_shutdown() {
+        let ai_srv = MockHttpServer::spawn_sequence(vec![
+            MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done!\"}}]}\n\ndata: [DONE]\n\n",
+            )
+            .with_delay(Duration::from_millis(120)),
+        ])
+        .await
+        .unwrap();
+        let memo_srv = MockHttpServer::spawn_handler(|_, req| {
+            if req.method() == "POST" {
+                MockResponse::json(r#"{"name":"memos/10","content":"pending"}"#)
+            } else {
+                MockResponse::json(r#"{"name":"memos/10","content":"ok"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.openrouter_api_key = Secret::from("or-key");
+        cfg.providers.openrouter_base_url = ai_srv.url().to_string();
+        cfg.memos.url = memo_srv.url().to_string();
+        cfg.memos.token = Secret::from("memo-tok");
+        let rt = runtime_with_config(cfg).unwrap();
+        let tasks = TaskTracker::new();
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let ok = stream_ai_with_race(
+            Arc::clone(&rt),
+            tasks.clone(),
+            CancellationToken::new(),
+            slow_openrouter_plan("hi", Locale::En),
+            TurnDeadlines {
+                detach_timeout: Duration::from_millis(40),
+                foreground_hard: Duration::from_secs(5),
+                background_hard: Duration::from_secs(5),
+            },
+            tx,
+        )
+        .await;
+        assert!(ok);
+        let ev = rx.recv().await.unwrap().unwrap();
+        assert!(matches!(ev, TurnEvent::Detached { memo_url } if memo_url.ends_with("/memos/10")));
+        assert!(memo_srv.wait_for_requests(2, Duration::from_secs(3)).await);
+        tasks.close();
+        tasks.wait().await;
+        let reqs = memo_srv.requests();
+        assert_eq!(reqs[0].method(), "POST");
+        assert_eq!(reqs[0].path(), "/api/memos");
+        assert_eq!(reqs[1].method(), "PATCH");
+        assert_eq!(reqs[1].path(), "/api/memos/10?updateMask=content");
+        assert!(reqs[1].body.contains("done!"));
+
+        // Detach followed by shutdown patches interrupted notice.
+        let slow_ai = MockHttpServer::spawn_sequence(vec![
+            MockResponse::sse("data: [DONE]\n\n").with_delay(Duration::from_secs(5)),
+        ])
+        .await
+        .unwrap();
+        let shutdown_memo = MockHttpServer::spawn_handler(|_, req| {
+            if req.method() == "POST" {
+                MockResponse::json(r#"{"name":"memos/11","content":"pending"}"#)
+            } else {
+                MockResponse::json(r#"{"name":"memos/11","content":"interrupted"}"#)
+            }
+        })
+        .await
+        .unwrap();
+        let mut cfg2 = Config::default();
+        cfg2.providers.openrouter_api_key = Secret::from("or-key");
+        cfg2.providers.openrouter_base_url = slow_ai.url().to_string();
+        cfg2.memos.url = shutdown_memo.url().to_string();
+        cfg2.memos.token = Secret::from("memo-tok");
+        let rt2 = runtime_with_config(cfg2).unwrap();
+        let tasks2 = TaskTracker::new();
+        let shutdown = CancellationToken::new();
+        let (tx2, mut rx2) = mpsc::channel(8);
+
+        assert!(
+            stream_ai_with_race(
+                rt2,
+                tasks2.clone(),
+                shutdown.clone(),
+                slow_openrouter_plan("wait", Locale::En),
+                TurnDeadlines {
+                    detach_timeout: Duration::from_millis(30),
+                    foreground_hard: Duration::from_secs(5),
+                    background_hard: Duration::from_secs(10),
+                },
+                tx2,
+            )
+            .await
+        );
+        let _ = rx2.recv().await.unwrap().unwrap();
+        shutdown.cancel();
+        assert!(
+            shutdown_memo
+                .wait_for_requests(2, Duration::from_secs(3))
+                .await
+        );
+        tasks2.close();
+        tasks2.wait().await;
+        assert!(shutdown_memo.requests()[1].body.contains("interrupted"));
     }
 }

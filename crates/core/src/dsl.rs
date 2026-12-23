@@ -489,7 +489,10 @@ pub fn parse(req: Request) -> Result<Invocation> {
             if n > u32::from(MAX_CONTEXT_LENGTH) {
                 return Err(ParseErrorCode::ContextRange.into_domain_error());
             }
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "context length is bounds-checked to 0..=MAX_CONTEXT_LEN (42)"
+            )]
             {
                 inv.context = ContextDirective::with_length(n as u8);
             }
@@ -870,7 +873,6 @@ fn trim_trailing_url_punct(mut raw: &str) -> &str {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::fmt::Write as _;
 

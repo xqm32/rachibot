@@ -2,6 +2,16 @@
 
 All notable changes to `rachibot` are documented in this file.
 
+## [Unreleased]
+
+### Systems-Engineering Hardening
+- **Error-channel separation (`rb-core`, `rb-store`, `rb-edge`)**: Added `DomainError` diagnostic channel (`with_diagnostic`, `with_source`, `has_diagnostic`), safe-by-default `render()` redaction for `ErrorKind::Internal`, SQLite error diagnostic separation, and `links` URL redaction (userinfo/query/fragment) in logs.
+- **Unified concurrency, panic, budget & secret primitives (`rb-infra`, `rb-engine`, `rb-edge`)**: Added `rb_infra::task::{catch_unwind_logged, spawn_blocking_traced}`, `ShutdownBudget` (driving HTTP drain, memo patch, and Discord gateway close timeouts), `SecretBytes<N>` with `Zeroizing` SigV4 key derivation, `otel::install_panic_hook_once()` + `shutdown_with_timeout`, `TurnOutcomeGuard`, structured `error = %err` logging normalization, `Db::shutdown_checked` (`PRAGMA optimize = 0x10012;`), and `Db::quick_check`.
+- **Dependency & HTTP client boundaries**: Removed `reqwest` from `rb-skills` (delegating to `HttpClients` public helpers), trimmed `clap` default features (dropping 11 transitive crates from `Cargo.lock`), centralized `Client::builder` in `rb-infra::http`, and banned `reqwest::Client::new` via `clippy.toml`.
+- **Edge, CLI & test coverage**: Added `/healthz` liveness route, sanitized `x-request-id` middleware, `doctor --integrity` and future-schema rejection, `crates/rachibot/tests/cli.rs`, concurrent `MockHttpServer` with `wait_for_requests`, and targeted unit/protocol tests across Memos, S3, `links`, `help`, `versus`, SSE, Telegram, and Discord Gateway (`4014` fallback).
+- **Lints & architectural enforcement**: Enabled `missing_debug_implementations`, `allow_attributes_without_reason`, and `disallowed_{methods,types,fields,macros} = "deny"`, removed 71 redundant `#[allow(clippy::unwrap_used)]` attributes with reasons on remaining allows, rewrote `crates/rachibot/tests/architecture.rs` with a Rust-aware lexical scanner and dynamic `#[cfg(test)] mod` discovery, and added `.gitattributes` (`eol=lf`).
+- **CI, container & DX**: Pinned `Dockerfile` `cargo-chef` base digest, tightened `.dockerignore`, pruned unused `deny.toml` license exception, updated `.github/workflows/{ci,image}.yml` (PR-only cancel, timeouts, default-features clippy, `--profile ci` docs, `v1-release` cache, `provenance: mode=max`), added `mise` `.env` auto-loading + `dist` task, and synced docs with code invariants.
+
 ## [3.0.0] - 2026-12-18
 
 ### Architecture & Maintainability

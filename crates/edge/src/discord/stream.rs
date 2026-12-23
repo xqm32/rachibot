@@ -233,7 +233,7 @@ async fn deliver_channel_text(
             .send_message(channel_id, reply_arg, &body, chunk_embeds, row_buttons)
             .await
         {
-            tracing::error!(channel_id, idx, %err, "discord send chunk failed");
+            tracing::error!(channel_id, idx, error = %err, "discord send chunk failed");
         }
     }
 }
@@ -373,7 +373,10 @@ async fn deliver_interaction_reply_mode(
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal Discord delivery helper threads interaction mode flags"
+)]
 async fn deliver_interaction_text_mode(
     api: &DiscordApi,
     app_id: &str,
@@ -422,10 +425,10 @@ async fn deliver_interaction_text_mode(
                     if matches!(err.upstream_status(), Some(401 | 404))
                         && fallback_channel_id.is_some_and(|c| !c.is_empty())
                     {
-                        tracing::warn!(idx, %err, "discord interaction webhook expired; falling back to channel message");
+                        tracing::warn!(idx, error = %err, "discord interaction webhook expired; falling back to channel message");
                         webhook_expired = true;
                     } else {
-                        tracing::error!(idx, %err, "discord interaction send chunk failed");
+                        tracing::error!(idx, error = %err, "discord interaction send chunk failed");
                         continue;
                     }
                 }
@@ -436,7 +439,7 @@ async fn deliver_interaction_text_mode(
                 .send_message(ch, None, &body, chunk_embeds, row_buttons)
                 .await
         {
-            tracing::error!(channel_id = ch, idx, %err, "discord fallback channel send failed");
+            tracing::error!(channel_id = ch, idx, error = %err, "discord fallback channel send failed");
         }
     }
 }
@@ -447,7 +450,6 @@ pub fn split_discord_chunks(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::discord::api::build_components;

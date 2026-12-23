@@ -14,7 +14,10 @@ use crate::{SkillContext, SkillOutcome};
 
 const VOTE_TTL_SECS: i64 = 24 * 3_600;
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &bool"
+)]
 const fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -258,7 +261,7 @@ fn poll_buttons(txt: &VoteText, poll: &GroupPoll) -> Vec<Vec<ActionButton>> {
     rows
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, reason = "poll vote percentage display")]
 fn format_poll_result(
     loc: Locale,
     poll: &GroupPoll,
@@ -635,7 +638,6 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::dsl::parse;
     use rb_core::{Reply, Request};

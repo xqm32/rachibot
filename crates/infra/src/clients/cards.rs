@@ -246,7 +246,6 @@ fn map_transport_error_url(service: &str, err: url::ParseError) -> DomainError {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

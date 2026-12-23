@@ -187,7 +187,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             .map(|(idx, (obj, ts))| {
                 let catalog = catalog.as_ref().map(std::sync::Arc::clone);
                 async move {
-                    #[allow(clippy::cast_precision_loss)]
+                    #[allow(clippy::cast_precision_loss, reason = "KiB size display formatting")]
                     let kib = (obj.size as f64) / 1024.0;
                     let key = obj.key;
                     let res = if let Some(catalog) = catalog {
@@ -269,12 +269,12 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 indexed_rows.push((idx, row));
             }
             Err(err) => {
-                tracing::warn!(key = %key, %err, "failed to load match log row");
+                tracing::warn!(key = %key, error = %err, "failed to load match log row");
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
                 let base = key.rsplit('/').next().unwrap_or(&key);
-                #[allow(clippy::cast_precision_loss)]
+                #[allow(clippy::cast_precision_loss, reason = "KiB size display formatting")]
                 let kib = (size as f64) / 1024.0;
                 indexed_rows.push((
                     idx,
@@ -348,7 +348,6 @@ pub(crate) async fn run_log_item(ctx: SkillContext<'_>) -> Result<SkillOutcome> 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use rb_core::Request;
     use rb_core::dsl::parse;

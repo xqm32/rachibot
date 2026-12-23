@@ -152,23 +152,48 @@ struct DbInner {
 }
 
 impl DbInner {
-    fn shutdown_inner(&self) {
+    fn shutdown_inner(&self) -> Result<Option<(i64, i64, i64)>> {
         if self.shutdown_done.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(None);
         }
         // Release the read-only handle before WAL TRUNCATE so no reader snapshot blocks truncation.
         *self.read_conn.lock() = None;
         if self.is_memory || self.read_only {
-            return;
+            return Ok(None);
         }
         let guard = self.conn.lock();
-        let _ = guard.execute_batch("PRAGMA optimize = 0x10012; PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Err(err) = guard.execute_batch("PRAGMA optimize = 0x10012;") {
+            tracing::warn!(error = %err, "sqlite PRAGMA optimize failed during shutdown");
+        }
+        match guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((busy, log, checkpointed)) => {
+                if busy != 0 {
+                    tracing::warn!(
+                        busy,
+                        log,
+                        checkpointed,
+                        "sqlite wal_checkpoint(TRUNCATE) finished with busy frames"
+                    );
+                }
+                Ok(Some((busy, log, checkpointed)))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "sqlite wal_checkpoint(TRUNCATE) failed during shutdown");
+                Err(sqlite_err("wal_checkpoint(TRUNCATE)")(err))
+            }
+        }
     }
 }
 
 impl Drop for DbInner {
     fn drop(&mut self) {
-        self.shutdown_inner();
+        let _ = self.shutdown_inner();
     }
 }
 
@@ -383,7 +408,12 @@ impl Db {
 
     /// Runs `PRAGMA optimize = 0x10012` and `PRAGMA wal_checkpoint(TRUNCATE)` once on graceful shutdown.
     pub fn shutdown(&self) {
-        self.inner.shutdown_inner();
+        let _ = self.inner.shutdown_inner();
+    }
+
+    /// Runs graceful shutdown and returns `(busy, log, checkpointed)` WAL frames when executed on a file-backed DB.
+    pub fn shutdown_checked(&self) -> Result<Option<(i64, i64, i64)>> {
+        self.inner.shutdown_inner()
     }
 
     pub(crate) fn entries_cache_gen(&self) -> u64 {
@@ -521,12 +551,41 @@ impl Db {
         })
     }
 
-    /// Checks database readiness.
+    /// Checks database readiness by verifying `sqlite_master` is readable.
     pub fn ping(&self) -> Result<()> {
         self.with_read_conn(|conn| {
-            conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
-                .map_err(sqlite_err("sqlite ping"))?;
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(sqlite_err("sqlite ping"))?;
             Ok(())
+        })
+    }
+
+    /// Runs `PRAGMA quick_check` to verify B-tree and index integrity.
+    pub fn quick_check(&self) -> Result<()> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA quick_check")
+                .map_err(sqlite_err("prepare sqlite quick_check"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sqlite_err("run sqlite quick_check"))?;
+            let mut issues = Vec::new();
+            for row in rows {
+                let line = row.map_err(sqlite_err("read sqlite quick_check row"))?;
+                if line != "ok" {
+                    issues.push(line);
+                }
+            }
+            if issues.is_empty() {
+                Ok(())
+            } else {
+                Err(DomainError::unavailable(format!(
+                    "sqlite quick_check failed: {}",
+                    issues.join("; ")
+                )))
+            }
         })
     }
 
@@ -764,7 +823,6 @@ fn to_u64(v: i64) -> u64 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::Arc;
 
@@ -1112,21 +1170,42 @@ mod tests {
         assert_eq!(notes.list_scope("grp1", 1300).unwrap().len(), 1);
     }
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{nanos}-{id}"));
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn wal_mode_and_schema_version_guards() {
-        let dir = std::env::temp_dir().join(format!(
-            "rb-wal-check-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let db_path = dir.join("rachibot.db");
+        let dir = TempDirGuard::new("rb-wal-check");
+        let db_path = dir.path().join("rachibot.db");
 
         let (db1, r1) = Db::open_and_migrate(&db_path).unwrap();
         assert_eq!(r1.from_version, 0);
         assert_eq!(r1.to_version, LATEST_SCHEMA_VERSION);
         assert_eq!(r1.applied, LATEST_SCHEMA_VERSION as usize);
         assert_eq!(db1.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        db1.ping().unwrap();
+        db1.quick_check().unwrap();
         let auto_vacuum: i64 = db1
             .with_conn(|conn| {
                 conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))
@@ -1161,20 +1240,13 @@ mod tests {
         let err = Db::open_and_migrate(&db_path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unavailable);
         assert!(err.user_message().contains("999"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn v1_database_auto_migrates_to_v2_and_enables_incremental_auto_vacuum() {
-        let dir = std::env::temp_dir().join(format!(
-            "rb-v1-upgrade-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("legacy_v1.db");
+        let dir = TempDirGuard::new("rb-v1-upgrade");
+        fs::create_dir_all(dir.path()).unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
 
         {
             let conn = Connection::open(&db_path).unwrap();
@@ -1246,8 +1318,6 @@ mod tests {
         assert!(!rev_sql.contains(", id)"));
         assert!(turn_sql.contains("(session_id)"));
         assert!(!turn_sql.contains(", id)"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1308,13 +1378,8 @@ mod tests {
 
     #[test]
     fn read_only_shutdown_clear_fence_revision_caps_and_chunked_purge() {
-        let dir = std::env::temp_dir().join(format!(
-            "rb-hardening-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let db_path = dir.join("test.db");
+        let dir = TempDirGuard::new("rb-hardening");
+        let db_path = dir.path().join("test.db");
 
         assert!(Db::open_read_only(&db_path).unwrap().is_none());
 
@@ -1402,6 +1467,63 @@ mod tests {
         db.shutdown();
         db.shutdown(); // Idempotent second call
         drop(db);
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_cache_ttl_negative_hit_eviction_and_gen_invalidation() {
+        let mut cache = EntriesCache::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            cache.get(EntryKind::Alias, "missing", t0),
+            CacheLookup::Miss
+        );
+
+        // Negative-hit caching distinguishes known absence from miss.
+        cache.insert(EntryKind::Alias, "missing", None, t0);
+        assert_eq!(
+            cache.get(EntryKind::Alias, "missing", t0),
+            CacheLookup::Hit(None)
+        );
+        assert_eq!(
+            cache.get(EntryKind::Alias, "missing", t0 + ENTRIES_CACHE_TTL),
+            CacheLookup::Miss
+        );
+
+        // Value hit expires exactly at TTL boundary.
+        cache.insert(EntryKind::Kv, "k", Some("v".to_string()), t0);
+        assert_eq!(
+            cache.get(
+                EntryKind::Kv,
+                "k",
+                (t0 + ENTRIES_CACHE_TTL)
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            ),
+            CacheLookup::Hit(Some("v"))
+        );
+        assert_eq!(
+            cache.get(EntryKind::Kv, "k", t0 + ENTRIES_CACHE_TTL),
+            CacheLookup::Miss
+        );
+
+        // Eviction drops half when full of live entries.
+        let mut full = EntriesCache::default();
+        for i in 0..ENTRIES_CACHE_MAX {
+            full.insert(EntryKind::Kv, &format!("k{i}"), Some("x".to_string()), t0);
+        }
+        full.insert(EntryKind::Kv, "overflow", Some("y".to_string()), t0);
+        let total: usize = full.buckets.iter().map(HashMap::len).sum();
+        assert!(total <= ENTRIES_CACHE_MAX);
+        assert_eq!(
+            full.get(EntryKind::Kv, "overflow", t0),
+            CacheLookup::Hit(Some("y"))
+        );
+
+        // Stale generation write is rejected after invalidation.
+        let db = Db::open_in_memory().unwrap();
+        let gen0 = db.entries_cache_gen();
+        db.invalidate_entry(EntryKind::Alias, "fast");
+        db.cache_entry_if_gen(gen0, EntryKind::Alias, "fast", Some("stale".to_string()));
+        assert_eq!(db.cached_entry(EntryKind::Alias, "fast"), CacheLookup::Miss);
     }
 }
