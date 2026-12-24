@@ -148,10 +148,13 @@ async fn emit_openrouter_chunk(
     if let Some(err_obj) = parsed.error {
         return ControlFlow::Break(Some(format_upstream_error_obj("OpenRouter", &err_obj)));
     }
-    if let Some(reason) = parsed.finish_reason.as_deref()
-        && let Some(err) = classify_finish_reason("OpenRouter", reason)
-    {
-        guard.record_safety_block(err);
+    if let Some(reason) = parsed.finish_reason.as_deref() {
+        if !reason.trim().is_empty() {
+            guard.record_terminal();
+        }
+        if let Some(err) = classify_finish_reason("OpenRouter", reason) {
+            guard.record_safety_block(err);
+        }
     }
     if let Some(content) = parsed.content
         && !content.is_empty()
@@ -377,10 +380,17 @@ impl OpenRouterClient {
                     remaining_img_bytes: DEFAULT_MAX_MEDIA_BYTES,
                     guard: StreamFinishGuard::default(),
                 };
-                if !drive_sse_stream("OpenRouter", resp, &tx, &mut handler).await {
+                let Some(saw_done) = drive_sse_stream("OpenRouter", resp, &tx, &mut handler).await
+                else {
                     return;
+                };
+                if saw_done {
+                    handler.guard.record_terminal();
                 }
-                if let Err(err) = handler.guard.finish(|| upstream_empty_reply("OpenRouter")) {
+                if let Err(err) = handler
+                    .guard
+                    .finish("OpenRouter", || upstream_empty_reply("OpenRouter"))
+                {
                     let _ = tx.send(Err(err)).await;
                     return;
                 }

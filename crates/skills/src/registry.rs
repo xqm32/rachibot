@@ -273,11 +273,11 @@ fn match_ascii_or_utf8(raw: &str, f: fn(&str) -> Option<SkillId>) -> Option<Skil
 
 define_skills! {
     // --- Core / Basic / Storage / Session / Utility / Ops ---
-    Help     => "help",     Basic,   Db,      async, core::help::run,         ["help", "?"] flags ["full", "en", "zh"] prefixed: true usage: "[cat|cmd|full|question]",
+    Help     => "help",     Basic,   Db,      async, core::help::run,         ["help", "?"] flags ["full", "en", "zh", "raw"] prefixed: true usage: "[cat|cmd|full|question]",
         "查看使用指南、分类命令或向 AI 提问用法", "Show quick guide, category commands, or ask AI";
     Ping     => "ping",     Basic,   Pure,    sync,  core::basic::run_ping,   ["ping"],
         "连通性健康检查（回复 pong）", "Health check (replies pong)";
-    Echo     => "echo",     Basic,   Pure,    sync,  core::basic::run_echo,   ["echo"] explicit_only: true usage: "<text>",
+    Echo     => "echo",     Basic,   Pure,    sync,  core::basic::run_echo,   ["echo"] flags ["image", "ref"] explicit_only: true usage: "<text>",
         "原样回显消息、引用文本或图片", "Echo text, replied message, or image";
     Tags     => "tags",     Basic,   Pure,    sync,  core::basic::run_tags,   ["tags"] explicit_only: true,
         "查看当前消息携带的标签键名", "List tag keys parsed from this message";
@@ -292,9 +292,9 @@ define_skills! {
         "保存模型别名（/g）、预设标签（#tag）或配置", "Save model alias (/g), preset (#tag), or KV";
     Get      => "get",      Storage, Db,      async, core::kv::run_get,       ["get"] explicit_only: true usage: "<key>",
         "读取已保存的别名、标签或键值", "Read a saved alias, preset, or KV entry";
-    Ls       => "ls",       Storage, Db,      async, core::kv::run_ls,        ["ls"] flags ["raw"] explicit_only: true usage: "[/|#|$|kv]",
+    Ls       => "ls",       Storage, Db,      async, core::kv::run_ls,        ["ls"] flags ["raw", "all"] explicit_only: true usage: "[/|#|$|kv]",
         "浏览配置条目（/ 别名、# 标签、$ 脱敏配置、kv）", "Browse stored entries (/, #, $, kv)";
-    History  => "history",  Storage, Db,      async, core::kv::run_history,   ["history"] flags ["raw"] explicit_only: true usage: "[key] [ver|rollback <ver>]",
+    History  => "history",  Storage, Db,      async, core::kv::run_history,   ["history"] flags ["raw", "all"] explicit_only: true usage: "[key] [ver|rollback <ver>]",
         "查看最近变更、配置版本历史、单版全文或一键回滚", "View recent config changes, revision history, full versions, or rollback";
     Del      => "del",      Storage, Db,      async, core::kv::run_del,       ["del"] explicit_only: true usage: "<key>",
         "删除指定的配置条目", "Delete a stored entry";
@@ -303,7 +303,7 @@ define_skills! {
         "清空当前会话的多轮对话记忆", "Clear multi-turn conversation memory";
     Context  => "context",  Session, Db,      async, core::pref::run_context, ["context"] flags ["raw"] explicit_only: true usage: "[on|off|<N>|clear]",
         "查看、开关或设置会话对话上下文", "Inspect, toggle, or size session memory";
-    Pref     => "pref",     Session, Db,      async, core::pref::run,         ["pref"] flags ["raw"] explicit_only: true usage: "[context|cheerio|length|lang|reset] [val]",
+    Pref     => "pref",     Session, Db,      async, core::pref::run,         ["pref"] flags ["raw", "reset"] explicit_only: true usage: "[context|cheerio|length|lang|reset] [val]",
         "查看或切换个人偏好（context / cheerio / length / lang）", "View or toggle session prefs (context, cheerio, length, lang)";
     Usage    => "usage",    Session, Db,      async, core::ops::run_usage,    ["usage"] flags ["raw"],
         "查看当前会话 Token 与费用累计统计", "Show cumulative session token & cost stats";
@@ -323,9 +323,9 @@ define_skills! {
 
     Memo     => "memo",     Utility, Network, async, core::memo::run,         ["memo"] explicit_only: true usage: "<text>",
         "创建 Memos 笔记或查看回复中 Memos 的内容状态", "Create a Memos note or inspect a replied Memos link";
-    MemoPoll => "memo_poll", Utility, Network, async, core::memo::run_poll,   ["m"] explicit_only: true usage: "[memo_url]",
+    MemoPoll => "memo_poll", Utility, Network, async, core::memo::run_poll,   ["m"] flags ["now"] explicit_only: true usage: "[memo_url]",
         "轮询最近异步生成的 Memos 状态", "Poll latest pending async Memos status";
-    Links    => "links",    Utility, Network, async, core::links::run,        ["links"] tags ["links"] flags ["cheerio"] prefixed: true explicit_only: true usage: "[url]",
+    Links    => "links",    Utility, Network, async, core::links::run,        ["links"] tags ["links"] flags ["cheerio", "raw"] prefixed: true explicit_only: true usage: "[url]",
         "提取并抓取消息中网页/PDF 正文（支持 #links / #cheerio）", "Extract & fetch web/PDF links (#links / #cheerio)";
 
     // --- Collaboration ---
@@ -333,25 +333,25 @@ define_skills! {
         "个人/群待办清单与 LLM 原生智能助手", "Personal/group Todo board & LLM-first assistant";
     Vote  => "vote",  Collab, Db, async, collab::vote::run,  ["vote"] flags ["anon", "multi", "force", "detail", "raw"] explicit_only: true usage: "<topic|opt1|opt2> | <idx> | close",
         "发起、参与或结束群投票（#anon / #multi）", "Create, cast, or close group polls (#anon / #multi)";
-    Quote => "quote", Collab, Db, async, collab::quote::run, ["quote"] explicit_only: true usage: "[add|rm|list|keyword]",
+    Quote => "quote", Collab, Db, async, collab::quote::run, ["quote"] flags ["raw"] explicit_only: true usage: "[add|rm|list|keyword]",
         "群语录库随机抽签、收录与搜索", "Group quote bank: draw, save, and search";
 
     // --- Market & Weather ---
-    Watch   => "watch",   Market, Network, async, market::quotes::run_watch,   ["watch", "w"] explicit_only: true usage: "[add|rm|list|clear]",
+    Watch   => "watch",   Market, Network, async, market::quotes::run_watch,   ["watch", "w"] flags ["raw"] explicit_only: true usage: "[add|rm|list|clear]",
         "管理行情自选并批量刷新报价（也支持直接发 $代码）", "Manage market watchlist & quotes (or $TICKER inline)";
-    Weather => "weather", Market, Network, async, market::weather::run_weather, ["weather", "天气"] usage: "<city>",
+    Weather => "weather", Market, Network, async, market::weather::run_weather, ["weather", "天气"] flags ["raw"] usage: "<city>",
         "查询城市实时天气与未来 3 天预报", "Current weather and 3-day city forecast";
 
     // --- Geek / Knowledge / Academic ---
     News     => "news",  Geek, Network, async, geek::news::run,     ["news", "热榜"]             prefixed: true explicit_only: true usage: "[v2ex|hn|gh] [question]",
         "V2EX / Hacker News / GitHub 热榜速览或 AI 摘要", "V2EX / HN / GitHub trending feeds or AI digest";
-    Arxiv    => "arxiv", Geek, Network, async, geek::arxiv::run,    ["arxiv", "paper", "论文"]   prefixed: true explicit_only: true usage: "<id|url> [question]",
+    Arxiv    => "arxiv", Geek, Network, async, geek::arxiv::run,    ["arxiv", "paper", "论文"]   flags ["pdf", "card"] prefixed: true explicit_only: true usage: "<id|url> [question]",
         "获取 arXiv 论文摘要卡或交由 AI 精读", "Fetch arXiv paper card or AI breakdown";
-    Bilibili => "bv",    Geek, Network, async, geek::bilibili::run, ["bv", "bili", "b站"]        prefixed: true explicit_only: true usage: "<bvid|url> [question]",
+    Bilibili => "bv",    Geek, Network, async, geek::bilibili::run, ["bv", "bili", "b站"]        flags ["card"] prefixed: true explicit_only: true usage: "<bvid|url> [question]",
         "提取 B 站视频信息或由 AI 结合简介总结", "Inspect Bilibili video details or AI summary";
-    Wiki     => "wiki",  Geek, Network, async, geek::wiki::run,     ["wiki", "维基"]             prefixed: true explicit_only: true usage: "<topic> [| question]",
+    Wiki     => "wiki",  Geek, Network, async, geek::wiki::run,     ["wiki", "维基"]             flags ["card"] prefixed: true explicit_only: true usage: "<topic> [| question]",
         "检索维基百科摘要或结合提问回答", "Lookup Wikipedia summary or ask AI with context";
-    Xkcd     => "xkcd",  Geek, Network, async, geek::xkcd::run,     ["xkcd"]                     prefixed: true explicit_only: true usage: "[num]",
+    Xkcd     => "xkcd",  Geek, Network, async, geek::xkcd::run,     ["xkcd"]                     flags ["random", "image", "card"] prefixed: true explicit_only: true usage: "[num]",
         "查看最新/指定/随机 xkcd 漫画", "Fetch latest, specific, or random xkcd comic";
 
     // --- Developer Tools ---
@@ -369,9 +369,9 @@ define_skills! {
         "Base64 编码文本", "Base64 encode text";
     B64d    => "b64d",    Dev, Pure,    sync,  dev::codec::run_b64d,       ["b64d"] explicit_only: true usage: "<text>",
         "Base64 解码文本", "Base64 decode text";
-    Hash    => "hash",    Dev, Pure,    sync,  dev::codec::run_hash,       ["hash"] explicit_only: true usage: "[sha256|sha384|sha512|crc32] <text>",
+    Hash    => "hash",    Dev, Pure,    sync,  dev::codec::run_hash,       ["hash"] flags ["sha256", "sha384", "sha512", "crc32"] explicit_only: true usage: "[sha256|sha384|sha512|crc32] <text>",
         "计算 SHA256 / SHA384 / SHA512 / CRC32 摘要", "Compute SHA256 / SHA384 / SHA512 / CRC32 digests";
-    Uuid    => "uuid",    Dev, Pure,    sync,  dev::codec::run_uuid,       ["uuid"] explicit_only: true usage: "[v4|v7] [n]",
+    Uuid    => "uuid",    Dev, Pure,    sync,  dev::codec::run_uuid,       ["uuid"] flags ["v4", "v7"] explicit_only: true usage: "[v4|v7] [n]",
         "生成批量 UUID v4 或有序 v7", "Generate batch UUID v4 or time-ordered v7";
     Pick    => "pick",    Dev, Db,      async, dev::random::run_pick,      ["pick"] explicit_only: true usage: "<a b ...>",
         "从候选项中随机抽取一个结果", "Pick one random option";
@@ -383,19 +383,19 @@ define_skills! {
         "世界时钟、城市时区查找与时间戳转换", "World clock, city timezone, and epoch converter";
     Ip      => "ip",      Dev, Network, async, dev::network::run_ip,       ["ip"] flags ["z"] explicit_only: true usage: "<ip>",
         "查询 IP 归属地与 ASN 信息（支持 #z 摘要）", "Lookup IP geolocation & ASN info (#z compact)";
-    Resolve => "resolve", Dev, Network, async, dev::network::run_resolve,  ["resolve", "dns"] explicit_only: true usage: "<domain>",
+    Resolve => "resolve", Dev, Network, async, dev::network::run_resolve,  ["resolve", "dns"] flags ["raw"] explicit_only: true usage: "<domain>",
         "执行 DNS 记录解析（Google DoH）", "Resolve DNS records (Google DoH)";
     Tls     => "tls",     Dev, Network, async, dev::network::run_tls,      ["tls", "cert"] explicit_only: true usage: "<host[:port]>",
         "检测域名 TLS 证书链、SAN 与过期时间", "Inspect remote TLS certificate chain & expiry";
-    Gh      => "gh",      Dev, Network, async, dev::registry::run_gh,      ["gh"] explicit_only: true usage: "<owner/repo>",
+    Gh      => "gh",      Dev, Network, async, dev::registry::run_gh,      ["gh"] flags ["raw"] explicit_only: true usage: "<owner/repo>",
         "查看 GitHub 仓库 Star / Release / 简介", "Inspect GitHub repository stats & latest release";
-    Pkg     => "pkg",     Dev, Network, async, dev::registry::run_pkg,     ["pkg"] explicit_only: true usage: "<npm|pypi|crate|go> <name>",
+    Pkg     => "pkg",     Dev, Network, async, dev::registry::run_pkg,     ["pkg"] flags ["raw"] explicit_only: true usage: "<npm|pypi|crate|go> <name>",
         "查询 npm / PyPI / crates.io / Go 包版本信息", "Lookup npm / PyPI / crates.io / Go package info";
     Tldr    => "tldr",    Dev, Network, async, dev::registry::run_tldr,    ["tldr"] explicit_only: true usage: "[platform] <cmd>",
         "查询常用命令行工具 TLDR 速查页", "Lookup concise tldr command examples";
 
     // --- Gaming / Esports / ACG ---
-    Hoyo         => "hoyo",  Gaming, Network, async, gaming::hoyo::run,         ["hoyo", "mhy", "米哈游日历", "米游日历"] flags ["raw", "all"] usage: "[game] [cat] [days]",
+    Hoyo         => "hoyo",  Gaming, Network, async, gaming::hoyo::run,         ["hoyo", "mhy", "米哈游日历", "米游日历"] flags ["raw", "all", "bp", "banner", "days"] usage: "[game] [cat] [days]",
         "米哈游全系游戏活动、大月卡与卡池倒计时日历", "HoYoverse event, BP, and banner countdowns";
     Rooms        => "rooms", Gaming, Network, async, gaming::tcg::run_rooms,     ["rooms", "r"] flags ["deck", "d", "raw"],
         "查询七圣召唤在线对战房间（支持 #deck / #raw）", "List active Genius Invokation TCG rooms (#deck / #raw)";
@@ -403,13 +403,13 @@ define_skills! {
         "查询七圣召唤热门/推荐卡组", "Browse recommended Genius Invokation TCG decks";
     Guyu         => "guyu",  Gaming, Network, async, gaming::tcg::run_guyu,      ["guyu", "gy"] explicit_only: true,
         "查询谷雨最新 PR 更新状态", "Inspect latest Guyu repository PRs";
-    Piovision    => "piovision", Gaming, Network, async, gaming::piovision::run, ["piovision", "pv"] flags ["raw"] explicit_only: true usage: "[force|info]",
+    Piovision    => "piovision", Gaming, Network, async, gaming::piovision::run, ["piovision", "pv"] flags ["raw", "force"] explicit_only: true usage: "[force|info]",
         "刷新或查看 PioVision 七圣召唤识别资源（支持 force / info / #raw）", "Refresh or inspect PioVision TCG recognition assets (force / info / #raw)";
-    Steam        => "steam", Gaming, Network, async, gaming::store::run_steam,   ["steam"] explicit_only: true usage: "<game|AppID|url>",
+    Steam        => "steam", Gaming, Network, async, gaming::store::run_steam,   ["steam"] flags ["raw"] explicit_only: true usage: "<game|AppID|url>",
         "查询 Steam 游戏价格、评分与实时在线人数", "Lookup Steam game pricing, reviews, and players";
-    Free         => "free",  Gaming, Network, async, gaming::store::run_free,    ["free", "喜加一"] explicit_only: true,
+    Free         => "free",  Gaming, Network, async, gaming::store::run_free,    ["free", "喜加一"] flags ["raw"] explicit_only: true,
         "查看本周与即将上线的 Epic 免费游戏", "List current and upcoming Epic free games";
-    Bgm          => "bgm",   Gaming, Network, async, gaming::store::run_bgm,     ["bgm"] explicit_only: true usage: "<keyword>",
+    Bgm          => "bgm",   Gaming, Network, async, gaming::store::run_bgm,     ["bgm"] flags ["raw"] explicit_only: true usage: "<keyword>",
         "搜索 Bangumi 番剧/游戏/书籍条目", "Search Bangumi anime/game/book entries";
     EsportsMatch => "match", Gaming, Network, async, gaming::esports::run_match, ["match"] flags ["grade", "gaming", "last", "news", "detail"] explicit_only: true usage: "[lol|cs|val] [date]",
         "查询 LOL / CS / VALORANT 近期赛事赛程", "Query LOL / CS / VALORANT match schedules";
@@ -421,4 +421,77 @@ define_skills! {
         "查询 CS 赛事赛程与评分（/x match cs 快捷命令）", "Show CS esports schedule & grades (shorthand for /x match cs)";
     Valm         => "valm",  Gaming, Network, async, gaming::esports::run_valm,  ["valm"]  flags ["grade"] explicit_only: true,
         "查询 VALORANT 赛事赛程与评分（/x match val 快捷命令）", "Show VALORANT esports schedule & grades (shorthand for /x match val)";
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    use super::SkillId;
+
+    fn collect_has_tags(dir: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_has_tags(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let Ok(src) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let mut rem = src.as_str();
+                while let Some(pos) = rem.find("has_tag(\"") {
+                    let Some(after) = rem.get(pos + "has_tag(\"".len()..) else {
+                        break;
+                    };
+                    if let Some(end) = after.find('"') {
+                        if let Some(flag) = after.get(..end)
+                            && !flag.is_empty()
+                            && flag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            out.insert(flag.to_ascii_lowercase());
+                        }
+                        rem = after.get(end + 1..).unwrap_or("");
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn declared_flags_cover_all_has_tag_checks() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut used_flags = BTreeSet::new();
+        collect_has_tags(&src_dir, &mut used_flags);
+
+        let mut declared = BTreeSet::new();
+        for &skill in SkillId::ALL {
+            for &flag in skill.flags() {
+                declared.insert(flag.to_ascii_lowercase());
+            }
+        }
+
+        let missing: Vec<_> = used_flags.difference(&declared).cloned().collect();
+        assert!(
+            missing.is_empty(),
+            "ctx.has_tag flags missing from define_skills! registry: {missing:?}"
+        );
+
+        assert!(SkillId::Help.flags().contains(&"raw"));
+        assert!(SkillId::Ls.flags().contains(&"all"));
+        assert!(SkillId::History.flags().contains(&"all"));
+        assert!(SkillId::MemoPoll.flags().contains(&"now"));
+        assert!(!SkillId::Memo.flags().contains(&"now"));
+        assert!(SkillId::Links.flags().contains(&"raw"));
+        assert!(SkillId::Hoyo.flags().contains(&"bp"));
+        assert!(SkillId::Hoyo.flags().contains(&"banner"));
+        assert!(SkillId::Hoyo.flags().contains(&"days"));
+        assert!(SkillId::Piovision.flags().contains(&"force"));
+    }
 }

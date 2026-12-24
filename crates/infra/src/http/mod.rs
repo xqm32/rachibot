@@ -57,6 +57,10 @@ rb_core::locale_text!(pub(crate) HTTP_TEXT (HttpText) => {
         zh: "{service} 返回了空响应",
         en: "{service} returned an empty response",
     },
+    upstream_truncated: {
+        zh: "{service} 响应流被中断，内容可能不完整",
+        en: "{service} stream was truncated before completion",
+    },
     media_too_large: {
         zh: "媒体体积超过限制",
         en: "Media exceeds size limit",
@@ -833,22 +837,17 @@ pub async fn fetch_media_limited(
     }
 
     let _media_permit = http.acquire_media_permit().await?;
-    let resp = http
-        .public_get(raw_url)?
-        .timeout(CHUNK_IDLE_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| {
-            if is_blocked_fetch_error(&e) {
-                DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                    HTTP_TEXT.get(loc).media_url_blocked
-                })
-            } else {
-                DomainError::i18n(ErrorKind::Unavailable, |loc| {
-                    HTTP_TEXT.get(loc).media_fetch_failed
-                })
-            }
-        })?;
+    let resp = http.public_get(raw_url)?.send().await.map_err(|e| {
+        if is_blocked_fetch_error(&e) {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_blocked
+            })
+        } else {
+            DomainError::i18n(ErrorKind::Unavailable, |loc| {
+                HTTP_TEXT.get(loc).media_fetch_failed
+            })
+        }
+    })?;
 
     let status = resp.status();
     if !status.is_success() {

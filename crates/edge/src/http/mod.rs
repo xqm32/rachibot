@@ -504,6 +504,10 @@ async fn serve_listener(
         let _ = tokio::time::timeout(drain_budget, graceful.shutdown()).await;
     }
     hard_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
     conns.abort_all();
     while conns.join_next().await.is_some() {}
     Ok(())
@@ -971,7 +975,7 @@ mod tests {
 
         let mock = MockHttpServer::spawn_sequence(vec![
             MockResponse::sse(
-                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"drained ok\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"drained ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
             )
             .with_delay(Duration::from_millis(200)),
         ])

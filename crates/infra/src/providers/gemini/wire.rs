@@ -310,7 +310,11 @@ impl SseChunkState {
         let last_finish_reason = self.last_finish_reason;
         let model = self.model;
         let usage = self.last_usage;
-        self.guard.finish(|| {
+        let mut guard = self.guard;
+        if last_finish_reason.is_some() {
+            guard.record_terminal();
+        }
+        guard.finish("Gemini", || {
             if let Some(reason) = last_finish_reason.as_deref()
                 && reason != "STOP"
             {

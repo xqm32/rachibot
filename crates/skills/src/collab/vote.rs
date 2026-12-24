@@ -200,6 +200,19 @@ fn poll_from_entries(entries: &[rb_store::PluginEntry]) -> Result<Option<GroupPo
     Ok(Some(poll))
 }
 
+fn meta_poll_from_tx(tx: &rb_store::ScopeTx<'_, '_>) -> Result<Option<GroupPoll>> {
+    let meta_raw = match tx.get("meta")? {
+        Some(v) => Some(v),
+        None => tx.get("_meta")?,
+    };
+    let Some(meta_raw) = meta_raw else {
+        return Ok(None);
+    };
+    let poll: GroupPoll = serde_json::from_str(&meta_raw)
+        .map_err(|e| DomainError::unavailable(format!("decode poll meta: {e}")))?;
+    Ok(Some(poll))
+}
+
 async fn load_poll_with_votes(ctx: SkillContext<'_>, scope: &str) -> Result<Option<GroupPoll>> {
     let scope_owned = scope.to_string();
     let now = ctx.now_unix;
@@ -486,8 +499,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 db.namespace::<GroupPoll>("vote")
                     .raw()
                     .with_scope_tx(&scope, now, |tx| {
-                        let entries = tx.list_scope()?;
-                        if let Some(existing) = poll_from_entries(&entries)? {
+                        if let Some(existing) = meta_poll_from_tx(tx)? {
                             if !force {
                                 return Err(DomainError::bad_input(i18n::render(
                                     txt.already_active,

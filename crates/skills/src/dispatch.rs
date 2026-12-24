@@ -47,11 +47,16 @@ pub enum CallbackAction {
         owner: Option<String>,
     },
     LogPresign {
+        batch: Option<String>,
         index: usize,
     },
     HistoryRollback {
         target: String,
         version: i64,
+    },
+    HistoryRollbackById {
+        target: String,
+        rev_id: i64,
     },
 }
 
@@ -64,7 +69,7 @@ impl CallbackAction {
 
     /// Validates button ownership (for personal Todo lists) and lowers the action into its safe
     /// command string, returning `Ok(None)` for `TodoComplete` (handled directly by [`complete_todo_callback`]).
-    /// Server-side admin gating for `HistoryRollback` is enforced by `history rollback`.
+    /// Server-side admin gating for `HistoryRollback` / `HistoryRollbackById` is enforced by `history`.
     pub fn into_verified_command(self, qq: &str, loc: Locale) -> Result<Option<String>> {
         match self {
             Self::VoteCast { poll_id, option } => Ok(Some(match poll_id {
@@ -91,9 +96,15 @@ impl CallbackAction {
                     "todo".to_string()
                 }))
             }
-            Self::LogPresign { index } => Ok(Some(format!("log {index}"))),
+            Self::LogPresign { batch, index } => Ok(Some(match batch {
+                Some(token) => format!("#batch:{token} log {index}"),
+                None => format!("log {index}"),
+            })),
             Self::HistoryRollback { target, version } => {
                 Ok(Some(format!("history {target} rollback {version}")))
+            }
+            Self::HistoryRollbackById { target, rev_id } => {
+                Ok(Some(format!("history {target} rollback-id {rev_id}")))
             }
             Self::TodoComplete { .. } => Ok(None),
         }
@@ -175,9 +186,30 @@ pub fn decode_callback_action(data: &str) -> Option<CallbackAction> {
             owner: None,
         });
     }
-    if let Some(idx_str) = data.strip_prefix("log:") {
-        let index = idx_str.parse::<usize>().ok().filter(|&n| n >= 1)?;
-        return Some(CallbackAction::LogPresign { index });
+    if let Some(rest) = data.strip_prefix("log:") {
+        if let Some((batch, idx_str)) = rest.split_once(':') {
+            if !is_valid_token(batch) || batch.len() > 16 {
+                return None;
+            }
+            let index = idx_str.parse::<usize>().ok().filter(|&n| n >= 1)?;
+            return Some(CallbackAction::LogPresign {
+                batch: Some(batch.to_string()),
+                index,
+            });
+        }
+        let index = rest.parse::<usize>().ok().filter(|&n| n >= 1)?;
+        return Some(CallbackAction::LogPresign { batch: None, index });
+    }
+    if let Some(rest) = data.strip_prefix("hri:") {
+        let (id_str, raw_key) = rest.split_once(':')?;
+        let rev_id = id_str.parse::<i64>().ok().filter(|&v| v > 0)?;
+        if !is_valid_token(raw_key) {
+            return None;
+        }
+        return Some(CallbackAction::HistoryRollbackById {
+            target: raw_key.to_string(),
+            rev_id,
+        });
     }
     if let Some(rest) = data.strip_prefix("hr:") {
         let (ver_str, raw_key) = rest.split_once(':')?;
@@ -673,7 +705,33 @@ mod tests {
         );
         assert_eq!(
             decode_callback_action("log:1"),
-            Some(CallbackAction::LogPresign { index: 1 })
+            Some(CallbackAction::LogPresign {
+                batch: None,
+                index: 1,
+            })
+        );
+        assert_eq!(
+            decode_callback_action("log:abc12345:2"),
+            Some(CallbackAction::LogPresign {
+                batch: Some("abc12345".to_string()),
+                index: 2,
+            })
+        );
+        assert_eq!(
+            CallbackAction::LogPresign {
+                batch: Some("abc12345".to_string()),
+                index: 2,
+            }
+            .into_verified_command("u1", Locale::En)
+            .unwrap(),
+            Some("#batch:abc12345 log 2".to_string())
+        );
+        assert_eq!(
+            decode_callback_action("hri:42:#sys"),
+            Some(CallbackAction::HistoryRollbackById {
+                target: "#sys".to_string(),
+                rev_id: 42,
+            })
         );
         assert_eq!(
             decode_callback_action("hr:1:#sys"),

@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 
 use rb_core::TextFormat;
-use rb_core::media::utf16_len;
 
 use crate::common::{is_fence_close, parse_fence_open, split_fenced_chunks_utf16};
 use crate::render::table::{parse_pipe_table, render_table_aligned, render_table_cards};
@@ -85,12 +84,34 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
             flush_blockquote(&mut out, &mut quote_lines);
             if let Some((tbl, used)) = parse_pipe_table(lines.get(i..).unwrap_or(&[])) {
                 push_nl(&mut out);
-                if let Some(aligned) = render_table_aligned(&tbl, TELEGRAM_TABLE_MAX_WIDTH) {
+                let stripped = crate::render::table::PipeTable {
+                    headers: tbl
+                        .headers
+                        .iter()
+                        .map(|c| crate::render::qq::strip_inline_md(c))
+                        .collect(),
+                    rows: tbl
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            r.iter()
+                                .map(|c| crate::render::qq::strip_inline_md(c))
+                                .collect()
+                        })
+                        .collect(),
+                };
+                if let Some(aligned) = render_table_aligned(&stripped, TELEGRAM_TABLE_MAX_WIDTH) {
                     out.push_str("<pre>");
                     out.push_str(&escape_html(&aligned));
                     out.push_str("</pre>");
                 } else {
-                    out.push_str(&render_inline_markdown(&render_table_cards(&tbl), true, 0));
+                    let cards = render_table_cards(&tbl);
+                    let rendered = cards
+                        .split('\n')
+                        .map(|l| render_inline_markdown(l, true, 0))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    out.push_str(&rendered);
                 }
                 i += used;
                 continue;
@@ -673,6 +694,32 @@ pub fn split_telegram_chunks(text: &str, max_utf16: usize) -> Vec<String> {
     split_fenced_chunks_utf16(text, limit)
 }
 
+/// Computes visible UTF-16 code units of Telegram HTML without expanding `<a href>` URLs.
+fn telegram_html_visible_utf16_len(html: &str) -> usize {
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < html.len() {
+        let rest = html.get(i..).unwrap_or("");
+        if rest.starts_with('&')
+            && let Some((ch, consumed)) = unescape_html_entity(rest)
+        {
+            len += ch.len_utf16();
+            i += consumed;
+            continue;
+        }
+        if rest.starts_with('<')
+            && let Some(tag_len) = match_telegram_html_tag(rest)
+        {
+            i += tag_len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        len += ch.len_utf16();
+        i += ch.len_utf8();
+    }
+    len
+}
+
 /// Formats and chunks `raw_text` according to `format`, enforcing UTF-16 and 16 KiB HTML caps.
 pub fn prepare_telegram_chunks(raw_text: &str, format: TextFormat) -> Vec<(String, bool)> {
     if format == TextFormat::Plain {
@@ -686,9 +733,10 @@ pub fn prepare_telegram_chunks(raw_text: &str, format: TextFormat) -> Vec<(Strin
     let mut out = Vec::with_capacity(md_chunks.len());
     for md in md_chunks {
         let html = markdown_to_telegram_html(&md);
-        let plain = telegram_html_to_plain(&html);
-        if !plain.trim().is_empty()
-            && utf16_len(&plain) <= MAX_TELEGRAM_CHARS
+        let visible_utf16 = telegram_html_visible_utf16_len(&html);
+        if visible_utf16 > 0
+            && html_has_visible_text(&html)
+            && visible_utf16 <= MAX_TELEGRAM_CHARS
             && html.len() <= MAX_TELEGRAM_HTML_BYTES
         {
             out.push((html, true));
@@ -756,7 +804,7 @@ mod tests {
         assert!(
             emoji_chunks
                 .iter()
-                .all(|c| utf16_len(c) <= MAX_TELEGRAM_CHARS)
+                .all(|c| rb_core::media::utf16_len(c) <= MAX_TELEGRAM_CHARS)
         );
 
         let path = format!(
@@ -789,5 +837,27 @@ mod tests {
             telegram_html_to_plain(r#"<a href="https://example.com"></a>"#),
             "https://example.com"
         );
+    }
+
+    #[test]
+    fn telegram_visible_utf16_excludes_href_urls_and_strips_table_md() {
+        let table = "| **Name** | Info |\n| - | - |\n| `foo` | bar |";
+        let html = markdown_to_telegram_html(table);
+        assert!(html.contains("<pre>"));
+        assert!(!html.contains("**Name**"));
+        assert!(html.contains("Name"));
+
+        let link_heavy = (0..40)
+            .map(|i| {
+                format!(
+                    "[item{i}](https://example.com/very/long/path/{})",
+                    "x".repeat(120)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = prepare_telegram_chunks(&link_heavy, TextFormat::Markdown);
+        assert_ne!(chunks.len(), 0);
+        assert!(chunks.iter().all(|(_, is_html)| *is_html));
     }
 }

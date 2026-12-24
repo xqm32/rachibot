@@ -114,6 +114,7 @@ enum StreamDrainOutcome {
 async fn handle_inner_event(
     rt: &Arc<Runtime>,
     tasks: &TaskTracker,
+    shutdown: &CancellationToken,
     loc: rb_core::i18n::Locale,
     want_memo: bool,
     item: Option<Result<TurnEvent>>,
@@ -124,7 +125,15 @@ async fn handle_inner_event(
     match item {
         Some(Ok(TurnEvent::Done(reply))) => {
             abort_guard.disarm();
-            match finalize_in_time(Arc::clone(rt), tasks.clone(), want_memo, Ok(*reply)).await {
+            match finalize_in_time(
+                Arc::clone(rt),
+                tasks.clone(),
+                shutdown.clone(),
+                want_memo,
+                Ok(*reply),
+            )
+            .await
+            {
                 Ok(final_reply) => {
                     let _ = tx.send(Ok(TurnEvent::done(final_reply))).await;
                     StreamDrainOutcome::Finished(true)
@@ -162,9 +171,14 @@ async fn handle_inner_event(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal event drain helper threads race state without extra heap indirection"
+)]
 async fn drain_ready_stream_events(
     rt: &Arc<Runtime>,
     tasks: &TaskTracker,
+    shutdown: &CancellationToken,
     loc: rb_core::i18n::Locale,
     want_memo: bool,
     inner_rx: &mut mpsc::Receiver<Result<TurnEvent>>,
@@ -177,7 +191,19 @@ async fn drain_ready_stream_events(
             Err(mpsc::error::TryRecvError::Empty) => return StreamDrainOutcome::Pending,
             Err(mpsc::error::TryRecvError::Disconnected) => None,
         };
-        match handle_inner_event(rt, tasks, loc, want_memo, item, abort_guard, tx, None).await {
+        match handle_inner_event(
+            rt,
+            tasks,
+            shutdown,
+            loc,
+            want_memo,
+            item,
+            abort_guard,
+            tx,
+            None,
+        )
+        .await
+        {
             StreamDrainOutcome::Pending => {}
             terminal => return terminal,
         }
@@ -238,9 +264,14 @@ pub(crate) async fn stream_ai_with_race(
                 drop(abort_guard);
                 return false;
             }
+            () = shutdown.cancelled() => {
+                drop(abort_guard);
+                let _ = tx.try_send(Err(interrupted_err(loc)));
+                return false;
+            }
             () = &mut detach_sleep, if !detach_attempted => {
                 detach_attempted = true;
-                match drain_ready_stream_events(&rt, &tasks, loc, want_memo, &mut inner_rx, &mut abort_guard, &tx).await {
+                match drain_ready_stream_events(&rt, &tasks, &shutdown, loc, want_memo, &mut inner_rx, &mut abort_guard, &tx).await {
                     StreamDrainOutcome::Finished(ok) => return ok,
                     StreamDrainOutcome::ClientClosed => {
                         drop(abort_guard);
@@ -368,6 +399,7 @@ pub(crate) async fn stream_ai_with_race(
                 match handle_inner_event(
                     &rt,
                     &tasks,
+                    &shutdown,
                     loc,
                     want_memo,
                     item,
@@ -389,6 +421,7 @@ pub(crate) async fn stream_ai_with_race(
     match drain_ready_stream_events(
         &rt,
         &tasks,
+        &shutdown,
         loc,
         want_memo,
         &mut inner_rx,
@@ -408,6 +441,7 @@ pub(crate) async fn stream_ai_with_race(
 async fn finalize_in_time(
     rt: Arc<Runtime>,
     tasks: TaskTracker,
+    shutdown: CancellationToken,
     want_memo: bool,
     res: Result<Reply>,
 ) -> Result<Reply> {
@@ -424,14 +458,20 @@ async fn finalize_in_time(
             let prefix = format!("📝 {}", rt.memos.memo_url(&memo_name));
             reply = prepend_memo_prefix(reply, &prefix);
         }
-    } else if let Some(memo_guard) = rt.active_memo_jobs.acquire() {
+    } else if !shutdown.is_cancelled()
+        && let Some(memo_guard) = rt.active_memo_jobs.acquire()
+    {
         tasks.spawn(
             async move {
                 let _ = rb_infra::task::catch_unwind_logged(
                     "archive memo background task",
                     async move {
                         let _memo_guard = memo_guard;
-                        let _ = create_memo_once(&rt, &memo_body).await;
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => {}
+                            _ = create_memo_once(&rt, &memo_body) => {}
+                        }
                     },
                 )
                 .await;
@@ -585,6 +625,7 @@ mod tests {
         let outcome = drain_ready_stream_events(
             &rt,
             &tasks,
+            &CancellationToken::new(),
             Locale::En,
             false,
             &mut inner_rx,
@@ -624,7 +665,9 @@ mod tests {
             buttons: Vec::new(),
             format: TextFormat::Plain,
         };
-        let out = finalize_in_time(rt, tasks, true, Ok(reply)).await.unwrap();
+        let out = finalize_in_time(rt, tasks, CancellationToken::new(), true, Ok(reply))
+            .await
+            .unwrap();
         match out {
             Reply::Text { text, format, .. } => {
                 assert_eq!(format, TextFormat::Plain);
@@ -768,5 +811,50 @@ mod tests {
         tasks2.close();
         tasks2.wait().await;
         assert!(shutdown_memo.requests()[1].body.contains("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn foreground_shutdown_interrupts_immediately() {
+        let slow_ai = MockHttpServer::spawn_sequence(vec![
+            MockResponse::sse("data: [DONE]\n\n").with_delay(Duration::from_secs(10)),
+        ])
+        .await
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.openrouter_api_key = Secret::from("or-key");
+        cfg.providers.openrouter_base_url = slow_ai.url().to_string();
+        let rt = runtime_with_config(cfg).unwrap();
+        let tasks = TaskTracker::new();
+        let shutdown = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let shutdown_trigger = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            shutdown_trigger.cancel();
+        });
+
+        let ok = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_ai_with_race(
+                rt,
+                tasks.clone(),
+                shutdown,
+                slow_openrouter_plan("hi", Locale::En),
+                TurnDeadlines {
+                    detach_timeout: Duration::from_secs(30),
+                    foreground_hard: Duration::from_secs(60),
+                    background_hard: Duration::from_secs(60),
+                },
+                tx,
+            ),
+        )
+        .await
+        .expect("foreground stream must exit promptly on shutdown");
+        assert!(!ok);
+        let err = rx.recv().await.unwrap().unwrap_err();
+        assert!(err.render(Locale::En).contains("interrupted"));
+        tasks.close();
+        tasks.wait().await;
     }
 }

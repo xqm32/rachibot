@@ -38,18 +38,15 @@ struct GatewaySession {
 }
 
 impl GatewaySession {
+    fn clear_session(&mut self) {
+        self.session_id.clear();
+        self.resume_url.clear();
+        self.seq = None;
+    }
+
     fn on_reconnect(&mut self, reset_session: bool, was_healthy: bool) {
-        if reset_session {
-            self.session_id.clear();
-            self.resume_url.clear();
-            self.seq = None;
-        } else if !was_healthy {
-            if self.resume_url.is_empty() {
-                self.session_id.clear();
-                self.seq = None;
-            } else {
-                self.resume_url.clear();
-            }
+        if reset_session || !was_healthy {
+            self.clear_session();
         }
     }
 }
@@ -289,7 +286,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "discord gateway connect failed");
                 if using_resume_url {
-                    sess.resume_url.clear();
+                    sess.clear_session();
                 }
                 tokio::select! {
                     () = tokio::time::sleep(backoff.next_jittered()) => {}
@@ -300,7 +297,7 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
             Err(_) => {
                 tracing::warn!("discord gateway connect timed out");
                 if using_resume_url {
-                    sess.resume_url.clear();
+                    sess.clear_session();
                 }
                 tokio::select! {
                     () = tokio::time::sleep(backoff.next_jittered()) => {}
@@ -450,7 +447,8 @@ where
         }
     };
 
-    let is_resume = !sess.session_id.is_empty() && sess.seq.is_some();
+    let is_resume =
+        !sess.session_id.is_empty() && !sess.resume_url.is_empty() && sess.seq.is_some();
     let init_payload = if is_resume {
         serde_json::json!({
             "op": 6,
@@ -747,14 +745,9 @@ mod tests {
             session_id: "sess-1".to_string(),
             seq: Some(99),
         };
-        // First unhealthy reconnect drops resume_url so main gateway is retried.
+        // Unhealthy reconnect clears resume_url, session_id, and seq together so we never send op:6 without resume_url.
         sess.on_reconnect(false, false);
         assert_eq!(sess.resume_url, "");
-        assert_eq!(sess.session_id, "sess-1");
-        assert_eq!(sess.seq, Some(99));
-
-        // Second unhealthy reconnect without resume_url discards dead session_id + seq.
-        sess.on_reconnect(false, false);
         assert_eq!(sess.session_id, "");
         assert_eq!(sess.seq, None);
 

@@ -1,6 +1,7 @@
 //! Bounded async SQLite access adapter (`AsyncDb`) built on `tokio::task::spawn_blocking`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rb_core::{DomainError, Result};
 use rb_store::Db;
@@ -16,6 +17,7 @@ pub struct AsyncDb {
     db: Db,
     read_gate: Arc<Semaphore>,
     write_gate: Arc<Semaphore>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl AsyncDb {
@@ -25,6 +27,7 @@ impl AsyncDb {
             db,
             read_gate: Arc::new(Semaphore::new(READ_CONCURRENCY)),
             write_gate: Arc::new(Semaphore::new(WRITE_CONCURRENCY)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -34,6 +37,9 @@ impl AsyncDb {
         T: Send + 'static,
         F: FnOnce(&Db) -> Result<T> + Send + 'static,
     {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DomainError::unavailable("db shutting down"));
+        }
         let permit = self
             .read_gate
             .clone()
@@ -55,6 +61,9 @@ impl AsyncDb {
         T: Send + 'static,
         F: FnOnce(&Db) -> Result<T> + Send + 'static,
     {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DomainError::unavailable("db shutting down"));
+        }
         let permit = self
             .write_gate
             .clone()
@@ -73,13 +82,30 @@ impl AsyncDb {
     /// Runs graceful WAL checkpoint & optimize after draining all in-flight read and write permits,
     /// closing both gates so no surviving task can reopen WAL afterwards.
     pub async fn shutdown(&self) {
-        let read_permits = self
-            .read_gate
-            .clone()
-            .acquire_many_owned(u32::try_from(READ_CONCURRENCY).unwrap_or(1))
-            .await
-            .ok();
-        let write_permit = self.write_gate.clone().acquire_owned().await.ok();
+        struct CloseGatesOnDrop<'a> {
+            read_gate: &'a Semaphore,
+            write_gate: &'a Semaphore,
+        }
+        impl Drop for CloseGatesOnDrop<'_> {
+            fn drop(&mut self) {
+                self.read_gate.close();
+                self.write_gate.close();
+            }
+        }
+
+        self.shutting_down.store(true, Ordering::Release);
+        let _close_guard = CloseGatesOnDrop {
+            read_gate: &self.read_gate,
+            write_gate: &self.write_gate,
+        };
+        let (read_permits, write_permit) = tokio::join!(
+            self.read_gate
+                .clone()
+                .acquire_many_owned(u32::try_from(READ_CONCURRENCY).unwrap_or(1)),
+            self.write_gate.clone().acquire_owned(),
+        );
+        let read_permits = read_permits.ok();
+        let write_permit = write_permit.ok();
         self.read_gate.close();
         self.write_gate.close();
         let db = self.db.clone();

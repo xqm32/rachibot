@@ -34,10 +34,18 @@ pub fn format_for_discord(text: &str, format: TextFormat) -> String {
             }
             if let Some((tbl, used)) = parse_pipe_table(lines.get(i..).unwrap_or(&[])) {
                 push_nl(&mut out);
-                if let Some(aligned) = render_table_aligned(&tbl, DISCORD_TABLE_MAX_WIDTH) {
-                    out.push_str("```\n");
+                let stripped = strip_table_inline_md(&tbl);
+                if let Some(aligned) = render_table_aligned(&stripped, DISCORD_TABLE_MAX_WIDTH) {
+                    let ticks = max_backtick_run(&aligned).max(2) + 1;
+                    for _ in 0..ticks {
+                        out.push('`');
+                    }
+                    out.push('\n');
                     out.push_str(&aligned);
-                    out.push_str("\n```");
+                    out.push('\n');
+                    for _ in 0..ticks {
+                        out.push('`');
+                    }
                 } else {
                     out.push_str(&render_table_cards(&tbl));
                 }
@@ -98,6 +106,41 @@ fn push_nl(out: &mut String) {
     if !out.is_empty() {
         out.push('\n');
     }
+}
+
+fn strip_table_inline_md(tbl: &crate::render::table::PipeTable) -> crate::render::table::PipeTable {
+    crate::render::table::PipeTable {
+        headers: tbl
+            .headers
+            .iter()
+            .map(|c| crate::render::qq::strip_inline_md(c))
+            .collect(),
+        rows: tbl
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| crate::render::qq::strip_inline_md(c))
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
+fn max_backtick_run(s: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    best
 }
 
 fn suppress_multi_bare_urls(text: &str) -> String {
@@ -236,5 +279,15 @@ mod tests {
             close_open_fences_for_preview("```rust\nlet x = 1;\n```"),
             "```rust\nlet x = 1;\n```"
         );
+    }
+
+    #[test]
+    fn discord_table_strips_inline_md_and_uses_dynamic_fence() {
+        let md = "| **Key** | Val |\n| - | - |\n| `a` | x```y |";
+        let out = format_for_discord(md, TextFormat::Markdown);
+        assert!(out.starts_with("````\n"));
+        assert!(out.ends_with("\n````"));
+        assert!(!out.contains("**Key**"));
+        assert!(out.contains("Key"));
     }
 }

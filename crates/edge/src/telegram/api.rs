@@ -699,9 +699,11 @@ impl TelegramApi {
             let bytes = read_bytes_limited_for("Telegram", resp, MAX_TG_RESP_BYTES).await?;
             match decode_tg_response(status, retry_header, &bytes) {
                 TgDecodeOutcome::Ok(v) => return Ok(v),
-                TgDecodeOutcome::RateLimited(wait_secs) if attempt < max_retries => {
+                TgDecodeOutcome::RateLimited(wait_secs)
+                    if attempt < max_retries && wait_secs <= TG_MAX_RETRY_WAIT_SECS =>
+                {
                     attempt += 1;
-                    let delay = Duration::from_secs(wait_secs.clamp(1, TG_MAX_RETRY_WAIT_SECS))
+                    let delay = Duration::from_secs(wait_secs.max(1))
                         + rb_core::media::jitter_duration(
                             Duration::ZERO,
                             Duration::from_millis(250),

@@ -193,16 +193,17 @@ impl ServerConfig {
             };
         }
         let db_checkpoint = Duration::from_secs(1).min(total_drain / 2);
-        let task_drain = if total_drain >= Duration::from_secs(5) {
-            Duration::from_secs(2)
+        let after_db = total_drain.saturating_sub(db_checkpoint);
+        let otel_flush = if self.otel_enabled {
+            Duration::from_millis(1500).min(after_db / 4)
         } else {
-            Duration::from_secs(2).min(total_drain.saturating_sub(db_checkpoint))
+            Duration::ZERO
         };
-        let post_http = task_drain.saturating_add(db_checkpoint);
-        let http_drain = total_drain.saturating_sub(post_http);
+        let after_otel = after_db.saturating_sub(otel_flush);
+        let task_drain = Duration::from_secs(2).min(after_otel);
+        let http_drain = after_otel.saturating_sub(task_drain);
         let memo_patch = Duration::from_millis(1200).min(task_drain);
         let gateway_close = Duration::from_millis(1500).min(task_drain);
-        let otel_flush = Duration::from_millis(1500).min(total_drain.max(Duration::from_secs(1)));
         ShutdownBudget {
             http_drain,
             task_drain,
@@ -985,20 +986,24 @@ mod tests {
         );
 
         for secs in [0u64, 2, 5, 8, 10, 30] {
-            let srv = ServerConfig {
-                railway_draining_secs: Some(secs),
-                ..Default::default()
-            };
-            let b = srv.shutdown_budget();
-            assert!(b.task_drain >= b.memo_patch);
-            assert!(b.task_drain >= b.gateway_close);
-            if secs > 0 {
-                assert!(
-                    b.http_drain + b.task_drain + b.db_checkpoint <= Duration::from_secs(secs),
-                    "budget exceeded for {secs}s: {b:?}"
-                );
-            } else {
-                assert_eq!(b.http_drain, Duration::ZERO);
+            for otel_enabled in [false, true] {
+                let srv = ServerConfig {
+                    railway_draining_secs: Some(secs),
+                    otel_enabled,
+                    ..Default::default()
+                };
+                let b = srv.shutdown_budget();
+                assert!(b.task_drain >= b.memo_patch);
+                assert!(b.task_drain >= b.gateway_close);
+                if secs > 0 {
+                    assert!(
+                        b.http_drain + b.task_drain + b.db_checkpoint + b.otel_flush
+                            <= Duration::from_secs(secs),
+                        "budget exceeded for {secs}s (otel={otel_enabled}): {b:?}"
+                    );
+                } else {
+                    assert_eq!(b.http_drain, Duration::ZERO);
+                }
             }
         }
     }

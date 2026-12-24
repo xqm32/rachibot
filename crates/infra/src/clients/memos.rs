@@ -108,7 +108,8 @@ impl MemosClient {
             }),
             true,
         );
-        let _ = send_raw("Memos", req).await?;
+        let resp = send_raw("Memos", req).await?;
+        let _ = crate::http::read_bytes_limited_for("Memos", resp, 64 * 1024).await;
         Ok(())
     }
 

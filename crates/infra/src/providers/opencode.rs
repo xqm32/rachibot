@@ -308,7 +308,9 @@ impl OpenCodeClient {
         timeout: std::time::Duration,
     ) -> Result<()> {
         let req = self.build_req(method, path, body, timeout)?;
-        let _ = send_raw("OpenCode", req).await?;
+        let resp = send_raw("OpenCode", req).await?;
+        let _ =
+            crate::http::read_bytes_limited_with_idle("OpenCode", resp, 64 * 1024, timeout).await?;
         Ok(())
     }
 

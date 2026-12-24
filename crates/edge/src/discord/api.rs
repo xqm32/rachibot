@@ -160,19 +160,22 @@ impl DiscordApi {
     }
 
     async fn wait_global_pause(&self, policy: RequestPolicy) -> Result<()> {
-        let until = self.global_pause_until_ms.load(Ordering::Relaxed);
-        let now = now_mono_ms();
-        if until <= now {
-            return Ok(());
+        loop {
+            let until = self.global_pause_until_ms.load(Ordering::Relaxed);
+            let now = now_mono_ms();
+            if until <= now {
+                return Ok(());
+            }
+            if matches!(policy, RequestPolicy::BestEffort) {
+                return Err(
+                    DomainError::rate_limited("discord global rate limit active")
+                        .with_http_status(429),
+                );
+            }
+            let rem = Duration::from_millis((until - now).min(35_000))
+                + rb_core::media::jitter_duration(Duration::ZERO, Duration::from_millis(250));
+            tokio::time::sleep(rem).await;
         }
-        if matches!(policy, RequestPolicy::BestEffort) {
-            return Err(
-                DomainError::rate_limited("discord global rate limit active").with_http_status(429),
-            );
-        }
-        let rem = Duration::from_millis((until - now).min(35_000));
-        tokio::time::sleep(rem).await;
-        Ok(())
     }
 
     /// Queries the recommended Gateway WebSocket URL and `session_start_limit` via `GET /gateway/bot`.
@@ -827,11 +830,16 @@ impl DiscordApi {
                 read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
 
             if status == 429 {
-                let wait = retry_after_wait(&resp_bytes, header_retry);
-                if header_global || body_is_global_rate_limit(&resp_bytes) {
-                    self.record_global_pause(wait);
+                let raw_wait = retry_after_wait_opt(&resp_bytes, header_retry);
+                let is_global = header_global || body_is_global_rate_limit(&resp_bytes);
+                if is_global {
+                    self.record_global_pause(
+                        raw_wait.unwrap_or(Duration::from_secs_f64(DISCORD_MAX_RETRY_WAIT_SECS)),
+                    );
                 }
-                if attempt < DISCORD_MAX_RATE_LIMIT_RETRIES {
+                if let Some(wait) = raw_wait
+                    && attempt < DISCORD_MAX_RATE_LIMIT_RETRIES
+                {
                     attempt += 1;
                     tokio::time::sleep(wait).await;
                     continue;
@@ -886,11 +894,16 @@ impl DiscordApi {
             let bytes = read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
 
             if status == 429 {
-                let wait = retry_after_wait(&bytes, header_retry);
-                if header_global || body_is_global_rate_limit(&bytes) {
-                    self.record_global_pause(wait);
+                let raw_wait = retry_after_wait_opt(&bytes, header_retry);
+                let is_global = header_global || body_is_global_rate_limit(&bytes);
+                if is_global {
+                    self.record_global_pause(
+                        raw_wait.unwrap_or(Duration::from_secs_f64(DISCORD_MAX_RETRY_WAIT_SECS)),
+                    );
                 }
-                if attempt < policy.max_retries() {
+                if let Some(wait) = raw_wait
+                    && attempt < policy.max_retries()
+                {
                     attempt += 1;
                     tokio::time::sleep(wait).await;
                     continue;
@@ -923,21 +936,26 @@ fn body_is_global_rate_limit(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn retry_after_wait(bytes: &[u8], header_retry: Option<f64>) -> Duration {
+fn retry_after_wait_opt(bytes: &[u8], header_retry: Option<f64>) -> Option<Duration> {
     let body_retry = serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
         .and_then(|v| v.get("retry_after")?.as_f64());
     sanitize_retry_after_secs(body_retry, header_retry)
-        + rb_core::media::jitter_duration(Duration::ZERO, Duration::from_millis(250))
+        .map(|d| d + rb_core::media::jitter_duration(Duration::ZERO, Duration::from_millis(250)))
 }
 
-fn sanitize_retry_after_secs(body_retry: Option<f64>, header_retry: Option<f64>) -> Duration {
-    let wait = body_retry
+fn sanitize_retry_after_secs(
+    body_retry: Option<f64>,
+    header_retry: Option<f64>,
+) -> Option<Duration> {
+    let raw = body_retry
         .filter(|v| v.is_finite())
         .or_else(|| header_retry.filter(|v| v.is_finite()))
-        .unwrap_or(1.0)
-        .clamp(0.1, DISCORD_MAX_RETRY_WAIT_SECS);
-    Duration::from_secs_f64(wait)
+        .unwrap_or(1.0);
+    if raw > DISCORD_MAX_RETRY_WAIT_SECS {
+        return None;
+    }
+    Some(Duration::from_secs_f64(raw.max(0.1)))
 }
 
 fn is_allowed_discord_cdn_url(raw: &str) -> bool {
@@ -1077,24 +1095,21 @@ mod tests {
     fn sanitize_retry_after_handles_nan_infinity_and_clamping() {
         assert_eq!(
             sanitize_retry_after_secs(Some(f64::NAN), Some(f64::NAN)),
-            Duration::from_secs(1)
+            Some(Duration::from_secs(1))
         );
         assert_eq!(
             sanitize_retry_after_secs(Some(f64::INFINITY), Some(2.5)),
-            Duration::from_secs_f64(2.5)
+            Some(Duration::from_secs_f64(2.5))
         );
         assert_eq!(
             sanitize_retry_after_secs(None, Some(f64::NEG_INFINITY)),
-            Duration::from_secs(1)
+            Some(Duration::from_secs(1))
         );
         assert_eq!(
             sanitize_retry_after_secs(Some(-3.0), None),
-            Duration::from_millis(100)
+            Some(Duration::from_millis(100))
         );
-        assert_eq!(
-            sanitize_retry_after_secs(Some(99.0), None),
-            Duration::from_secs(35)
-        );
+        assert_eq!(sanitize_retry_after_secs(Some(99.0), None), None);
     }
 
     #[tokio::test]

@@ -211,6 +211,14 @@ fn redacted_url_for_log(raw_url: &str) -> String {
     }
 }
 
+fn decode_body_utf8(body: bytes::Bytes) -> String {
+    let vec: Vec<u8> = body.into();
+    match String::from_utf8(vec) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
 fn extract_html_body(raw: String, is_wechat: bool) -> String {
     let mut cleaned = if is_wechat {
         extract_element_text_by_id(&raw, "js_content")
@@ -286,17 +294,19 @@ async fn fetch_single_link(
     }
 
     let raw_len = body.len();
-    let raw_text = String::from_utf8_lossy(&body).into_owned();
     let extracted = if use_cheerio || content_type.contains("html") {
         if raw_len > HTML_BLOCKING_THRESHOLD_BYTES {
-            rb_infra::task::spawn_blocking_traced(move || extract_html_body(raw_text, is_wechat))
-                .await
-                .map_err(|e| DomainError::internal(format!("html extract task failed: {e}")))?
+            rb_infra::task::spawn_blocking_traced(move || {
+                let raw_text = decode_body_utf8(body);
+                extract_html_body(raw_text, is_wechat)
+            })
+            .await
+            .map_err(|e| DomainError::internal(format!("html extract task failed: {e}")))?
         } else {
-            extract_html_body(raw_text, is_wechat)
+            extract_html_body(decode_body_utf8(body), is_wechat)
         }
     } else {
-        raw_text
+        decode_body_utf8(body)
     };
     let clipped = truncate_chars(extracted.trim(), MAX_EXTRACTED_LINK_CHARS);
     if wrap_xml {

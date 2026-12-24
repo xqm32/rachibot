@@ -36,6 +36,7 @@ json_struct! {
     pub struct TgMessage {
         pub message_id: i64,
         pub message_thread_id: i64,
+        pub is_topic_message: bool,
         pub from: Option<TgUser>,
         pub chat: TgChat,
         pub text: String,

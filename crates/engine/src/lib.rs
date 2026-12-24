@@ -300,13 +300,35 @@ impl Engine {
                     _ = ticker.tick() => {
                         let _ = rb_infra::task::catch_unwind_logged("engine janitor", async {
                             let now = now_unix_secs();
-                            match rt.db.write(move |db| db.purge_expired(now)).await {
-                                Ok(purged) if purged > 0 => {
-                                    tracing::debug!(purged, "janitor purged expired sqlite rows");
-                                }
-                                Ok(_) => {}
+                            let has_work = match rt.db.read(move |db| db.has_expired_work(now)).await
+                            {
+                                Ok(v) => v,
                                 Err(err) => {
-                                    tracing::warn!(error = %err, "janitor purge_expired failed");
+                                    tracing::warn!(error = %err, "janitor has_expired_work failed");
+                                    false
+                                }
+                            };
+                            if has_work {
+                                let mut total_purged = 0usize;
+                                while !cancel.is_cancelled() {
+                                    match rt.db.write(move |db| db.purge_expired_step(now)).await {
+                                        Ok((purged, has_more)) => {
+                                            total_purged += purged;
+                                            if !has_more {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "janitor purge_expired_step failed");
+                                            break;
+                                        }
+                                    }
+                                }
+                                if total_purged > 0 {
+                                    tracing::debug!(
+                                        purged = total_purged,
+                                        "janitor purged expired sqlite rows"
+                                    );
                                 }
                             }
                             guards.prune();
@@ -377,6 +399,14 @@ impl Engine {
     }
 
     /// Runs `req` and yields incremental [`TurnEvent`]s while optionally clamping the hard wait ceiling.
+    ///
+    /// Spawns [`TurnStream::Channel`] immediately so slow skills allow typing indicators and SSE
+    /// response headers to start without blocking on `prepare_turn`.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserve public async API signature while deferring prepare_turn into spawned channel"
+    )]
     pub async fn run_stream_with_hard_cap(
         &self,
         req: Request,
@@ -384,36 +414,40 @@ impl Engine {
     ) -> TurnStream {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         let outcome = TurnOutcomeGuard::new(Arc::clone(&self.metrics));
-        match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
-            Ok(TurnPreparation::Immediate(reply)) => {
-                outcome.record(true);
-                TurnStream::Ready(Some(Ok(TurnEvent::done(reply))))
-            }
-            Err(err) => {
-                outcome.record(false);
-                TurnStream::Ready(Some(Err(err)))
-            }
-            Ok(TurnPreparation::Ai(plan)) => {
-                let rt = Arc::clone(&self.rt);
-                let tasks = self.tasks.clone();
-                let shutdown = self.shutdown.clone();
-                let deadlines = Self::resolve_plan_timeouts(
-                    &rt,
-                    self.race_timeout_override,
-                    &plan,
-                    max_hard_timeout,
-                );
-                TurnStream::Channel(ChannelStream::spawn_channel(
-                    STREAM_CHANNEL_CAPACITY,
-                    move |tx| async move {
+        let rt = Arc::clone(&self.rt);
+        let guards = Arc::clone(&self.guards);
+        let metrics = Arc::clone(&self.metrics);
+        let tasks = self.tasks.clone();
+        let shutdown = self.shutdown.clone();
+        let race_override = self.race_timeout_override;
+        TurnStream::Channel(ChannelStream::spawn_channel(
+            STREAM_CHANNEL_CAPACITY,
+            move |tx| async move {
+                let prepared = prepare_turn(&rt, &guards, &metrics, req).await;
+                match prepared {
+                    Ok(TurnPreparation::Immediate(reply)) => {
+                        let _ = tx.send(Ok(TurnEvent::done(reply))).await;
+                        outcome.record(true);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        outcome.record(false);
+                    }
+                    Ok(TurnPreparation::Ai(plan)) => {
+                        let deadlines = Self::resolve_plan_timeouts(
+                            &rt,
+                            race_override,
+                            &plan,
+                            max_hard_timeout,
+                        );
                         let ok =
                             race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx)
                                 .await;
                         outcome.record(ok);
-                    },
-                ))
-            }
-        }
+                    }
+                }
+            },
+        ))
     }
 }
 
@@ -556,7 +590,6 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert!(stream.is_ready());
         let events: Vec<_> = stream.collect().await;
         assert_eq!(events.len(), 1);
         match events[0].as_ref().unwrap() {

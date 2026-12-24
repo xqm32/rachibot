@@ -213,11 +213,12 @@ pub(crate) fn resolve_upload_filename(raw_url: &str, mime: &str) -> String {
     }
 }
 
-/// Tracks streamed provider output visibility and upstream safety blocks so a partial
-/// safety-aborted response always fails cleanly instead of committing truncated text.
+/// Tracks streamed provider output visibility, terminal completion markers, and upstream safety
+/// blocks so partial or truncated streams always fail cleanly instead of committing incomplete text.
 #[derive(Debug, Default)]
 pub(crate) struct StreamFinishGuard {
     saw_visible_output: bool,
+    saw_terminal: bool,
     safety_block: Option<DomainError>,
 }
 
@@ -232,18 +233,33 @@ impl StreamFinishGuard {
         self.saw_visible_output = true;
     }
 
+    pub(crate) const fn record_terminal(&mut self) {
+        self.saw_terminal = true;
+    }
+
     pub(crate) fn record_safety_block(&mut self, err: DomainError) {
         if self.safety_block.is_none() {
             self.safety_block = Some(err);
         }
     }
 
-    pub(crate) fn finish(self, empty_err: impl FnOnce() -> DomainError) -> Result<()> {
+    pub(crate) fn finish(
+        self,
+        service: &'static str,
+        empty_err: impl FnOnce() -> DomainError,
+    ) -> Result<()> {
         if let Some(err) = self.safety_block {
             return Err(err);
         }
         if !self.saw_visible_output {
             return Err(empty_err());
+        }
+        if !self.saw_terminal {
+            return Err(DomainError::i18n_tpl(
+                ErrorKind::Unavailable,
+                |loc| HTTP_TEXT.get(loc).upstream_truncated,
+                &[("service", service)],
+            ));
         }
         Ok(())
     }
@@ -342,13 +358,13 @@ pub(crate) trait SseHandler: Send {
 }
 
 /// Shared SSE batch-pump driving [`SseBatchReader`] until EOF, error, or early break.
-/// Returns `true` only when the stream reached EOF cleanly.
+/// Returns `Some(saw_done)` when the stream reached EOF cleanly, or `None` on error/early break.
 pub(crate) async fn drive_sse_stream<H: SseHandler>(
     service: &'static str,
     resp: reqwest::Response,
     tx: &tokio::sync::mpsc::Sender<Result<crate::providers::ProviderEvent>>,
     handler: &mut H,
-) -> bool {
+) -> Option<bool> {
     let mut reader = SseBatchReader::new(service, resp);
     let mut batch: Vec<H::Item> = Vec::with_capacity(8);
     loop {
@@ -362,14 +378,14 @@ pub(crate) async fn drive_sse_stream<H: SseHandler>(
                         if let Some(err) = maybe_err {
                             let _ = tx.send(Err(err)).await;
                         }
-                        return false;
+                        return None;
                     }
                 }
             }
-            Ok(false) => return true,
+            Ok(false) => return Some(reader.sse.is_done()),
             Err(err) => {
                 let _ = tx.send(Err(err)).await;
-                return false;
+                return None;
             }
         }
     }
@@ -380,7 +396,7 @@ pub(crate) async fn drive_sse_stream<H: SseHandler>(
 /// Supports UTF-8 BOM stripping on the initial line, LF/CRLF/CR line endings split across chunks,
 /// multi-line `data:` event accumulation dispatched on blank lines, immediate `[DONE]` stream
 /// termination, zero-copy fast path for complete single-line events, `32 MiB` frame bounding,
-/// and dropping unterminated partial lines on EOF.
+/// and failing on unterminated partial lines on EOF.
 #[derive(Debug, Default)]
 pub(crate) struct SseFrameParser {
     line_buf: Vec<u8>,
@@ -609,7 +625,13 @@ impl SseFrameParser {
         if self.done {
             return Ok(());
         }
+        let has_unterminated = !self.line_buf.trim_ascii().is_empty();
         Self::reset_buf(&mut self.line_buf);
+        if has_unterminated {
+            return Err(DomainError::unavailable(
+                "sse stream ended with unterminated frame",
+            ));
+        }
         self.flush_event(f)
     }
 }
@@ -828,18 +850,27 @@ mod tests {
     fn stream_finish_guard_prioritizes_safety_block_over_partial_output() {
         let mut g = StreamFinishGuard::default();
         g.record_text("   ");
-        assert!(g.finish(|| DomainError::unavailable("empty")).is_err());
+        assert!(
+            g.finish("Test", || DomainError::unavailable("empty"))
+                .is_err()
+        );
 
         let mut g2 = StreamFinishGuard::default();
         g2.record_text("partial safe prefix");
         g2.record_safety_block(DomainError::bad_input("blocked mid-stream"));
-        let err = g2.finish(|| DomainError::unavailable("empty")).unwrap_err();
+        let err = g2
+            .finish("Test", || DomainError::unavailable("empty"))
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.user_message().contains("blocked mid-stream"));
 
         let mut g3 = StreamFinishGuard::default();
         g3.record_image();
-        assert!(g3.finish(|| DomainError::unavailable("empty")).is_ok());
+        g3.record_terminal();
+        assert!(
+            g3.finish("Test", || DomainError::unavailable("empty"))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1095,7 +1126,6 @@ mod tests {
             b"\n\r\n".as_slice(),
             b"data: two\r\rdata: thr".as_slice(),
             b"ee\n".as_slice(),
-            b"data: unterminated".as_slice(),
         ] {
             p.for_each_data(chunk, |s| {
                 events.push(s.to_string());
@@ -1103,13 +1133,36 @@ mod tests {
             })
             .unwrap();
         }
-        // On EOF: unterminated `line_buf` (`data: unterminated`) is dropped, while completed
-        // newline-terminated `has_event_data` (`three`) is flushed cleanly.
+        // Completed newline-terminated `has_event_data` (`three`) flushes cleanly when `line_buf` is empty.
         p.finish_with(|s| {
             events.push(s.to_string());
             Ok(())
         })
         .unwrap();
         assert_eq!(events, vec!["one", "two", "three"]);
+
+        // Unterminated partial line at EOF must fail instead of silently truncating.
+        let mut truncated = SseFrameParser::default();
+        truncated
+            .for_each_data(b"data: unterminated", |_| Ok(()))
+            .unwrap();
+        let err = truncated.finish_with(|_| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn stream_finish_guard_rejects_missing_terminal_marker() {
+        let mut g = StreamFinishGuard::default();
+        g.record_text("partial reply");
+        let err = g
+            .finish("Test", || DomainError::unavailable("empty"))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+
+        let mut g_ok = StreamFinishGuard::default();
+        g_ok.record_text("complete reply");
+        g_ok.record_terminal();
+        g_ok.finish("Test", || DomainError::unavailable("empty"))
+            .unwrap();
     }
 }

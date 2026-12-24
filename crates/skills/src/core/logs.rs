@@ -96,22 +96,47 @@ impl StoreStateSummary {
     }
 }
 
+macro_rules! ignore_non_matching_serde {
+    ($val:expr) => {
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok($val)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok($val)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok($val)
+        }
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($val)
+        }
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok($val)
+        }
+    };
+}
+
 struct LenientPhase(StatePhase);
 
 impl<'de> serde::Deserialize<'de> for LenientPhase {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
             type Value = LenientPhase;
-
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a game phase string or null")
             }
-
             fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
                 let phase = if v == "gameEnd" {
                     StatePhase::GameEnd
@@ -122,264 +147,46 @@ impl<'de> serde::Deserialize<'de> for LenientPhase {
                 };
                 Ok(LenientPhase(phase))
             }
-
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientPhase(StatePhase::None))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientPhase(StatePhase::None))
-            }
-
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-                Ok(LenientPhase(StatePhase::None))
-            }
-
             fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
                 Ok(LenientPhase(StatePhase::None))
             }
-
             fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
                 Ok(LenientPhase(StatePhase::None))
             }
-
             fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
                 Ok(LenientPhase(StatePhase::None))
             }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(LenientPhase(StatePhase::None))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                    .is_some()
-                {}
-                Ok(LenientPhase(StatePhase::None))
-            }
+            ignore_non_matching_serde!(LenientPhase(StatePhase::None));
         }
-
-        deserializer.deserialize_any(Visitor)
+        d.deserialize_any(V)
     }
 }
 
 struct LenientU64(Option<u64>);
 
 impl<'de> serde::Deserialize<'de> for LenientU64 {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
             type Value = LenientU64;
-
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("an unsigned integer or null")
             }
-
             fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
                 Ok(LenientU64(Some(v)))
             }
-
             fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
                 Ok(LenientU64(u64::try_from(v).ok()))
             }
-
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-                Ok(LenientU64(None))
-            }
-
             fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
                 Ok(LenientU64(None))
             }
-
             fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
                 Ok(LenientU64(None))
             }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(LenientU64(None))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                    .is_some()
-                {}
-                Ok(LenientU64(None))
-            }
+            ignore_non_matching_serde!(LenientU64(None));
         }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-struct LenientStoreIdx(Option<usize>);
-
-impl<'de> serde::Deserialize<'de> for LenientStoreIdx {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = LenientStoreIdx;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a store index integer or null")
-            }
-
-            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(usize::try_from(v).ok()))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(usize::try_from(v).ok()))
-            }
-
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(None))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(None))
-            }
-
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(None))
-            }
-
-            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(None))
-            }
-
-            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
-                Ok(LenientStoreIdx(None))
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(LenientStoreIdx(None))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                    .is_some()
-                {}
-                Ok(LenientStoreIdx(None))
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for StoreStateSummary {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = StoreStateSummary;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a store entry object, array, primitive, or null")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let mut summary = StoreStateSummary::default();
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "phase" => {
-                            summary.phase = map.next_value::<LenientPhase>()?.0;
-                        }
-                        "winner" => {
-                            summary.winner = map.next_value::<LenientU64>()?.0;
-                        }
-                        _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(summary)
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-
-            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
-                Ok(StoreStateSummary::default())
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
+        d.deserialize_any(V)
     }
 }
 
@@ -390,28 +197,25 @@ struct StateRefSummary {
 }
 
 impl<'de> serde::Deserialize<'de> for StateRefSummary {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
             type Value = StateRefSummary;
-
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a serialized state ref, object, array, primitive, or null")
             }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
                 let mut summary = StateRefSummary::default();
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match key.as_ref() {
                         "$" => {
-                            summary.store_idx = map.next_value::<LenientStoreIdx>()?.0;
+                            summary.store_idx = map
+                                .next_value::<LenientU64>()?
+                                .0
+                                .and_then(|n| usize::try_from(n).ok());
                         }
                         "phase" => {
                             summary.inline.phase = map.next_value::<LenientPhase>()?.0;
@@ -426,58 +230,49 @@ impl<'de> serde::Deserialize<'de> for StateRefSummary {
                 }
                 Ok(summary)
             }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
                 Ok(StateRefSummary::default())
             }
-
             fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
-
             fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
-
             fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
-
             fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
-
             fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
-
             fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
-
             fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
         }
-
-        deserializer.deserialize_any(Visitor)
+        d.deserialize_any(V)
     }
 }
 
 fn deserialize_store_summaries<'de, D>(
     deserializer: D,
-) -> std::result::Result<Vec<StoreStateSummary>, D::Error>
+) -> std::result::Result<Vec<StateRefSummary>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     struct Visitor;
 
     impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Vec<StoreStateSummary>;
+        type Value = Vec<StateRefSummary>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a store array or null")
@@ -496,7 +291,7 @@ where
             A: serde::de::SeqAccess<'de>,
         {
             let mut out = Vec::new();
-            while let Some(item) = seq.next_element::<StoreStateSummary>()? {
+            while let Some(item) = seq.next_element::<StateRefSummary>()? {
                 out.push(item);
             }
             Ok(out)
@@ -601,7 +396,7 @@ where
 struct MatchLogDoc {
     m: MatchLogMeta,
     #[serde(deserialize_with = "deserialize_store_summaries")]
-    store: Vec<StoreStateSummary>,
+    store: Vec<StateRefSummary>,
     #[serde(rename = "log", deserialize_with = "deserialize_last_log_state")]
     last_state: Option<StateRefSummary>,
 }
@@ -629,20 +424,25 @@ json_struct! { struct MatchLogPlayer { who: Option<u64>, name: String } }
 
 fn resolve_summary_outcome(
     meta_winner: Option<u64>,
-    store: &[StoreStateSummary],
+    store: &[StateRefSummary],
     last_state: Option<StateRefSummary>,
 ) -> MatchOutcome {
     if let Some(who) = meta_winner {
         return MatchOutcome::Winner(who);
     }
-    let Some(state_ref) = last_state else {
+    let Some(mut cur) = last_state else {
         return MatchOutcome::Unknown;
     };
-    let summary = state_ref
-        .store_idx
-        .and_then(|idx| store.get(idx).copied())
-        .unwrap_or(state_ref.inline);
-    summary.into_outcome()
+    for _ in 0..8 {
+        if let Some(idx) = cur.store_idx
+            && let Some(&next) = store.get(idx)
+        {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    cur.inline.into_outcome()
 }
 
 fn resolve_value_ref<'a>(
@@ -806,16 +606,19 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     all_logs.truncate(if ctx.has_tag("all") { 50 } else { 5 });
 
     let keys: Vec<String> = all_logs.iter().map(|(o, _)| o.key.clone()).collect();
+    let batch_token: String = rb_core::media::uuid_v7()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    let batch_key = format!("b:{batch_token}");
     let (scope, now) = (ctx.group_scope(), ctx.now_unix);
     ctx.db()
         .write(move |db| {
-            db.namespace::<Vec<String>>("logs").set_with_ttl(
-                &scope,
-                "latest",
-                &keys,
-                now,
-                Some(now.saturating_add(3600)),
-            )
+            let ns = db.namespace::<Vec<String>>("logs");
+            let exp = Some(now.saturating_add(3600));
+            ns.set_with_ttl(&scope, "latest", &keys, now, exp)?;
+            ns.set_with_ttl(&scope, &batch_key, &keys, now, exp)
         })
         .await?;
 
@@ -959,7 +762,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let btn_items: Vec<ActionButton> = (1..=count.min(10))
         .map(|i| ActionButton {
             label: format!("📥 #{i}"),
-            data: format!("log:{i}"),
+            data: format!("log:{batch_token}:{i}"),
         })
         .collect();
     ctx.reply_buttons(body, rb_core::ui::pack_button_rows(btn_items, 5))
@@ -979,12 +782,18 @@ pub(crate) async fn run_log_item(ctx: SkillContext<'_>) -> Result<SkillOutcome> 
     };
     ctx.require_admin_if_configured()?;
 
+    let batch_key = ctx
+        .inv
+        .tags
+        .first_ignore_ascii_case("batch")
+        .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map_or_else(|| "latest".to_string(), |t| format!("b:{t}"));
     let (scope, now) = (ctx.group_scope(), ctx.now_unix);
     let Some(keys) = ctx
         .db()
         .read(move |db| {
             db.namespace::<Vec<String>>("logs")
-                .get(&scope, "latest", now)
+                .get(&scope, &batch_key, now)
         })
         .await?
     else {
@@ -1321,6 +1130,24 @@ mod tests {
                 multi_deck.log_bounds.1,
             ),
             MatchOutcome::Winner(0)
+        );
+
+        // 9. MatchLogDoc follows multi-hop `$` DAG references (up to 8 hops).
+        let chained_doc: MatchLogDoc = serde_json::from_str(
+            r#"{
+                "m": {"roomId": 14, "players": [{"who": 0, "name": "Alice"}, {"who": 1, "name": "Bob"}]},
+                "store": [{"$": 1}, {"phase": "gameEnd", "winner": 1}],
+                "log": [{"s": {"$": 0}}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_summary_outcome(
+                chained_doc.m.winner,
+                &chained_doc.store,
+                chained_doc.last_state,
+            ),
+            MatchOutcome::Winner(1)
         );
     }
 }

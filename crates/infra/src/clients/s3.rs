@@ -476,7 +476,7 @@ impl S3Client {
     }
 
     /// Downloads and JSON-decodes `key` up to `16 MiB`.
-    pub async fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<T> {
+    pub async fn get_json<T: DeserializeOwned + Send + 'static>(&self, key: &str) -> Result<T> {
         self.require_ready()?;
         let span = tracing::info_span!(
             "s3.get",
@@ -507,7 +507,15 @@ impl S3Client {
                         e
                     }
                 })?;
-            serde_json::from_slice(&body).map_err(|e| map_decode_error("S3 GetObject", e))
+            if body.len() > 64 * 1024 {
+                crate::task::spawn_blocking_traced(move || {
+                    serde_json::from_slice(&body).map_err(|e| map_decode_error("S3 GetObject", e))
+                })
+                .await
+                .map_err(|e| DomainError::internal(format!("s3 json decode task failed: {e}")))?
+            } else {
+                serde_json::from_slice(&body).map_err(|e| map_decode_error("S3 GetObject", e))
+            }
         }
         .instrument(span)
         .await

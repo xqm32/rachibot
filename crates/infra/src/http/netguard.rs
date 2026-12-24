@@ -44,7 +44,7 @@ impl DnsResolveError {
 
 type DnsOutcome = std::result::Result<Arc<[IpAddr]>, DnsResolveError>;
 type DnsCacheMap = Mutex<HashMap<String, (Arc<[IpAddr]>, Instant)>>;
-type InFlightMap = Mutex<HashMap<String, watch::Receiver<Option<DnsOutcome>>>>;
+type InFlightMap = Mutex<HashMap<String, Arc<watch::Sender<Option<DnsOutcome>>>>>;
 
 fn dns_cache() -> &'static DnsCacheMap {
     static CACHE: OnceLock<DnsCacheMap> = OnceLock::new();
@@ -228,7 +228,7 @@ pub fn safe_redirect_policy() -> Policy {
 
 struct InFlightGuard {
     key: String,
-    tx: Option<watch::Sender<Option<DnsOutcome>>>,
+    tx: Option<Arc<watch::Sender<Option<DnsOutcome>>>>,
 }
 
 impl Drop for InFlightGuard {
@@ -368,21 +368,22 @@ async fn resolve_public_ips(host: &str) -> Result<Arc<[IpAddr]>> {
 
     let mut rx = {
         let mut in_flight = dns_in_flight().lock();
-        if let Some(existing_rx) = in_flight.get(&key) {
-            existing_rx.clone()
+        if let Some(existing_tx) = in_flight.get(&key) {
+            existing_tx.subscribe()
         } else {
             if in_flight.len() >= MAX_DNS_IN_FLIGHT {
                 return Err(DomainError::unavailable("too many concurrent dns lookups"));
             }
-            let (tx, rx) = watch::channel(None);
-            in_flight.insert(key.clone(), rx.clone());
+            let (raw_tx, rx) = watch::channel(None);
+            let tx = Arc::new(raw_tx);
+            in_flight.insert(key.clone(), Arc::clone(&tx));
             let task_key = key.clone();
             tokio::spawn(async move {
                 let mut guard = InFlightGuard {
                     key: task_key.clone(),
                     tx: Some(tx),
                 };
-                let outcome = match guard.tx.as_ref() {
+                let outcome = match guard.tx.as_deref() {
                     Some(sender) => perform_dns_lookup(task_key, sender).await,
                     None => Err(DnsResolveError::Unavailable(
                         "dns lookup cancelled".to_string(),
@@ -534,5 +535,17 @@ mod tests {
         assert!(
             validate_public_url(&Url::parse("https://user:pass@example.com/").unwrap()).is_err()
         );
+    }
+
+    #[test]
+    fn watch_sender_singleflight_tracks_receiver_count() {
+        let (raw_tx, rx1) = watch::channel::<Option<DnsOutcome>>(None);
+        let tx = Arc::new(raw_tx);
+        let rx2 = tx.subscribe();
+        assert_eq!(tx.receiver_count(), 2);
+        drop(rx1);
+        assert_eq!(tx.receiver_count(), 1);
+        drop(rx2);
+        assert_eq!(tx.receiver_count(), 0);
     }
 }

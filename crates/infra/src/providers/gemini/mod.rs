@@ -164,7 +164,10 @@ impl GeminiClient {
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
                 let mut st = SseChunkState::new(model_fallback, allow_images);
-                if !drive_sse_stream("Gemini", resp, &tx, &mut st).await {
+                if drive_sse_stream("Gemini", resp, &tx, &mut st)
+                    .await
+                    .is_none()
+                {
                     return;
                 }
                 match st.finish() {

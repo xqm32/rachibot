@@ -114,10 +114,16 @@ impl EntriesCache {
             let remaining: usize = self.buckets.iter().map(HashMap::len).sum();
             if remaining >= ENTRIES_CACHE_MAX {
                 for map in &mut self.buckets {
-                    let drop_n = map.len() / 2;
-                    let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
-                    for k in keys {
-                        map.remove(&k);
+                    map.retain(|_, (val, _)| val.is_some());
+                }
+                let after_neg: usize = self.buckets.iter().map(HashMap::len).sum();
+                if after_neg >= ENTRIES_CACHE_MAX {
+                    for map in &mut self.buckets {
+                        let drop_n = map.len() / 2;
+                        let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
+                        for k in keys {
+                            map.remove(&k);
+                        }
                     }
                 }
             }
@@ -165,6 +171,8 @@ impl DbInner {
         if let Err(err) = guard.execute_batch("PRAGMA optimize = 0x10012;") {
             tracing::warn!(error = %err, "sqlite PRAGMA optimize failed during shutdown");
         }
+        // Cap busy wait during shutdown so an external reader cannot block exit past db_budget.
+        let _ = guard.execute_batch("PRAGMA busy_timeout = 500;");
         match guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -660,12 +668,8 @@ impl Db {
         })
     }
 
-    /// Purges expired rows across TTL tables in bounded chunks without taking a write lock when idle.
-    pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
-        const BATCH_SIZE: usize = 500;
-        const MAX_GLOBAL_REVISIONS: i64 = 5_000;
-        const FREELIST_VACUUM_THRESHOLD: i64 = 32;
-
+    /// Read-only probe reporting whether TTL expiry, revision trimming, or hourly optimize work is due.
+    pub fn has_expired_work(&self, now_unix: i64) -> Result<bool> {
         let (has_sess, has_usage, has_kv, has_excess_revisions) = self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -686,101 +690,93 @@ impl Db {
             })
             .map_err(sqlite_err("check expired rows"))
         })?;
-        let mut active = [has_sess, has_usage, has_kv];
         let last_opt = self.inner.last_optimize_unix.load(Ordering::Relaxed);
         let run_optimize = now_unix.saturating_sub(last_opt) >= OPTIMIZE_INTERVAL_SECS;
-        if !active.iter().any(|&v| v) && !has_excess_revisions && !run_optimize {
-            return Ok(0);
-        }
+        Ok(has_sess || has_usage || has_kv || has_excess_revisions || run_optimize)
+    }
 
-        let mut deleted_expired = 0usize;
-        if active.iter().any(|&v| v) {
-            let batch_queries = [
-                "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at <= ?1 LIMIT 500)",
-                "DELETE FROM session_usage WHERE (user_id, group_id) IN (SELECT user_id, group_id FROM session_usage WHERE expires_at <= ?1 LIMIT 500)",
-                "DELETE FROM plugin_kv WHERE (ns, scope, key) IN (SELECT ns, scope, key FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1 LIMIT 500)",
-            ];
-            while active.iter().any(|&v| v) {
-                let (chunk_deleted, next_active) = self.with_conn(|conn| {
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .map_err(sqlite_err("begin purge_expired chunk"))?;
-                    let mut chunk = 0usize;
-                    let mut still = [false; 3];
-                    for (idx, sql) in batch_queries.iter().enumerate() {
-                        if !active[idx] {
-                            continue;
-                        }
-                        let mut stmt = tx
-                            .prepare_cached(sql)
-                            .map_err(sqlite_err("prepare purge expired chunk"))?;
-                        let n = stmt
-                            .execute(params![now_unix])
-                            .map_err(sqlite_err("purge expired chunk"))?;
-                        chunk += n;
-                        still[idx] = n >= BATCH_SIZE;
-                    }
-                    tx.commit()
-                        .map_err(sqlite_err("commit purge_expired chunk"))?;
-                    Ok((chunk, still))
-                })?;
-                deleted_expired += chunk_deleted;
-                active = next_active;
-            }
-        }
+    /// Runs a single bounded purge/maintenance step so callers can release `write_gate` between chunks.
+    /// Returns `(deleted_expired, has_more)`.
+    pub fn purge_expired_step(&self, now_unix: i64) -> Result<(usize, bool)> {
+        const SESSION_BATCH_SIZE: usize = 100;
+        const BATCH_SIZE: usize = 500;
+        const MAX_GLOBAL_REVISIONS: i64 = 5_000;
+        const FREELIST_VACUUM_THRESHOLD: i64 = 32;
 
-        let mut trimmed_revs = 0usize;
-        if has_excess_revisions {
-            loop {
-                let chunk_trimmed = self.with_conn(|conn| {
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .map_err(sqlite_err("begin trim global entry_revisions"))?;
-                    let cutoff: Option<i64> = {
-                        let mut q = tx
-                            .prepare_cached(
-                                "SELECT id FROM entry_revisions ORDER BY id DESC LIMIT 1 OFFSET ?1",
-                            )
-                            .map_err(sqlite_err("prepare cutoff entry_revisions"))?;
-                        q.query_row(params![MAX_GLOBAL_REVISIONS], |r| r.get(0))
-                            .optional()
-                            .map_err(sqlite_err("query cutoff entry_revisions"))?
-                    };
-                    let removed = if let Some(cutoff_id) = cutoff {
-                        let mut del = tx
-                            .prepare_cached(
-                                "DELETE FROM entry_revisions
-                                 WHERE id IN (
-                                     SELECT id FROM entry_revisions WHERE id <= ?1 ORDER BY id ASC LIMIT 500
-                                 )",
-                            )
-                            .map_err(sqlite_err("prepare trim global entry_revisions"))?;
-                        del.execute(params![cutoff_id])
-                            .map_err(sqlite_err("trim global entry_revisions"))?
-                    } else {
-                        0
-                    };
-                    tx.commit()
-                        .map_err(sqlite_err("commit trim global entry_revisions"))?;
-                    Ok(removed)
-                })?;
-                trimmed_revs += chunk_trimmed;
-                if chunk_trimmed < BATCH_SIZE {
-                    break;
-                }
-            }
-        }
+        let last_opt = self.inner.last_optimize_unix.load(Ordering::Relaxed);
+        let run_optimize = now_unix.saturating_sub(last_opt) >= OPTIMIZE_INTERVAL_SECS;
+        let (deleted_expired, trimmed_revs, has_more) = self.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_err("begin purge_expired step"))?;
+            let n_sess = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at <= ?1 LIMIT 100)",
+                    )
+                    .map_err(sqlite_err("prepare purge sessions step"))?;
+                stmt.execute(params![now_unix])
+                    .map_err(sqlite_err("purge sessions step"))?
+            };
+            let n_usage = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM session_usage WHERE (user_id, group_id) IN (SELECT user_id, group_id FROM session_usage WHERE expires_at <= ?1 LIMIT 500)",
+                    )
+                    .map_err(sqlite_err("prepare purge session_usage step"))?;
+                stmt.execute(params![now_unix])
+                    .map_err(sqlite_err("purge session_usage step"))?
+            };
+            let n_kv = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM plugin_kv WHERE (ns, scope, key) IN (SELECT ns, scope, key FROM plugin_kv WHERE expires_at IS NOT NULL AND expires_at <= ?1 LIMIT 500)",
+                    )
+                    .map_err(sqlite_err("prepare purge plugin_kv step"))?;
+                stmt.execute(params![now_unix])
+                    .map_err(sqlite_err("purge plugin_kv step"))?
+            };
+            let cutoff: Option<i64> = {
+                let mut q = tx
+                    .prepare_cached(
+                        "SELECT id FROM entry_revisions ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                    )
+                    .map_err(sqlite_err("prepare cutoff entry_revisions"))?;
+                q.query_row(params![MAX_GLOBAL_REVISIONS], |r| r.get(0))
+                    .optional()
+                    .map_err(sqlite_err("query cutoff entry_revisions"))?
+            };
+            let n_revs = if let Some(cutoff_id) = cutoff {
+                let mut del = tx
+                    .prepare_cached(
+                        "DELETE FROM entry_revisions
+                         WHERE id IN (
+                             SELECT id FROM entry_revisions WHERE id <= ?1 ORDER BY id ASC LIMIT 500
+                         )",
+                    )
+                    .map_err(sqlite_err("prepare trim global entry_revisions"))?;
+                del.execute(params![cutoff_id])
+                    .map_err(sqlite_err("trim global entry_revisions"))?
+            } else {
+                0
+            };
+            tx.commit()
+                .map_err(sqlite_err("commit purge_expired step"))?;
+            let more = n_sess >= SESSION_BATCH_SIZE
+                || n_usage >= BATCH_SIZE
+                || n_kv >= BATCH_SIZE
+                || n_revs >= BATCH_SIZE;
+            Ok((n_sess + n_usage + n_kv, n_revs, more))
+        })?;
 
         let did_delete = deleted_expired > 0 || trimmed_revs > 0;
-        if did_delete || run_optimize {
+        if (did_delete || run_optimize) && !has_more {
             let _ = self.with_conn(|conn| {
-                if did_delete {
-                    let freelist: i64 = conn
-                        .pragma_query_value(None, "freelist_count", |r| r.get(0))
-                        .unwrap_or(0);
-                    if freelist > FREELIST_VACUUM_THRESHOLD {
-                        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
-                    }
+                let freelist: i64 = conn
+                    .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                    .unwrap_or(0);
+                if freelist > FREELIST_VACUUM_THRESHOLD {
+                    let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
                 }
                 if run_optimize {
                     let _ = conn.execute_batch("PRAGMA optimize = 0x10012;");
@@ -793,7 +789,23 @@ impl Db {
             });
         }
 
-        Ok(deleted_expired)
+        Ok((deleted_expired, has_more))
+    }
+
+    /// Purges expired rows across TTL tables in bounded chunks without taking a write lock when idle.
+    pub fn purge_expired(&self, now_unix: i64) -> Result<usize> {
+        if !self.has_expired_work(now_unix)? {
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        loop {
+            let (deleted, has_more) = self.purge_expired_step(now_unix)?;
+            total += deleted;
+            if !has_more {
+                break;
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -1525,5 +1537,107 @@ mod tests {
         db.invalidate_entry(EntryKind::Alias, "fast");
         db.cache_entry_if_gen(gen0, EntryKind::Alias, "fast", Some("stale".to_string()));
         assert_eq!(db.cached_entry(EntryKind::Alias, "fast"), CacheLookup::Miss);
+    }
+
+    #[test]
+    fn entries_cache_evicts_negative_entries_before_positive() {
+        let mut cache = EntriesCache::default();
+        let t0 = Instant::now();
+        for i in 0..ENTRIES_CACHE_MAX {
+            let val = if i % 2 == 0 {
+                None
+            } else {
+                Some("pos".to_string())
+            };
+            cache.insert(EntryKind::Kv, &format!("k{i}"), val, t0);
+        }
+        cache.insert(EntryKind::Kv, "new_pos", Some("yes".to_string()), t0);
+        assert_eq!(
+            cache.get(EntryKind::Kv, "k1", t0),
+            CacheLookup::Hit(Some("pos"))
+        );
+        assert_eq!(cache.get(EntryKind::Kv, "k0", t0), CacheLookup::Miss);
+        assert_eq!(
+            cache.get(EntryKind::Kv, "new_pos", t0),
+            CacheLookup::Hit(Some("yes"))
+        );
+    }
+
+    #[test]
+    fn find_first_non_empty_preserves_candidate_priority_across_cache_miss() {
+        let db = Db::open_in_memory().unwrap();
+        db.entries()
+            .set(EntryKind::Prompt, "first", "v1", "u1", 10)
+            .unwrap();
+        db.entries()
+            .set(EntryKind::Prompt, "second", "v2", "u1", 10)
+            .unwrap();
+        // Warm cache for both keys.
+        assert_eq!(
+            db.entries().get(EntryKind::Prompt, "first").unwrap(),
+            Some("v1".to_string())
+        );
+        assert_eq!(
+            db.entries().get(EntryKind::Prompt, "second").unwrap(),
+            Some("v2".to_string())
+        );
+        // Updating "first" invalidates only "first"; "second" stays warm in cache.
+        db.entries()
+            .set(EntryKind::Prompt, "first", "v1-updated", "u1", 20)
+            .unwrap();
+        assert_eq!(
+            db.entries()
+                .find_first_non_empty(EntryKind::Prompt, &["first", "second"])
+                .unwrap(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn rollback_revision_by_id_and_snapshots() {
+        let db = Db::open_in_memory().unwrap();
+        db.entries()
+            .set(EntryKind::Kv, "cfg", "v1", "u1", 10)
+            .unwrap();
+        db.entries()
+            .set(EntryKind::Kv, "cfg", "v2", "u1", 20)
+            .unwrap();
+        let (total, latest) = db
+            .entries()
+            .latest_revisions_snapshot(EntryKind::Kv, "cfg", 5)
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(latest.len(), 2);
+        let old_id = latest[1].id;
+        assert_eq!(latest[1].value, "v1");
+
+        let (snap_total, rev1) = db
+            .entries()
+            .revision_snapshot_at(EntryKind::Kv, "cfg", 1)
+            .unwrap();
+        assert_eq!(snap_total, 2);
+        assert_eq!(rev1.unwrap().id, old_id);
+
+        let applied = db
+            .entries()
+            .rollback_revision_by_id(EntryKind::Kv, "cfg", old_id, "admin", 30)
+            .unwrap();
+        assert_eq!(
+            applied,
+            RollbackOutcome::Applied {
+                value: "v1".to_string(),
+                new_ver: 3,
+                total: 3,
+            }
+        );
+        assert_eq!(
+            db.entries().get(EntryKind::Kv, "cfg").unwrap().as_deref(),
+            Some("v1")
+        );
+        let missing = db
+            .entries()
+            .rollback_revision_by_id(EntryKind::Kv, "cfg", 999_999, "admin", 40)
+            .unwrap();
+        assert_eq!(missing, RollbackOutcome::VersionNotFound { total: 3 });
     }
 }

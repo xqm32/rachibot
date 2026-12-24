@@ -75,14 +75,34 @@ pub(crate) async fn stream_ai_plan(
     stream_ai_plan_inner(rt, plan, tx).instrument(span).await
 }
 
+const MAX_AI_REPLY_TEXT_BYTES: usize = 2 << 20;
+
+fn strip_inline_media_for_history(msgs: Vec<Message>) -> Vec<Message> {
+    msgs.into_iter()
+        .map(|m| Message {
+            role: m.role,
+            parts: m
+                .parts
+                .into_iter()
+                .map(|p| match p {
+                    Part::File(_) | Part::InlineFile(_) => {
+                        Part::text("[attachment omitted from history]")
+                    }
+                    other @ Part::Text(_) => other,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 struct SingleTargetInput<'a> {
     qq: &'a str,
     group: &'a str,
     locale: rb_core::i18n::Locale,
     target: &'a Target,
     instructions: &'a [String],
-    messages: &'a [Message],
-    turn_messages: &'a [Message],
+    messages: Arc<[Message]>,
+    turn_messages: Vec<Message>,
     image_opts: Option<&'a ImageOptions>,
     jev_rule_yaml: Option<&'a str>,
     raw_msg: &'a str,
@@ -109,8 +129,8 @@ async fn stream_ai_plan_inner(
                     locale: oc.locale,
                     target: &oc.target,
                     instructions: &[],
-                    messages: &[],
-                    turn_messages: &[],
+                    messages: Arc::from([]),
+                    turn_messages: Vec::new(),
                     image_opts: None,
                     jev_rule_yaml: None,
                     raw_msg: &oc.raw_msg,
@@ -160,8 +180,8 @@ async fn stream_ai_plan_inner(
                     locale: loc,
                     target: &sp.target,
                     instructions: &sp.instructions,
-                    messages: &sp.all_messages,
-                    turn_messages: &sp.turn_messages,
+                    messages: sp.all_messages,
+                    turn_messages: sp.turn_messages,
                     image_opts: sp.image_opts.as_deref(),
                     jev_rule_yaml: sp.jev_rule_yaml.as_deref(),
                     raw_msg: &sp.raw_msg,
@@ -192,7 +212,7 @@ async fn stream_single_target(
         .generate_stream(GenerateRequest {
             target: input.target,
             instructions: input.instructions,
-            messages: input.messages,
+            messages: &input.messages,
             image_opts: input.image_opts,
             jev_rule_yaml: input.jev_rule_yaml,
             raw_msg: input.raw_msg,
@@ -207,6 +227,14 @@ async fn stream_single_target(
             return false;
         }
     };
+    // Release potentially large input media buffers before awaiting the AI stream.
+    drop(input.messages);
+    let turn_messages = if input.persist_state && !input.skip_context {
+        strip_inline_media_for_history(input.turn_messages)
+    } else {
+        drop(input.turn_messages);
+        Vec::new()
+    };
 
     let mut text = String::new();
     let mut upload_handles = AbortHandlesOnDrop::new();
@@ -216,12 +244,30 @@ async fn stream_single_target(
     while let Some(ev) = prov_stream.next().await {
         match ev {
             Ok(ProviderEvent::Delta(chunk)) => {
+                if text.len().saturating_add(chunk.len()) > MAX_AI_REPLY_TEXT_BYTES {
+                    let _ = tx
+                        .send(Err(DomainError::unavailable(format!(
+                            "AI reply exceeded {MAX_AI_REPLY_TEXT_BYTES} bytes limit"
+                        ))
+                        .with_locale(loc)))
+                        .await;
+                    return false;
+                }
                 text.push_str(&chunk);
                 if !has_post_process && tx.send(Ok(TurnEvent::Delta(chunk))).await.is_err() {
                     return false;
                 }
             }
             Ok(ProviderEvent::CompleteText(chunk)) => {
+                if text.len().saturating_add(chunk.len()) > MAX_AI_REPLY_TEXT_BYTES {
+                    let _ = tx
+                        .send(Err(DomainError::unavailable(format!(
+                            "AI reply exceeded {MAX_AI_REPLY_TEXT_BYTES} bytes limit"
+                        ))
+                        .with_locale(loc)))
+                        .await;
+                    return false;
+                }
                 text.push_str(&chunk);
             }
             Ok(ProviderEvent::Image(img)) => {
@@ -292,7 +338,7 @@ async fn stream_single_target(
                 skip_context: input.skip_context,
                 explicit_len: input.explicit_len,
                 clear_epoch: input.clear_epoch,
-                turn_messages: input.turn_messages,
+                turn_messages: &turn_messages,
                 assistant_text: &text,
                 image_count: urls.len(),
                 model_id: &model_id,
@@ -310,7 +356,7 @@ rb_core::locale_text!(VERSUS_ALL_FAILED (VersusText) => {
     all_failed: { zh: "所有对比模型均执行失败", en: "All contenders failed" },
 });
 
-async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result<Reply> {
+async fn evaluate_versus_and_persist(rt: &Runtime, mut plan: StandardPlan) -> Result<Reply> {
     let mut targets = Vec::with_capacity(1 + plan.versus.len());
     targets.push(plan.target.clone());
     targets.extend(plan.versus.iter().cloned());
@@ -361,6 +407,7 @@ async fn evaluate_versus_and_persist(rt: &Runtime, plan: StandardPlan) -> Result
     });
 
     let mut entries = join_all(futs).await;
+    plan.all_messages = Arc::from([]);
     let succeeded = entries.iter().filter(|e| e.err.is_none()).count();
     if succeeded == 0 {
         let first_err = entries.into_iter().find_map(|e| e.err).unwrap_or_else(|| {

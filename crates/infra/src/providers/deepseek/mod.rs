@@ -72,10 +72,13 @@ async fn emit_deepseek_chunk(
         return ControlFlow::Break(Some(format_upstream_error_obj("DeepSeek", &err_obj)));
     }
     if let Some(choice) = parsed.choices.into_iter().next() {
-        if let Some(reason) = choice.finish_reason.as_deref()
-            && let Some(err) = classify_finish_reason("DeepSeek", reason)
-        {
-            guard.record_safety_block(err);
+        if let Some(reason) = choice.finish_reason.as_deref() {
+            if !reason.trim().is_empty() {
+                guard.record_terminal();
+            }
+            if let Some(err) = classify_finish_reason("DeepSeek", reason) {
+                guard.record_safety_block(err);
+            }
         }
         if let Some(content) = choice.delta.content
             && !content.is_empty()
@@ -472,10 +475,17 @@ impl DeepSeekClient {
                     last_model: fallback_model,
                     guard: StreamFinishGuard::default(),
                 };
-                if !drive_sse_stream("DeepSeek", resp, &tx, &mut handler).await {
+                let Some(saw_done) = drive_sse_stream("DeepSeek", resp, &tx, &mut handler).await
+                else {
                     return;
+                };
+                if saw_done {
+                    handler.guard.record_terminal();
                 }
-                if let Err(err) = handler.guard.finish(|| upstream_empty_reply("DeepSeek")) {
+                if let Err(err) = handler
+                    .guard
+                    .finish("DeepSeek", || upstream_empty_reply("DeepSeek"))
+                {
                     let _ = tx.send(Err(err)).await;
                     return;
                 }

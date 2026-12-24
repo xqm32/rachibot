@@ -76,12 +76,20 @@ json_struct! {
 /// Card fuzzy-match and image renderer with 5-minute singleflight-like version caching.
 const CARD_REQ_TIMEOUT: Duration = Duration::from_secs(15);
 
+const VERSION_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct VersionCacheState {
+    version: Option<(String, Instant)>,
+    failed_at: Option<Instant>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CardRenderer {
     fuzzy_match_url: String,
     cer: String,
     http: HttpClients,
-    cached_version: Arc<Mutex<Option<(String, Instant)>>>,
+    cached_version: Arc<Mutex<VersionCacheState>>,
 }
 
 impl CardRenderer {
@@ -94,7 +102,7 @@ impl CardRenderer {
             fuzzy_match_url: fuzzy_match_url.into(),
             cer: cer.into(),
             http,
-            cached_version: Arc::new(Mutex::new(None)),
+            cached_version: Arc::new(Mutex::new(VersionCacheState::default())),
         }
     }
 
@@ -208,30 +216,57 @@ impl CardRenderer {
 
     async fn resolve_game_version(&self) -> Result<String> {
         let mut guard = self.cached_version.lock().await;
-        if let Some((ver, at)) = guard.as_ref()
+        if let Some((ver, at)) = guard.version.as_ref()
             && at.elapsed() < VERSION_CACHE_TTL
         {
             return Ok(ver.clone());
         }
-        let v: VersionResponse = send_json(
-            "CardVersion",
-            self.http
-                .public_get(DEFAULT_VERSION_URL)?
-                .timeout(CARD_REQ_TIMEOUT),
-            MAX_CARD_RESP_BYTES,
-        )
-        .await?;
-        let trimmed = v.current_game_version.trim();
-        if trimmed.is_empty() {
-            return Err(DomainError::i18n_tpl(
-                ErrorKind::Unavailable,
-                |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
-                &[("service", "CardVersion")],
+        if let Some(failed_at) = guard.failed_at
+            && failed_at.elapsed() < VERSION_FAILURE_COOLDOWN
+        {
+            if let Some((stale, _)) = guard.version.as_ref() {
+                return Ok(stale.clone());
+            }
+            return Err(DomainError::unavailable(
+                "CardVersion temporarily unavailable (cooldown)",
             ));
         }
-        let ver = trimmed.to_string();
-        *guard = Some((ver.clone(), Instant::now()));
-        Ok(ver)
+        let fetched = async {
+            let v: VersionResponse = send_json(
+                "CardVersion",
+                self.http
+                    .public_get(DEFAULT_VERSION_URL)?
+                    .timeout(CARD_REQ_TIMEOUT),
+                MAX_CARD_RESP_BYTES,
+            )
+            .await?;
+            let trimmed = v.current_game_version.trim();
+            if trimmed.is_empty() {
+                return Err(DomainError::i18n_tpl(
+                    ErrorKind::Unavailable,
+                    |loc| HTTP_TEXT.get(loc).upstream_empty_reply,
+                    &[("service", "CardVersion")],
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
+        .await;
+        match fetched {
+            Ok(ver) => {
+                guard.version = Some((ver.clone(), Instant::now()));
+                guard.failed_at = None;
+                Ok(ver)
+            }
+            Err(err) => {
+                guard.failed_at = Some(Instant::now());
+                if let Some((stale, _)) = guard.version.as_ref() {
+                    tracing::warn!(error = %err, "CardVersion refresh failed; serving stale cached version");
+                    Ok(stale.clone())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }
 

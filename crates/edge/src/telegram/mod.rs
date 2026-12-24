@@ -47,7 +47,7 @@ pub struct TelegramBot {
     api: TelegramApi,
     semaphore: Arc<Semaphore>,
     bot_username: Arc<RwLock<Option<String>>>,
-    get_me_lock: Arc<AsyncMutex<()>>,
+    get_me_lock: Arc<AsyncMutex<Option<std::time::Instant>>>,
 }
 
 impl TelegramBot {
@@ -60,7 +60,7 @@ impl TelegramBot {
             api,
             semaphore: Arc::new(Semaphore::new(MAX_BOT_CONCURRENT_JOBS)),
             bot_username: Arc::new(RwLock::new(None)),
-            get_me_lock: Arc::new(AsyncMutex::new(())),
+            get_me_lock: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -71,7 +71,7 @@ impl TelegramBot {
             api,
             semaphore: Arc::new(Semaphore::new(MAX_BOT_CONCURRENT_JOBS)),
             bot_username: Arc::new(RwLock::new(None)),
-            get_me_lock: Arc::new(AsyncMutex::new(())),
+            get_me_lock: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -145,17 +145,27 @@ impl TelegramBot {
         if let Some(cached) = self.bot_username.read().as_ref() {
             return cached.clone();
         }
-        let _guard = self.get_me_lock.lock().await;
+        let mut failed_at = self.get_me_lock.lock().await;
         if let Some(cached) = self.bot_username.read().as_ref() {
             return cached.clone();
         }
+        if let Some(at) = *failed_at
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            return String::new();
+        }
         match self.api.get_me().await {
             Ok(username) if !username.is_empty() => {
+                *failed_at = None;
                 *self.bot_username.write() = Some(username.clone());
                 username
             }
-            Ok(_) => String::new(),
+            Ok(_) => {
+                *failed_at = Some(std::time::Instant::now());
+                String::new()
+            }
             Err(err) => {
+                *failed_at = Some(std::time::Instant::now());
                 tracing::warn!(error = %err, "telegram getMe failed");
                 String::new()
             }
@@ -500,18 +510,26 @@ impl TelegramBot {
                         Vec::new(),
                     ),
                 };
-                let (body, is_html) = prepare_telegram_chunks(text.as_ref(), format)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| {
-                        (
-                            truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS).to_string(),
-                            false,
-                        )
-                    });
+                let mut chunks = prepare_telegram_chunks(text.as_ref(), format);
+                if chunks.is_empty() {
+                    chunks.push((
+                        truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS).to_string(),
+                        false,
+                    ));
+                }
+                let last_idx = chunks.len().saturating_sub(1);
+                let first_buttons: &[Vec<rb_core::ActionButton>] =
+                    if last_idx == 0 { &buttons } else { &[] };
+                let (first_body, first_html) = &chunks[0];
                 match self
                     .api
-                    .edit_message_text(target.chat_id, target.message_id, &body, is_html, &buttons)
+                    .edit_message_text(
+                        target.chat_id,
+                        target.message_id,
+                        first_body,
+                        *first_html,
+                        first_buttons,
+                    )
                     .await
                 {
                     Ok(()) => {
@@ -520,6 +538,14 @@ impl TelegramBot {
                             .api
                             .answer_callback_query(&query_id, toast, false)
                             .await;
+                        for (idx, (body, is_html)) in chunks.into_iter().enumerate().skip(1) {
+                            let row_btns: &[Vec<rb_core::ActionButton>] =
+                                if idx == last_idx { &buttons } else { &[] };
+                            let _ = self
+                                .api
+                                .send_message(target.without_reply(), &body, is_html, row_btns)
+                                .await;
+                        }
                     }
                     Err(err) => {
                         let raw = crate::common::safe_user_error(&err, None);

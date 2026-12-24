@@ -391,8 +391,19 @@ async fn deliver_interaction_text_mode(
     let mut chunks = if edit_first && !delete_on_empty {
         if raw_text.trim().is_empty() {
             Vec::new()
+        } else if raw_text.chars().count() <= MAX_DISCORD_CHARS {
+            vec![raw_text.to_string()]
         } else {
-            vec![rb_core::media::truncate_chars(raw_text, MAX_DISCORD_CHARS).to_string()]
+            let truncated = rb_core::media::truncate_chars(raw_text, MAX_DISCORD_CHARS - 8);
+            let mut closed = crate::render::discord::close_open_fences_for_preview(truncated);
+            if closed.chars().count() < MAX_DISCORD_CHARS {
+                closed.push('…');
+            }
+            if closed.chars().count() > MAX_DISCORD_CHARS {
+                let tight = rb_core::media::truncate_chars(&closed, MAX_DISCORD_CHARS - 1);
+                closed = format!("{tight}…");
+            }
+            vec![closed]
         }
     } else {
         split_discord_chunks(raw_text, SPLIT_BUDGET_CHARS)

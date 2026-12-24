@@ -61,6 +61,29 @@ fn measure_units(s: &str, utf16: bool) -> usize {
     }
 }
 
+fn fits_within_units(s: &str, max_units: usize, utf16: bool) -> bool {
+    if s.len() <= max_units {
+        return true;
+    }
+    let mut count = 0usize;
+    if utf16 {
+        for ch in s.chars() {
+            count += ch.len_utf16();
+            if count > max_units {
+                return false;
+            }
+        }
+    } else {
+        for _ in s.chars() {
+            count += 1;
+            if count > max_units {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn byte_offset_for_units(s: &str, max_units: usize, utf16: bool) -> usize {
     if max_units == 0 {
         return 0;
@@ -95,7 +118,7 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
     } else {
         Cow::Borrowed(text)
     };
-    if measure_units(&normalized, utf16) <= max_units {
+    if fits_within_units(&normalized, max_units, utf16) {
         return vec![normalized.into_owned()];
     }
 
@@ -129,7 +152,7 @@ fn split_fenced_chunks_inner(text: &str, max_units: usize, utf16: bool) -> Vec<S
         };
         let prefix_units = measure_units(&prefix, utf16);
 
-        if prefix_units + measure_units(rem, utf16) <= max_units {
+        if prefix_units <= max_units && fits_within_units(rem, max_units - prefix_units, utf16) {
             let chunk = if prefix.is_empty() {
                 rem.to_string()
             } else {
@@ -518,7 +541,8 @@ impl TypingHeartbeat {
         let child = cancel.clone();
         tokio::spawn(
             async move {
-                let mut interval = tokio::time::interval(period);
+                let first_tick = tokio::time::Instant::now() + Duration::from_millis(400);
+                let mut interval = tokio::time::interval_at(first_tick, period);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let deadline = tokio::time::sleep(MAX_TYPING_DURATION);
                 tokio::pin!(deadline);

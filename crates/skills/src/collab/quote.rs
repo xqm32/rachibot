@@ -118,25 +118,28 @@ async fn save_quote(
     let seq = ctx
         .db()
         .write(move |db| {
-            let ns = db.namespace::<GroupQuote>("quote");
-            let seq = ns
+            db.namespace::<GroupQuote>("quote")
                 .raw()
-                .update_raw(&scope_owned, "_seq", now, None, |cur| {
+                .with_scope_tx(&scope_owned, now, |tx| {
+                    let cur = tx.get("_seq")?;
                     let next = cur
+                        .as_deref()
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .unwrap_or(0)
                         .saturating_add(1);
-                    Ok((Some(Some(next.to_string())), next))
-                })?;
-            let q = GroupQuote {
-                id: seq,
-                text: q_text,
-                author,
-                added_by,
-                added_at: format_utc_iso8601(now),
-            };
-            ns.set(&scope_owned, &format!("{seq:06}"), &q, now)?;
-            Ok(seq)
+                    tx.set("_seq", &next.to_string(), None)?;
+                    let q = GroupQuote {
+                        id: next,
+                        text: q_text,
+                        author,
+                        added_by,
+                        added_at: format_utc_iso8601(now),
+                    };
+                    let encoded = serde_json::to_string(&q)
+                        .map_err(|e| DomainError::internal(format!("encode quote json: {e}")))?;
+                    tx.set(&format!("{next:06}"), &encoded, None)?;
+                    Ok(next)
+                })
         })
         .await?;
 

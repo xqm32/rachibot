@@ -53,7 +53,11 @@ pub fn parse_update(
             query_id: cq.id.clone(),
             target: ReplyTarget {
                 chat_id: msg.chat.id,
-                thread_id: msg.message_thread_id,
+                thread_id: if msg.is_topic_message {
+                    msg.message_thread_id
+                } else {
+                    0
+                },
                 message_id: msg.message_id,
             },
             chat_type: msg.chat.kind.clone(),
@@ -66,7 +70,11 @@ pub fn parse_update(
     let msg = upd.message.as_ref()?;
     let target = ReplyTarget {
         chat_id: msg.chat.id,
-        thread_id: msg.message_thread_id,
+        thread_id: if msg.is_topic_message {
+            msg.message_thread_id
+        } else {
+            0
+        },
         message_id: msg.message_id,
     };
     let raw_text = message_text(msg);

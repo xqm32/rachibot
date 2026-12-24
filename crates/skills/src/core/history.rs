@@ -109,6 +109,9 @@ pub(crate) async fn run_history(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         name: &normalized_name,
     };
     let (sub, rest) = split_first_word(tail.trim());
+    if sub.eq_ignore_ascii_case("rollback-id") {
+        return exec_history_rollback_by_id(ctx, txt, target, rest).await;
+    }
     if is_rollback_subcommand(sub) {
         return exec_history_rollback(ctx, txt, target, rest).await;
     }
@@ -221,6 +224,57 @@ async fn exec_history_rollback(
     }
 }
 
+async fn exec_history_rollback_by_id(
+    ctx: SkillContext<'_>,
+    txt: &HistoryText,
+    target: KeyTarget<'_>,
+    raw_id: &str,
+) -> Result<SkillOutcome> {
+    let Ok(rev_id) = raw_id.trim().parse::<i64>() else {
+        return Err(ctx.usage(txt.usage, "/x history /g rollback 1"));
+    };
+    if rev_id <= 0 {
+        return Err(ctx.usage(txt.usage, "/x history /g rollback 1"));
+    }
+    ctx.require_admin_if_configured()?;
+
+    let (kind, name_owned, actor, now) = (
+        target.kind,
+        target.name.to_string(),
+        ctx.sender_label().to_string(),
+        ctx.now_unix,
+    );
+    let outcome = ctx
+        .db()
+        .write(move |db| {
+            db.entries()
+                .rollback_revision_by_id(kind, &name_owned, rev_id, &actor, now)
+        })
+        .await?;
+
+    match outcome {
+        rb_store::RollbackOutcome::EmptyHistory => {
+            Err(ctx.not_found(txt.not_found, &[("key", target.raw)]))
+        }
+        rb_store::RollbackOutcome::VersionNotFound { total } => {
+            Err(DomainError::not_found(ctx.render_fmt(
+                txt.version_not_found,
+                &[("key", &target.raw), ("ver", &rev_id), ("total", &total)],
+            )))
+        }
+        rb_store::RollbackOutcome::Applied { value, new_ver, .. } => {
+            let headline = ctx.render_fmt(
+                txt.rollback_done,
+                &[("key", &target.raw), ("from", &rev_id), ("to", &new_ver)],
+            );
+            ctx.reply(format!(
+                "{headline}\n{}",
+                format_rev_value(target.kind, &value, Some(120))
+            ))
+        }
+    }
+}
+
 async fn exec_history_version(
     ctx: SkillContext<'_>,
     txt: &HistoryText,
@@ -230,16 +284,7 @@ async fn exec_history_version(
     let (kind, name_owned) = (target.kind, target.name.to_string());
     let (total, rev) = ctx
         .db()
-        .read(move |db| {
-            let entries = db.entries();
-            let total = entries.revision_count(kind, &name_owned)?;
-            let rev = if total == 0 {
-                None
-            } else {
-                entries.revision_at(kind, &name_owned, ver)?
-            };
-            Ok((total, rev))
-        })
+        .read(move |db| db.entries().revision_snapshot_at(kind, &name_owned, ver))
         .await?;
 
     if total == 0 {
@@ -272,7 +317,7 @@ async fn exec_history_version(
         format_actor(&rev.updated_by),
     );
     if ver < total && ctx.rt.can_admin_mutate(ctx.inv) {
-        let cb = format!("hr:{ver}:{}", target.raw);
+        let cb = format!("hri:{}:{}", rev.id, target.raw);
         if cb.len() <= 64 {
             let label = ctx.render_fmt(txt.restore_btn, &[("ver", &ver)]);
             return ctx.reply_buttons(body, vec![vec![ActionButton { label, data: cb }]]);
@@ -304,16 +349,16 @@ async fn exec_history_list(
         .db()
         .read(move |db| {
             let entries = db.entries();
-            let total = entries.revision_count(kind, &name_owned)?;
-            if total == 0 {
-                return Ok((0, Vec::new()));
-            }
-            let revs = if raw_mode {
-                entries.revisions(kind, &name_owned)?
+            if raw_mode {
+                let total = entries.revision_count(kind, &name_owned)?;
+                if total == 0 {
+                    return Ok((0, Vec::new()));
+                }
+                let revs = entries.revisions(kind, &name_owned)?;
+                Ok((total, revs))
             } else {
-                entries.latest_revisions(kind, &name_owned, limit)?
-            };
-            Ok((total, revs))
+                entries.latest_revisions_snapshot(kind, &name_owned, limit)
+            }
         })
         .await?;
 
@@ -442,12 +487,14 @@ mod tests {
         match run_cmd(&rt, "history #sys v1", Locale::En).await.unwrap() {
             SkillOutcome::Reply(Reply::Text { text, buttons, .. }) => {
                 assert!(text.contains(&format!("prompt version 1 {}", "x".repeat(120))));
-                assert_eq!(buttons[0][0].data, "hr:1:#sys");
+                assert!(buttons[0][0].data.starts_with("hri:"));
+                assert!(buttons[0][0].data.ends_with(":#sys"));
                 let action = crate::decode_callback_action(&buttons[0][0].data).unwrap();
-                assert_eq!(
-                    action.into_verified_command("u1", Locale::En).unwrap(),
-                    Some("history #sys rollback 1".to_string())
-                );
+                let cmd = action
+                    .into_verified_command("u1", Locale::En)
+                    .unwrap()
+                    .unwrap();
+                assert!(cmd.starts_with("history #sys rollback-id "));
             }
             other => panic!("unexpected v1 inspect: {other:?}"),
         }

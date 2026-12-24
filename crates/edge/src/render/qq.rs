@@ -93,28 +93,54 @@ fn push_newline_if_nonempty(out: &mut String) {
     }
 }
 
-fn strip_inline_md(s: &str) -> String {
+const MAX_INLINE_MD_DEPTH: usize = 16;
+
+pub(crate) fn strip_inline_md(s: &str) -> String {
+    strip_inline_md_inner(s, 0)
+}
+
+fn strip_inline_md_inner(s: &str, depth: usize) -> String {
+    if depth >= MAX_INLINE_MD_DEPTH {
+        return s.to_string();
+    }
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
+    let mut dead_ticks_mask = 0u64;
+    let mut dead_triple = 0usize;
+    let mut dead_double = 0usize;
+    let mut dead_tilde = 0usize;
+    let mut dead_single = 0usize;
+
     while i < bytes.len() {
         let rest = s.get(i..).unwrap_or("");
         match bytes.get(i).copied().unwrap_or(b' ') {
             b'`' => {
-                if let Some((inner, next)) = find_inline_code_span(s, i) {
-                    out.push_str(inner);
-                    i = next;
-                    continue;
+                let tick_len = bytes
+                    .get(i..)
+                    .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
+                let is_dead = tick_len <= 64 && (dead_ticks_mask & (1u64 << (tick_len - 1))) != 0;
+                if !is_dead {
+                    if let Some((inner, next)) = find_inline_code_span(s, i) {
+                        out.push_str(inner);
+                        i = next;
+                        continue;
+                    }
+                    if tick_len <= 64 {
+                        dead_ticks_mask |= 1u64 << (tick_len - 1);
+                    }
                 }
-                out.push('`');
-                i += 1;
+                for _ in 0..tick_len {
+                    out.push('`');
+                }
+                i += tick_len;
             }
             b'!' | b'[' => {
                 if let Some((label, href, next, is_img)) = parse_inline_link(s, i) {
                     if is_img || label.trim().is_empty() || label.contains(href) {
                         out.push_str(href);
                     } else {
-                        let clean = strip_inline_md(label);
+                        let clean = strip_inline_md_inner(label, depth + 1);
                         out.push_str(&clean);
                         out.push_str(" (");
                         out.push_str(href);
@@ -131,26 +157,42 @@ fn strip_inline_md(s: &str) -> String {
                 i += 1;
             }
             b'*' => {
-                let delim = if rest.starts_with("***") {
-                    "***"
+                let (delim, dead_slot) = if rest.starts_with("***") {
+                    ("***", &mut dead_triple)
                 } else if rest.starts_with("**") {
-                    "**"
+                    ("**", &mut dead_double)
                 } else {
-                    "*"
+                    ("*", &mut dead_single)
                 };
-                if let Some((inner, next)) = find_simple_pair(s, i, delim) {
-                    out.push_str(&strip_inline_md(inner));
-                    i = next;
-                    continue;
+                if i >= *dead_slot {
+                    match find_simple_pair(s, i, delim) {
+                        PairScan::Matched(inner, next) => {
+                            out.push_str(&strip_inline_md_inner(inner, depth + 1));
+                            i = next;
+                            continue;
+                        }
+                        PairScan::DeadUntil(until) => {
+                            *dead_slot = until;
+                        }
+                        PairScan::WhitespaceStart => {}
+                    }
                 }
                 out.push_str(delim);
                 i += delim.len();
             }
             b'~' if rest.starts_with("~~") => {
-                if let Some((inner, next)) = find_simple_pair(s, i, "~~") {
-                    out.push_str(&strip_inline_md(inner));
-                    i = next;
-                    continue;
+                if i >= dead_tilde {
+                    match find_simple_pair(s, i, "~~") {
+                        PairScan::Matched(inner, next) => {
+                            out.push_str(&strip_inline_md_inner(inner, depth + 1));
+                            i = next;
+                            continue;
+                        }
+                        PairScan::DeadUntil(until) => {
+                            dead_tilde = until;
+                        }
+                        PairScan::WhitespaceStart => {}
+                    }
                 }
                 out.push_str("~~");
                 i += 2;
@@ -165,11 +207,22 @@ fn strip_inline_md(s: &str) -> String {
     out
 }
 
-fn find_simple_pair<'a>(s: &'a str, start: usize, delim: &str) -> Option<(&'a str, usize)> {
+enum PairScan<'a> {
+    Matched(&'a str, usize),
+    WhitespaceStart,
+    DeadUntil(usize),
+}
+
+fn find_simple_pair<'a>(s: &'a str, start: usize, delim: &str) -> PairScan<'a> {
     let body_start = start + delim.len();
-    let tail = s.get(body_start..)?;
-    if tail.is_empty() || tail.starts_with(char::is_whitespace) {
-        return None;
+    let Some(tail) = s.get(body_start..) else {
+        return PairScan::DeadUntil(s.len());
+    };
+    if tail.is_empty() {
+        return PairScan::DeadUntil(s.len());
+    }
+    if tail.starts_with(char::is_whitespace) {
+        return PairScan::WhitespaceStart;
     }
     let bytes = s.as_bytes();
     let mut pos = body_start;
@@ -188,14 +241,14 @@ fn find_simple_pair<'a>(s: &'a str, start: usize, delim: &str) -> Option<(&'a st
         if cur.starts_with(delim) {
             let inner = s.get(body_start..pos).unwrap_or("");
             if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
-                return Some((inner, pos + delim.len()));
+                return PairScan::Matched(inner, pos + delim.len());
             }
             pos += delim.len();
             continue;
         }
         pos += cur.chars().next().map_or(1, char::len_utf8);
     }
-    None
+    PairScan::DeadUntil(s.len())
 }
 
 #[cfg(test)]
@@ -221,5 +274,12 @@ mod tests {
             "Run cargo *test* now"
         );
         assert_eq!(format_for_qq("***bold italic***"), "bold italic");
+    }
+
+    #[test]
+    fn qq_strip_inline_md_handles_repeated_unclosed_delimiters_linearly() {
+        let hostile = "**a ".repeat(10_000);
+        let out = strip_inline_md(&hostile);
+        assert_eq!(out.len(), hostile.len());
     }
 }
