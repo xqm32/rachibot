@@ -214,6 +214,14 @@ json_struct! {
 pub struct InlineButton {
     pub text: String,
     pub callback_data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<&'static str>,
+}
+
+/// Serialized Telegram `EphemeralMessageParameters` (Bot API 10.3+).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct EphemeralMessageParameters {
+    pub receiver_user_id: i64,
 }
 
 /// Serialized Telegram `InlineKeyboardMarkup`.

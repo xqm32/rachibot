@@ -715,6 +715,33 @@ impl PreviewTracker {
     }
 }
 
+/// Semantic button style mapped natively to Telegram Bot API 9.4 and Discord Button styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiButtonStyle {
+    Default,
+    Primary,
+    Success,
+    Danger,
+}
+
+/// Infers semantic button styling purely from a closed callback payload prefix.
+pub(crate) fn infer_button_style(callback_data: &str) -> UiButtonStyle {
+    if callback_data.starts_with("hri:") || callback_data.starts_with("hr:") {
+        UiButtonStyle::Danger
+    } else if callback_data.starts_with("t:d:") || callback_data.starts_with("tg:d:") {
+        UiButtonStyle::Success
+    } else if callback_data.starts_with("log:")
+        || callback_data.starts_with("c:")
+        || callback_data.starts_with("card:")
+        || callback_data == "v:status"
+        || (callback_data.starts_with("v:") && callback_data.ends_with(":status"))
+    {
+        UiButtonStyle::Primary
+    } else {
+        UiButtonStyle::Default
+    }
+}
+
 /// Packs button items into fixed-width rows for platform inline keyboards/action rows.
 pub(crate) fn pack_button_rows<T>(items: Vec<T>, max_per_row: usize) -> Vec<Vec<T>> {
     rb_core::ui::pack_button_rows(items, max_per_row)

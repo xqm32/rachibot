@@ -365,7 +365,20 @@ impl TelegramBot {
                     .effective_locale(&qq, &group, "", Surface::Telegram)
                     .await;
                 let welcome = TEXT.get(loc).welcome;
-                if let Err(err) = self.api.send_message(target, welcome, false, &[]).await {
+                let res = if !target.is_private && from_user_id > 0 {
+                    self.api
+                        .send_message_ephemeral_or_fallback(
+                            target,
+                            from_user_id,
+                            welcome,
+                            false,
+                            &[],
+                        )
+                        .await
+                } else {
+                    self.api.send_message(target, welcome, false, &[]).await
+                };
+                if let Err(err) = res {
                     tracing::warn!(chat_id = target.chat_id, error = %err, "send welcome failed");
                 }
             }
@@ -377,12 +390,24 @@ impl TelegramBot {
                 locale,
             } => {
                 let qq = from_user_id.to_string();
+                if target.message_id > 0 {
+                    let _ = self
+                        .api
+                        .set_message_reaction(target.chat_id, target.message_id, Some("👀"))
+                        .await;
+                }
                 let _ = self.api.send_chat_action(target, "typing").await;
                 if let Err(err) = self.handle_card(&qq, target, is_chs, &query, locale).await {
                     let msg = crate::common::safe_user_error(&err, Some(locale));
                     let _ = self
                         .api
                         .send_message(target, msg.as_ref(), false, &[])
+                        .await;
+                }
+                if target.message_id > 0 {
+                    let _ = self
+                        .api
+                        .set_message_reaction(target.chat_id, target.message_id, None)
                         .await;
                 }
             }

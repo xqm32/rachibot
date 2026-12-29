@@ -1025,11 +1025,13 @@ fn decode_discord_json<T: DeserializeOwned>(status: u16, bytes: &[u8]) -> Result
     })
 }
 
-/// Converts [`ActionButton`] rows to Discord `ActionRow` (`type: 1`) + Secondary Button (`type: 2`, `style: 2`) JSON.
+/// Converts [`ActionButton`] rows to Discord `ActionRow` (`type: 1`) + styled Button (`type: 2`) JSON.
 ///
 /// Discord caps action rows at 5 rows and 5 buttons per row, `label` at 80 chars, and `custom_id`
 /// at 100 chars (must be unique per message).
 pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value> {
+    use crate::common::{UiButtonStyle, infer_button_style};
+
     let mut rows = Vec::new();
     let mut seen_custom_ids = std::collections::HashSet::new();
     for row in buttons {
@@ -1045,9 +1047,15 @@ pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value>
             {
                 continue;
             }
+            let style: u8 = match infer_button_style(&btn.data) {
+                UiButtonStyle::Primary => 1,
+                UiButtonStyle::Default => 2,
+                UiButtonStyle::Success => 3,
+                UiButtonStyle::Danger => 4,
+            };
             comps.push(serde_json::json!({
                 "type": 2,
-                "style": 2,
+                "style": style,
                 "label": truncate_chars(&btn.label, 80),
                 "custom_id": btn.data,
             }));
@@ -1211,5 +1219,51 @@ mod tests {
         );
         assert_eq!(reqs[3].method(), "PATCH");
         assert_eq!(reqs[3].path(), "/webhooks/app1/tok1/messages/@original");
+    }
+
+    #[test]
+    fn build_components_maps_semantic_button_styles() {
+        let rows = build_components(&[vec![
+            ActionButton {
+                label: "Rollback".to_string(),
+                data: "hri:42:#sys".to_string(),
+            },
+            ActionButton {
+                label: "Done".to_string(),
+                data: "t:d:3:u1".to_string(),
+            },
+            ActionButton {
+                label: "Log".to_string(),
+                data: "log:1".to_string(),
+            },
+            ActionButton {
+                label: "Card".to_string(),
+                data: "c:zh:Klee".to_string(),
+            },
+            ActionButton {
+                label: "Status".to_string(),
+                data: "v:status".to_string(),
+            },
+        ]]);
+        let btns = rows[0]["components"].as_array().unwrap();
+        assert_eq!(btns[0]["style"], 4);
+        assert_eq!(btns[1]["style"], 3);
+        assert_eq!(btns[2]["style"], 1);
+        assert_eq!(btns[3]["style"], 1);
+        assert_eq!(btns[4]["style"], 1);
+
+        let rows2 = build_components(&[vec![
+            ActionButton {
+                label: "Vote 1".to_string(),
+                data: "v:1".to_string(),
+            },
+            ActionButton {
+                label: "List".to_string(),
+                data: "t:ls".to_string(),
+            },
+        ]]);
+        let btns2 = rows2[0]["components"].as_array().unwrap();
+        assert_eq!(btns2[0]["style"], 2);
+        assert_eq!(btns2[1]["style"], 2);
     }
 }

@@ -11,8 +11,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::render::count_http_urls;
 use crate::render::telegram::{MAX_TELEGRAM_CHARS, telegram_html_to_plain};
 use crate::telegram::types::{
-    ApiResponse, BotMe, FileInfo, InlineButton, InlineKeyboardMarkup, LinkPreviewOptions,
-    ReplyTarget, SentMessage, Update,
+    ApiResponse, BotMe, EphemeralMessageParameters, FileInfo, InlineButton, InlineKeyboardMarkup,
+    LinkPreviewOptions, ReplyTarget, SentMessage, Update,
 };
 use rb_infra::{HttpClients, read_bytes_limited_for, resolve_mime_type};
 
@@ -208,6 +208,47 @@ impl TelegramApi {
             .await
     }
 
+    /// Sends a group message visible only to `receiver_user_id` when supported (Bot API 10.3+),
+    /// falling back once to a normal `sendMessage` if Telegram rejects with HTTP 400.
+    pub async fn send_message_ephemeral_or_fallback(
+        &self,
+        target: ReplyTarget,
+        receiver_user_id: i64,
+        text: &str,
+        parse_html: bool,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<i64> {
+        if !target.is_private && receiver_user_id > 0 {
+            let payload_text = if parse_html {
+                text
+            } else {
+                rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
+            };
+            match self
+                .send_message_once(
+                    target,
+                    payload_text,
+                    parse_html,
+                    buttons,
+                    RequestPolicy::Delivery,
+                    Some(receiver_user_id),
+                )
+                .await
+            {
+                Ok(id) => return Ok(id),
+                Err(err) if err.upstream_status() == Some(400) => {
+                    tracing::debug!(
+                        chat_id = target.chat_id,
+                        error = %err,
+                        "ephemeral sendMessage rejected; falling back to normal reply"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.send_message(target, text, parse_html, buttons).await
+    }
+
     async fn send_message_with_policy(
         &self,
         target: ReplyTarget,
@@ -222,14 +263,14 @@ impl TelegramApi {
             rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
         };
         match self
-            .send_message_once(target, payload_text, parse_html, buttons, policy)
+            .send_message_once(target, payload_text, parse_html, buttons, policy, None)
             .await
         {
             Ok(id) => Ok(id),
             Err(err) if parse_html && is_html_parse_error(&err) => {
                 let plain = telegram_html_to_plain(text);
                 let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
-                self.send_message_once(target, capped, false, buttons, policy)
+                self.send_message_once(target, capped, false, buttons, policy, None)
                     .await
             }
             Err(err) => Err(err),
@@ -243,6 +284,7 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
         policy: RequestPolicy,
+        ephemeral_receiver_user_id: Option<i64>,
     ) -> Result<i64> {
         #[derive(Serialize)]
         struct SendMessageReq<'a> {
@@ -259,6 +301,8 @@ impl TelegramApi {
             #[serde(skip_serializing_if = "Option::is_none")]
             link_preview_options: Option<LinkPreviewOptions>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            ephemeral_message_parameters: Option<EphemeralMessageParameters>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             reply_markup: Option<InlineKeyboardMarkup>,
         }
 
@@ -271,6 +315,8 @@ impl TelegramApi {
             allow_sending_without_reply: (target.message_id > 0).then_some(true),
             link_preview_options: should_disable_link_preview(text, parse_html)
                 .then_some(LinkPreviewOptions { is_disabled: true }),
+            ephemeral_message_parameters: ephemeral_receiver_user_id
+                .map(|receiver_user_id| EphemeralMessageParameters { receiver_user_id }),
             reply_markup: build_inline_keyboard(buttons),
         };
         let sent: SentMessage = self
@@ -575,6 +621,33 @@ impl TelegramApi {
         Ok(())
     }
 
+    /// Sets or clears (`emoji: None`) a single emoji reaction on a message (best-effort).
+    pub async fn set_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: Option<&str>,
+    ) -> Result<()> {
+        let reaction = match emoji {
+            Some(e) => serde_json::json!([{ "type": "emoji", "emoji": e }]),
+            None => serde_json::json!([]),
+        };
+        let payload = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction": reaction,
+        });
+        let _: serde_json::Value = self
+            .call_json_with_timeout(
+                "setMessageReaction",
+                &payload,
+                RequestPolicy::BestEffort.timeout(),
+                RequestPolicy::BestEffort.max_retries(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Deletes a previously sent message (best-effort cleanup for orphan previews).
     pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<()> {
         let payload = serde_json::json!({
@@ -844,14 +917,25 @@ fn decode_tg_response<T: DeserializeOwned>(
 }
 
 fn build_inline_keyboard(buttons: &[Vec<ActionButton>]) -> Option<InlineKeyboardMarkup> {
+    use crate::common::{UiButtonStyle, infer_button_style};
+
     let mut rows = Vec::new();
     for row in buttons {
         let btns: Vec<InlineButton> = row
             .iter()
             .filter(|b| !b.label.is_empty() && !b.data.is_empty() && b.data.len() <= 64)
-            .map(|b| InlineButton {
-                text: b.label.clone(),
-                callback_data: b.data.clone(),
+            .map(|b| {
+                let style = match infer_button_style(&b.data) {
+                    UiButtonStyle::Primary => Some("primary"),
+                    UiButtonStyle::Success => Some("success"),
+                    UiButtonStyle::Danger => Some("danger"),
+                    UiButtonStyle::Default => None,
+                };
+                InlineButton {
+                    text: b.label.clone(),
+                    callback_data: b.data.clone(),
+                    style,
+                }
             })
             .collect();
         if !btns.is_empty() {
@@ -872,4 +956,99 @@ fn is_not_modified_error(err: &DomainError) -> bool {
 fn is_html_parse_error(err: &DomainError) -> bool {
     let lower = err.user_message().to_ascii_lowercase();
     lower.contains("can't parse entities") || lower.contains("parse entities")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rb_infra::test_support::{MockHttpServer, MockResponse, shared_http};
+
+    use super::*;
+
+    #[test]
+    fn build_inline_keyboard_serializes_semantic_styles_and_omits_default() {
+        let kb = build_inline_keyboard(&[vec![
+            ActionButton {
+                label: "Rollback".to_string(),
+                data: "hri:42:#sys".to_string(),
+            },
+            ActionButton {
+                label: "Done".to_string(),
+                data: "tg:d:7".to_string(),
+            },
+            ActionButton {
+                label: "Log".to_string(),
+                data: "log:1".to_string(),
+            },
+            ActionButton {
+                label: "Vote 1".to_string(),
+                data: "v:1".to_string(),
+            },
+        ]])
+        .unwrap();
+        let json = serde_json::to_value(&kb).unwrap();
+        let row = json["inline_keyboard"][0].as_array().unwrap();
+        assert_eq!(row[0]["style"], "danger");
+        assert_eq!(row[1]["style"], "success");
+        assert_eq!(row[2]["style"], "primary");
+        assert!(row[3].get("style").is_none());
+    }
+
+    #[tokio::test]
+    async fn set_message_reaction_and_ephemeral_fallback_work() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let srv = MockHttpServer::spawn_handler(move |_, req| {
+            if req.path().contains("sendMessage") {
+                if calls_bg.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return MockResponse::status(
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        r#"{"ok":false,"error_code":400,"description":"ephemeral not supported"}"#,
+                    );
+                }
+                return MockResponse::json(r#"{"ok":true,"result":{"message_id":9}}"#);
+            }
+            MockResponse::json(r#"{"ok":true,"result":true}"#)
+        })
+        .await
+        .unwrap();
+        let api = TelegramApi::with_bases("tok", srv.url(), srv.url(), shared_http().unwrap());
+
+        api.set_message_reaction(-100, 5, Some("👀")).await.unwrap();
+        api.set_message_reaction(-100, 5, None).await.unwrap();
+
+        let grp = ReplyTarget {
+            chat_id: -100,
+            thread_id: 0,
+            message_id: 5,
+            is_private: false,
+        };
+        // First call succeeds with ephemeral_message_parameters.
+        assert_eq!(
+            api.send_message_ephemeral_or_fallback(grp, 42, "hi", false, &[])
+                .await
+                .unwrap(),
+            9
+        );
+        // Second call hits 400 and falls back cleanly without ephemeral_message_parameters.
+        assert_eq!(
+            api.send_message_ephemeral_or_fallback(grp, 42, "hi2", false, &[])
+                .await
+                .unwrap(),
+            9
+        );
+
+        let reqs = srv.requests();
+        assert!(reqs[0].path().contains("setMessageReaction"));
+        assert!(reqs[0].body.contains("👀"));
+        assert!(reqs[1].path().contains("setMessageReaction"));
+        assert!(reqs[1].body.contains("\"reaction\":[]"));
+        assert!(reqs[2].body.contains("\"ephemeral_message_parameters\""));
+        assert!(reqs[3].body.contains("\"ephemeral_message_parameters\""));
+        assert!(!reqs[4].body.contains("ephemeral_message_parameters"));
+    }
 }
