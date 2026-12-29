@@ -1506,7 +1506,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rachibot"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "clap",
  "futures-util",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "rb-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "rb-edge"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "axum",
  "bytes",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "rb-engine"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "futures-util",
  "parking_lot",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "rb-infra"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "rb-skills"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1707,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "rb-store"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "parking_lot",
  "rb-core",

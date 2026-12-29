@@ -31,3 +31,21 @@ run = "cargo build --workspace --release --locked"
 [tasks.dist]
 description = "Build fat-LTO stripped release binary for distribution"
 run = "cargo build --profile dist --locked --bin rachibot"
+
+[tasks.canary]
+description = "Verify deployed instance /healthz, /readyz, and POST / ping (requires CANARY_URL)"
+run = '''
+set -euo pipefail
+: "${CANARY_URL:?Set CANARY_URL (e.g. https://your-instance.example)}"
+BASE="${CANARY_URL%/}"
+curl -sf "${BASE}/healthz" >/dev/null
+curl -sf "${BASE}/readyz" >/dev/null
+if [ -n "${API_TOKEN:-}" ]; then
+  curl -sf -H "Authorization: Bearer ${API_TOKEN}" -H "Content-Type: application/json" \
+    -d '{"msg":"ping","qq":"canary"}' "${BASE}/"
+else
+  curl -sf -H "Content-Type: application/json" \
+    -d '{"msg":"ping","qq":"canary"}' "${BASE}/"
+fi
+echo ""
+'''

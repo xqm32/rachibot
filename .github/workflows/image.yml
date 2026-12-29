@@ -33,6 +33,45 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
+      - name: Build dist image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: server
+          platforms: linux/amd64
+          build-args: |
+            CARGO_PROFILE=dist
+          load: true
+          push: false
+          tags: rachibot:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test container (migrate, doctor, serve, SIGTERM)
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          CID=""
+          cleanup() {
+            if [ -n "${CID}" ]; then
+              docker rm -f "${CID}" >/dev/null 2>&1 || true
+            fi
+            rm -rf "${SMOKE_DIR}"
+          }
+          trap cleanup EXIT
+          docker run --rm -v "${SMOKE_DIR}:/data" rachibot:smoke migrate
+          docker run --rm -v "${SMOKE_DIR}:/data" rachibot:smoke doctor --strict --integrity
+          CID="$(docker run -d -p 127.0.0.1:13000:3000 -v "${SMOKE_DIR}:/data" rachibot:smoke serve)"
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:13000/healthz >/dev/null && curl -sf http://127.0.0.1:13000/readyz >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:13000/healthz >/dev/null
+          curl -sf http://127.0.0.1:13000/readyz >/dev/null
+          docker stop -t 10 "${CID}" >/dev/null
+          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "${CID}")"
+          test "${EXIT_CODE}" = "0"
       - uses: docker/build-push-action@v7
         with:
           context: .

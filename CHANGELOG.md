@@ -4,6 +4,18 @@ All notable changes to `rachibot` are documented in this file.
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-29
+
+### Added
+- **Zero-PII usage telemetry (`rb-infra`, `rb-engine`, `rb-skills`, `rb-edge`)**: Added in-memory buffered daily aggregate rollups (`plugin_kv` namespace `"telemetry"`, 35-day retention) covering surface, provider backend, skill name, and outcome counts, flushed on janitor ticks and graceful shutdown, with admin-gated `/x status #stats` (`#raw` JSON & Markdown).
+- **Telegram native draft streaming & reactions (`rb-edge`)**: Added `sendMessageDraft` streaming in private chats with `can_stop`/`keep_on_stop` and automatic fallback to `sendMessage`/`editMessageText`, lenient integer/string `draft_id` handling for `stopped_message_generation`, early pre-permit cancellation, `setMessageReaction` (`👀`) feedback on `/7s`/`/card`, and ephemeral-or-fallback group `/start`.
+- **Semantic button styles (`rb-edge`)**: Mapped closed callback prefixes consistently to Telegram Bot API 9.4 `style` (`"primary"`/`"success"`/`"danger"`) and Discord button style integers (`1`/`2`/`3`/`4`).
+- **Discord user-installable commands, context menus & local autocomplete (`rb-skills`, `rb-engine`, `rb-edge`)**: Added `integration_types: [0, 1]` and `contexts: [0, 1, 2]` across global commands, `Ask Rachibot` and `Add to Todo` message context menus, and zero-external-HTTP autocomplete for `/help` and `/x` via `Engine::{list_aliases, list_prompts}`.
+- **CI, container smoke & ops**: Added pre-push dist container smoke checks (`migrate`, `doctor --strict --integrity`, `serve`, `/healthz` + `/readyz`, `SIGTERM` exit `0`) in `image.yml`, `main`-push `container-smoke` in `ci.yml`, `mise run canary` (`CANARY_URL`), `TOKIO_WORKER_THREADS=2` default, `serve` `SIGTERM` E2E test, and hourly non-idle metrics logging.
+
+### Changed & Fixed
+- **Architecture (`rb-infra`, `rb-skills`, `rachibot`)**: Moved `logs.rs` from `core` to `gaming`, sunk TLS inspection handshake into `rb-infra::http::tls`, dropped `rustls`/`tokio-rustls` from `rb-skills`, and replaced the hand-rolled `architecture.rs` lexer with a `syn` AST visitor (`[dev-dependencies]`).
+- **Reliability & correctness**: Switched `vote`/`logs` IDs to `rb_core::media::uuid_v4()`, bounded Tokio runtime shutdown (`500ms`), wired `ActiveMemoJobs` drain signals, enforced `#en`/`#zh` inline overrides, fixed Discord Gateway `IdentifyBudget` expiry/401/403 handling, fixed QQ `📝 http(s)://` rendering, and rate-limited `TodoComplete` callbacks.
 ### Systems-Engineering Hardening
 - **Error-channel separation (`rb-core`, `rb-store`, `rb-edge`)**: Added `DomainError` diagnostic channel (`with_diagnostic`, `with_source`, `has_diagnostic`), safe-by-default `render()` redaction for `ErrorKind::Internal`, SQLite error diagnostic separation, and `links` URL redaction (userinfo/query/fragment) in logs.
 - **Unified concurrency, panic, budget & secret primitives (`rb-infra`, `rb-engine`, `rb-edge`)**: Added `rb_infra::task::{catch_unwind_logged, spawn_blocking_traced}`, `ShutdownBudget` (driving HTTP drain, memo patch, and Discord gateway close timeouts), `SecretBytes<N>` with `Zeroizing` SigV4 key derivation, `otel::install_panic_hook_once()` + `shutdown_with_timeout`, `TurnOutcomeGuard`, structured `error = %err` logging normalization, `Db::shutdown_checked` (`PRAGMA optimize = 0x10012;`), and `Db::quick_check`.

@@ -86,8 +86,8 @@ fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
 /// Performs an SSRF-guarded TLS handshake against `host:port` (10s timeout) and returns metadata
 /// plus the raw leaf certificate DER for offline inspection.
 ///
-/// Blocked private/reserved targets return [`ErrorKind::InvalidInput`]; transport/TLS failures
-/// return [`ErrorKind::Unavailable`].
+/// Blocked private/reserved targets return [`rb_core::ErrorKind::InvalidInput`]; transport/TLS failures
+/// return [`rb_core::ErrorKind::Unavailable`].
 pub async fn inspect_public_tls(host: &str, port: u16) -> Result<TlsInspection> {
     validate_public_port(port)?;
     if let Ok(ip) = host.parse::<IpAddr>()
