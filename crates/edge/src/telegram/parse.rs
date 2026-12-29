@@ -36,6 +36,9 @@ pub enum BotCommand {
         from_user_name: String,
         data: String,
     },
+    StopGeneration {
+        draft_id: i64,
+    },
 }
 
 /// Parses `upd` for `bot_username`. When `strict_group_mention` is true and `bot_username`
@@ -45,6 +48,14 @@ pub fn parse_update(
     bot_username: &str,
     strict_group_mention: bool,
 ) -> Option<BotCommand> {
+    if let Some(stopped) = &upd.stopped_message_generation
+        && stopped.draft_id != 0
+    {
+        return Some(BotCommand::StopGeneration {
+            draft_id: stopped.draft_id,
+        });
+    }
+
     if let Some(cq) = &upd.callback_query
         && let Some(msg) = &cq.message
         && !cq.data.trim().is_empty()
@@ -59,6 +70,7 @@ pub fn parse_update(
                     0
                 },
                 message_id: msg.message_id,
+                is_private: msg.chat.kind == "private",
             },
             chat_type: msg.chat.kind.clone(),
             from_user_id: cq.from.as_ref().map_or(0, |u| u.id),
@@ -76,6 +88,7 @@ pub fn parse_update(
             0
         },
         message_id: msg.message_id,
+        is_private: msg.chat.kind == "private",
     };
     let raw_text = message_text(msg);
 
@@ -345,6 +358,7 @@ mod tests {
                 ..Default::default()
             }),
             callback_query: None,
+            stopped_message_generation: None,
         }
     }
 
@@ -396,6 +410,7 @@ mod tests {
                 ..Default::default()
             }),
             callback_query: None,
+            stopped_message_generation: None,
         };
         match parse_update(&pm, "my_bot", true).unwrap() {
             BotCommand::X { req, .. } => {
@@ -476,6 +491,7 @@ mod tests {
                 ..Default::default()
             }),
             callback_query: None,
+            stopped_message_generation: None,
         };
 
         match parse_update(&pm("/deepseek/deepseek-r1@together hi"), "my_bot", true).unwrap() {
@@ -562,6 +578,7 @@ mod tests {
                 ..Default::default()
             }),
             callback_query: None,
+            stopped_message_generation: None,
         };
         for bot in ["", "my_bot"] {
             match parse_update(&dm_email, bot, true).unwrap() {
@@ -612,5 +629,45 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn parse_stopped_generation_lenient_draft_id_and_is_private() {
+        let upd_int: Update =
+            serde_json::from_str(r#"{"update_id":1,"stopped_message_generation":{"draft_id":42}}"#)
+                .unwrap();
+        assert_eq!(
+            parse_update(&upd_int, "my_bot", true),
+            Some(BotCommand::StopGeneration { draft_id: 42 })
+        );
+
+        let upd_str: Update = serde_json::from_str(
+            r#"{"update_id":2,"stopped_message_generation":{"draft_id":"9001"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_update(&upd_str, "my_bot", true),
+            Some(BotCommand::StopGeneration { draft_id: 9001 })
+        );
+
+        let upd_zero: Update =
+            serde_json::from_str(r#"{"update_id":3,"stopped_message_generation":{"draft_id":0}}"#)
+                .unwrap();
+        assert!(parse_update(&upd_zero, "my_bot", true).is_none());
+
+        let dm: Update = serde_json::from_str(
+            r#"{"update_id":4,"message":{"message_id":7,"chat":{"id":10,"type":"private"},"from":{"id":10},"text":"hi"}}"#,
+        )
+        .unwrap();
+        match parse_update(&dm, "my_bot", true).unwrap() {
+            BotCommand::X { target, .. } => assert!(target.is_private),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let grp = group_msg("/x@my_bot hi");
+        match parse_update(&grp, "my_bot", true).unwrap() {
+            BotCommand::X { target, .. } => assert!(!target.is_private),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

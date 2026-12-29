@@ -136,12 +136,51 @@ impl TelegramApi {
             &serde_json::json!({
                 "offset": offset,
                 "timeout": timeout_secs,
-                "allowed_updates": ["message", "callback_query"],
+                "allowed_updates": ["message", "callback_query", "stopped_message_generation"],
             }),
             Duration::from_secs(timeout_secs.saturating_add(15)),
             TG_MAX_RATE_LIMIT_RETRIES,
         )
         .await
+    }
+
+    /// Sends a best-effort native streaming draft preview (private chats only; supports `can_stop`).
+    pub async fn send_message_draft_best_effort(
+        &self,
+        target: ReplyTarget,
+        draft_id: i64,
+        text: &str,
+        can_stop: bool,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct SendDraftReq<'a> {
+            chat_id: i64,
+            draft_id: i64,
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            message_thread_id: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            can_stop: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            keep_on_stop: Option<bool>,
+        }
+        let payload = SendDraftReq {
+            chat_id: target.chat_id,
+            draft_id,
+            text: rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS),
+            message_thread_id: (target.thread_id > 0).then_some(target.thread_id),
+            can_stop: can_stop.then_some(true),
+            keep_on_stop: can_stop.then_some(false),
+        };
+        let _: serde_json::Value = self
+            .call_json_with_timeout(
+                "sendMessageDraft",
+                &payload,
+                RequestPolicy::BestEffort.timeout(),
+                RequestPolicy::BestEffort.max_retries(),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Sends a text message (optionally HTML-formatted with inline buttons), falling back to plain

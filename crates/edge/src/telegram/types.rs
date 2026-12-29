@@ -9,6 +9,7 @@ pub struct ReplyTarget {
     pub chat_id: i64,
     pub thread_id: i64,
     pub message_id: i64,
+    pub is_private: bool,
 }
 
 impl ReplyTarget {
@@ -18,8 +19,64 @@ impl ReplyTarget {
             chat_id: self.chat_id,
             thread_id: self.thread_id,
             message_id: 0,
+            is_private: self.is_private,
         }
     }
+}
+
+fn deserialize_lenient_i64<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LenientI64;
+
+    impl serde::de::Visitor<'_> for LenientI64 {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an integer or numeric string")
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<i64, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(v).map_err(|_| E::custom("draft_id overflows i64"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            v.trim()
+                .parse::<i64>()
+                .map_err(|_| E::custom("invalid numeric draft_id string"))
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<i64, E> {
+            Ok(0)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<i64, E> {
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(LenientI64)
+}
+
+/// Telegram `stopped_message_generation` service payload (handles integer or string `draft_id`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MessageGenerationStopped {
+    pub chat: Option<TgChat>,
+    pub message_thread_id: i64,
+    #[serde(deserialize_with = "deserialize_lenient_i64")]
+    pub draft_id: i64,
 }
 
 json_struct! {
@@ -28,6 +85,7 @@ json_struct! {
         pub update_id: i64,
         pub message: Option<TgMessage>,
         pub callback_query: Option<CallbackQuery>,
+        pub stopped_message_generation: Option<MessageGenerationStopped>,
     }
 }
 

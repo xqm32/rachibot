@@ -628,6 +628,11 @@ impl PreviewTracker {
         self.buf_units >= self.max_chars
     }
 
+    /// Returns the accumulated raw preview text buffer.
+    pub(crate) fn raw_text(&self) -> &str {
+        &self.buf
+    }
+
     /// Appends a streamed text delta up to `max_chars` display units.
     pub(crate) fn push_delta(&mut self, delta: &str) {
         if delta.is_empty() || self.buf_units >= self.max_chars {
@@ -822,6 +827,7 @@ pub(crate) trait PreviewSink {
     async fn deliver_detached(&mut self, memo_url: &str);
     async fn deliver_final(&mut self, reply: rb_core::Reply);
     async fn deliver_error(&mut self, msg: &str);
+    async fn deliver_stopped(&mut self, _partial: &str) {}
     async fn cleanup_empty(&mut self);
 }
 
@@ -841,9 +847,19 @@ async fn flush_preview_if_ready<S: PreviewSink>(tracker: &mut PreviewTracker, si
 /// Drives a [`rb_engine::TurnStream`] uniformly across Telegram and Discord.
 /// [`TypingHeartbeat`] delays its first tick so fast skill replies never emit typing events.
 pub(crate) async fn drive_turn_stream<S: PreviewSink>(
+    stream: rb_engine::TurnStream,
+    tracker: PreviewTracker,
+    sink: &mut S,
+) {
+    drive_turn_stream_cancellable(stream, tracker, sink, None).await;
+}
+
+/// Drives a [`rb_engine::TurnStream`] with optional user stop-generation cancellation.
+pub(crate) async fn drive_turn_stream_cancellable<S: PreviewSink>(
     mut stream: rb_engine::TurnStream,
     mut tracker: PreviewTracker,
     sink: &mut S,
+    stop_cancel: Option<tokio_util::sync::CancellationToken>,
 ) {
     use futures_util::StreamExt as _;
     use rb_core::TurnEvent;
@@ -857,8 +873,20 @@ pub(crate) async fn drive_turn_stream<S: PreviewSink>(
                 None => std::future::pending::<()>().await,
             }
         };
+        let stop_fut = async {
+            match stop_cancel.as_ref() {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
+            () = stop_fut => {
+                drop(typing.take());
+                drop(stream);
+                sink.deliver_stopped(tracker.raw_text()).await;
+                return;
+            }
             item = stream.next() => {
                 let Some(item) = item else { break; };
                 match item {

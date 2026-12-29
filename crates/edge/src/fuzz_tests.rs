@@ -193,6 +193,7 @@ async fn deterministic_adversarial_fuzz_500_plus() {
                 ..Default::default()
             }),
             callback_query: None,
+            stopped_message_generation: None,
         };
         let _ = parse_update(&tg_upd, "my_bot", i % 3 == 0);
         if let Some(ref m) = tg_upd.message {

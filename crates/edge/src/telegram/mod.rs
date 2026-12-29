@@ -5,10 +5,12 @@ pub mod parse;
 pub mod stream;
 pub mod types;
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rb_core::i18n::Locale;
 use rb_core::media::truncate_utf16;
 use rb_core::{Result, Surface, TextFormat, locale_text};
@@ -40,6 +42,17 @@ locale_text!(TEXT => {
     },
 });
 
+struct ActiveDraftGuard {
+    drafts: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    draft_id: i64,
+}
+
+impl Drop for ActiveDraftGuard {
+    fn drop(&mut self) {
+        self.drafts.lock().remove(&self.draft_id);
+    }
+}
+
 /// Telegram Bot orchestrator sharing [`Engine`] across HTTP webhooks and long polling.
 #[derive(Debug, Clone)]
 pub struct TelegramBot {
@@ -48,6 +61,8 @@ pub struct TelegramBot {
     semaphore: Arc<Semaphore>,
     bot_username: Arc<RwLock<Option<String>>>,
     get_me_lock: Arc<AsyncMutex<Option<std::time::Instant>>>,
+    active_drafts: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    next_draft_id: Arc<AtomicI64>,
 }
 
 impl TelegramBot {
@@ -61,6 +76,8 @@ impl TelegramBot {
             semaphore: Arc::new(Semaphore::new(MAX_BOT_CONCURRENT_JOBS)),
             bot_username: Arc::new(RwLock::new(None)),
             get_me_lock: Arc::new(AsyncMutex::new(None)),
+            active_drafts: Arc::new(Mutex::new(HashMap::new())),
+            next_draft_id: Arc::new(AtomicI64::new(1)),
         }
     }
 
@@ -72,6 +89,8 @@ impl TelegramBot {
             semaphore: Arc::new(Semaphore::new(MAX_BOT_CONCURRENT_JOBS)),
             bot_username: Arc::new(RwLock::new(None)),
             get_me_lock: Arc::new(AsyncMutex::new(None)),
+            active_drafts: Arc::new(Mutex::new(HashMap::new())),
+            next_draft_id: Arc::new(AtomicI64::new(1)),
         }
     }
 
@@ -79,8 +98,36 @@ impl TelegramBot {
         self.api.configured()
     }
 
+    fn alloc_draft_id(&self) -> i64 {
+        loop {
+            let id = self.next_draft_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn cancel_draft(&self, draft_id: i64) {
+        if draft_id != 0
+            && let Some(tok) = self.active_drafts.lock().get(&draft_id).cloned()
+        {
+            tok.cancel();
+        }
+    }
+
+    fn try_cancel_stopped_draft(&self, upd: &Update) -> bool {
+        let Some(stopped) = &upd.stopped_message_generation else {
+            return false;
+        };
+        self.cancel_draft(stopped.draft_id);
+        true
+    }
+
     /// Non-blocking webhook dispatcher (`503` backpressure when concurrency permits are exhausted).
     pub fn try_handle_update(self: &Arc<Self>, upd: Update) -> bool {
+        if self.try_cancel_stopped_draft(&upd) {
+            return true;
+        }
         if upd.message.is_none() && upd.callback_query.is_none() {
             return true;
         }
@@ -93,6 +140,9 @@ impl TelegramBot {
 
     /// Bounded async dispatcher used by the `getUpdates` long-polling loop.
     pub async fn handle_update(self: &Arc<Self>, upd: Update) {
+        if self.try_cancel_stopped_draft(&upd) {
+            return;
+        }
         if upd.message.is_none() && upd.callback_query.is_none() {
             return;
         }
@@ -380,7 +430,30 @@ impl TelegramBot {
                     }
                 }
                 let turn_stream = self.engine.run_stream(req).await;
-                stream::deliver_streaming_reply(&self.api, target, turn_stream).await;
+                if target.is_private {
+                    let draft_id = self.alloc_draft_id();
+                    let stop_cancel = CancellationToken::new();
+                    self.active_drafts
+                        .lock()
+                        .insert(draft_id, stop_cancel.clone());
+                    let _guard = ActiveDraftGuard {
+                        drafts: Arc::clone(&self.active_drafts),
+                        draft_id,
+                    };
+                    stream::deliver_streaming_reply_with_stop(
+                        &self.api,
+                        target,
+                        turn_stream,
+                        Some(draft_id),
+                        Some(stop_cancel),
+                    )
+                    .await;
+                } else {
+                    stream::deliver_streaming_reply(&self.api, target, turn_stream).await;
+                }
+            }
+            BotCommand::StopGeneration { draft_id } => {
+                self.cancel_draft(draft_id);
             }
             BotCommand::Callback {
                 query_id,
@@ -646,6 +719,7 @@ mod tests {
                     chat_id: 99,
                     thread_id: 0,
                     message_id: 0,
+                    is_private: true,
                 },
                 "<b>broken",
                 true,
@@ -680,6 +754,7 @@ mod tests {
                     chat_id: 99,
                     thread_id: 0,
                     message_id: 10,
+                    is_private: true,
                 },
                 "private".to_string(),
                 1,
