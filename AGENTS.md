@@ -47,6 +47,16 @@ rb-core ──> rb-store ──> rb-infra ──> rb-skills ──> rb-engine �
 6. **`Cargo.lock` Immutability**: always run Cargo with `--locked`. Never add dependencies without updating the lockfile explicitly.
 7. **Tests**: reuse `rb_infra::test_support::{MockHttpServer, MockResponse, shared_http, runtime_with_config}` rather than ad-hoc `TcpListener` loops or fresh `HttpClients::new()` calls.
 
+## Agent-Led Development & Collaboration Protocol
+
+See [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) for the full playbook distilled from past refactors and red-team reviews. Summary of rules:
+
+1. **Requirement Triage Gate**: Before coding a new request, check Core Fit (Tier 1/2/3 matrix), Upstream Leverage, Blast Radius across the 7-crate DAG, and whether a simpler 80/20 design exists; push back with trade-offs when a change harms elegance.
+2. **Multi-Agent + Red-Team Loop (with Deletion Quota)**: Use Wave 1 specialists → Wave 2 adversarial source-checking challengers (`CONFIRMED-SEVERE` / `CONFIRMED-MINOR` / `DEBUNKED`), explicitly identify deletions/simplifications, and avoid back-to-back code-only audit sweeps without runtime soak.
+3. **Small Reversible Commits**: Keep commits single-concern (~1–15 files) rather than bundling unrelated 40–120 file sweeps.
+4. **Seam-Parity Testing**: Verify real boundaries (ephemeral TCP, compiled `rachibot serve` + `SIGTERM`, container smoke) whenever touching Hyper, Tokio runtime settings, SQLite WAL shutdown, `http.public` timeouts, signals, or `Dockerfile`.
+5. **Public Issue Hygiene**: `xqm32/rachibot` is public — never put secrets, private domains/IPs, internal URLs, user IDs, or personal operational data in Issues, PRs, commits, or docs.
+
 ## Build Profiles & Verification Commands
 
 - `[profile.release]`: `opt-level = "s"`, `lto = false`, `codegen-units = 16`, `strip = true` (fast Docker/Railway builds).
