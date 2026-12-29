@@ -1,4 +1,5 @@
-//! Progressive in-place `editMessageText` streaming consumer over [`TurnStream`].
+//! Progressive streaming consumer over [`TurnStream`] with native `sendMessageDraft` (private chats),
+//! `editMessageText` fallback, and `stopped_message_generation` cancellation.
 
 use std::time::Duration;
 

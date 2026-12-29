@@ -15,9 +15,9 @@ Before writing code for any new request (human- or agent-proposed), evaluate fou
 
 | Tier | Scope | Decision Rule |
 | --- | --- | --- |
-| **Tier 1 — Core Pillars** | Multi-provider AI routing (`/alias`, `#prompt`, `#vs`/`#judge`, streaming, multimodal, `#links`, `context`/`clear`/`usage`/`pref`); async long-task offload (`OpenCode` + 90s Memos detach + `/xm`); community TCG suite (`/card`, `/7s`, `rooms`, `decks`, `logs`, `piovision`, `guyu`); core ops & group collab (`help`, `ping`, `status`, `set`/`get`/`ls`/`history`/`del`, `models`, `credits`, `todo`, `vote`, `memo`). | Protect stability, latency, and native platform UX. |
-| **Tier 2 — Verify With Data** | `quote`, `watch`/`$TICKER`, `weather`, `news`, `arxiv`, `wiki`, `hoyo`, `steam`, `free`, `esports`, `balance`, `calc`, `time`, `pick`/`roll`/`jrrp`. | Keep while actively used or healthy; fix high-impact breakage only. |
-| **Tier 3 — Prune Candidates** | CLI-in-chat dev tools (`cidr`, `cron`, `jwt`, `b64*`, `hash`, `uuid`, `ip`, `resolve`, `tls`), fragile/redundant scrapers (`gh`, `pkg`, `tldr`, `bv`/`bilibili`, `bgm`, `xkcd`), overlapping debug/alias commands (`tags`/`labels` vs `snapshot`; `lolm`/`csm`/`valm` vs `match`). | Validate over 14–30 days with aggregate usage counts + egress probes before deleting. |
+| **Tier 1 — Core Pillars** | Multi-provider AI routing (`/alias`, `#prompt`, `#vs`/`#judge`, streaming, multimodal, `#links`, `context`/`clear`/`usage`/`pref`/`lang`); async long-task offload (`OpenCode` + 90s Memos detach + `/xm`); community TCG suite (`/card`, `/7s`, `rooms`, `decks`, `logs`/`log`, `piovision`, `guyu`); core ops & group collab (`help`, `ping`, `status`, `set`/`get`/`ls`/`history`/`del`, `models`, `credits`, `todo`, `vote`, `memo`). | Protect stability, latency, and native platform UX. |
+| **Tier 2 — Verify With Data** | `quote`, `watch`/`$TICKER`, `fx`, `weather`, `news`, `arxiv`, `wiki`, `hoyo`, `steam`, `free`, `esports`, `balance`, `calc`, `time`, `pick`/`roll`/`jrrp`. | Keep while actively used or healthy; fix high-impact breakage only. |
+| **Tier 3 — Prune Candidates** | CLI-in-chat dev tools (`cidr`, `cron`, `jwt`, `b64*`, `hash`, `uuid`, `ip`, `resolve`, `tls`), fragile/redundant scrapers (`gh`, `pkg`, `tldr`, `bv`/`bilibili`, `bgm`, `xkcd`), overlapping debug/alias commands (`echo`, `tags`/`labels` vs `snapshot`; `lolm`/`csm`/`valm` vs `match`). | Validate over 14–30 days with aggregate usage counts + egress probes before deleting. |
 
 ### Privacy-Safe Telemetry Principle
 
@@ -37,7 +37,7 @@ Use adversarial review to counteract the additive bias of single-pass audits.
 ## 3. Change Discipline & Testing Seam Parity
 
 - **Small, Single-Concern Commits**: Target ~1–15 files and one clear theme per commit so `git bisect` and surgical `git revert` remain straightforward. Avoid bundling unrelated 40–120 file sweeps.
-- **Seam-Parity Testing Rule**: Unit tests over `router.oneshot`, `TrustedLoopback`, or in-memory SQLite validate logic, never runtime wiring. Whenever changing TCP/Hyper builders, `http.public` timeouts, dual-WAL SQLite, `TOKIO_WORKER_THREADS`, signal handlers, or `Dockerfile`, test the real boundary (ephemeral TCP, compiled `rachibot serve` + `SIGTERM`, or container smoke).
+- **Seam-Parity Testing Rule**: Unit tests over `router.oneshot`, `MockHttpServer`, or in-memory SQLite validate logic, never runtime wiring. Whenever changing TCP/Hyper builders, `http.public` timeouts, dual-WAL SQLite, `TOKIO_WORKER_THREADS`, signal handlers, or `Dockerfile`, test the real boundary (ephemeral TCP, compiled `rachibot serve` + `SIGTERM`, or container smoke).
 - **Black-Box Contract Freeze First**: Pin external wire contracts (Memos, QQ `POST /`, Telegram/Discord payloads) with black-box tests *before* refactoring internals.
 - **Invariant Over Whack-a-Mole**: On the second bug in the same class, fix the structural invariant (`clippy::string_slice = "deny"`, `json_struct!`, closed `CallbackAction`, `explicit_only: true`) rather than patching a third site — and prefer Rust type/visibility boundaries over fragile source-text regex scanners.
 
@@ -46,7 +46,7 @@ Use adversarial review to counteract the additive bias of single-pass audits.
 Keep the binary slim and fast to build without turning zero-dep minimalism into dogma.
 
 - **Hand-roll** when avoiding massive transitive SDK trees (50–100+ crates such as `serenity`, `teloxide`, or `aws-sdk-s3`) or when implementing small bespoke syntax (`dsl.rs`).
-- **Use a lean crate** when hand-rolling invites algorithmic, security, or spec-drift bugs — for example `syn` (already present in `Cargo.lock`) for AST verification in tests, or `pulldown-cmark` for CommonMark parsing instead of bespoke inline delimiter scanners.
+- **Use a lean crate** when hand-rolling invites algorithmic, security, or spec-drift bugs — for example `syn` (adopted in `architecture.rs` dev-dependencies for AST verification), or `pulldown-cmark` for CommonMark parsing instead of bespoke inline delimiter scanners.
 
 ## 5. Public Repository & Issue Hygiene
 

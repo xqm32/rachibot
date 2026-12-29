@@ -21,14 +21,9 @@
 • /x#标签 正文 — 挂载预设提示词或标签路由，例如：/x/g#concise 总结下文
 • /x#vs:模型 — 多模型同题并发作答（加 #judge:模型 自动裁判），例如：/x/g#vs:c#judge:o 比较 Rust 和 Go
 • /x#memo — 生成成功后自动归档到 Memos，例如：/x/g#memo 整理旅行清单
-• /x# 内容 — 井号加空格转义，跳过内置命令直接发给 AI（例：/x# clear、/x/g# clear）
+• /x# 标签与语言 — /x#en / /x#zh 单次覆盖语言（默认 zh，Discord 默认 en）；/x# 加空格跳过内置命令直接发给 AI（例：/x# clear）
+• 快捷指令与平台能力 — 支持 /7s / /card 查牌、/xm（加 #now 立即查）轮询 Memos、汇率（如 100 usd to cny / fx）；Discord 支持右键消息菜单与 /x、/help 自动补全
 
 2. 链接抓取与流式输出
 • 网页抓正文 — 消息或引用带链接时加 #links 自动抓取网页/PDF（如 /x/g#links），搭配 #cheerio 或 /x pref cheerio on 提取纯净正文
-• 流式推送 — curl 请求携带 Accept: text/event-stream 时实时输出 SSE 事件流；Telegram / Discord 会流式渐进编辑消息
-
-3. 上下文与偏好切换
-• /x clear — 清空当前会话记忆
-• /x context [on|off|<N>|clear] — 查看当前记忆（#raw 看 JSON），或开启/关闭默认上下文、设置轮数（0~42）、清空记忆
-• /x lang [zh|en|reset] — 切换会话默认语言（默认 zh，Discord 默认 en）；单次消息可用 /x#en / /x#zh 覆盖
-• /x pref [context|cheerio|length|lang|reset] [值] — 查看或修改当前生效偏好（/x pref reset 重置，/x#raw pref 看 JSON）
+• 流式推送 — curl 请求携带 Accept: text/event-stream 时实时输出 SSE 事件流；Telegram 私聊原生草稿流（支持停止生成，群聊渐进编辑）；Discord 流式渐进编辑

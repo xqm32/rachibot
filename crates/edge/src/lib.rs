@@ -49,8 +49,8 @@ pub fn spawn_shutdown_listener(cancel: CancellationToken) {
     });
 }
 
-/// Starts the Axum HTTP server (`GET /`, `GET /readyz`, `POST /`, webhooks) and Discord Gateway
-/// when `DISCORD_BOT_TOKEN` is configured.
+/// Starts the Axum HTTP server (`GET /`, `GET /healthz`, `GET /readyz`, `POST /`, webhooks) and
+/// Discord Gateway when `DISCORD_BOT_TOKEN` is configured.
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
     http::serve(engine, cancel).await
 }

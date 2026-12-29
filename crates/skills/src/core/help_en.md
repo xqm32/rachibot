@@ -21,14 +21,9 @@ Message shape: /x[/model][#tag][<N>|>] body (header has zero spaces; body starts
 • /x#tag <body> — Attach a saved prompt or tag route, e.g. /x/g#concise summarize below
 • /x#vs:model — Concurrent model showdown (add #judge:model for verdict), e.g. /x/g#vs:c#judge:o compare Rust and Go
 • /x#memo — Archive completed output into Memos automatically
-• /x# <body> — Bare # + space escape skips built-in commands (e.g. /x# clear)
+• /x# <body> — Bare # + space skips built-in commands (e.g. /x# clear); /x#en / /x#zh overrides locale (default zh; en on Discord)
+• Shortcuts & native features — /7s / /card lookup TCG cards, /xm (#now for immediate check) polls Memos, fx converts currencies (e.g. 100 usd to cny); Discord adds message context menus and /x, /help autocomplete
 
 1.2 Links & Streaming
 • Web link reader — Add #links (e.g. /x/g#links) to fetch URLs/PDFs from the message or reply; pair with #cheerio or /x pref cheerio on for clean HTML5 text extraction
-• Streaming output — Send Accept: text/event-stream with curl for live SSE events; Telegram and Discord edit messages progressively
-
-1.3 Context & Preferences
-• /x clear — Clear conversation memory in this chat
-• /x context [on|off|<N>|clear] — Inspect conversation memory (#raw for JSON), toggle auto-context, set turn limit (0–42), or clear memory
-• /x lang [zh|en|reset] — Show or switch session language (default zh; en on Discord); one-off override via /x#en or /x#zh
-• /x pref [context|cheerio|length|lang|reset] [val] — View or update active preferences (/x pref reset to clear, /x#raw pref for JSON)
+• Streaming output — Send Accept: text/event-stream with curl for live SSE events; Telegram uses native draft streaming in DMs (with stop-generation cancel) and progressive edits in groups; Discord edits messages progressively

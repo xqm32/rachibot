@@ -1,4 +1,4 @@
-//! Zero-allocation text helpers, MIME normalization, RFC 2397 data-URL decoding, and `UUIDv7`.
+//! Zero-allocation text helpers, MIME normalization, RFC 2397 data-URL decoding, and `UUIDv4`.
 
 use std::borrow::Cow;
 

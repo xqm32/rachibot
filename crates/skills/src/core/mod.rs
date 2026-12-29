@@ -1,4 +1,4 @@
-//! Always-enabled core skill slices (`basic`, `help`, `kv`, `links`, `memo`, `ops`, `pref`).
+//! Always-enabled core skill slices (`basic`, `help`, `history`, `kv`, `links`, `memo`, `ops`, `pref`).
 
 pub mod basic;
 pub mod help;

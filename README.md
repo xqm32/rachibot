@@ -5,8 +5,8 @@ Ultra-low-memory, streaming-first multi-provider AI & utility bot written in Rus
 Designed for single-container cloud deployment with embedded SQLite (WAL, coherent 30s `EntriesCache`, zero Redis sidecar), exposing a unified engine across:
 - **QQ Bot / Fixed HTTP (`POST /`)** — clean QQ plain-text formatting by default (`Accept: text/markdown` returns raw Markdown), `application/json`, `X-Images`, and 90s Memos async fallback
 - **`curl` / Streaming HTTP (`POST /` with `Accept: text/event-stream`)** — real-time Server-Sent Events (`delta`, `images`, `done`, `error`)
-- **Telegram Bot (Webhook & Long Polling)** — progressive in-place message editing, upgraded Markdown→HTML formatting (tables, expandable blockquotes, spoilers, 16 KiB HTML cap), inline keyboards, PDF/image attachments, and `/7s` / `/card` rendering
-- **Discord Bot (Gateway v10 + REST)** — progressive fence-closing message editing, Slash Commands, interactive buttons, image embeds, `allowed_mentions` safety, replies/attachments, and 2,000-char fence-aware splitting
+- **Telegram Bot (Webhook & Long Polling)** — native `sendMessageDraft` streaming in private chats (with `can_stop`/`stopped_message_generation` cancel and automatic `sendMessage`/`editMessageText` fallback), upgraded Markdown→HTML formatting (tables, expandable blockquotes, spoilers, 16 KiB HTML cap), semantic button styles, `👀` reaction feedback on `/7s`/`/card`, ephemeral-or-fallback group `/start`, PDF/image attachments, and `/7s` / `/card` rendering
+- **Discord Bot (Gateway v10 + REST)** — progressive fence-closing message editing, user-installable Slash Commands (with guild-only HTTP 400 fallback), `Ask Rachibot` & `Add to Todo` message context menus, local autocomplete for `/help` and `/x`, semantic button styles, image embeds, `allowed_mentions` safety, replies/attachments, and 2,000-char fence-aware splitting
 
 ## Quickstart & Owner CLI
 
@@ -20,13 +20,16 @@ cargo run -p rachibot -- doctor --json --strict --integrity
 
 # Execute a single local command or DSL prompt against SQLite
 cargo run -p rachibot -- exec "ping"
-cargo run -p rachibot -- exec "/x echo ok"
+cargo run -p rachibot -- exec "status #stats #raw"
 
 # Start the HTTP + webhook server (also starts Discord Gateway when DISCORD_BOT_TOKEN is set)
 cargo run -p rachibot -- serve
 
 # Start standalone Telegram long-polling and/or Discord Gateway bot mode
 BOT_TOKEN=123456:ABC... cargo run -p rachibot -- bot
+
+# Verify a live deployment's /healthz, /readyz, and POST / ping
+CANARY_URL=https://your-instance.example mise run canary
 ```
 
 ## Container Deployment (Single Service + Volume)
@@ -69,17 +72,17 @@ Commands use a single whitespace-free header followed by the message:
 
 ## Workspace & Module Architecture
 
-Dependencies follow a strictly acyclic 7-crate DAG enforced by Cargo (non-DAG rules checked in [`crates/rachibot/tests/architecture.rs`](crates/rachibot/tests/architecture.rs)):
+Dependencies follow a strictly acyclic 7-crate DAG enforced by Cargo (non-DAG rules checked via `syn` AST visitors in [`crates/rachibot/tests/architecture.rs`](crates/rachibot/tests/architecture.rs)):
 
 ```text
 crates/
-├── core/      (rb-core)    Zero-I/O ADTs, `APP_VERSION`/`APP_USER_AGENT`, safe-by-default `DomainError` redaction, `locale_text!`, `json_struct!`, `LocaleTable<T>`, LL(1) DSL, HTML5, DST calendar time, `ui` primitives
-├── store/     (rb-store)   SQLite WAL repository (`STRICT` + `WITHOUT ROWID`, dual reader/writer handles, frozen `user_version` migrations, `EntriesCache` / `CacheLookup<T>`, `entries`/`prefs`/`sessions`/`plugin_kv`)
-├── infra/     (rb-infra)   Centralized `Config` (`ShutdownBudget`, `SecretBytes`), `task` (`catch_unwind_logged`, `spawn_blocking_traced`), `AsyncDb`, SSRF-guarded `HttpClients`, OTel traces & panic hook, S3/Memos/Aliyun/Card clients, unified AI providers, `test-support` (`MockHttpServer`)
-├── skills/    (rb-skills)  Declarative `define_skills!` registry (`flags`, `explicit_only`), `dispatch.rs`, `SkillContext`, closed `CallbackAction`, zero direct `reqwest` dep, vertical slices (`core/`, `collab/`, `market/`, `geek/`, `dev/`, `gaming/`)
-├── engine/    (rb-engine)  Streaming-first pipeline (`run_stream`), `OpenCode` route isolation, `prepare`, `eval`, `plan`, single-flight Memos detach `race`, `RandomState`/GCRA/LRU `guards`
-├── edge/      (rb-edge)    Axum + Hyper HTTP/SSE with dual-stack `[::]` bind, `/healthz` + `/readyz`, `x-request-id`, bounded graceful drain, Telegram & Discord adapters, shared `common.rs` (`PreviewSink`, `spawn_guarded`, `Backoff`), multi-surface `render/`
-└── rachibot/  (rachibot)   CLI binary (`serve`, `bot`, `exec`, `migrate`, `doctor`), MiMalloc, CLI/integration/architecture tests
+├── core/      (rb-core)    Zero-I/O ADTs, `APP_VERSION`/`APP_USER_AGENT`, `DomainError`, `locale_text!`, `json_struct!`, DSL, HTML5, DST time, `ui`
+├── store/     (rb-store)   SQLite WAL (`STRICT` + `WITHOUT ROWID`, dual handles, frozen `user_version` migrations, `EntriesCache`, `plugin_kv`)
+├── infra/     (rb-infra)   `Config` (`ShutdownBudget`, `SecretBytes`), `telemetry`, `task`, `AsyncDb`, SSRF-guarded `HttpClients` + `http::tls`, OTel, clients, AI providers, `test-support`
+├── skills/    (rb-skills)  Declarative `define_skills!` registry, `dispatch.rs`, `SkillContext`, closed `CallbackAction` (zero `reqwest`/`rustls` dep)
+├── engine/    (rb-engine)  Streaming-first pipeline (`run_stream`), `OpenCode` isolation, `prepare`, `eval`, `plan`, Memos detach `race`, `guards`
+├── edge/      (rb-edge)    Axum + Hyper HTTP/SSE (`/healthz`, `/readyz`, `x-request-id`, graceful drain), Telegram, Discord, `common.rs`, `render/`
+└── rachibot/  (rachibot)   CLI binary (`serve`, `bot`, `exec`, `migrate`, `doctor`), MiMalloc, CLI/integration/`syn` architecture tests
 ```
 
 ### Extending i18n Languages
@@ -115,7 +118,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template (verified agains
 | `OPENCODE_URL` / `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server base URL & Basic auth password | — |
 | `OPENCODE_TIMEOUT_SECS` | Per-task timeout in seconds for OpenCode runs (clamped `10`–`86400`) | `3600` |
 | `API_TOKEN` / `RACHIBOT_API_TOKEN` | Optional Bearer token protecting `POST /` | — |
-| `ADMIN_USER_IDS` | Comma-separated admin user IDs (Discord uses `dc_<user_id>`) gating `set`/`del`/rollback, `credits`/`balance`, `logs`/`log`, `piovision force`, cross-user `vote #force`, and unrecorded `/xm` Bearer auth; pair with `API_TOKEN` when exposing HTTP `POST /` | open when unset |
+| `ADMIN_USER_IDS` | Comma-separated admin user IDs (Discord uses `dc_<user_id>`) gating `set`/`del`/rollback, `credits`/`balance`, `logs`/`log`, `status #stats`, `piovision force`, cross-user `vote #force`, and unrecorded `/xm` Bearer auth; pair with `API_TOKEN` when exposing HTTP `POST /` | open when unset |
 | `TELEGRAM_WEBHOOK_SECRET` | Optional `X-Telegram-Bot-Api-Secret-Token` check | — |
 | `SHUTDOWN_TIMEOUT_SECS` | Default graceful drain budget in seconds on `SIGINT`/`SIGTERM` | `8` |
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | Railway platform draining window override (`0` skips HTTP grace period) | — |
@@ -134,6 +137,8 @@ See [`.env.example`](.env.example) for a ready-to-copy template (verified agains
 ## Development & Verification
 
 ```bash
+mise run ci # fmt, clippy (all + default features), rustdoc, tests, audit
+# or run individual checks:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --workspace --lib --bins --locked -- -D warnings

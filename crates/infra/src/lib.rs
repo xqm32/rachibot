@@ -1,5 +1,5 @@
-//! Runtime infrastructure: SSRF-safe HTTP pools, SQLite store, external clients, AI providers,
-//! and bounded cancellable [`ChannelStream`].
+//! Runtime infrastructure: SSRF-safe HTTP pools & `http::tls`, SQLite store, zero-PII [`telemetry`],
+//! external clients, AI providers, and bounded cancellable [`ChannelStream`].
 
 pub mod clients;
 pub mod config;

@@ -1,4 +1,4 @@
-//! Developer utilities: `calc`, `cidr`, `cron`, `jwt`, `b64`, `hash`, `uuid`, `pick`, `roll`, `jrrp`, `time`, `network`, `registry`.
+//! Developer utilities: `calc`, `cidr`, `codec`, `cron`, `network`, `random`, `registry`, `time`, `tls`.
 
 pub mod calc;
 pub mod cidr;

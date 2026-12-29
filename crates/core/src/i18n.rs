@@ -4,7 +4,7 @@
 //! limited-context agents and maintainers only touch one file per module.
 //!
 //! - When `loc: Locale` is in scope (edges, engine, skills): call `TEXT.get(loc)` (or `ctx.text(&TEXT)`).
-//! - When `loc` is unknown at the error site (`rb-core`, `rb-store`, `infra`): pass a stateless
+//! - When `loc` is unknown at the error site (`rb-core`, `rb-store`, `rb-infra`): pass a stateless
 //!   [`LocaleSelect`] function pointer (`|loc| TEXT.get(loc).field`) to `DomainError::i18n*`;
 //!   boundaries stamp `.with_locale(loc)` or call `err.render(loc)`.
 //!

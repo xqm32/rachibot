@@ -2,13 +2,13 @@
 //! and co-located `LocaleTable<T>` i18n.
 //!
 //! ## Adding a new skill (DX guide)
-//! 1. Define a typed `Text` struct + `static TEXT: LocaleTable<Text>` in your module (the Rust
+//! 1. Define co-located copy with `locale_text!` (or `LocaleTable<T>`) in your module (the Rust
 //!    compiler enforces every compiled `Locale`).
 //! 2. Implement `pub(crate) fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome>` (or `async fn`)
-//!    using `ctx.text(&TEXT)`, `ctx.render(...)`, `ctx.db().read(...)` / `ctx.db().write(...)`,
+//!    using `ctx.text(&TEXT)`, `ctx.render_fmt(...)`, `ctx.db().read(...)` / `ctx.db().write(...)`,
 //!    `ctx.get_json*`, and `ctx.reply(...)` / `ctx.prompt(...)` / `ctx.usage(...)`.
 //! 3. Add one declarative entry to `define_skills!` in [`registry`] specifying variant,
-//!    triggers, optional tags, and handler.
+//!    triggers, optional tags/`flags [...]`/`explicit_only: true`, and handler.
 
 mod collab;
 pub mod context;

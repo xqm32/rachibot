@@ -23,13 +23,13 @@ internal network infrastructure while keeping overhead minimal:
   `architecture.rs` forbids `http.trusted` anywhere inside `crates/skills/src/`.
 - **Links Skill Boundary**: The `links` command/tag intentionally does not
   fetch internal services or Memos instances.
-- **Authorization**: Admin mutations (`set`/`del`/rollback, `credits`/`balance`,
-  `logs`/`log`, `piovision force`, cross-user `vote #force`, and Bearer auth on
-  unrecorded `/xm` polling) enforce `ADMIN_USER_IDS` when configured (Discord
-  uses `dc_<user_id>`) and allow trusted local CLI invocations. Pair
-  `ADMIN_USER_IDS` with `API_TOKEN` when exposing HTTP `POST /`. Interactive
-  button callbacks decode into a closed `CallbackAction` enum and never accept
-  arbitrary command strings.
+- **Authorization**: Admin-gated operations (`set`/`del`/rollback,
+  `credits`/`balance`, `logs`/`log`, `status #stats`, `piovision force`,
+  cross-user `vote #force`, and Bearer auth on unrecorded `/xm` polling)
+  enforce `ADMIN_USER_IDS` when configured (Discord uses `dc_<user_id>`) and
+  allow trusted local CLI invocations. Pair `ADMIN_USER_IDS` with `API_TOKEN`
+  when exposing HTTP `POST /`. Interactive button callbacks decode into a
+  closed `CallbackAction` enum and never accept arbitrary command strings.
 - **Outbound Surface Safety**: Discord REST payloads always set
   `"allowed_mentions": { "parse": [] }` to prevent mass-mention abuse.
 - **Secret Handling & Error Redaction**: Secrets are wrapped in `Secret` /

@@ -3,8 +3,8 @@
 //! ## Adding a new AI provider (DX checklist)
 //! 1. Add its variant + route parser arm to `rb_core::Target` (`crates/core/src/types.rs`).
 //! 2. Add endpoint/key fields (using `crate::config::Secret`) to `ProvidersConfig` (`config.rs`) and `CapabilitySummary`.
-//! 3. Implement the adapter in `infra/providers/<name>.rs` using shared `infra::http` / `transport::SseFrameParser` and register it on `Providers`.
-//! 4. Handle its `Target` arm in `Providers::{generate, generate_stream}` and `engine::plan::{validate_target, extract_image_options}`.
+//! 3. Implement the adapter in `crates/infra/src/providers/<name>.rs` using shared `crate::http` / `transport::SseFrameParser` and register it on `Providers`.
+//! 4. Handle its `Target` arm in `Providers::{generate, generate_stream}` and `crates/engine/src/plan.rs` (`validate_target`, `extract_image_options`).
 
 pub mod deepseek;
 pub mod gemini;
