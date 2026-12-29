@@ -192,8 +192,15 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
-        self.send_message_with_policy(target, text, parse_html, buttons, RequestPolicy::Delivery)
-            .await
+        self.send_message_with_policy(
+            target,
+            text,
+            parse_html,
+            buttons,
+            RequestPolicy::Delivery,
+            None,
+        )
+        .await
     }
 
     /// Sends a best-effort streaming preview message with short timeout and no retries.
@@ -204,12 +211,20 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
-        self.send_message_with_policy(target, text, parse_html, buttons, RequestPolicy::BestEffort)
-            .await
+        self.send_message_with_policy(
+            target,
+            text,
+            parse_html,
+            buttons,
+            RequestPolicy::BestEffort,
+            None,
+        )
+        .await
     }
 
     /// Sends a group message visible only to `receiver_user_id` when supported (Bot API 10.3+),
-    /// falling back once to a normal `sendMessage` if Telegram rejects with HTTP 400.
+    /// keeping ephemeral mode across HTML-parse fallback and falling back to a normal `sendMessage`
+    /// only if Telegram rejects with a remaining HTTP 400.
     pub async fn send_message_ephemeral_or_fallback(
         &self,
         target: ReplyTarget,
@@ -219,15 +234,10 @@ impl TelegramApi {
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
         if !target.is_private && receiver_user_id > 0 {
-            let payload_text = if parse_html {
-                text
-            } else {
-                rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
-            };
             match self
-                .send_message_once(
+                .send_message_with_policy(
                     target,
-                    payload_text,
+                    text,
                     parse_html,
                     buttons,
                     RequestPolicy::Delivery,
@@ -256,6 +266,7 @@ impl TelegramApi {
         parse_html: bool,
         buttons: &[Vec<ActionButton>],
         policy: RequestPolicy,
+        ephemeral_receiver_user_id: Option<i64>,
     ) -> Result<i64> {
         let payload_text = if parse_html {
             text
@@ -263,15 +274,29 @@ impl TelegramApi {
             rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
         };
         match self
-            .send_message_once(target, payload_text, parse_html, buttons, policy, None)
+            .send_message_once(
+                target,
+                payload_text,
+                parse_html,
+                buttons,
+                policy,
+                ephemeral_receiver_user_id,
+            )
             .await
         {
             Ok(id) => Ok(id),
             Err(err) if parse_html && is_html_parse_error(&err) => {
                 let plain = telegram_html_to_plain(text);
                 let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
-                self.send_message_once(target, capped, false, buttons, policy, None)
-                    .await
+                self.send_message_once(
+                    target,
+                    capped,
+                    false,
+                    buttons,
+                    policy,
+                    ephemeral_receiver_user_id,
+                )
+                .await
             }
             Err(err) => Err(err),
         }
@@ -923,7 +948,7 @@ fn build_inline_keyboard(buttons: &[Vec<ActionButton>]) -> Option<InlineKeyboard
     for row in buttons {
         let btns: Vec<InlineButton> = row
             .iter()
-            .filter(|b| !b.label.is_empty() && !b.data.is_empty() && b.data.len() <= 64)
+            .filter(|b| !b.label.trim().is_empty() && !b.data.is_empty() && b.data.len() <= 64)
             .map(|b| {
                 let style = match infer_button_style(&b.data) {
                     UiButtonStyle::Primary => Some("primary"),
@@ -986,10 +1011,15 @@ mod tests {
                 label: "Vote 1".to_string(),
                 data: "v:1".to_string(),
             },
+            ActionButton {
+                label: "   ".to_string(),
+                data: "v:2".to_string(),
+            },
         ]])
         .unwrap();
         let json = serde_json::to_value(&kb).unwrap();
         let row = json["inline_keyboard"][0].as_array().unwrap();
+        assert_eq!(row.len(), 4);
         assert_eq!(row[0]["style"], "danger");
         assert_eq!(row[1]["style"], "success");
         assert_eq!(row[2]["style"], "primary");
@@ -1002,15 +1032,25 @@ mod tests {
         let calls_bg = Arc::clone(&calls);
         let srv = MockHttpServer::spawn_handler(move |_, req| {
             if req.path().contains("sendMessage") {
-                if calls_bg.fetch_add(1, Ordering::Relaxed) == 1 {
-                    return MockResponse::status(
-                        400,
-                        "Bad Request",
-                        "application/json",
-                        r#"{"ok":false,"error_code":400,"description":"ephemeral not supported"}"#,
-                    );
+                match calls_bg.fetch_add(1, Ordering::Relaxed) {
+                    1 => {
+                        return MockResponse::status(
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            r#"{"ok":false,"error_code":400,"description":"ephemeral not supported"}"#,
+                        );
+                    }
+                    3 => {
+                        return MockResponse::status(
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#,
+                        );
+                    }
+                    _ => return MockResponse::json(r#"{"ok":true,"result":{"message_id":9}}"#),
                 }
-                return MockResponse::json(r#"{"ok":true,"result":{"message_id":9}}"#);
             }
             MockResponse::json(r#"{"ok":true,"result":true}"#)
         })
@@ -1041,6 +1081,13 @@ mod tests {
                 .unwrap(),
             9
         );
+        // Third call hits HTML parse 400 and retries plain text while staying ephemeral.
+        assert_eq!(
+            api.send_message_ephemeral_or_fallback(grp, 42, "<b>broken", true, &[])
+                .await
+                .unwrap(),
+            9
+        );
 
         let reqs = srv.requests();
         assert!(reqs[0].path().contains("setMessageReaction"));
@@ -1050,5 +1097,9 @@ mod tests {
         assert!(reqs[2].body.contains("\"ephemeral_message_parameters\""));
         assert!(reqs[3].body.contains("\"ephemeral_message_parameters\""));
         assert!(!reqs[4].body.contains("ephemeral_message_parameters"));
+        assert!(reqs[5].body.contains("\"ephemeral_message_parameters\""));
+        assert!(reqs[5].body.contains("\"parse_mode\":\"HTML\""));
+        assert!(reqs[6].body.contains("\"ephemeral_message_parameters\""));
+        assert!(!reqs[6].body.contains("parse_mode"));
     }
 }

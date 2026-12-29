@@ -143,6 +143,7 @@ json_struct! {
         pub token: String,
         pub channel_id: Option<String>,
         pub guild_id: Option<String>,
+        pub context: Option<u8>,
         pub member: Option<DcMember>,
         pub user: Option<DcUser>,
         pub data: Option<DcInteractionData>,

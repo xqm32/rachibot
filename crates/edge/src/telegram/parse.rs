@@ -36,9 +36,6 @@ pub enum BotCommand {
         from_user_name: String,
         data: String,
     },
-    StopGeneration {
-        draft_id: i64,
-    },
 }
 
 /// Parses `upd` for `bot_username`. When `strict_group_mention` is true and `bot_username`
@@ -48,14 +45,6 @@ pub fn parse_update(
     bot_username: &str,
     strict_group_mention: bool,
 ) -> Option<BotCommand> {
-    if let Some(stopped) = &upd.stopped_message_generation
-        && stopped.draft_id != 0
-    {
-        return Some(BotCommand::StopGeneration {
-            draft_id: stopped.draft_id,
-        });
-    }
-
     if let Some(cq) = &upd.callback_query
         && let Some(msg) = &cq.message
         && !cq.data.trim().is_empty()
@@ -633,30 +622,57 @@ mod tests {
 
     #[test]
     fn parse_stopped_generation_lenient_draft_id_and_is_private() {
-        let upd_int: Update =
-            serde_json::from_str(r#"{"update_id":1,"stopped_message_generation":{"draft_id":42}}"#)
-                .unwrap();
-        assert_eq!(
-            parse_update(&upd_int, "my_bot", true),
-            Some(BotCommand::StopGeneration { draft_id: 42 })
-        );
+        let upd_int: Update = serde_json::from_str(
+            r#"{"update_id":1,"stopped_message_generation":{"chat":{"id":7,"type":"private"},"draft_id":42}}"#,
+        )
+        .unwrap();
+        let stopped_int = upd_int.stopped_message_generation.as_ref().unwrap();
+        assert_eq!(stopped_int.draft_id, 42);
+        assert_eq!(stopped_int.chat.as_ref().map(|c| c.id), Some(7));
+        assert_eq!(parse_update(&upd_int, "my_bot", true), None);
 
         let upd_str: Update = serde_json::from_str(
             r#"{"update_id":2,"stopped_message_generation":{"draft_id":"9001"}}"#,
         )
         .unwrap();
         assert_eq!(
-            parse_update(&upd_str, "my_bot", true),
-            Some(BotCommand::StopGeneration { draft_id: 9001 })
+            upd_str
+                .stopped_message_generation
+                .as_ref()
+                .unwrap()
+                .draft_id,
+            9001
+        );
+        assert_eq!(parse_update(&upd_str, "my_bot", true), None);
+
+        let upd_empty: Update = serde_json::from_str(
+            r#"{"update_id":3,"stopped_message_generation":{"draft_id":"  "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            upd_empty
+                .stopped_message_generation
+                .as_ref()
+                .unwrap()
+                .draft_id,
+            0
         );
 
         let upd_zero: Update =
-            serde_json::from_str(r#"{"update_id":3,"stopped_message_generation":{"draft_id":0}}"#)
+            serde_json::from_str(r#"{"update_id":4,"stopped_message_generation":{"draft_id":0}}"#)
                 .unwrap();
-        assert!(parse_update(&upd_zero, "my_bot", true).is_none());
+        assert_eq!(
+            upd_zero
+                .stopped_message_generation
+                .as_ref()
+                .unwrap()
+                .draft_id,
+            0
+        );
+        assert_eq!(parse_update(&upd_zero, "my_bot", true), None);
 
         let dm: Update = serde_json::from_str(
-            r#"{"update_id":4,"message":{"message_id":7,"chat":{"id":10,"type":"private"},"from":{"id":10},"text":"hi"}}"#,
+            r#"{"update_id":5,"message":{"message_id":7,"chat":{"id":10,"type":"private"},"from":{"id":10},"text":"hi"}}"#,
         )
         .unwrap();
         match parse_update(&dm, "my_bot", true).unwrap() {

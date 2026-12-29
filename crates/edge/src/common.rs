@@ -395,7 +395,7 @@ fn update_fence_state(line: &str, open_fence: &mut Option<OpenFence>) {
     }
 }
 
-fn is_valid_context_header(mods: &str) -> bool {
+pub(crate) fn is_valid_context_header(mods: &str) -> bool {
     mods == ">"
         || mods
             .strip_prefix('<')
@@ -854,7 +854,7 @@ pub(crate) trait PreviewSink {
     async fn deliver_detached(&mut self, memo_url: &str);
     async fn deliver_final(&mut self, reply: rb_core::Reply);
     async fn deliver_error(&mut self, msg: &str);
-    async fn deliver_stopped(&mut self, _partial: &str) {}
+    async fn deliver_stopped(&mut self, _partial: &str, _saturated: bool) {}
     async fn cleanup_empty(&mut self);
 }
 
@@ -911,7 +911,7 @@ pub(crate) async fn drive_turn_stream_cancellable<S: PreviewSink>(
             () = stop_fut => {
                 drop(typing.take());
                 drop(stream);
-                sink.deliver_stopped(tracker.raw_text()).await;
+                sink.deliver_stopped(tracker.raw_text(), tracker.is_saturated()).await;
                 return;
             }
             item = stream.next() => {

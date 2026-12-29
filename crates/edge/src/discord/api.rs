@@ -198,20 +198,41 @@ impl DiscordApi {
     }
 
     /// Registers global Discord Slash Commands (`/x`, `/todo`, `/vote`, `/card`, `/7s`, `/help`)
-    /// and Message Context Menus (`Ask Rachibot`, `Add to Todo`) across guild, bot DM, and private channels.
+    /// and Message Context Menus (`Ask Rachibot`, `Add to Todo`), falling back without user-install
+    /// fields if Discord rejects them with HTTP 400 for guild-only apps.
     pub async fn register_global_commands(&self, app_id: &str) -> Result<()> {
-        let commands = build_global_commands_payload();
         let path = format!("/applications/{app_id}/commands");
-        let _: serde_json::Value = self
-            .request_json(
+        let commands = build_global_commands_payload(true);
+        match self
+            .request_json::<_, serde_json::Value>(
                 reqwest::Method::PUT,
                 &path,
                 "/applications/{id}/commands",
                 Some(&commands),
                 RequestPolicy::Delivery,
             )
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.upstream_status() == Some(400) => {
+                tracing::warn!(
+                    error = %err,
+                    "discord rejected user-install command fields with HTTP 400; retrying guild-compatible payload"
+                );
+                let fallback = build_global_commands_payload(false);
+                let _: serde_json::Value = self
+                    .request_json(
+                        reqwest::Method::PUT,
+                        &path,
+                        "/applications/{id}/commands",
+                        Some(&fallback),
+                        RequestPolicy::Delivery,
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Triggers typing indicator in a Discord channel (best-effort).
@@ -463,7 +484,7 @@ impl DiscordApi {
                 &path,
                 "/interactions/{id}/callback",
                 Some(&body),
-                RequestPolicy::BestEffort,
+                RequestPolicy::InteractionAck,
             )
             .await?;
         Ok(())
@@ -989,7 +1010,7 @@ pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value>
         }
         let mut comps = Vec::new();
         for btn in row {
-            if btn.label.is_empty()
+            if btn.label.trim().is_empty()
                 || btn.data.is_empty()
                 || btn.data.chars().count() > 100
                 || !seen_custom_ids.insert(btn.data.as_str())
@@ -1022,14 +1043,12 @@ pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value>
     rows
 }
 
-fn build_global_commands_payload() -> serde_json::Value {
-    serde_json::json!([
+fn build_global_commands_payload(include_user_install: bool) -> serde_json::Value {
+    let mut cmds = serde_json::json!([
         {
             "name": "x",
             "description": "AI chat or skill command (e.g. /g hello, news, match)",
             "type": 1,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2],
             "options": [
                 {
                     "name": "input",
@@ -1050,8 +1069,6 @@ fn build_global_commands_payload() -> serde_json::Value {
             "name": "todo",
             "description": "View or manage todos in natural language",
             "type": 1,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2],
             "options": [
                 {
                     "name": "input",
@@ -1071,8 +1088,6 @@ fn build_global_commands_payload() -> serde_json::Value {
             "name": "vote",
             "description": "Start, inspect, vote on, or close a group poll",
             "type": 1,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2],
             "options": [{
                 "name": "input",
                 "description": "topic | opt1 | opt2, option number, or close",
@@ -1084,8 +1099,6 @@ fn build_global_commands_payload() -> serde_json::Value {
             "name": "card",
             "description": "Lookup Genius Invokation TCG card (EN)",
             "type": 1,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2],
             "options": [{
                 "name": "query",
                 "description": "Card name",
@@ -1097,8 +1110,6 @@ fn build_global_commands_payload() -> serde_json::Value {
             "name": "7s",
             "description": "Lookup Genius Invokation TCG card (ZH)",
             "type": 1,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2],
             "options": [{
                 "name": "query",
                 "description": "Card name (ZH)",
@@ -1114,8 +1125,6 @@ fn build_global_commands_payload() -> serde_json::Value {
             "name": "help",
             "description": "Show quick guide, category commands, or ask AI",
             "type": 1,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2],
             "options": [{
                 "name": "topic",
                 "description": "Category, command name, full, or question",
@@ -1126,17 +1135,22 @@ fn build_global_commands_payload() -> serde_json::Value {
         },
         {
             "name": "Ask Rachibot",
-            "type": 3,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2]
+            "type": 3
         },
         {
             "name": "Add to Todo",
-            "type": 3,
-            "integration_types": [0, 1],
-            "contexts": [0, 1, 2]
+            "type": 3
         }
-    ])
+    ]);
+    if include_user_install && let Some(arr) = cmds.as_array_mut() {
+        for cmd in arr {
+            if let Some(obj) = cmd.as_object_mut() {
+                obj.insert("integration_types".to_string(), serde_json::json!([0, 1]));
+                obj.insert("contexts".to_string(), serde_json::json!([0, 1, 2]));
+            }
+        }
+    }
+    cmds
 }
 
 #[cfg(test)]
@@ -1146,12 +1160,17 @@ mod tests {
 
     #[tokio::test]
     async fn global_commands_and_autocomplete_payload_constraints() {
-        let cmds = build_global_commands_payload();
+        let cmds = build_global_commands_payload(true);
         let arr = cmds.as_array().unwrap();
         assert_eq!(arr.len(), 8);
         for cmd in arr {
             assert_eq!(cmd["integration_types"], serde_json::json!([0, 1]));
             assert_eq!(cmd["contexts"], serde_json::json!([0, 1, 2]));
+        }
+        let guild_cmds = build_global_commands_payload(false);
+        for cmd in guild_cmds.as_array().unwrap() {
+            assert!(cmd.get("integration_types").is_none());
+            assert!(cmd.get("contexts").is_none());
         }
         let x_cmd = arr.iter().find(|c| c["name"] == "x").unwrap();
         assert_eq!(x_cmd["options"][0]["autocomplete"], true);
@@ -1188,6 +1207,31 @@ mod tests {
         assert_eq!(list.len(), 25);
         assert_eq!(list[0]["name"].as_str().unwrap().chars().count(), 100);
         assert_eq!(list[0]["value"].as_str().unwrap().chars().count(), 100);
+    }
+
+    #[tokio::test]
+    async fn register_global_commands_falls_back_without_user_install_on_400() {
+        let srv = MockHttpServer::spawn_sequence(vec![
+            MockResponse::status(
+                400,
+                "Bad Request",
+                "application/json",
+                r#"{"code":50035,"message":"Invalid Form Body"}"#,
+            ),
+            MockResponse::json("[]"),
+        ])
+        .await
+        .unwrap();
+        let api = DiscordApi::new("tok", shared_http().unwrap()).with_api_base(srv.url());
+        api.register_global_commands("app123").await.unwrap();
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert!(first[0].get("integration_types").is_some());
+        assert!(first[0].get("contexts").is_some());
+        assert!(second[0].get("integration_types").is_none());
+        assert!(second[0].get("contexts").is_none());
     }
 
     #[test]

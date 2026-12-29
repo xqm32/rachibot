@@ -5,7 +5,8 @@ use rb_core::TextFormat;
 use crate::common::{is_fence_close, parse_fence_open};
 use crate::render::table::{parse_pipe_table, render_table_aligned, render_table_cards};
 use crate::render::{
-    HR_LINE, find_inline_code_span, is_hr_line, parse_atx_heading, parse_inline_link,
+    HR_LINE, find_inline_code_span, is_hr_line, parse_atx_heading, parse_inline_link, push_nl,
+    strip_table_inline_md,
 };
 
 const DISCORD_TABLE_MAX_WIDTH: usize = 56;
@@ -102,31 +103,6 @@ pub fn close_open_fences_for_preview(preview: &str) -> String {
     out
 }
 
-fn push_nl(out: &mut String) {
-    if !out.is_empty() {
-        out.push('\n');
-    }
-}
-
-fn strip_table_inline_md(tbl: &crate::render::table::PipeTable) -> crate::render::table::PipeTable {
-    crate::render::table::PipeTable {
-        headers: tbl
-            .headers
-            .iter()
-            .map(|c| crate::render::qq::strip_inline_md(c))
-            .collect(),
-        rows: tbl
-            .rows
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .map(|c| crate::render::qq::strip_inline_md(c))
-                    .collect()
-            })
-            .collect(),
-    }
-}
-
 fn max_backtick_run(s: &str) -> usize {
     let mut best = 0usize;
     let mut cur = 0usize;
@@ -194,9 +170,11 @@ fn scan_line_bare_urls(line: &str, base: usize, out: &mut Vec<(usize, usize)>) {
         }
         if bytes.get(i) == Some(&b'<')
             && let Some(rel) = rest.find('>')
-            && rest
-                .get(1..rel)
-                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+            && rest.get(1..rel).is_some_and(|u| {
+                (u.starts_with("http://") || u.starts_with("https://"))
+                    && !u.contains(char::is_whitespace)
+                    && !u.contains('<')
+            })
         {
             i += rel + 1;
             continue;
@@ -266,6 +244,13 @@ mod tests {
                 TextFormat::Markdown
             ),
             "See <https://en.wikipedia.org/wiki/Rust_(programming_language)> and (<https://b.example>)."
+        );
+        assert_eq!(
+            format_for_discord(
+                "See <https://a.example and https://b.example> plus https://c.example",
+                TextFormat::Markdown
+            ),
+            "See <<https://a.example> and <https://b.example>> plus <https://c.example>"
         );
         assert_eq!(
             format_for_discord("#### keep **raw**", TextFormat::Plain),

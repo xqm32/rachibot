@@ -8,7 +8,7 @@ use crate::common::{is_fence_close, parse_fence_open, split_fenced_chunks_utf16}
 use crate::render::table::{parse_pipe_table, render_table_aligned, render_table_cards};
 use crate::render::{
     HR_LINE, find_inline_code_span, is_hr_line, parse_atx_heading, parse_blockquote_line,
-    parse_inline_link, parse_unordered_bullet,
+    parse_inline_link, parse_unordered_bullet, push_nl, strip_table_inline_md,
 };
 
 /// Telegram Bot API `sendMessage` / `editMessageText` limit in UTF-16 code units.
@@ -84,22 +84,7 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
             flush_blockquote(&mut out, &mut quote_lines);
             if let Some((tbl, used)) = parse_pipe_table(lines.get(i..).unwrap_or(&[])) {
                 push_nl(&mut out);
-                let stripped = crate::render::table::PipeTable {
-                    headers: tbl
-                        .headers
-                        .iter()
-                        .map(|c| crate::render::qq::strip_inline_md(c))
-                        .collect(),
-                    rows: tbl
-                        .rows
-                        .iter()
-                        .map(|r| {
-                            r.iter()
-                                .map(|c| crate::render::qq::strip_inline_md(c))
-                                .collect()
-                        })
-                        .collect(),
-                };
+                let stripped = strip_table_inline_md(&tbl);
                 if let Some(aligned) = render_table_aligned(&stripped, TELEGRAM_TABLE_MAX_WIDTH) {
                     out.push_str("<pre>");
                     out.push_str(&escape_html(&aligned));
@@ -156,12 +141,6 @@ pub fn markdown_to_telegram_html(s: &str) -> String {
         write_code_block(&mut out, &fence_lang, &code_buf);
     }
     out
-}
-
-fn push_nl(out: &mut String) {
-    if !out.is_empty() {
-        out.push('\n');
-    }
 }
 
 fn flush_blockquote(out: &mut String, lines: &mut Vec<String>) {
@@ -644,11 +623,6 @@ pub fn telegram_html_to_plain(html: &str) -> String {
     out
 }
 
-/// Returns `true` when `html` contains at least one non-whitespace visible character.
-pub fn html_has_visible_text(html: &str) -> bool {
-    !telegram_html_to_plain(html).trim().is_empty()
-}
-
 fn match_telegram_html_tag(s: &str) -> Option<usize> {
     const SIMPLE_TAGS: &[&str] = &[
         "<b>",
@@ -694,9 +668,10 @@ pub fn split_telegram_chunks(text: &str, max_utf16: usize) -> Vec<String> {
     split_fenced_chunks_utf16(text, limit)
 }
 
-/// Computes visible UTF-16 code units of Telegram HTML without expanding `<a href>` URLs.
-fn telegram_html_visible_utf16_len(html: &str) -> usize {
+/// Computes `(visible_utf16_len, has_non_ws)` of Telegram HTML without expanding `<a href>` URLs.
+fn telegram_html_visible_utf16_len(html: &str) -> (usize, bool) {
     let mut len = 0usize;
+    let mut has_non_ws = false;
     let mut i = 0usize;
     while i < html.len() {
         let rest = html.get(i..).unwrap_or("");
@@ -704,6 +679,7 @@ fn telegram_html_visible_utf16_len(html: &str) -> usize {
             && let Some((ch, consumed)) = unescape_html_entity(rest)
         {
             len += ch.len_utf16();
+            has_non_ws |= !ch.is_whitespace();
             i += consumed;
             continue;
         }
@@ -715,9 +691,10 @@ fn telegram_html_visible_utf16_len(html: &str) -> usize {
         }
         let ch = rest.chars().next().unwrap_or(' ');
         len += ch.len_utf16();
+        has_non_ws |= !ch.is_whitespace();
         i += ch.len_utf8();
     }
-    len
+    (len, has_non_ws)
 }
 
 /// Formats and chunks `raw_text` according to `format`, enforcing UTF-16 and 16 KiB HTML caps.
@@ -733,9 +710,8 @@ pub fn prepare_telegram_chunks(raw_text: &str, format: TextFormat) -> Vec<(Strin
     let mut out = Vec::with_capacity(md_chunks.len());
     for md in md_chunks {
         let html = markdown_to_telegram_html(&md);
-        let visible_utf16 = telegram_html_visible_utf16_len(&html);
-        if visible_utf16 > 0
-            && html_has_visible_text(&html)
+        let (visible_utf16, has_non_ws) = telegram_html_visible_utf16_len(&html);
+        if has_non_ws
             && visible_utf16 <= MAX_TELEGRAM_CHARS
             && html.len() <= MAX_TELEGRAM_HTML_BYTES
         {
@@ -774,7 +750,8 @@ mod tests {
         assert!(html.contains("<a href=\"https://cdn.example.com/p.png\">pic</a>"));
         assert!(html.contains("<pre><code class=\"language-rust\">let x = a &lt; b;</code></pre>"));
         assert!(html.contains("<pre>A │ B\n──┼──\n1 │ 2</pre>"));
-        assert!(html_has_visible_text(&html));
+        assert!(telegram_html_visible_utf16_len(&html).1);
+        assert_eq!(telegram_html_visible_utf16_len("<b> </b>"), (1, false));
 
         let long_quote = "> line 1\n> line 2\n> line 3\n> line 4";
         assert!(markdown_to_telegram_html(long_quote).contains("<blockquote expandable>"));

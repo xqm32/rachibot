@@ -6,7 +6,7 @@ use crate::common::{is_fence_close, parse_fence_open};
 use crate::render::table::{parse_pipe_table, render_table_compact};
 use crate::render::{
     HR_LINE, find_inline_code_span, is_hr_line, parse_atx_heading, parse_blockquote_line,
-    parse_inline_link, parse_unordered_bullet,
+    parse_inline_link, parse_unordered_bullet, push_nl, strip_table_inline_md,
 };
 
 const QQ_TABLE_MAX_WIDTH: usize = 44;
@@ -36,23 +36,13 @@ pub fn format_for_qq(text: &str) -> String {
                 continue;
             }
             if let Some((tbl, used)) = parse_pipe_table(lines.get(i..).unwrap_or(&[])) {
-                push_newline_if_nonempty(&mut out);
-                let mut cleaned = tbl;
-                cleaned.headers = cleaned
-                    .headers
-                    .into_iter()
-                    .map(|h| strip_inline_md(&h))
-                    .collect();
-                cleaned.rows = cleaned
-                    .rows
-                    .into_iter()
-                    .map(|r| r.into_iter().map(|c| strip_inline_md(&c)).collect())
-                    .collect();
+                push_nl(&mut out);
+                let cleaned = strip_table_inline_md(&tbl);
                 out.push_str(&render_table_compact(&cleaned, QQ_TABLE_MAX_WIDTH));
                 i += used;
                 continue;
             }
-            push_newline_if_nonempty(&mut out);
+            push_nl(&mut out);
             if is_hr_line(line) {
                 out.push_str(HR_LINE);
             } else if let Some((level, body)) = parse_atx_heading(line) {
@@ -79,18 +69,12 @@ pub fn format_for_qq(text: &str) -> String {
             in_fence = false;
             fence_ticks = 0;
         } else {
-            push_newline_if_nonempty(&mut out);
+            push_nl(&mut out);
             out.push_str(line);
         }
         i += 1;
     }
     out
-}
-
-fn push_newline_if_nonempty(out: &mut String) {
-    if !out.is_empty() {
-        out.push('\n');
-    }
 }
 
 const MAX_INLINE_MD_DEPTH: usize = 16;

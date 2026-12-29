@@ -42,14 +42,22 @@ locale_text!(TEXT => {
     },
 });
 
+fn initial_draft_id() -> i64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    let h = RandomState::new().hash_one(0u64);
+    let range = u64::try_from(i32::MAX).unwrap_or(1);
+    i64::try_from((h % range) + 1).unwrap_or(1)
+}
+
 struct ActiveDraftGuard {
-    drafts: Arc<Mutex<HashMap<i64, CancellationToken>>>,
-    draft_id: i64,
+    drafts: Arc<Mutex<HashMap<(i64, i64), CancellationToken>>>,
+    key: (i64, i64),
 }
 
 impl Drop for ActiveDraftGuard {
     fn drop(&mut self) {
-        self.drafts.lock().remove(&self.draft_id);
+        self.drafts.lock().remove(&self.key);
     }
 }
 
@@ -61,7 +69,7 @@ pub struct TelegramBot {
     semaphore: Arc<Semaphore>,
     bot_username: Arc<RwLock<Option<String>>>,
     get_me_lock: Arc<AsyncMutex<Option<std::time::Instant>>>,
-    active_drafts: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    active_drafts: Arc<Mutex<HashMap<(i64, i64), CancellationToken>>>,
     next_draft_id: Arc<AtomicI64>,
 }
 
@@ -77,7 +85,7 @@ impl TelegramBot {
             bot_username: Arc::new(RwLock::new(None)),
             get_me_lock: Arc::new(AsyncMutex::new(None)),
             active_drafts: Arc::new(Mutex::new(HashMap::new())),
-            next_draft_id: Arc::new(AtomicI64::new(1)),
+            next_draft_id: Arc::new(AtomicI64::new(initial_draft_id())),
         }
     }
 
@@ -90,7 +98,7 @@ impl TelegramBot {
             bot_username: Arc::new(RwLock::new(None)),
             get_me_lock: Arc::new(AsyncMutex::new(None)),
             active_drafts: Arc::new(Mutex::new(HashMap::new())),
-            next_draft_id: Arc::new(AtomicI64::new(1)),
+            next_draft_id: Arc::new(AtomicI64::new(initial_draft_id())),
         }
     }
 
@@ -99,17 +107,14 @@ impl TelegramBot {
     }
 
     fn alloc_draft_id(&self) -> i64 {
-        loop {
-            let id = self.next_draft_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                return id;
-            }
-        }
+        let max_id = i64::from(i32::MAX);
+        let raw = self.next_draft_id.fetch_add(1, Ordering::Relaxed);
+        (raw.wrapping_sub(1).rem_euclid(max_id)) + 1
     }
 
-    fn cancel_draft(&self, draft_id: i64) {
+    fn cancel_draft(&self, chat_id: i64, draft_id: i64) {
         if draft_id != 0
-            && let Some(tok) = self.active_drafts.lock().get(&draft_id).cloned()
+            && let Some(tok) = self.active_drafts.lock().get(&(chat_id, draft_id)).cloned()
         {
             tok.cancel();
         }
@@ -119,7 +124,9 @@ impl TelegramBot {
         let Some(stopped) = &upd.stopped_message_generation else {
             return false;
         };
-        self.cancel_draft(stopped.draft_id);
+        if let Some(chat_id) = stopped.chat.as_ref().map(|c| c.id) {
+            self.cancel_draft(chat_id, stopped.draft_id);
+        }
         true
     }
 
@@ -365,20 +372,11 @@ impl TelegramBot {
                     .effective_locale(&qq, &group, "", Surface::Telegram)
                     .await;
                 let welcome = TEXT.get(loc).welcome;
-                let res = if !target.is_private && from_user_id > 0 {
-                    self.api
-                        .send_message_ephemeral_or_fallback(
-                            target,
-                            from_user_id,
-                            welcome,
-                            false,
-                            &[],
-                        )
-                        .await
-                } else {
-                    self.api.send_message(target, welcome, false, &[]).await
-                };
-                if let Err(err) = res {
+                if let Err(err) = self
+                    .api
+                    .send_message_ephemeral_or_fallback(target, from_user_id, welcome, false, &[])
+                    .await
+                {
                     tracing::warn!(chat_id = target.chat_id, error = %err, "send welcome failed");
                 }
             }
@@ -390,13 +388,25 @@ impl TelegramBot {
                 locale,
             } => {
                 let qq = from_user_id.to_string();
-                if target.message_id > 0 {
-                    let _ = self
-                        .api
-                        .set_message_reaction(target.chat_id, target.message_id, Some("👀"))
-                        .await;
-                }
-                let _ = self.api.send_chat_action(target, "typing").await;
+                let show_progress =
+                    !query.trim().is_empty() && self.engine.guards().limiter.would_allow(&qq);
+                let reacted = if show_progress {
+                    let react_fut = async {
+                        if target.message_id > 0 {
+                            self.api
+                                .set_message_reaction(target.chat_id, target.message_id, Some("👀"))
+                                .await
+                                .is_ok()
+                        } else {
+                            false
+                        }
+                    };
+                    let (ok, _) =
+                        tokio::join!(react_fut, self.api.send_chat_action(target, "typing"));
+                    ok
+                } else {
+                    false
+                };
                 if let Err(err) = self.handle_card(&qq, target, is_chs, &query, locale).await {
                     let msg = crate::common::safe_user_error(&err, Some(locale));
                     let _ = self
@@ -404,7 +414,7 @@ impl TelegramBot {
                         .send_message(target, msg.as_ref(), false, &[])
                         .await;
                 }
-                if target.message_id > 0 {
+                if reacted {
                     let _ = self
                         .api
                         .set_message_reaction(target.chat_id, target.message_id, None)
@@ -457,13 +467,12 @@ impl TelegramBot {
                 let turn_stream = self.engine.run_stream(req).await;
                 if target.is_private {
                     let draft_id = self.alloc_draft_id();
+                    let key = (target.chat_id, draft_id);
                     let stop_cancel = CancellationToken::new();
-                    self.active_drafts
-                        .lock()
-                        .insert(draft_id, stop_cancel.clone());
+                    self.active_drafts.lock().insert(key, stop_cancel.clone());
                     let _guard = ActiveDraftGuard {
                         drafts: Arc::clone(&self.active_drafts),
-                        draft_id,
+                        key,
                     };
                     stream::deliver_streaming_reply_with_stop(
                         &self.api,
@@ -476,9 +485,6 @@ impl TelegramBot {
                 } else {
                     stream::deliver_streaming_reply(&self.api, target, turn_stream).await;
                 }
-            }
-            BotCommand::StopGeneration { draft_id } => {
-                self.cancel_draft(draft_id);
             }
             BotCommand::Callback {
                 query_id,
@@ -826,5 +832,39 @@ mod tests {
             .get("telegram", "polling_offset", 0)
             .unwrap();
         assert_eq!(stored, Some(42));
+
+        // Scoped draft cancellation matches (chat_id, draft_id) only and draft IDs stay in 1..=i32::MAX.
+        let tok_chat_a = CancellationToken::new();
+        let tok_chat_b = CancellationToken::new();
+        off_bot
+            .active_drafts
+            .lock()
+            .insert((10, 77), tok_chat_a.clone());
+        off_bot
+            .active_drafts
+            .lock()
+            .insert((20, 77), tok_chat_b.clone());
+
+        let missing_chat: Update = serde_json::from_str(
+            r#"{"update_id":100,"stopped_message_generation":{"draft_id":77}}"#,
+        )
+        .unwrap();
+        assert!(off_bot.try_cancel_stopped_draft(&missing_chat));
+        assert!(!tok_chat_a.is_cancelled());
+        assert!(!tok_chat_b.is_cancelled());
+
+        let stop_a: Update = serde_json::from_str(
+            r#"{"update_id":101,"stopped_message_generation":{"chat":{"id":10,"type":"private"},"draft_id":77}}"#,
+        )
+        .unwrap();
+        assert!(off_bot.try_cancel_stopped_draft(&stop_a));
+        assert!(tok_chat_a.is_cancelled());
+        assert!(!tok_chat_b.is_cancelled());
+
+        off_bot
+            .next_draft_id
+            .store(i64::from(i32::MAX), Ordering::Relaxed);
+        assert_eq!(off_bot.alloc_draft_id(), i64::from(i32::MAX));
+        assert_eq!(off_bot.alloc_draft_id(), 1);
     }
 }

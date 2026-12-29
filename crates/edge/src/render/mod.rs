@@ -9,6 +9,25 @@ use crate::common::trim_up_to_3_spaces;
 
 pub(crate) const HR_LINE: &str = "────────";
 
+/// Appends `'\n'` when `out` is non-empty.
+pub(crate) fn push_nl(out: &mut String) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+}
+
+/// Strips inline Markdown formatting from every header and cell of `tbl`.
+pub(crate) fn strip_table_inline_md(tbl: &table::PipeTable) -> table::PipeTable {
+    table::PipeTable {
+        headers: tbl.headers.iter().map(|c| qq::strip_inline_md(c)).collect(),
+        rows: tbl
+            .rows
+            .iter()
+            .map(|r| r.iter().map(|c| qq::strip_inline_md(c)).collect())
+            .collect(),
+    }
+}
+
 /// Parses an ATX Markdown heading (`#`..`######`), returning `(level, body)`.
 pub(crate) fn parse_atx_heading(line: &str) -> Option<(usize, &str)> {
     let trimmed = trim_up_to_3_spaces(line);

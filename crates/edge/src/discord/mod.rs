@@ -22,7 +22,7 @@ use crate::common::{
 };
 use crate::discord::api::DiscordApi;
 use crate::discord::parse::{
-    DiscordCommand, channel_group, parse_interaction, parse_message, user_qq,
+    ContextMenuAction, DiscordCommand, parse_interaction, parse_message, user_qq,
 };
 use crate::discord::types::{DcInteraction, DcMessage};
 use rb_engine::Engine;
@@ -30,6 +30,7 @@ use rb_skills::decode_callback_action;
 
 const MAX_DISCORD_FILE_BYTES: usize = 12 << 20;
 const MAX_DISCORD_CONCURRENT_JOBS: usize = 64;
+const MAX_DISCORD_AUX_JOBS: usize = 16;
 
 locale_text!(TEXT => {
     card_choose: {
@@ -39,6 +40,18 @@ locale_text!(TEXT => {
     busy: {
         zh: "⏳ 当前请求较多，请稍后再试。",
         en: "⏳ Server is busy right now, please try again shortly.",
+    },
+    empty_target: {
+        zh: "该消息没有可用的文本或附件内容。",
+        en: "That message has no text or supported attachment.",
+    },
+    ask_attachment: {
+        zh: "请描述或分析附件内容。",
+        en: "Please describe or analyze the attached file.",
+    },
+    ask_message: {
+        zh: "请解释或回复引用的消息。",
+        en: "Please explain or respond to the referenced message.",
     },
 });
 
@@ -55,6 +68,7 @@ pub struct DiscordBot {
     api: DiscordApi,
     raw_token: String,
     semaphore: Arc<Semaphore>,
+    aux_semaphore: Arc<Semaphore>,
     identity: Arc<RwLock<BotIdentity>>,
     commands_registered: Arc<AtomicBool>,
 }
@@ -83,6 +97,7 @@ impl DiscordBot {
             api,
             raw_token: token,
             semaphore: Arc::new(Semaphore::new(MAX_DISCORD_CONCURRENT_JOBS)),
+            aux_semaphore: Arc::new(Semaphore::new(MAX_DISCORD_AUX_JOBS)),
             identity: Arc::new(RwLock::new(BotIdentity::default())),
             commands_registered: Arc::new(AtomicBool::new(false)),
         }
@@ -179,6 +194,9 @@ impl DiscordBot {
             group,
         } = cmd
         {
+            let Ok(aux_permit) = self.aux_semaphore.clone().try_acquire_owned() else {
+                return;
+            };
             let bot = Arc::clone(self);
             let span =
                 tracing::info_span!(parent: None, "discord.autocomplete", command = %command);
@@ -187,6 +205,7 @@ impl DiscordBot {
                 span,
                 "discord autocomplete handler",
                 async move {
+                    let _aux_permit = aux_permit;
                     bot.handle_autocomplete(
                         &interaction_id,
                         &token,
@@ -202,6 +221,9 @@ impl DiscordBot {
             return;
         }
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            let Ok(aux_permit) = self.aux_semaphore.clone().try_acquire_owned() else {
+                return;
+            };
             let api = self.api.clone();
             let inter_id = inter.id;
             let token = inter.token;
@@ -211,7 +233,8 @@ impl DiscordBot {
                     rb_core::dsl::peek_raw_header_locale(&req.msg)
                         .unwrap_or_else(|| req.surface.default_locale())
                 }
-                DiscordCommand::Button { .. }
+                DiscordCommand::ContextMenu { .. }
+                | DiscordCommand::Button { .. }
                 | DiscordCommand::Autocomplete { .. }
                 | DiscordCommand::MessageX { .. }
                 | DiscordCommand::MessageCard { .. } => rb_core::Surface::Discord.default_locale(),
@@ -222,6 +245,7 @@ impl DiscordBot {
                 span,
                 "discord busy responder",
                 async move {
+                    let _aux_permit = aux_permit;
                     let _ = api
                         .respond_interaction_ephemeral(&inter_id, &token, TEXT.get(loc).busy)
                         .await;
@@ -329,6 +353,7 @@ impl DiscordBot {
                     .await;
             }
             DiscordCommand::SlashX { .. }
+            | DiscordCommand::ContextMenu { .. }
             | DiscordCommand::SlashCard { .. }
             | DiscordCommand::Button { .. }
             | DiscordCommand::Autocomplete { .. } => {}
@@ -353,78 +378,111 @@ impl DiscordBot {
     ) {
         use rb_core::Surface;
 
-        let loc = self
-            .engine
-            .effective_locale(qq, group, "", Surface::Discord)
-            .await;
-        let choices = match command {
-            "help" => rb_skills::autocomplete_help_topics(focused_value, loc, 25),
-            "x" => {
-                let trimmed = focused_value.trim_start();
-                if let Some(prefix) = trimmed.strip_prefix('/') {
-                    self.engine
-                        .list_aliases(prefix, 25)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(name, value)| {
+        let trimmed = focused_value.trim_start();
+        let choices = if trimmed.contains(char::is_whitespace) {
+            Vec::new()
+        } else {
+            match command {
+                "help" => {
+                    let loc = self
+                        .engine
+                        .effective_locale(qq, group, "", Surface::Discord)
+                        .await;
+                    rb_skills::autocomplete_help_topics(trimmed, loc, 25)
+                }
+                "x" => {
+                    if let Some(raw_prefix) = trimmed.strip_prefix('/') {
+                        let needle = raw_prefix.to_ascii_lowercase();
+                        let aliases = self.engine.list_aliases("", 256).await.unwrap_or_default();
+                        let mut prefix_hits = Vec::new();
+                        let mut contains_hits = Vec::new();
+                        for (name, value) in aliases {
                             let val = format!("/{name}");
+                            let name_lower = name.to_ascii_lowercase();
                             let label = format!(
                                 "/{name} -> {}",
                                 rb_core::media::truncate_chars(&value, 60)
                             );
-                            (label, val)
-                        })
-                        .collect()
-                } else if let Some(prefix) = trimmed.strip_prefix('#') {
-                    self.engine
-                        .list_prompts(prefix, 25)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|name| {
+                            if needle.is_empty() || name_lower.starts_with(&needle) {
+                                prefix_hits.push((label, val));
+                            } else if name_lower.contains(&needle)
+                                || value.to_ascii_lowercase().contains(&needle)
+                            {
+                                contains_hits.push((label, val));
+                            }
+                        }
+                        prefix_hits.extend(contains_hits);
+                        prefix_hits.truncate(25);
+                        prefix_hits
+                    } else if let Some(raw_prefix) = trimmed.strip_prefix('#') {
+                        let needle = raw_prefix.to_ascii_lowercase();
+                        let prompts = self.engine.list_prompts("", 256).await.unwrap_or_default();
+                        let mut prefix_hits = Vec::new();
+                        let mut contains_hits = Vec::new();
+                        for name in prompts {
+                            let name_lower = name.to_ascii_lowercase();
                             let tag = format!("#{name}");
-                            (tag.clone(), tag)
-                        })
-                        .collect()
-                } else {
-                    let needle = trimmed.to_ascii_lowercase();
-                    let aliases = self.engine.list_aliases("", 25).await.unwrap_or_default();
-                    let mut out = Vec::with_capacity(25);
-                    let mut seen = std::collections::HashSet::new();
-                    for (name, value) in aliases {
-                        let val = format!("/{name}");
-                        if (needle.is_empty()
-                            || name.to_ascii_lowercase().contains(&needle)
-                            || val.to_ascii_lowercase().contains(&needle))
-                            && seen.insert(val.clone())
-                        {
+                            if needle.is_empty() || name_lower.starts_with(&needle) {
+                                prefix_hits.push((tag.clone(), tag));
+                            } else if name_lower.contains(&needle) {
+                                contains_hits.push((tag.clone(), tag));
+                            }
+                        }
+                        prefix_hits.extend(contains_hits);
+                        prefix_hits.truncate(25);
+                        prefix_hits
+                    } else {
+                        let loc = self
+                            .engine
+                            .effective_locale(qq, group, "", Surface::Discord)
+                            .await;
+                        let needle = trimmed.to_ascii_lowercase();
+                        let aliases = self.engine.list_aliases("", 256).await.unwrap_or_default();
+                        let mut prefix_hits = Vec::new();
+                        let mut contains_hits = Vec::new();
+                        for (name, value) in aliases {
+                            let val = format!("/{name}");
+                            let name_lower = name.to_ascii_lowercase();
                             let label = format!(
                                 "/{name} -> {}",
                                 rb_core::media::truncate_chars(&value, 60)
                             );
-                            out.push((label, val));
+                            if needle.is_empty() || name_lower.starts_with(&needle) {
+                                prefix_hits.push((label, val));
+                            } else if name_lower.contains(&needle)
+                                || val.to_ascii_lowercase().contains(&needle)
+                            {
+                                contains_hits.push((label, val));
+                            }
                         }
-                        if out.len() >= 25 {
-                            break;
-                        }
-                    }
-                    if out.len() < 25 {
-                        for (label, val) in
-                            rb_skills::autocomplete_skill_commands(trimmed, loc, 25 - out.len())
-                        {
+                        prefix_hits.extend(contains_hits);
+                        let mut out = Vec::with_capacity(25);
+                        let mut seen = std::collections::HashSet::new();
+                        for (label, val) in prefix_hits {
                             if seen.insert(val.clone()) {
                                 out.push((label, val));
-                            }
-                            if out.len() >= 25 {
-                                break;
+                                if out.len() >= 25 {
+                                    break;
+                                }
                             }
                         }
+                        if out.len() < 25 {
+                            for (label, val) in
+                                rb_skills::autocomplete_skill_commands(trimmed, loc, 25 - out.len())
+                            {
+                                if seen.insert(val.clone()) {
+                                    out.push((label, val));
+                                    if out.len() >= 25 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        out
                     }
-                    out
                 }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         };
         if let Err(err) = self
             .api
@@ -433,6 +491,71 @@ impl DiscordBot {
         {
             tracing::debug!(error = %err, command, "discord respond_autocomplete failed");
         }
+    }
+
+    async fn run_slash_x(
+        &self,
+        interaction_id: &str,
+        app_id: &str,
+        token: &str,
+        channel_id: &str,
+        mut req: rb_core::Request,
+        attachment: Option<(String, Option<String>, u64)>,
+    ) {
+        if let Err(err) = self
+            .api
+            .defer_interaction(interaction_id, token, false)
+            .await
+        {
+            tracing::warn!(error = %err, interaction_id, "discord defer_interaction failed");
+            return;
+        }
+        if let Some((att_url, hint_mime, att_size)) = attachment {
+            let loc = self
+                .engine
+                .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
+                .await;
+            if !self.engine.guards().limiter.would_allow(&req.qq)
+                && let Err(err) = self.engine.check_rate_limit(&req.qq, loc)
+            {
+                let msg = err.render(loc);
+                let _ = self
+                    .api
+                    .edit_interaction_original(app_id, token, &msg, &[], &[])
+                    .await;
+                return;
+            }
+            match self
+                .api
+                .download_attachment(
+                    &att_url,
+                    hint_mime.as_deref(),
+                    Some(att_size),
+                    MAX_DISCORD_FILE_BYTES,
+                )
+                .await
+            {
+                Ok((bytes, mime)) => {
+                    req.image_data = Some(bytes);
+                    req.image_mime = Some(mime);
+                }
+                Err(err) => {
+                    let err_msg = crate::common::safe_user_error(&err, Some(loc));
+                    let _ = self
+                        .api
+                        .edit_interaction_original(app_id, token, err_msg.as_ref(), &[], &[])
+                        .await;
+                    return;
+                }
+            }
+        }
+        let turn_stream = self
+            .engine
+            .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)))
+            .await;
+        let fallback_ch = (!channel_id.is_empty()).then_some(channel_id);
+        stream::deliver_interaction_stream(&self.api, app_id, token, fallback_ch, turn_stream)
+            .await;
     }
 
     async fn process_interaction(&self, inter_id: String, mut app_id: String, cmd: DiscordCommand) {
@@ -453,76 +576,61 @@ impl DiscordBot {
                 interaction_id,
                 token,
                 channel_id,
+                req,
+                attachment,
+            } => {
+                self.run_slash_x(
+                    &interaction_id,
+                    &app_id,
+                    &token,
+                    &channel_id,
+                    req,
+                    attachment,
+                )
+                .await;
+            }
+            DiscordCommand::ContextMenu {
+                interaction_id,
+                token,
+                channel_id,
+                action,
                 mut req,
                 attachment,
             } => {
-                if let Err(err) = self
-                    .api
-                    .defer_interaction(&interaction_id, &token, false)
-                    .await
-                {
-                    tracing::warn!(error = %err, interaction_id, "discord defer_interaction failed");
+                let loc = self
+                    .engine
+                    .effective_locale(&req.qq, &req.group, "", req.surface)
+                    .await;
+                if req.ref_text.trim().is_empty() && attachment.is_none() {
+                    let _ = self
+                        .api
+                        .respond_interaction_ephemeral(
+                            &interaction_id,
+                            &token,
+                            TEXT.get(loc).empty_target,
+                        )
+                        .await;
                     lease.commit();
                     return;
                 }
-                if let Some((att_url, hint_mime, att_size)) = attachment {
-                    let loc = self
-                        .engine
-                        .effective_locale(&req.qq, &req.group, &req.msg, req.surface)
-                        .await;
-                    if !self.engine.guards().limiter.would_allow(&req.qq)
-                        && let Err(err) = self.engine.check_rate_limit(&req.qq, loc)
-                    {
-                        let msg = err.render(loc);
-                        let _ = self
-                            .api
-                            .edit_interaction_original(&app_id, &token, &msg, &[], &[])
-                            .await;
-                        lease.commit();
-                        return;
-                    }
-                    match self
-                        .api
-                        .download_attachment(
-                            &att_url,
-                            hint_mime.as_deref(),
-                            Some(att_size),
-                            MAX_DISCORD_FILE_BYTES,
-                        )
-                        .await
-                    {
-                        Ok((bytes, mime)) => {
-                            req.image_data = Some(bytes);
-                            req.image_mime = Some(mime);
-                        }
-                        Err(err) => {
-                            let err_msg = crate::common::safe_user_error(&err, Some(loc));
-                            let _ = self
-                                .api
-                                .edit_interaction_original(
-                                    &app_id,
-                                    &token,
-                                    err_msg.as_ref(),
-                                    &[],
-                                    &[],
-                                )
-                                .await;
-                            lease.commit();
-                            return;
+                req.msg = match action {
+                    ContextMenuAction::AskRachibot => {
+                        let txt = TEXT.get(loc);
+                        if req.ref_text.trim().is_empty() {
+                            txt.ask_attachment.to_string()
+                        } else {
+                            txt.ask_message.to_string()
                         }
                     }
-                }
-                let turn_stream = self
-                    .engine
-                    .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)))
-                    .await;
-                let fallback_ch = (!channel_id.is_empty()).then_some(channel_id.as_str());
-                stream::deliver_interaction_stream(
-                    &self.api,
+                    ContextMenuAction::AddToTodo => "todo add".to_string(),
+                };
+                self.run_slash_x(
+                    &interaction_id,
                     &app_id,
                     &token,
-                    fallback_ch,
-                    turn_stream,
+                    &channel_id,
+                    req,
+                    attachment,
                 )
                 .await;
             }
@@ -549,8 +657,7 @@ impl DiscordBot {
             DiscordCommand::Button {
                 interaction_id,
                 token,
-                channel_id,
-                guild_id,
+                group,
                 user_id,
                 user_name,
                 custom_id,
@@ -565,16 +672,8 @@ impl DiscordBot {
                     lease.commit();
                     return;
                 }
-                self.handle_button(
-                    &app_id,
-                    &token,
-                    &channel_id,
-                    guild_id.as_deref(),
-                    &user_id,
-                    user_name,
-                    &custom_id,
-                )
-                .await;
+                self.handle_button(&app_id, &token, group, &user_id, user_name, &custom_id)
+                    .await;
             }
             DiscordCommand::MessageX { .. }
             | DiscordCommand::MessageCard { .. }
@@ -686,16 +785,11 @@ impl DiscordBot {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal Discord interaction/card handler mirrors event fields"
-    )]
     async fn handle_button(
         &self,
         app_id: &str,
         token: &str,
-        channel_id: &str,
-        guild_id: Option<&str>,
+        group: String,
         user_id: &str,
         user_name: String,
         custom_id: &str,
@@ -711,7 +805,6 @@ impl DiscordBot {
             return;
         };
         let is_followup = action.is_followup();
-        let group = channel_group(guild_id, channel_id);
         let Some(res) = execute_callback_action(
             &self.engine,
             action,

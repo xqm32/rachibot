@@ -5,6 +5,13 @@ use rb_core::{Request, Surface};
 
 use crate::discord::types::{DcAttachment, DcInteraction, DcMember, DcMessage, DcUser};
 
+/// Message Context Menu action invoked via right-click on Discord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    AskRachibot,
+    AddToTodo,
+}
+
 /// Parsed Discord gateway event command ADT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscordCommand {
@@ -29,6 +36,14 @@ pub enum DiscordCommand {
         req: Request,
         attachment: Option<(String, Option<String>, u64)>,
     },
+    ContextMenu {
+        interaction_id: String,
+        token: String,
+        channel_id: String,
+        action: ContextMenuAction,
+        req: Request,
+        attachment: Option<(String, Option<String>, u64)>,
+    },
     SlashCard {
         interaction_id: String,
         token: String,
@@ -40,8 +55,7 @@ pub enum DiscordCommand {
     Button {
         interaction_id: String,
         token: String,
-        channel_id: String,
-        guild_id: Option<String>,
+        group: String,
         user_id: String,
         user_name: String,
         custom_id: String,
@@ -79,12 +93,20 @@ fn display_name(user: &DcUser, member: Option<&DcMember>) -> String {
     user.id.clone()
 }
 
-pub(crate) fn channel_group(guild_id: Option<&str>, channel_id: &str) -> String {
-    if guild_id.is_some() {
+pub(crate) fn interaction_group(
+    guild_id: Option<&str>,
+    context: Option<u8>,
+    channel_id: &str,
+) -> String {
+    if (guild_id.is_some() || context == Some(2)) && !channel_id.is_empty() {
         format!("dc_{channel_id}")
     } else {
         String::new()
     }
+}
+
+pub(crate) fn channel_group(guild_id: Option<&str>, channel_id: &str) -> String {
+    interaction_group(guild_id, None, channel_id)
 }
 
 pub(crate) fn user_qq(user_id: &str) -> String {
@@ -205,14 +227,7 @@ enum SlashPrefixMode {
 }
 
 fn is_dsl_header_token(tok: &str) -> bool {
-    if tok.starts_with(['/', '#']) || tok == ">" {
-        return true;
-    }
-    tok.strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .is_some_and(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
-        })
+    tok.starts_with(['/', '#']) || crate::common::is_valid_context_header(tok)
 }
 
 fn is_hoistable_hash_token(tok: &str) -> bool {
@@ -400,45 +415,31 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
     match inter.kind {
         // Application Command (Slash Command or Message Context Menu)
         2 => {
+            let group = interaction_group(inter.guild_id.as_deref(), inter.context, channel_id);
             if data.cmd_type == 3 {
                 let target_id = data.target_id.as_deref()?;
                 let target_msg = data.resolved.as_ref()?.messages.get(target_id)?;
-                let ref_text = target_msg.content.clone();
-                let ref_author = display_name(&target_msg.author, target_msg.member.as_ref());
-                let attachment = pick_attachment(target_msg);
-                let msg = match data.name.as_str() {
-                    "Ask Rachibot" => {
-                        if ref_text.trim().is_empty() {
-                            "Please describe or analyze the attached file.".to_string()
-                        } else {
-                            "Please explain or respond to the referenced message.".to_string()
-                        }
-                    }
-                    "Add to Todo" => {
-                        let trimmed = ref_text.trim();
-                        if trimmed.is_empty() {
-                            "todo add".to_string()
-                        } else {
-                            format!("todo add {trimmed}")
-                        }
-                    }
+                let action = match data.name.as_str() {
+                    "Ask Rachibot" => ContextMenuAction::AskRachibot,
+                    "Add to Todo" => ContextMenuAction::AddToTodo,
                     _ => return None,
                 };
-                return Some(DiscordCommand::SlashX {
+                return Some(DiscordCommand::ContextMenu {
                     interaction_id: inter.id.clone(),
                     token: inter.token.clone(),
                     channel_id: channel_id.to_string(),
+                    action,
                     req: Request {
                         qq: user_qq(&actor.id),
                         user_name: actor_name,
-                        group: channel_group(inter.guild_id.as_deref(), channel_id),
+                        group,
                         surface: Surface::Discord,
-                        msg,
-                        ref_text,
-                        ref_author,
+                        msg: String::new(),
+                        ref_text: target_msg.content.clone(),
+                        ref_author: display_name(&target_msg.author, target_msg.member.as_ref()),
                         ..Default::default()
                     },
-                    attachment,
+                    attachment: pick_attachment(target_msg),
                 });
             }
             let cmd = data.name.to_ascii_lowercase();
@@ -486,7 +487,7 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
                 req: Request {
                     qq: user_qq(&actor.id),
                     user_name: actor_name,
-                    group: channel_group(inter.guild_id.as_deref(), channel_id),
+                    group,
                     surface: Surface::Discord,
                     msg: arg,
                     ..Default::default()
@@ -502,8 +503,7 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
             Some(DiscordCommand::Button {
                 interaction_id: inter.id.clone(),
                 token: inter.token.clone(),
-                channel_id: channel_id.to_string(),
-                guild_id: inter.guild_id.clone(),
+                group: interaction_group(inter.guild_id.as_deref(), inter.context, channel_id),
                 user_id: actor.id.clone(),
                 user_name: actor_name,
                 custom_id: data.custom_id.clone(),
@@ -534,7 +534,7 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
                 option,
                 focused_value,
                 qq: user_qq(&actor.id),
-                group: channel_group(inter.guild_id.as_deref(), channel_id),
+                group: interaction_group(inter.guild_id.as_deref(), inter.context, channel_id),
             })
         }
         _ => None,
@@ -1006,12 +1006,16 @@ mod tests {
             ..Default::default()
         };
         match parse_interaction(&ask).unwrap() {
-            DiscordCommand::SlashX {
-                req, attachment, ..
+            DiscordCommand::ContextMenu {
+                action,
+                req,
+                attachment,
+                ..
             } => {
+                assert_eq!(action, ContextMenuAction::AskRachibot);
                 assert_eq!(req.ref_text, "buy coffee beans");
                 assert_eq!(req.ref_author, "bob");
-                assert_ne!(req.msg, "");
+                assert_eq!(req.msg, "");
                 assert!(attachment.is_some());
             }
             other => panic!("unexpected {other:?}"),
@@ -1032,8 +1036,10 @@ mod tests {
             ..ask
         };
         match parse_interaction(&todo).unwrap() {
-            DiscordCommand::SlashX { req, .. } => {
-                assert_eq!(req.msg, "todo add buy coffee beans");
+            DiscordCommand::ContextMenu { action, req, .. } => {
+                assert_eq!(action, ContextMenuAction::AddToTodo);
+                assert_eq!(req.ref_text, "buy coffee beans");
+                assert_eq!(req.msg, "");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1079,5 +1085,58 @@ mod tests {
                 group: "dc_ch1".to_string(),
             })
         );
+
+        // User-installed Group DM (context == Some(2), guild_id: None) isolates by channel_id.
+        let group_dm_slash = DcInteraction {
+            id: "gdm1".to_string(),
+            kind: 2,
+            token: "tg1".to_string(),
+            channel_id: Some("gdm_ch9".to_string()),
+            guild_id: None,
+            context: Some(2),
+            user: Some(DcUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            }),
+            data: Some(DcInteractionData {
+                name: "x".to_string(),
+                options: vec![DcCommandOption {
+                    name: "input".to_string(),
+                    value: Some(serde_json::Value::String("ping".to_string())),
+                    focused: false,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match parse_interaction(&group_dm_slash).unwrap() {
+            DiscordCommand::SlashX { req, .. } => assert_eq!(req.group, "dc_gdm_ch9"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let group_dm_btn = DcInteraction {
+            id: "gdm2".to_string(),
+            kind: 3,
+            data: Some(DcInteractionData {
+                custom_id: "v:1".to_string(),
+                ..Default::default()
+            }),
+            ..group_dm_slash.clone()
+        };
+        match parse_interaction(&group_dm_btn).unwrap() {
+            DiscordCommand::Button { group, .. } => assert_eq!(group, "dc_gdm_ch9"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let group_dm_ac = DcInteraction {
+            id: "gdm3".to_string(),
+            kind: 4,
+            ..group_dm_slash
+        };
+        match parse_interaction(&group_dm_ac).unwrap() {
+            DiscordCommand::Autocomplete { group, .. } => assert_eq!(group, "dc_gdm_ch9"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

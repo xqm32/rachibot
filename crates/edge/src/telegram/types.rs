@@ -52,7 +52,11 @@ where
         where
             E: serde::de::Error,
         {
-            v.trim()
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed
                 .parse::<i64>()
                 .map_err(|_| E::custom("invalid numeric draft_id string"))
         }
@@ -74,7 +78,6 @@ where
 #[serde(default)]
 pub struct MessageGenerationStopped {
     pub chat: Option<TgChat>,
-    pub message_thread_id: i64,
     #[serde(deserialize_with = "deserialize_lenient_i64")]
     pub draft_id: i64,
 }

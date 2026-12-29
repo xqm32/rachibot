@@ -24,6 +24,7 @@ struct TgPreviewSink<'a> {
     target: ReplyTarget,
     sent_msg_id: Option<i64>,
     draft_id: Option<i64>,
+    draft_succeeded: bool,
     draft_failed: bool,
     can_stop: bool,
 }
@@ -53,15 +54,23 @@ impl PreviewSink for TgPreviewSink<'_> {
             && !self.draft_failed
             && self.sent_msg_id.is_none()
         {
-            if self
+            match self
                 .api
                 .send_message_draft_best_effort(self.target, draft_id, preview, self.can_stop)
                 .await
-                .is_ok()
             {
-                return true;
+                Ok(()) => {
+                    self.draft_succeeded = true;
+                    return true;
+                }
+                Err(err)
+                    if !self.draft_succeeded
+                        && matches!(err.upstream_status(), Some(400 | 404)) =>
+                {
+                    self.draft_failed = true;
+                }
+                Err(_) => return false,
             }
-            self.draft_failed = true;
         }
         if let Some(msg_id) = self.sent_msg_id {
             self.api
@@ -111,12 +120,16 @@ impl PreviewSink for TgPreviewSink<'_> {
         }
     }
 
-    async fn deliver_stopped(&mut self, partial: &str) {
+    async fn deliver_stopped(&mut self, partial: &str, saturated: bool) {
         if partial.trim().is_empty() {
             self.cleanup_empty().await;
             return;
         }
-        let body = format!("{}\n\n⏹", partial.trim_end());
+        let body = if saturated {
+            format!("{}{SATURATED_SUFFIX}\n\n⏹", partial.trim_end())
+        } else {
+            format!("{}\n\n⏹", partial.trim_end())
+        };
         deliver_text_chunks(
             self.api,
             self.target,
@@ -163,6 +176,7 @@ pub async fn deliver_streaming_reply_with_stop(
         target,
         sent_msg_id: None,
         draft_id,
+        draft_succeeded: false,
         draft_failed: false,
         can_stop,
     };
@@ -287,6 +301,7 @@ mod tests {
             target,
             sent_msg_id: None,
             draft_id,
+            draft_succeeded: false,
             draft_failed: false,
             can_stop: stop_cancel.is_some(),
         };
@@ -315,6 +330,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let mut sink = run_sink_preview_cycle(&api_ok, dm, Some(42), Some(cancel), "hello").await;
+        assert!(sink.draft_succeeded);
         assert!(sink.sent_msg_id.is_none());
         sink.deliver_final(Reply::text("hello world")).await;
         let reqs = srv_ok.requests();
@@ -326,7 +342,7 @@ mod tests {
         }));
         assert!(reqs.iter().any(|r| r.path().contains("sendMessage")));
 
-        // 2. HTTP 400 on sendMessageDraft sets draft_failed and falls back immediately to sendMessage.
+        // 2. HTTP 400 on initial sendMessageDraft sets draft_failed and falls back immediately to sendMessage.
         let draft_calls = Arc::new(AtomicUsize::new(0));
         let draft_calls_bg = Arc::clone(&draft_calls);
         let srv_400 = MockHttpServer::spawn_handler(move |_, req| {
@@ -352,6 +368,57 @@ mod tests {
         assert!(sink_400.send_or_edit_preview("fallback 2").await);
         assert_eq!(draft_calls.load(Ordering::Relaxed), 1);
 
+        // 2b. Transient 500 before success returns false for backoff without falling back.
+        let srv_500 = MockHttpServer::spawn_handler(|_, _| {
+            MockResponse::status(
+                500,
+                "Internal Server Error",
+                "application/json",
+                r#"{"ok":false,"error_code":500,"description":"transient"}"#,
+            )
+        })
+        .await
+        .unwrap();
+        let api_500 = test_api(srv_500.url());
+        let mut sink_500 = TgPreviewSink {
+            api: &api_500,
+            target: dm,
+            sent_msg_id: None,
+            draft_id: Some(12),
+            draft_succeeded: false,
+            draft_failed: false,
+            can_stop: false,
+        };
+        assert!(!sink_500.send_or_edit_preview("retry me").await);
+        assert!(!sink_500.draft_failed);
+        assert!(sink_500.sent_msg_id.is_none());
+
+        // 2c. HTTP 400 after an earlier draft succeeded returns false without falling back.
+        let calls_after_ok = Arc::new(AtomicUsize::new(0));
+        let calls_after_ok_bg = Arc::clone(&calls_after_ok);
+        let srv_late_400 = MockHttpServer::spawn_handler(move |_, req| {
+            if req.path().contains("sendMessageDraft")
+                && calls_after_ok_bg.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                MockResponse::json(r#"{"ok":true,"result":true}"#)
+            } else {
+                MockResponse::status(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    r#"{"ok":false,"error_code":400,"description":"late error"}"#,
+                )
+            }
+        })
+        .await
+        .unwrap();
+        let api_late = test_api(srv_late_400.url());
+        let mut sink_late = run_sink_preview_cycle(&api_late, dm, Some(13), None, "first").await;
+        assert!(sink_late.draft_succeeded);
+        assert!(!sink_late.send_or_edit_preview("second").await);
+        assert!(!sink_late.draft_failed);
+        assert!(sink_late.sent_msg_id.is_none());
+
         // 3. Group chat (draft_id: None) skips sendMessageDraft entirely.
         let grp = ReplyTarget {
             chat_id: -100,
@@ -363,7 +430,7 @@ mod tests {
         assert_eq!(sink_grp.sent_msg_id, Some(11));
         sink_grp.cleanup_empty().await;
 
-        // 4. Stop cancellation halts stream and persists partial text + stop marker.
+        // 4. Stop cancellation halts stream and persists partial text + stop marker (and ellipsis when saturated).
         let srv_stop = MockHttpServer::spawn_handler(|_, _| {
             MockResponse::json(r#"{"ok":true,"result":{"message_id":77}}"#)
         })
@@ -378,16 +445,18 @@ mod tests {
             target: dm,
             sent_msg_id: None,
             draft_id: Some(3),
+            draft_succeeded: false,
             draft_failed: false,
             can_stop: true,
         };
-        sink_stop.deliver_stopped(tracker.raw_text()).await;
-        assert!(
-            srv_stop
-                .requests()
-                .iter()
-                .any(|r| r.path().contains("sendMessage")
-                    && r.body.contains("partial answer\\n\\n⏹"))
-        );
+        sink_stop.deliver_stopped(tracker.raw_text(), false).await;
+        sink_stop.deliver_stopped(tracker.raw_text(), true).await;
+        let stop_reqs = srv_stop.requests();
+        assert!(stop_reqs.iter().any(|r| {
+            r.path().contains("sendMessage") && r.body.contains("partial answer\\n\\n⏹")
+        }));
+        assert!(stop_reqs.iter().any(|r| {
+            r.path().contains("sendMessage") && r.body.contains("partial answer\\n…\\n\\n⏹")
+        }));
     }
 }

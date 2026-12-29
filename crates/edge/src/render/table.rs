@@ -48,11 +48,21 @@ fn split_table_cells(line: &str) -> Option<Vec<String>> {
     if !trimmed.contains('|') {
         return None;
     }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let after_open = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = if let Some(before_close) = after_open.strip_suffix('|') {
+        let backslashes = before_close
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            after_open
+        } else {
+            before_close
+        }
+    } else {
+        after_open
+    };
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut chars = inner.chars();
@@ -80,11 +90,8 @@ fn split_table_cells(line: &str) -> Option<Vec<String>> {
 fn is_separator_row(cells: &[String]) -> bool {
     !cells.is_empty()
         && cells.iter().all(|cell| {
-            let core = cell
-                .strip_prefix(':')
-                .unwrap_or(cell)
-                .strip_suffix(':')
-                .unwrap_or_else(|| cell.strip_prefix(':').unwrap_or(cell));
+            let after_open = cell.strip_prefix(':').unwrap_or(cell);
+            let core = after_open.strip_suffix(':').unwrap_or(after_open);
             !core.is_empty() && core.bytes().all(|b| b == b'-')
         })
 }
@@ -173,6 +180,18 @@ fn write_padded_row(out: &mut String, cells: &[String], widths: &[usize]) {
 
 /// Renders a wide `table` as vertical key-value cards (`• Header: Value`).
 pub fn render_table_cards(table: &PipeTable) -> String {
+    if table.rows.is_empty() {
+        let non_empty: Vec<&str> = table
+            .headers
+            .iter()
+            .map(|h| h.trim())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return String::new();
+        }
+        return format!("• {}", non_empty.join(" │ "));
+    }
     let mut out = String::new();
     for (r_idx, row) in table.rows.iter().enumerate() {
         if r_idx > 0 {
@@ -232,5 +251,15 @@ mod tests {
         let cards = render_table_cards(&tbl);
         assert!(cards.contains("• 名称: API\n• 状态: ok"));
         assert!(cards.contains("• 名称: 服务\n• 状态: 正常"));
+
+        // Escaped trailing pipe is preserved as cell content rather than stripped as delimiter.
+        let esc = split_table_cells(r"| a | b\|").unwrap();
+        assert_eq!(esc, vec!["a", "b|"]);
+        // Zero-row wide table still renders its headers.
+        let hdr_only = PipeTable {
+            headers: vec!["Col A".to_string(), "Col B".to_string()],
+            rows: Vec::new(),
+        };
+        assert_eq!(render_table_cards(&hdr_only), "• Col A │ Col B");
     }
 }

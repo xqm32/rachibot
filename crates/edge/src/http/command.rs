@@ -367,9 +367,13 @@ async fn handle_sse(
                         }))
                 }
             };
+            let next_terminated = matches!(
+                item,
+                Ok(TurnEvent::Done(_) | TurnEvent::Detached { .. }) | Err(_)
+            );
             Some((
                 Ok::<Event, Infallible>(ev),
-                (inner, cancel, permit, false, completion),
+                (inner, cancel, permit, next_terminated, completion),
             ))
         },
     );
