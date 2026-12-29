@@ -1,18 +1,11 @@
 //! SSRF-hardened TLS certificate inspector (`tls` / `cert`) with zero-dep ASN.1 DER X.509 reader.
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::net::IpAddr;
 
 use rb_core::i18n;
 use rb_core::time::{days_from_civil, format_shanghai_date};
 use rb_core::{DomainError, ErrorKind, Result, locale_text};
-use rb_infra::http::netguard::{is_blocked_ip, resolve_public_socket_addrs, validate_public_port};
-use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use rb_infra::http::inspect_public_tls;
 use url::Url;
 
 use crate::{SkillContext, SkillOutcome};
@@ -89,63 +82,6 @@ pub(crate) fn parse_tls_target(raw: &str) -> Option<(String, u16)> {
     is_valid_tls_host(s).then_some((s.to_string(), 443))
 }
 
-#[derive(Debug)]
-struct InspectCertVerifier {
-    inner: Arc<WebPkiServerVerifier>,
-    trust_error: Arc<Mutex<Option<String>>>,
-}
-
-impl ServerCertVerifier for InspectCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if let Err(err) = self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) && let Ok(mut slot) = self.trust_error.lock()
-            && slot.is_none()
-        {
-            *slot = Some(err.to_string());
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-}
-
 pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if ctx.arg().split_whitespace().count() > 1 {
         return Ok(SkillOutcome::Pass);
@@ -154,83 +90,22 @@ pub(crate) async fn run_tls(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some((host, port)) = parse_tls_target(ctx.arg_or_ref()) else {
         return Err(ctx.usage(txt.syntax, "/x tls example.com"));
     };
-    validate_public_port(port)?;
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && is_blocked_ip(ip)
-    {
-        return Err(DomainError::bad_input(txt.ssrf_blocked));
-    }
-
-    let server_name = ServerName::try_from(host.clone()).map_err(|_| {
-        DomainError::bad_input(i18n::render(
-            txt.handshake_failed,
-            &[("err", "invalid server name")],
-        ))
-    })?;
-    let webpki = rb_infra::shared_tls_verifier()
-        .ok_or_else(|| DomainError::internal("tls verifier init failed"))?;
-    let trust_error = Arc::new(Mutex::new(None));
-    let verifier = Arc::new(InspectCertVerifier {
-        inner: Arc::clone(webpki),
-        trust_error: Arc::clone(&trust_error),
-    });
-    let mut tls_cfg =
-        rustls::ClientConfig::builder_with_provider(Arc::clone(shared_crypto_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| DomainError::internal(format!("tls protocol versions: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
-    tls_cfg.resumption = rustls::client::Resumption::disabled();
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let host_for_io = host.clone();
-    let io_future = async move {
-        let safe_addrs: Vec<SocketAddr> = if let Ok(ip) = host_for_io.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            resolve_public_socket_addrs(&host_for_io, port)
-                .await
-                .map_err(|e| {
-                    if e.kind() == ErrorKind::InvalidInput {
-                        DomainError::bad_input(txt.ssrf_blocked)
-                    } else {
-                        DomainError::unavailable(i18n::render_fmt(
-                            txt.handshake_failed,
-                            &[("err", &e)],
-                        ))
-                    }
-                })?
-        };
-        if safe_addrs.is_empty() {
-            return Err(DomainError::bad_input(txt.ssrf_blocked));
-        }
-        let tcp = TcpStream::connect(safe_addrs.as_slice())
-            .await
-            .map_err(|e| {
-                DomainError::unavailable(i18n::render_fmt(txt.handshake_failed, &[("err", &e)]))
-            })?;
-        connector.connect(server_name, tcp).await.map_err(|e| {
+    let inspection = inspect_public_tls(&host, port).await.map_err(|e| {
+        if e.kind() == ErrorKind::InvalidInput {
+            DomainError::bad_input(txt.ssrf_blocked)
+        } else if e.kind() == ErrorKind::Unavailable {
             DomainError::unavailable(i18n::render_fmt(txt.handshake_failed, &[("err", &e)]))
-        })
-    };
-    let tls_stream = tokio::time::timeout(Duration::from_secs(10), io_future)
-        .await
-        .map_err(|_| {
-            DomainError::unavailable(i18n::render(txt.handshake_failed, &[("err", "timeout")]))
-        })??;
-
-    let recorded_trust_err = trust_error.lock().ok().and_then(|mut g| g.take());
-    let (_, conn) = tls_stream.get_ref();
-    let ver = conn
-        .protocol_version()
-        .map_or("TLS", |v| v.as_str().unwrap_or("TLS"));
-    let suite = conn
-        .negotiated_cipher_suite()
-        .map_or_else(String::new, |cs| format!(" · {:?}", cs.suite()));
-    let Some(leaf) = conn.peer_certificates().and_then(|c| c.first()) else {
+        } else {
+            e
+        }
+    })?;
+    let recorded_trust_err = inspection.trust_error;
+    let ver = inspection.protocol_version;
+    let suite = inspection.cipher_suite;
+    if inspection.leaf_cert_der.is_empty() {
         return Err(DomainError::unavailable(txt.no_certs));
-    };
-    let info = parse_x509_der(leaf.as_ref()).ok_or_else(|| {
+    }
+    let info = parse_x509_der(&inspection.leaf_cert_der).ok_or_else(|| {
         DomainError::unavailable(i18n::render(
             txt.handshake_failed,
             &[("err", "malformed x509 certificate")],
@@ -507,9 +382,9 @@ mod tests {
         assert_eq!(parse_der_time(0x17, b"261211000000X"), None);
         assert_eq!(parse_der_time(0x17, b"+61211000000Z"), None);
         assert_eq!(parse_der_time(0x18, b"+0261211000000Z"), None);
-        assert!(validate_public_port(22).is_err());
-        assert!(validate_public_port(3306).is_err());
-        assert!(validate_public_port(443).is_ok());
+        assert!(rb_infra::http::netguard::validate_public_port(22).is_err());
+        assert!(rb_infra::http::netguard::validate_public_port(3306).is_err());
+        assert!(rb_infra::http::netguard::validate_public_port(443).is_ok());
         assert!(rb_infra::shared_tls_verifier().is_some());
     }
 }

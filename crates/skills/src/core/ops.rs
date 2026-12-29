@@ -1,10 +1,9 @@
-//! Operational status, catalog, usage, credit, and cloud balance skills (re-exports `logs`).
+//! Operational status, catalog, usage, credit, and cloud balance skills.
 
 use std::fmt::Write as _;
 
 use rb_core::{DomainError, Result, SessionKey, locale_text};
 
-pub(crate) use super::logs::{run_log_item, run_logs};
 use crate::{SkillContext, SkillOutcome};
 
 locale_text!(TEXT (OpsText) => {

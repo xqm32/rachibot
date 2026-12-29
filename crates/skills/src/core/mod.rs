@@ -5,7 +5,6 @@ pub mod help;
 pub mod history;
 pub mod kv;
 pub mod links;
-pub mod logs;
 pub mod memo;
 pub mod ops;
 pub mod pref;

@@ -35,3 +35,4 @@ tracing.workspace = true
 rb-infra = { workspace = true, features = ["test-support"] }
 rb-skills.workspace = true
 smallvec.workspace = true
+syn = { version = "2", default-features = false, features = ["parsing", "full", "visit"] }

@@ -1,6 +1,8 @@
 //! Shared dual HTTP client pools (`trusted` vs SSRF-hardened `public`) and bounded body helpers.
 
 pub mod netguard;
+pub mod tls;
+pub use tls::{TlsInspection, inspect_public_tls};
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

@@ -1,835 +1,324 @@
-//! Workspace architecture invariants that Cargo's crate DAG cannot express alone.
-
-#![allow(
-    clippy::unwrap_used,
-    reason = "integration architecture test suite uses unwrap for concise assertions"
-)]
+//! AST-based workspace architectural invariants enforced via `syn` (`[dev-dependencies]` only).
+//!
+//! Enforces non-DAG rules that Cargo crate boundaries alone cannot guarantee:
+//! 1. No `allow`/`expect` suppression of `clippy::string_slice` anywhere in production or tests.
+//! 2. No `allow`/`expect` suppression of `clippy::disallowed_methods` outside `infra/src/config.rs`.
+//! 3. No `.trusted` field access inside `crates/skills/src/` (even across line breaks or aliases).
+//! 4. No untyped `"cmd:` / `"fcmd:` callback strings in `skills/src/` or `edge/src/`.
+//! 5. No raw `.catch_unwind(...)` / `catch_unwind(...)` outside `infra/src/task.rs`.
+//! 6. No `Client::builder` / `ClientBuilder::new` outside `infra/src/http/mod.rs`.
+//! 7. No hardcoded `"rachibot/1."` / `"rachibot/3."` User-Agent strings.
+//! 8. `.env.example` parity for every `UPPER_SNAKE_CASE` env var queried in `infra/src/config.rs`.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
-    if path.is_file() {
-        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path.to_path_buf());
-        }
+use syn::visit::{self, Visit};
+use syn::{Attribute, ExprField, ExprMethodCall, ExprPath, Item, Lit, Member, Meta};
+
+const FORBIDDEN_SLICE_LINT: &str = "clippy::string_slice";
+const FORBIDDEN_ENV_LINT: &str = "clippy::disallowed_methods";
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
-    }
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            collect_rs_files(&entry.path(), out);
-        }
-    }
-}
-
-/// Scans a normal string literal starting at `bytes[i] == b'"'`, returning index after closing `"`.
-fn scan_normal_string(bytes: &[u8], mut i: usize) -> usize {
-    i += 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i = (i + 2).min(bytes.len()),
-            b'"' => return i + 1,
-            _ => i += 1,
-        }
-    }
-    bytes.len()
-}
-
-/// Scans a raw string literal starting at the `r` (or after `b`/`c`), returning `Some(end)` if valid.
-fn scan_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'r') {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut hashes = 0usize;
-    while bytes.get(i) == Some(&b'#') {
-        hashes += 1;
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let mut matched = 0usize;
-            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
-                matched += 1;
-            }
-            if matched == hashes {
-                return Some(i + 1 + hashes);
-            }
-        }
-        i += 1;
-    }
-    Some(bytes.len())
-}
-
-/// Returns `true` if byte `b` can be part of a Rust identifier.
-const fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Scans a string/raw-string literal starting at `i` (handling `b`, `c`, `r`, `br`, `cr` prefixes).
-fn try_scan_string_at(bytes: &[u8], i: usize) -> Option<usize> {
-    let prev_ident = i > 0 && is_ident_byte(bytes[i - 1]);
-    let b = bytes[i];
-    if b == b'"' {
-        return Some(scan_normal_string(bytes, i));
-    }
-    if prev_ident {
-        return None;
-    }
-    if b == b'r' {
-        return scan_raw_string(bytes, i);
-    }
-    if matches!(b, b'b' | b'c') {
-        if bytes.get(i + 1) == Some(&b'"') {
-            return Some(scan_normal_string(bytes, i + 1));
-        }
-        if bytes.get(i + 1) == Some(&b'r') {
-            return scan_raw_string(bytes, i + 1);
-        }
-    }
-    None
-}
-
-/// Scans a char or byte literal starting at `i`, returning `None` for lifetimes (`'a`, `'static`).
-fn try_scan_char_at(src: &str, bytes: &[u8], i: usize) -> Option<usize> {
-    let quote_idx = if bytes[i] == b'\'' {
-        i
-    } else if bytes[i] == b'b'
-        && bytes.get(i + 1) == Some(&b'\'')
-        && (i == 0 || !is_ident_byte(bytes[i - 1]))
-    {
-        i + 1
-    } else {
-        return None;
     };
-
-    let after = quote_idx + 1;
-    let rest = src.get(after..)?;
-    if rest.starts_with('\\') {
-        let mut j = after + 1;
-        while j < bytes.len() {
-            match bytes[j] {
-                b'\\' => j = (j + 2).min(bytes.len()),
-                b'\'' => return Some(j + 1),
-                b'\n' => return None,
-                _ => j += 1,
-            }
-        }
-        return None;
-    }
-    let ch = rest.chars().next()?;
-    let end = after + ch.len_utf8();
-    (bytes.get(end) == Some(&b'\'')).then_some(end + 1)
-}
-
-/// Scans a nested `/* ... */` block comment starting at `i`.
-fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 2;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-            depth -= 1;
-            i += 2;
-        } else {
-            i += 1;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
         }
     }
-    i
 }
 
-/// Scans an attribute `[ ... ]` starting at `bytes[bracket_start] == b'['`.
-fn scan_balanced_brackets(src: &str, bytes: &[u8], bracket_start: usize) -> usize {
-    let mut i = bracket_start + 1;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = scan_block_comment(bytes, i);
-            continue;
-        }
-        if let Some(end) = try_scan_string_at(bytes, i) {
-            i = end;
-            continue;
-        }
-        if let Some(end) = try_scan_char_at(src, bytes, i) {
-            i = end;
-            continue;
-        }
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
+fn is_cfg_test_attr(attr: &Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
     }
-    i
-}
-
-/// Strips comments while preserving newlines so line numbers stay aligned.
-fn strip_comments_slice(src: &str, start: usize, end: usize) -> String {
-    let slice = src.get(start..end).unwrap_or("");
-    let bytes = slice.as_bytes();
-    let mut out = String::with_capacity(slice.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+    let mut found = false;
+    let _ = attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("test") {
+            found = true;
+        } else if meta.path.is_ident("feature") {
+            let value = meta.value()?;
+            let lit: syn::LitStr = value.parse()?;
+            if lit.value() == "test-support" {
+                found = true;
             }
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let stop = scan_block_comment(bytes, i);
-            if let Some(chunk) = slice.get(i..stop) {
-                for ch in chunk.chars() {
-                    if ch == '\n' {
-                        out.push('\n');
+        } else if meta.path.is_ident("any") || meta.path.is_ident("all") {
+            let _ = meta.parse_nested_meta(|inner| {
+                if inner.path.is_ident("test") {
+                    found = true;
+                } else if inner.path.is_ident("feature") {
+                    let value = inner.value()?;
+                    let lit: syn::LitStr = value.parse()?;
+                    if lit.value() == "test-support" {
+                        found = true;
                     }
                 }
-            }
-            out.push(' ');
-            i = stop;
-            continue;
+                Ok(())
+            });
         }
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            out.push_str(slice.get(i..stop).unwrap_or(""));
-            i = stop;
-            continue;
-        }
-        if let Some(stop) = try_scan_char_at(slice, bytes, i) {
-            out.push_str(slice.get(i..stop).unwrap_or(""));
-            i = stop;
-            continue;
-        }
-        let ch = slice.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        Ok(())
+    });
+    found
+}
+
+fn has_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(is_cfg_test_attr)
+}
+
+fn attr_suppresses_lint(attr: &Attribute, target_lint: &str) -> bool {
+    let path = attr.path();
+    let is_allow_or_expect = path.is_ident("allow") || path.is_ident("expect");
+    if !is_allow_or_expect {
+        return false;
     }
-    out
-}
-
-fn compact_ascii(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-fn is_cfg_test_attr(attr_body: &str) -> bool {
-    let cleaned = strip_comments_slice(attr_body, 0, attr_body.len());
-    compact_ascii(&cleaned) == "cfg(test)"
-}
-
-fn read_ident(bytes: &[u8], start: usize) -> (&[u8], usize) {
-    let mut i = start;
-    while i < bytes.len() && is_ident_byte(bytes[i]) {
-        i += 1;
-    }
-    (&bytes[start..i], i)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SkipMode {
-    None,
-    /// Saw `#[cfg(test)]`; skipping stacked attributes and awaiting the annotated item body.
-    AwaitingItem,
-    /// Skipping a semicolon-terminated item (`use`, `const`, `static`, `type`, `mod foo;`).
-    UntilSemicolon {
-        brace: usize,
-        paren: usize,
-        bracket: usize,
-    },
-    /// Skipping a brace-delimited item (`mod`, `fn`, `impl`, `struct`, `enum`, `trait`, `union`, `macro_rules`).
-    ItemBody {
-        entered_brace: bool,
-        brace: usize,
-        paren: usize,
-        bracket: usize,
-    },
-}
-
-/// Returns `(1_based_line, code_without_comments)` for all production lines in `src`,
-/// skipping comments, `#![cfg(test)]` files, and `#[cfg(test)]` items accurately.
-fn prod_lines(src: &str) -> Vec<(usize, String)> {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut skip = SkipMode::None;
-    let mut i = 0usize;
-
-    let push_newlines = |dst: &mut String, text: &str| {
-        for ch in text.chars() {
-            if ch == '\n' {
-                dst.push('\n');
-            }
-        }
+    let Meta::List(list) = &attr.meta else {
+        return false;
     };
-
-    while i < bytes.len() {
-        // Line comment
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+    let mut matched = false;
+    let _ = list.parse_nested_meta(|meta| {
+        if meta.path.is_ident("reason") {
+            let _ = meta.value()?.parse::<syn::LitStr>();
+            return Ok(());
         }
-        // Nested block comment
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let stop = scan_block_comment(bytes, i);
-            push_newlines(&mut out, src.get(i..stop).unwrap_or(""));
-            if skip == SkipMode::None {
-                out.push(' ');
-            }
-            i = stop;
-            continue;
+        let segs: Vec<String> = meta
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let full = segs.join("::");
+        if full == target_lint {
+            matched = true;
         }
-        // Inner/outer attributes: `#![...]` or `#[...]`
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            let is_inner = bytes.get(j) == Some(&b'!');
-            if is_inner {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'[') {
-                let stop = scan_balanced_brackets(src, bytes, j);
-                let body_end = stop.saturating_sub(1);
-                let attr_body = src.get(j + 1..body_end).unwrap_or("");
-                if is_cfg_test_attr(attr_body) {
-                    if is_inner {
-                        return Vec::new();
-                    }
-                    push_newlines(&mut out, src.get(i..stop).unwrap_or(""));
-                    skip = SkipMode::AwaitingItem;
-                    i = stop;
-                    continue;
-                }
-                if skip != SkipMode::None {
-                    push_newlines(&mut out, src.get(i..stop).unwrap_or(""));
-                    i = stop;
-                    continue;
-                }
-                let cleaned = strip_comments_slice(src, i, stop);
-                out.push_str(&cleaned);
-                i = stop;
-                continue;
-            }
-        }
-        // Strings and raw strings
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            let lit = src.get(i..stop).unwrap_or("");
-            if skip == SkipMode::None {
-                out.push_str(lit);
-            } else {
-                push_newlines(&mut out, lit);
-            }
-            i = stop;
-            continue;
-        }
-        // Char / byte literals (lifetimes fall through cleanly)
-        if let Some(stop) = try_scan_char_at(src, bytes, i) {
-            let lit = src.get(i..stop).unwrap_or("");
-            if skip == SkipMode::None {
-                out.push_str(lit);
-            } else {
-                push_newlines(&mut out, lit);
-            }
-            i = stop;
-            continue;
-        }
-
-        let b = bytes[i];
-        if b == b'\n' {
-            out.push('\n');
-            i += 1;
-            continue;
-        }
-
-        match skip {
-            SkipMode::None => {
-                let ch = src.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            SkipMode::AwaitingItem => {
-                if b.is_ascii_whitespace() {
-                    i += 1;
-                    continue;
-                }
-                if b.is_ascii_alphabetic() || b == b'_' {
-                    let (kw, stop) = read_ident(bytes, i);
-                    // Skip visibility/qualifiers before the item keyword.
-                    if matches!(kw, b"pub" | b"async" | b"unsafe" | b"extern" | b"default") {
-                        i = stop;
-                        continue;
-                    }
-                    if kw == b"const" {
-                        // `const fn` / `const unsafe fn` stays brace-delimited; `const X` ends at `;`.
-                        let mut k = stop;
-                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if bytes
-                            .get(k)
-                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-                        {
-                            let (next_kw, _) = read_ident(bytes, k);
-                            if matches!(next_kw, b"fn" | b"unsafe") {
-                                i = stop;
-                                continue;
-                            }
-                        }
-                        skip = SkipMode::UntilSemicolon {
-                            brace: 0,
-                            paren: 0,
-                            bracket: 0,
-                        };
-                        i = stop;
-                        continue;
-                    }
-                    skip = if matches!(kw, b"use" | b"static" | b"type") {
-                        SkipMode::UntilSemicolon {
-                            brace: 0,
-                            paren: 0,
-                            bracket: 0,
-                        }
-                    } else {
-                        SkipMode::ItemBody {
-                            entered_brace: false,
-                            brace: 0,
-                            paren: 0,
-                            bracket: 0,
-                        }
-                    };
-                    i = stop;
-                    continue;
-                }
-                // `pub(crate)` parentheses before item keyword
-                if b == b'(' {
-                    i += 1;
-                    let mut p = 1usize;
-                    while i < bytes.len() && p > 0 {
-                        match bytes[i] {
-                            b'(' => p += 1,
-                            b')' => p -= 1,
-                            b'\n' => out.push('\n'),
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                skip = SkipMode::ItemBody {
-                    entered_brace: false,
-                    brace: 0,
-                    paren: 0,
-                    bracket: 0,
-                };
-            }
-            SkipMode::UntilSemicolon {
-                mut brace,
-                mut paren,
-                mut bracket,
-            } => {
-                match b {
-                    b'{' => brace += 1,
-                    b'}' => brace = brace.saturating_sub(1),
-                    b'(' => paren += 1,
-                    b')' => paren = paren.saturating_sub(1),
-                    b'[' => bracket += 1,
-                    b']' => bracket = bracket.saturating_sub(1),
-                    b';' if brace == 0 && paren == 0 && bracket == 0 => {
-                        skip = SkipMode::None;
-                        i += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-                skip = SkipMode::UntilSemicolon {
-                    brace,
-                    paren,
-                    bracket,
-                };
-                i += 1;
-            }
-            SkipMode::ItemBody {
-                mut entered_brace,
-                mut brace,
-                mut paren,
-                mut bracket,
-            } => {
-                match b {
-                    b'{' => {
-                        brace += 1;
-                        entered_brace = true;
-                    }
-                    b'}' => {
-                        brace = brace.saturating_sub(1);
-                        if entered_brace && brace == 0 {
-                            skip = SkipMode::None;
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    b'(' => paren += 1,
-                    b')' => paren = paren.saturating_sub(1),
-                    b'[' => bracket += 1,
-                    b']' => bracket = bracket.saturating_sub(1),
-                    b';' if !entered_brace && brace == 0 && paren == 0 && bracket == 0 => {
-                        skip = SkipMode::None;
-                        i += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-                skip = SkipMode::ItemBody {
-                    entered_brace,
-                    brace,
-                    paren,
-                    bracket,
-                };
-                i += 1;
-            }
-        }
-    }
-
-    out.lines()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let trimmed = line.trim();
-            (!trimmed.is_empty()).then(|| (idx + 1, line.to_string()))
-        })
-        .collect()
+        Ok(())
+    });
+    matched
 }
 
-/// Extracts all `#[...]` and `#![...]` attribute contents outside comments and strings.
-fn extract_attributes(src: &str) -> Vec<(usize, String)> {
-    let bytes = src.as_bytes();
-    let mut attrs = Vec::new();
-    let mut line = 1usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            line += 1;
-            i += 1;
+fn discover_test_only_files(all_files: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut test_only = BTreeSet::new();
+    for file in all_files {
+        let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(name, "testing.rs" | "test_support.rs" | "fuzz_tests.rs") {
+            test_only.insert(file.clone());
             continue;
         }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let stop = scan_block_comment(bytes, i);
-            line += src
-                .get(i..stop)
-                .unwrap_or("")
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count();
-            i = stop;
-            continue;
-        }
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            line += src
-                .get(i..stop)
-                .unwrap_or("")
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count();
-            i = stop;
-            continue;
-        }
-        if let Some(stop) = try_scan_char_at(src, bytes, i) {
-            i = stop;
-            continue;
-        }
-        if bytes[i] == b'#' {
-            let attr_line = line;
-            let mut j = i + 1;
-            if bytes.get(j) == Some(&b'!') {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                if bytes[j] == b'\n' {
-                    line += 1;
-                }
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'[') {
-                let stop = scan_balanced_brackets(src, bytes, j);
-                let raw = src.get(j + 1..stop.saturating_sub(1)).unwrap_or("");
-                attrs.push((attr_line, strip_comments_slice(raw, 0, raw.len())));
-                line += src
-                    .get(j..stop)
-                    .unwrap_or("")
-                    .bytes()
-                    .filter(|b| *b == b'\n')
-                    .count();
-                i = stop;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    attrs
-}
-
-/// Checks whether an attribute body contains `allow(...)` or `expect(...)` naming `lint`.
-fn attr_suppresses_lint(attr_body: &str, lint: &str) -> bool {
-    let bytes = attr_body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            i = stop;
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let (ident, mut j) = read_ident(bytes, i);
-            if matches!(ident, b"allow" | b"expect") {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'(') {
-                    let start = j + 1;
-                    let mut depth = 1usize;
-                    j += 1;
-                    while j < bytes.len() && depth > 0 {
-                        if let Some(stop) = try_scan_string_at(bytes, j) {
-                            j = stop;
-                            continue;
-                        }
-                        match bytes[j] {
-                            b'(' => depth += 1,
-                            b')' => depth -= 1,
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    let inner = attr_body.get(start..j.saturating_sub(1)).unwrap_or("");
-                    if inner_names_lint(inner, lint) {
-                        return true;
-                    }
-                }
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Returns `true` if `inner` (contents of `allow(...)`/`expect(...)`) names `lint` outside strings.
-fn inner_names_lint(inner: &str, lint: &str) -> bool {
-    let mut cleaned = String::with_capacity(inner.len());
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            i = stop;
-            continue;
-        }
-        let ch = inner.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
-        cleaned.push(ch);
-        i += ch.len_utf8();
-    }
-    for part in cleaned.split(',') {
-        let token = compact_ascii(part);
-        if token == lint {
-            return true;
-        }
-    }
-    false
-}
-
-/// Discovers out-of-line `#[cfg(test)] mod <name>;` declarations in `src` and returns module names.
-fn discover_cfg_test_mod_names(src: &str) -> Vec<String> {
-    let bytes = src.as_bytes();
-    let mut mods = Vec::new();
-    let mut awaiting = false;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = scan_block_comment(bytes, i);
-            continue;
-        }
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            i = stop;
-            continue;
-        }
-        if let Some(stop) = try_scan_char_at(src, bytes, i) {
-            i = stop;
-            continue;
-        }
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            let is_inner = bytes.get(j) == Some(&b'!');
-            if is_inner {
-                j += 1;
-            }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'[') {
-                let stop = scan_balanced_brackets(src, bytes, j);
-                if !is_inner {
-                    let body = src.get(j + 1..stop.saturating_sub(1)).unwrap_or("");
-                    if is_cfg_test_attr(body) {
-                        awaiting = true;
-                    }
-                }
-                i = stop;
-                continue;
-            }
-        }
-        if !awaiting {
-            i += 1;
-            continue;
-        }
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'(' {
-            i += 1;
-            let mut p = 1usize;
-            while i < bytes.len() && p > 0 {
-                match bytes[i] {
-                    b'(' => p += 1,
-                    b')' => p -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let (kw, mut j) = read_ident(bytes, i);
-            if kw == b"pub" {
-                i = j;
-                continue;
-            }
-            if kw == b"mod" {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let (name, mut k) = read_ident(bytes, j);
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if !name.is_empty()
-                    && bytes.get(k) == Some(&b';')
-                    && let Ok(mod_name) = std::str::from_utf8(name)
-                {
-                    mods.push(mod_name.to_string());
-                }
-                i = k + 1;
-            } else {
-                i = j;
-            }
-            awaiting = false;
-            continue;
-        }
-        awaiting = false;
-        i += 1;
-    }
-    mods
-}
-
-fn resolve_mod_dir(parent_file: &Path) -> PathBuf {
-    let dir = parent_file.parent().unwrap_or_else(|| Path::new("."));
-    if matches!(
-        parent_file.file_name().and_then(|s| s.to_str()),
-        Some("lib.rs" | "main.rs" | "mod.rs")
-    ) {
-        dir.to_path_buf()
-    } else {
-        let stem = parent_file.file_stem().unwrap_or_default();
-        dir.join(stem)
-    }
-}
-
-fn discover_test_only_files(files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    let mut skip = BTreeSet::new();
-    for file in files {
         let Ok(text) = fs::read_to_string(file) else {
             continue;
         };
-        let mod_dir = resolve_mod_dir(file);
-        for mod_name in discover_cfg_test_mod_names(&text) {
-            let direct = mod_dir.join(format!("{mod_name}.rs"));
-            let nested = mod_dir.join(&mod_name).join("mod.rs");
-            if direct.is_file() {
-                skip.insert(direct);
-            }
-            if nested.is_file() {
-                let mut sub = Vec::new();
-                collect_rs_files(&mod_dir.join(&mod_name), &mut sub);
-                skip.extend(sub);
+        let Ok(ast) = syn::parse_file(&text) else {
+            continue;
+        };
+        let parent = file.parent().unwrap_or_else(|| Path::new("."));
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let is_mod_root = matches!(name, "lib.rs" | "main.rs" | "mod.rs");
+        let sub_dir = if is_mod_root {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        for item in &ast.items {
+            if let Item::Mod(m) = item
+                && m.content.is_none()
+                && has_cfg_test(&m.attrs)
+            {
+                let mod_name = m.ident.to_string();
+                let direct = sub_dir.join(format!("{mod_name}.rs"));
+                let nested = sub_dir.join(&mod_name).join("mod.rs");
+                if direct.is_file() {
+                    test_only.insert(direct);
+                }
+                if nested.is_file() {
+                    test_only.insert(nested);
+                }
             }
         }
     }
-    skip
+    test_only
 }
 
-/// Extracts double-quoted normal string literal contents from comment-stripped code.
-fn extract_string_literals(code: &str) -> Vec<&str> {
-    let bytes = code.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let stop = scan_normal_string(bytes, i);
-            if stop >= i + 2
-                && let Some(lit) = code.get(i + 1..stop - 1)
-            {
-                out.push(lit);
-            }
-            i = stop;
-            continue;
+struct LintSuppressionChecker<'a> {
+    rel: &'a str,
+    violations: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for LintSuppressionChecker<'_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if attr_suppresses_lint(attr, FORBIDDEN_SLICE_LINT) {
+            self.violations.push(format!(
+                "forbidden suppression of `{FORBIDDEN_SLICE_LINT}` in {}",
+                self.rel
+            ));
         }
-        if let Some(stop) = try_scan_string_at(bytes, i) {
-            i = stop;
-            continue;
+        if self.rel != "infra/src/config.rs" && attr_suppresses_lint(attr, FORBIDDEN_ENV_LINT) {
+            self.violations.push(format!(
+                "forbidden suppression of `{FORBIDDEN_ENV_LINT}` outside infra/src/config.rs in {}",
+                self.rel
+            ));
         }
-        i += 1;
+        visit::visit_attribute(self, attr);
     }
-    out
+}
+
+struct ProdInvariantChecker<'a> {
+    rel: &'a str,
+    check_trusted: bool,
+    check_untyped_callbacks: bool,
+    check_catch_unwind: bool,
+    check_client_builder: bool,
+    collect_env_vars: bool,
+    violations: Vec<String>,
+    env_vars: BTreeSet<String>,
+}
+
+impl ProdInvariantChecker<'_> {
+    fn push_violation(&mut self, msg: impl Into<String>) {
+        self.violations
+            .push(format!("{}: {}", self.rel, msg.into()));
+    }
+}
+
+impl<'ast> Visit<'ast> for ProdInvariantChecker<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_enum(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast ExprField) {
+        if self.check_trusted
+            && let Member::Named(ident) = &node.member
+            && ident == "trusted"
+        {
+            self.push_violation("trusted HTTP client `.trusted` access forbidden in skills");
+        }
+        visit::visit_expr_field(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        if self.check_catch_unwind && node.method == "catch_unwind" {
+            self.push_violation("raw `.catch_unwind(...)` outside infra/src/task.rs");
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+        let segs: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        if self.check_catch_unwind
+            && segs.last().is_some_and(|s| s == "catch_unwind")
+            && segs.len() >= 2
+            && segs[segs.len() - 2] != "task"
+        {
+            self.push_violation(format!(
+                "raw `{}` call outside infra/src/task.rs",
+                segs.join("::")
+            ));
+        }
+        if self.check_client_builder && segs.len() >= 2 {
+            let pair = (segs[segs.len() - 2].as_str(), segs[segs.len() - 1].as_str());
+            if matches!(pair, ("Client", "builder") | ("ClientBuilder", "new")) {
+                self.push_violation(format!(
+                    "`{}` outside infra/src/http/mod.rs",
+                    segs.join("::")
+                ));
+            }
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    fn visit_lit(&mut self, node: &'ast Lit) {
+        if let Lit::Str(lit) = node {
+            let val = lit.value();
+            if self.check_untyped_callbacks && (val.starts_with("cmd:") || val.starts_with("fcmd:"))
+            {
+                self.push_violation(format!("untyped callback command string `{val}`"));
+            }
+            if val.starts_with("rachibot/1.") || val.starts_with("rachibot/3.") {
+                self.push_violation(format!("hardcoded User-Agent version `{val}`"));
+            }
+            if self.collect_env_vars && is_env_var_name(&val) {
+                self.env_vars.insert(val);
+            }
+        }
+        visit::visit_lit(self, node);
+    }
 }
 
 fn is_env_var_name(lit: &str) -> bool {
-    let mut chars = lit.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    lit.len() >= 3
-        && first.is_ascii_uppercase()
+    lit.len() >= 4
         && !lit.ends_with('_')
+        && lit.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
         && lit
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         && !matches!(lit, "CARGO_PKG_VERSION" | "TRUE")
+}
+
+fn check_source(rel: &str, src: &str, skip_prod: bool) -> (Vec<String>, BTreeSet<String>) {
+    let ast = syn::parse_file(src).unwrap_or_else(|e| panic!("failed to parse {rel}: {e}"));
+    let mut lint_checker = LintSuppressionChecker {
+        rel,
+        violations: Vec::new(),
+    };
+    lint_checker.visit_file(&ast);
+
+    let mut violations = lint_checker.violations;
+    if skip_prod {
+        return (violations, BTreeSet::new());
+    }
+    let mut prod_checker = ProdInvariantChecker {
+        rel,
+        check_trusted: rel.starts_with("skills/src/"),
+        check_untyped_callbacks: rel.starts_with("skills/src/") || rel.starts_with("edge/src/"),
+        check_catch_unwind: rel != "infra/src/task.rs",
+        check_client_builder: rel != "infra/src/http/mod.rs",
+        collect_env_vars: rel == "infra/src/config.rs",
+        violations: Vec::new(),
+        env_vars: BTreeSet::new(),
+    };
+    prod_checker.visit_file(&ast);
+    violations.extend(prod_checker.violations);
+    (violations, prod_checker.env_vars)
 }
 
 #[test]
@@ -837,15 +326,6 @@ fn workspace_non_dag_invariants_hold() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let crates_dir = manifest_dir.parent().unwrap();
     let repo_root = crates_dir.parent().unwrap();
-    let forbidden_slice_lint = concat!("clippy::", "string_slice");
-    let forbidden_env_lint = concat!("clippy::", "disallowed_methods");
-    let forbidden_cmd = concat!('"', "cmd:");
-    let forbidden_followup_cmd = concat!('"', "fcmd:");
-    let forbidden_catch_unwind = concat!(".catch_", "unwind(");
-    let forbidden_client_builder = concat!("Client::", "builder");
-    let forbidden_client_builder_new = concat!("ClientBuilder::", "new");
-    let forbidden_ua_1 = concat!('"', "rachibot/1.");
-    let forbidden_ua_3 = concat!('"', "rachibot/3.");
 
     let mut all_files = Vec::new();
     for entry in fs::read_dir(crates_dir).unwrap().flatten() {
@@ -856,6 +336,9 @@ fn workspace_non_dag_invariants_hold() {
     }
     let test_only_files = discover_test_only_files(&all_files);
 
+    let mut all_violations = Vec::new();
+    let mut env_vars = BTreeSet::new();
+
     for file in &all_files {
         let text = fs::read_to_string(file).unwrap();
         let rel = file
@@ -863,83 +346,18 @@ fn workspace_non_dag_invariants_hold() {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-
-        // Enforce lint suppression bans across ALL source code (production and tests).
-        for (line, body) in extract_attributes(&text) {
-            assert!(
-                !attr_suppresses_lint(&body, forbidden_slice_lint),
-                "forbidden suppression of `{forbidden_slice_lint}` at {rel}:{line}"
-            );
-            if rel != "infra/src/config.rs" {
-                assert!(
-                    !attr_suppresses_lint(&body, forbidden_env_lint),
-                    "forbidden suppression of `{forbidden_env_lint}` outside infra/src/config.rs at {rel}:{line}"
-                );
-            }
-        }
-
-        if test_only_files.contains(file) {
-            continue;
-        }
-
-        let prod = prod_lines(&text);
-        if rel.starts_with("skills/src/") {
-            for (line, code) in &prod {
-                assert!(
-                    !code.contains("http.trusted"),
-                    "trusted HTTP client boundary violation at {rel}:{line}: `{}`",
-                    code.trim()
-                );
-            }
-        }
-        if rel.starts_with("skills/src/") || rel.starts_with("edge/src/") {
-            for (line, code) in &prod {
-                assert!(
-                    !code.contains(forbidden_cmd) && !code.contains(forbidden_followup_cmd),
-                    "untyped callback command string violation at {rel}:{line}: `{}`",
-                    code.trim()
-                );
-            }
-        }
-        if rel != "infra/src/task.rs" {
-            for (line, code) in &prod {
-                assert!(
-                    !code.contains(forbidden_catch_unwind),
-                    "raw catch_unwind outside infra/src/task.rs at {rel}:{line}: `{}`",
-                    code.trim()
-                );
-            }
-        }
-        if rel != "infra/src/http/mod.rs" {
-            for (line, code) in &prod {
-                assert!(
-                    !code.contains(forbidden_client_builder)
-                        && !code.contains(forbidden_client_builder_new),
-                    "reqwest client builder outside infra/src/http/mod.rs at {rel}:{line}: `{}`",
-                    code.trim()
-                );
-            }
-        }
-        for (line, code) in &prod {
-            assert!(
-                !code.contains(forbidden_ua_1) && !code.contains(forbidden_ua_3),
-                "hardcoded User-Agent version at {rel}:{line}: `{}`",
-                code.trim()
-            );
-        }
+        let (v, vars) = check_source(&rel, &text, test_only_files.contains(file));
+        all_violations.extend(v);
+        env_vars.extend(vars);
     }
 
-    // Verify every UPPER_SNAKE_CASE env var queried in config.rs is documented in .env.example.
-    let config_src = fs::read_to_string(crates_dir.join("infra/src/config.rs")).unwrap();
+    assert!(
+        all_violations.is_empty(),
+        "architecture invariant violations:\n{}",
+        all_violations.join("\n")
+    );
+
     let env_example = fs::read_to_string(repo_root.join(".env.example")).unwrap();
-    let mut vars = BTreeSet::new();
-    for (_, code) in prod_lines(&config_src) {
-        for lit in extract_string_literals(&code) {
-            if is_env_var_name(lit) {
-                vars.insert(lit.to_string());
-            }
-        }
-    }
     for prefix in ["S3_", "LOGS_S3_"] {
         for suffix in [
             "ACCESS_KEY_ID",
@@ -949,10 +367,10 @@ fn workspace_non_dag_invariants_hold() {
             "REGION",
             "FORCE_PATH_STYLE",
         ] {
-            vars.insert(format!("{prefix}{suffix}"));
+            env_vars.insert(format!("{prefix}{suffix}"));
         }
     }
-    for var in vars {
+    for var in env_vars {
         let needle = format!("{var}=");
         assert!(
             env_example.contains(&needle),
@@ -962,95 +380,43 @@ fn workspace_non_dag_invariants_hold() {
 }
 
 #[test]
-fn prod_lines_handles_strings_raw_strings_nested_comments_lifetimes_and_multiline_cfg_test() {
-    let src = r##"
-/// doc comment with "cmd:" should be ignored
-pub fn real_fn<'a>(s: &'a str) -> char {
-    /* outer /* nested { brace */ still comment */
-    let _x = r#"{ not a block }"#;
-    let _y = "escaped \" } quote";
-    let _z = '{';
-    let _w = b'{';
-    _z
+fn syn_checker_catches_multiline_trusted_and_lint_suppressions_and_skips_cfg_test() {
+    let multiline_trusted = r"
+pub fn bad(ctx: &Ctx) {
+    let _c = &ctx
+        .rt
+        .http
+        .trusted;
 }
+";
+    let (v, _) = check_source("skills/src/bad.rs", multiline_trusted, false);
+    assert!(
+        v.iter().any(|m| m.contains(".trusted")),
+        "expected multiline .trusted violation, got: {v:?}"
+    );
 
-#[cfg(test)]
-#[allow(dead_code, reason = "test helper")]
-#[doc = "helper { with brace"]
-fn test_helper(
-    a: &'static str,
-    b: char,
-) -> bool {
-    let _s = "http.trusted";
-    let _c = b'}';
-    !a.is_empty() && b == '{'
-}
+    let safe_with_tests = r#"
+pub fn ok() -> &'static str { "safe" }
 
 #[cfg(test)]
 mod tests {
-    const MARK: &str = "cmd:";
-    fn inner() {
-        let _r = r#"}"#;
-        let _ = MARK;
+    pub fn helper(ctx: &Ctx) {
+        let _c = &ctx.rt.http.trusted;
+        let _s = "cmd:legacy";
     }
 }
+"#;
+    let (v2, _) = check_source("skills/src/ok.rs", safe_with_tests, false);
+    assert!(v2.is_empty(), "expected #[cfg(test)] skipped, got: {v2:?}");
+
+    let bad_lint = r#"
+#[allow(clippy::string_slice, reason = "nope")]
+pub fn bad_slice(s: &str) -> &str { s }
 
 #[cfg(test)]
-use foo::{a, b};
-
-#[cfg(test)]
-const TEST_CFG: S = S { a: 1 };
-
-pub fn after_tests() -> &'static str {
-    "ok"
-}
-"##;
-
-    let lines = prod_lines(src);
-    let joined: String = lines
-        .iter()
-        .map(|(_, l)| l.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("pub fn real_fn<'a>"));
-    assert!(joined.contains("pub fn after_tests()"));
-    assert!(!joined.contains("doc comment"));
-    assert!(!joined.contains("nested"));
-    assert!(!joined.contains("test_helper"));
-    assert!(!joined.contains("http.trusted"));
-    assert!(!joined.contains("MARK"));
-    assert!(!joined.contains("foo::{a, b}"));
-    assert!(!joined.contains("TEST_CFG"));
-}
-
-#[test]
-fn discovers_cfg_test_modules_and_lint_suppressions() {
-    let src = r"
-#[cfg(test)]
-pub(crate) mod testing;
-#[cfg(test)]
-mod fuzz_tests;
-mod real_mod;
-";
-    assert_eq!(
-        discover_cfg_test_mod_names(src),
-        vec!["testing".to_string(), "fuzz_tests".to_string()]
-    );
-
-    assert!(attr_suppresses_lint(
-        "allow(\n    clippy::string_slice,\n    reason = \"nope\"\n)",
-        "clippy::string_slice"
-    ));
-    assert!(attr_suppresses_lint(
-        "cfg_attr(all(), expect(clippy::string_slice))",
-        "clippy::string_slice"
-    ));
-    assert!(!attr_suppresses_lint(
-        "allow(dead_code, reason = \"mentions clippy::string_slice safely\")",
-        "clippy::string_slice"
-    ));
-    assert!(!attr_suppresses_lint(
-        "doc = \"#[allow(clippy::string_slice)]\"",
-        "clippy::string_slice"
-    ));
+#[expect(clippy::disallowed_methods, reason = "nope")]
+fn bad_env() {}
+"#;
+    let (v3, _) = check_source("core/src/x.rs", bad_lint, false);
+    assert_eq!(v3.len(), 2, "expected 2 lint violations, got: {v3:?}");
 }

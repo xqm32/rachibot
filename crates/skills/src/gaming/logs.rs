@@ -626,9 +626,9 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         })
         .await?;
 
-    let show_decks = crate::gaming::tcg_deck::wants_decks(ctx);
+    let show_decks = super::tcg_deck::wants_decks(ctx);
     let catalog = if show_decks {
-        Some(crate::gaming::tcg_deck::load_catalog(ctx).await)
+        Some(super::tcg_deck::load_catalog(ctx).await)
     } else {
         None
     };
@@ -652,29 +652,26 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                                     last_state,
                                 );
                                 let extracted = first_state.as_ref().map_or_default(|s| {
-                                    crate::gaming::tcg_deck::extract_log_decks(&doc.store, s)
+                                    super::tcg_deck::extract_log_decks(&doc.store, s)
                                 });
-                                let player_decks: Vec<(
-                                    &str,
-                                    Option<&crate::gaming::tcg_deck::RawDeck>,
-                                )> = doc
-                                    .m
-                                    .players
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(p_idx, p)| {
-                                        let deck = p
-                                            .who
-                                            .and_then(|who| {
-                                                extracted
-                                                    .iter()
-                                                    .find(|(w, _)| *w == Some(who))
-                                                    .map(|(_, d)| d)
-                                            })
-                                            .or_else(|| extracted.get(p_idx).map(|(_, d)| d));
-                                        (p.name.as_str(), deck)
-                                    })
-                                    .collect();
+                                let player_decks: Vec<(&str, Option<&super::tcg_deck::RawDeck>)> =
+                                    doc.m
+                                        .players
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(p_idx, p)| {
+                                            let deck = p
+                                                .who
+                                                .and_then(|who| {
+                                                    extracted
+                                                        .iter()
+                                                        .find(|(w, _)| *w == Some(who))
+                                                        .map(|(_, d)| d)
+                                                })
+                                                .or_else(|| extracted.get(p_idx).map(|(_, d)| d));
+                                            (p.name.as_str(), deck)
+                                        })
+                                        .collect();
                                 let mut lines = vec![format_match_header(
                                     idx,
                                     doc.m.room_id,
@@ -684,7 +681,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                                     kib,
                                     txt,
                                 )];
-                                crate::gaming::tcg_deck::append_player_decks(
+                                super::tcg_deck::append_player_decks(
                                     &mut lines,
                                     &player_decks,
                                     &catalog,

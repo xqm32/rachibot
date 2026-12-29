@@ -316,9 +316,9 @@ define_skills! {
         "查看 OpenRouter 额度或 DeepSeek 余额（#deepseek / #raw）", "Check OpenRouter credits or DeepSeek balance (#deepseek / #raw)";
     Balance  => "balance",  Ops,     Network, async, core::ops::run_balance,  ["balance", "ly", "yy", "💰💰"] explicit_only: true,
         "查询阿里云账户可用余额", "Query Aliyun account balance";
-    Logs     => "logs",     Ops,     Network, async, core::ops::run_logs,     ["logs"] flags ["all", "when", "deck", "d"] explicit_only: true usage: "<env>",
+    Logs     => "logs",     Ops,     Network, async, gaming::logs::run_logs,     ["logs"] flags ["all", "when", "deck", "d"] explicit_only: true usage: "<env>",
         "检索日志 S3 中的对局日志列表（支持 #all / #when:<日期> / #deck）", "Search match logs in Logs S3 (#all / #when:<date> / #deck)";
-    LogItem  => "log_item", Ops,     Network, async, core::ops::run_log_item, ["log"] explicit_only: true usage: "<index>",
+    LogItem  => "log_item", Ops,     Network, async, gaming::logs::run_log_item, ["log"] explicit_only: true usage: "<index>",
         "获取缓存日志列表第 N 项的预签名下载链接", "Generate presigned URL for cached log item N";
 
     Memo     => "memo",     Utility, Network, async, core::memo::run,         ["memo"] explicit_only: true usage: "<text>",
