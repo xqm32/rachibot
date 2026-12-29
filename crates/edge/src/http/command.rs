@@ -277,6 +277,22 @@ pub(super) fn to_json_line<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
 }
 
+struct SseCompletionLog {
+    started: tokio::time::Instant,
+    outcome: &'static str,
+}
+
+impl Drop for SseCompletionLog {
+    fn drop(&mut self) {
+        let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if matches!(self.outcome, "error" | "shutdown") {
+            tracing::warn!(duration_ms, outcome = self.outcome, "sse stream finished");
+        } else {
+            tracing::info!(duration_ms, outcome = self.outcome, "sse stream finished");
+        }
+    }
+}
+
 async fn handle_sse(
     engine: &Arc<Engine>,
     req: Request,
@@ -284,21 +300,26 @@ async fn handle_sse(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
     let raw_stream = engine.run_stream(req).await;
+    let completion = SseCompletionLog {
+        started: tokio::time::Instant::now(),
+        outcome: "client_closed",
+    };
     let stream = futures_util::stream::unfold(
-        (raw_stream, cancel, permit, false),
-        |(mut inner, cancel, permit, terminated)| async move {
+        (raw_stream, cancel, permit, false, completion),
+        |(mut inner, cancel, permit, terminated, mut completion)| async move {
             if terminated {
                 return None;
             }
             let item = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
+                    completion.outcome = "shutdown";
                     let ev = Event::default()
                         .event("error")
                         .data(to_json_line(&SseError {
                             error: "server shutting down",
                         }));
-                    return Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit, true)));
+                    return Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit, true, completion)));
                 }
                 next = inner.next() => next?,
             };
@@ -309,10 +330,14 @@ async fn handle_sse(
                 Ok(TurnEvent::ImageUploaded(ref url)) => Event::default()
                     .event("images")
                     .data(to_json_line(&SseImage { url })),
-                Ok(TurnEvent::Detached { ref memo_url }) => Event::default()
-                    .event("done")
-                    .data(to_json_line(&SseDone::Detached { text: memo_url })),
+                Ok(TurnEvent::Detached { ref memo_url }) => {
+                    completion.outcome = "detached";
+                    Event::default()
+                        .event("done")
+                        .data(to_json_line(&SseDone::Detached { text: memo_url }))
+                }
                 Ok(TurnEvent::Done(ref reply)) => {
+                    completion.outcome = "done";
                     let payload = match reply.as_ref() {
                         Reply::Text { text, .. } => SseDone::Text {
                             text: text.as_ref(),
@@ -323,6 +348,7 @@ async fn handle_sse(
                     Event::default().event("done").data(to_json_line(&payload))
                 }
                 Err(ref err) => {
+                    completion.outcome = "error";
                     let err_msg: std::borrow::Cow<'_, str> = if err.kind()
                         == rb_core::ErrorKind::Internal
                     {
@@ -341,7 +367,10 @@ async fn handle_sse(
                         }))
                 }
             };
-            Some((Ok::<Event, Infallible>(ev), (inner, cancel, permit, false)))
+            Some((
+                Ok::<Event, Infallible>(ev),
+                (inner, cancel, permit, false, completion),
+            ))
         },
     );
 

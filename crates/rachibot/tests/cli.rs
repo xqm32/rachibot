@@ -126,3 +126,152 @@ fn cli_migrate_doctor_exec_and_future_schema_guard() {
             .is_some_and(|s| s.contains("newer than binary"))
     );
 }
+
+#[cfg(unix)]
+struct KillOnDrop(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_http_request(addr: &str, raw_req: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(raw_req.as_bytes())?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("rb-cli-serve-test");
+    let db_path = dir.path().join("serve.db");
+    let db_arg = db_path.to_str().expect("utf-8 temp db path");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    let addr = format!("127.0.0.1:{port}");
+
+    let child = rachibot_cmd()
+        .args(["serve", "--db-path", db_arg])
+        .env("BIND_ADDR", &addr)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("SHUTDOWN_TIMEOUT_SECS", "5")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn rachibot serve");
+    let pid = child.id();
+    let mut guard = KillOnDrop(child);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(resp) = send_http_request(
+            &addr,
+            &format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        ) && resp.starts_with("HTTP/1.1 200")
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "rachibot serve did not become healthy at {addr}");
+
+    let readyz = send_http_request(
+        &addr,
+        &format!("GET /readyz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("GET /readyz");
+    assert!(
+        readyz.starts_with("HTTP/1.1 200"),
+        "unexpected /readyz: {readyz}"
+    );
+
+    let body = r#"{"msg":"ping","qq":"u1"}"#;
+    let buffered = send_http_request(
+        &addr,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .expect("POST / buffered");
+    assert!(
+        buffered.starts_with("HTTP/1.1 200"),
+        "unexpected POST /: {buffered}"
+    );
+    assert!(
+        buffered.to_ascii_lowercase().contains("pong"),
+        "expected pong in buffered reply: {buffered}"
+    );
+
+    let sse = send_http_request(
+        &addr,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .expect("POST / SSE");
+    assert!(sse.starts_with("HTTP/1.1 200"), "unexpected SSE: {sse}");
+    assert!(
+        sse.to_ascii_lowercase().contains("text/event-stream"),
+        "missing SSE content-type: {sse}"
+    );
+    assert!(sse.contains("event: done"), "missing event: done: {sse}");
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(6);
+    let status = loop {
+        if let Some(st) = guard.0.try_wait().expect("try_wait rachibot serve") {
+            break st;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "rachibot serve did not exit within 6s after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "unexpected exit status: {status}");
+
+    let wal_path = PathBuf::from(format!("{db_arg}-wal"));
+    if wal_path.exists() {
+        let wal_len = fs::metadata(&wal_path).expect("wal metadata").len();
+        assert_eq!(wal_len, 0, "expected truncated WAL after graceful shutdown");
+    }
+
+    let doc_ok = rachibot_cmd()
+        .args(["doctor", "--strict", "--integrity", "--db-path", db_arg])
+        .output()
+        .expect("run doctor after serve shutdown");
+    assert!(
+        doc_ok.status.success(),
+        "doctor failed after SIGTERM: {}",
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
+}

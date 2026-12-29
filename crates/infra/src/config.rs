@@ -146,7 +146,7 @@ impl Default for ServerConfig {
             bind_addr: None,
             log_level: "info".to_string(),
             log_format: LogFormat::Auto,
-            tokio_worker_threads: 0,
+            tokio_worker_threads: 2,
             rate_limit_per_min: 0,
             api_token: Secret::default(),
             otel_enabled: false,
@@ -587,7 +587,7 @@ impl Config {
         let db_path = env
             .opt("DB_PATH")
             .map_or_else(|| PathBuf::from("./data/rachibot.db"), PathBuf::from);
-        let tokio_worker_threads = env.parse_or("TOKIO_WORKER_THREADS", 0usize);
+        let tokio_worker_threads = env.parse_or("TOKIO_WORKER_THREADS", 2usize);
 
         let rate_limit_per_min = match env.get("RATE_LIMIT_PER_MIN") {
             raw if raw.is_empty() => 0,
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(cfg.server.rate_limit_per_min, 0);
         assert_eq!(cfg.warnings.len(), 1);
         assert!(cfg.warnings[0].contains("RATE_LIMIT_PER_MIN"));
-        assert_eq!(cfg.server.tokio_worker_threads, 0);
+        assert_eq!(cfg.server.tokio_worker_threads, 2);
         assert_eq!(cfg.db_path, PathBuf::from("./data/rachibot.db"));
         assert!(!cfg.s3.configured());
 

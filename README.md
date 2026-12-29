@@ -104,7 +104,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template (verified agains
 | `DB_PATH` | SQLite database file path | `./data/rachibot.db` |
 | `LOG_LEVEL` | Tracing log filter (`debug`, `info`, `warn`, `error`) | `info` |
 | `LOG_FORMAT` | Log format (`auto` = compact on TTY / JSON when piped, or force `pretty`/`json`) | `auto` |
-| `TOKIO_WORKER_THREADS` | `0` = single-threaded `current_thread` runtime; `>0` = multi-thread workers | `0` |
+| `TOKIO_WORKER_THREADS` | `0` = single-threaded `current_thread` runtime; `>0` = multi-thread workers | `2` |
 | `OPENROUTER_API_KEY` | OpenRouter API key | — |
 | `OPENROUTER_BASE_URL` | OpenRouter API base URL override | `https://openrouter.ai/api/v1` |
 | `DEEPSEEK_API_KEY` | Official DeepSeek API key | — |

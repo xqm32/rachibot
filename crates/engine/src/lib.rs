@@ -265,17 +265,22 @@ impl Engine {
         Ok(resolved.target_spec)
     }
 
-    /// Spawns a periodic background janitor pruning expired SQLite rows and in-memory guards.
+    /// Spawns a periodic background janitor pruning expired SQLite rows and in-memory guards,
+    /// and emitting an hourly metrics summary when non-idle.
     pub fn start_janitor(&self, cancel: CancellationToken) {
         let rt = Arc::clone(&self.rt);
         let guards = Arc::clone(&self.guards);
+        let metrics = Arc::clone(&self.metrics);
         self.tasks.spawn(async move {
             let mut ticker = tokio::time::interval(JANITOR_INTERVAL);
             ticker.tick().await;
+            let mut ticks = 0u64;
+            let mut last_logged_total = 0u64;
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     _ = ticker.tick() => {
+                        ticks = ticks.wrapping_add(1);
                         let _ = rb_infra::task::catch_unwind_logged("engine janitor", async {
                             let now = now_unix_secs();
                             let has_work = match rt.db.read(move |db| db.has_expired_work(now)).await
@@ -310,6 +315,23 @@ impl Engine {
                                 }
                             }
                             guards.prune();
+                            if ticks.is_multiple_of(6) {
+                                let total = metrics.requests_total.load(Ordering::Relaxed);
+                                if total > last_logged_total {
+                                    last_logged_total = total;
+                                    tracing::info!(
+                                        requests_total = total,
+                                        requests_ok = metrics.requests_ok.load(Ordering::Relaxed),
+                                        requests_err = metrics.requests_err.load(Ordering::Relaxed),
+                                        ai_turns = metrics.ai_turns.load(Ordering::Relaxed),
+                                        skill_turns = metrics.skill_turns.load(Ordering::Relaxed),
+                                        rate_limited = metrics.rate_limited.load(Ordering::Relaxed),
+                                        dedup_hits = metrics.dedup_hits.load(Ordering::Relaxed),
+                                        active_memo_jobs = rt.active_memo_jobs.active_count(),
+                                        "engine periodic metrics"
+                                    );
+                                }
+                            }
                         })
                         .await;
                     }
