@@ -185,6 +185,10 @@ impl IdentifyBudget {
             *rem = rem.saturating_sub(1);
         }
     }
+
+    fn is_expired(&self, now: tokio::time::Instant) -> bool {
+        self.reset_at.is_some_and(|reset_at| now >= reset_at)
+    }
 }
 
 async fn send_reconnect_close<S>(
@@ -213,7 +217,8 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
         }
 
         let needs_identify = sess.session_id.is_empty() || sess.seq.is_none();
-        if needs_identify && let Some(wait) = budget.exhaustion_wait(tokio::time::Instant::now()) {
+        let now = tokio::time::Instant::now();
+        if needs_identify && let Some(wait) = budget.exhaustion_wait(now) {
             tracing::warn!(
                 wait_ms = wait.as_millis(),
                 "discord session_start_limit exhausted; sleeping before identify"
@@ -222,6 +227,8 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                 () = tokio::time::sleep(wait) => {}
                 () = cancel.cancelled() => return Ok(()),
             }
+            sess.gateway_url.clear();
+        } else if needs_identify && budget.is_expired(now) {
             sess.gateway_url.clear();
         }
 
@@ -252,6 +259,13 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                     }
                 }
                 Err(err) => {
+                    if matches!(err.upstream_status(), Some(401 | 403)) {
+                        tracing::error!(
+                            error = %err,
+                            "discord /gateway/bot rejected bot token; stopping gateway"
+                        );
+                        return Err(err);
+                    }
                     tracing::warn!(error = %err, "discord /gateway/bot failed");
                     tokio::select! {
                         () = tokio::time::sleep(backoff.next_jittered()) => {}
@@ -287,6 +301,8 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                 tracing::warn!(error = %err, "discord gateway connect failed");
                 if using_resume_url {
                     sess.clear_session();
+                } else {
+                    sess.gateway_url.clear();
                 }
                 tokio::select! {
                     () = tokio::time::sleep(backoff.next_jittered()) => {}
@@ -298,6 +314,8 @@ pub async fn run_gateway_loop(bot: Arc<DiscordBot>, cancel: CancellationToken) -
                 tracing::warn!("discord gateway connect timed out");
                 if using_resume_url {
                     sess.clear_session();
+                } else {
+                    sess.gateway_url.clear();
                 }
                 tokio::select! {
                     () = tokio::time::sleep(backoff.next_jittered()) => {}

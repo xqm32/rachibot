@@ -511,7 +511,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                             }
                         }
                         let poll = GroupPoll {
-                            id: rb_core::media::uuid_v7(),
+                            id: rb_core::media::uuid_v4(),
                             topic,
                             options,
                             anon,
@@ -875,5 +875,28 @@ mod tests {
             admin_closed,
             SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("Updated?")
         ));
+    }
+
+    #[tokio::test]
+    async fn vote_consecutive_polls_have_distinct_button_id_prefixes() {
+        let rt = Runtime::with_http(
+            rb_infra::config::Config::default(),
+            rb_store::Db::open_in_memory().unwrap(),
+            rb_infra::test_support::shared_http().unwrap(),
+        );
+
+        let first = run_vote(&rt, "u1", "vote Poll One?\nA\nB").await.unwrap();
+        let first_data = match first {
+            SkillOutcome::Reply(Reply::Text { buttons, .. }) => buttons[0][0].data.clone(),
+            other => panic!("unexpected first reply: {other:?}"),
+        };
+        let second = run_vote(&rt, "u1", "#force vote Poll Two?\nC\nD")
+            .await
+            .unwrap();
+        let second_data = match second {
+            SkillOutcome::Reply(Reply::Text { buttons, .. }) => buttons[0][0].data.clone(),
+            other => panic!("unexpected second reply: {other:?}"),
+        };
+        assert_ne!(first_data, second_data);
     }
 }

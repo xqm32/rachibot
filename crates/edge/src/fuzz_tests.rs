@@ -227,7 +227,7 @@ async fn deterministic_adversarial_fuzz_500_plus() {
             data: Some(DcInteractionData {
                 name: "x".to_string(),
                 options: vec![DcCommandOption {
-                    name: "msg".to_string(),
+                    name: "input".to_string(),
                     value: Some(serde_json::Value::String(s.clone())),
                 }],
                 ..Default::default()

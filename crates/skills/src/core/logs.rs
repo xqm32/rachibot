@@ -562,6 +562,14 @@ fn parse_logs_when(ctx: SkillContext<'_>, txt: &LogsText) -> Result<i64> {
     parse_flexible_utc_secs(trimmed).ok_or_else(|| DomainError::bad_input(txt.when_invalid))
 }
 
+fn generate_batch_token() -> String {
+    rb_core::media::uuid_v4()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect()
+}
+
 pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let trimmed_arg = ctx.arg().trim();
     if trimmed_arg.parse::<usize>().is_ok() {
@@ -606,11 +614,7 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     all_logs.truncate(if ctx.has_tag("all") { 50 } else { 5 });
 
     let keys: Vec<String> = all_logs.iter().map(|(o, _)| o.key.clone()).collect();
-    let batch_token: String = rb_core::media::uuid_v7()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(8)
-        .collect();
+    let batch_token = generate_batch_token();
     let batch_key = format!("b:{batch_token}");
     let (scope, now) = (ctx.group_scope(), ctx.now_unix);
     ctx.db()
@@ -1149,5 +1153,14 @@ mod tests {
             ),
             MatchOutcome::Winner(1)
         );
+    }
+
+    #[test]
+    fn logs_batch_token_uses_random_entropy() {
+        let a = generate_batch_token();
+        let b = generate_batch_token();
+        assert_eq!(a.len(), 8);
+        assert_eq!(b.len(), 8);
+        assert_ne!(a, b);
     }
 }

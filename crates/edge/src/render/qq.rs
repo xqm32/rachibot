@@ -23,7 +23,7 @@ pub fn format_for_qq(text: &str) -> String {
 
     while let Some(&line) = lines.get(i) {
         // Preserve leading `#memo` header line (`📝 <url>`) byte-for-byte.
-        if i == 0 && line.starts_with("📝 ") {
+        if i == 0 && (line.starts_with("📝 http://") || line.starts_with("📝 https://")) {
             out.push_str(line);
             i += 1;
             continue;
@@ -281,5 +281,14 @@ mod tests {
         let hostile = "**a ".repeat(10_000);
         let out = strip_inline_md(&hostile);
         assert_eq!(out.len(), hostile.len());
+    }
+
+    #[test]
+    fn qq_formatter_strips_markdown_after_non_url_memo_emoji() {
+        assert_eq!(format_for_qq("📝 **Summary**\nbody"), "📝 Summary\nbody");
+        assert_eq!(
+            format_for_qq("📝 https://memos.example.com/m/1\n\n**hi**"),
+            "📝 https://memos.example.com/m/1\n\nhi"
+        );
     }
 }

@@ -33,22 +33,11 @@ use rb_infra::{AsyncDb, ChannelStream, Runtime, STREAM_CHANNEL_CAPACITY};
 const JANITOR_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Concrete, cancellable [`TurnEvent`] stream returned by [`Engine::run_stream`].
-/// Immediate skill replies and prepare-time errors return [`TurnStream::Ready`] with zero
-/// task or channel allocation.
-pub enum TurnStream {
-    Ready(Option<Result<TurnEvent>>),
-    Channel(ChannelStream<TurnEvent>),
-}
+pub struct TurnStream(ChannelStream<TurnEvent>);
 
 impl std::fmt::Debug for TurnStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ready(item) => f
-                .debug_tuple("Ready")
-                .field(&item.as_ref().map(std::result::Result::is_ok))
-                .finish(),
-            Self::Channel(ch) => f.debug_tuple("Channel").field(ch).finish(),
-        }
+        f.debug_tuple("TurnStream").field(&self.0).finish()
     }
 }
 
@@ -83,22 +72,11 @@ impl Drop for TurnOutcomeGuard {
     }
 }
 
-impl TurnStream {
-    /// Returns `true` if this stream holds a precomputed immediate item without a background task.
-    #[must_use]
-    pub const fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready(_))
-    }
-}
-
 impl Stream for TurnStream {
     type Item = Result<TurnEvent>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.get_mut() {
-            Self::Ready(item) => Poll::Ready(item.take()),
-            Self::Channel(inner) => Pin::new(inner).poll_next(cx),
-        }
+        Pin::new(&mut self.get_mut().0).poll_next(cx)
     }
 }
 
@@ -400,12 +378,12 @@ impl Engine {
 
     /// Runs `req` and yields incremental [`TurnEvent`]s while optionally clamping the hard wait ceiling.
     ///
-    /// Spawns [`TurnStream::Channel`] immediately so slow skills allow typing indicators and SSE
+    /// Spawns a background channel immediately so slow skills allow typing indicators and SSE
     /// response headers to start without blocking on `prepare_turn`.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
-        reason = "preserve public async API signature while deferring prepare_turn into spawned channel"
+        reason = "preserve public async API signature while deferring prepare_turn into spawned channel (Clippy 1.100 triggers both lints)"
     )]
     pub async fn run_stream_with_hard_cap(
         &self,
@@ -420,7 +398,7 @@ impl Engine {
         let tasks = self.tasks.clone();
         let shutdown = self.shutdown.clone();
         let race_override = self.race_timeout_override;
-        TurnStream::Channel(ChannelStream::spawn_channel(
+        TurnStream(ChannelStream::spawn_channel(
             STREAM_CHANNEL_CAPACITY,
             move |tx| async move {
                 let prepared = prepare_turn(&rt, &guards, &metrics, req).await;
@@ -741,7 +719,6 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert!(!stream.is_ready());
         drop(stream);
         tokio::time::sleep(Duration::from_millis(30)).await;
         let snap = engine.metrics();

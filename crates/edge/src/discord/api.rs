@@ -832,6 +832,13 @@ impl DiscordApi {
             if status == 429 {
                 let raw_wait = retry_after_wait_opt(&resp_bytes, header_retry);
                 let is_global = header_global || body_is_global_rate_limit(&resp_bytes);
+                tracing::warn!(
+                    route,
+                    is_global,
+                    attempt,
+                    wait_ms = raw_wait.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    "discord API rate limited"
+                );
                 if is_global {
                     self.record_global_pause(
                         raw_wait.unwrap_or(Duration::from_secs_f64(DISCORD_MAX_RETRY_WAIT_SECS)),
@@ -896,6 +903,13 @@ impl DiscordApi {
             if status == 429 {
                 let raw_wait = retry_after_wait_opt(&bytes, header_retry);
                 let is_global = header_global || body_is_global_rate_limit(&bytes);
+                tracing::warn!(
+                    route,
+                    is_global,
+                    attempt,
+                    wait_ms = raw_wait.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    "discord API rate limited"
+                );
                 if is_global {
                     self.record_global_pause(
                         raw_wait.unwrap_or(Duration::from_secs_f64(DISCORD_MAX_RETRY_WAIT_SECS)),

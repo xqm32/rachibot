@@ -44,14 +44,17 @@ const BOT_MEMOS_RING_CAP: usize = 256;
 pub struct ActiveMemoJobs {
     state: Mutex<(usize, bool)>,
     tx: watch::Sender<usize>,
+    drain_tx: watch::Sender<bool>,
 }
 
 impl Default for ActiveMemoJobs {
     fn default() -> Self {
         let (tx, _rx) = watch::channel(0usize);
+        let (drain_tx, _drain_rx) = watch::channel(false);
         Self {
             state: Mutex::new((0, false)),
             tx,
+            drain_tx,
         }
     }
 }
@@ -80,6 +83,19 @@ impl ActiveMemoJobs {
     pub fn begin_drain(&self) {
         let mut st = self.state.lock();
         st.1 = true;
+        let _ = self.drain_tx.send(true);
+    }
+
+    /// Returns `true` once graceful shutdown draining has started.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.state.lock().1
+    }
+
+    /// Resolves once graceful shutdown draining has started.
+    pub async fn wait_draining(&self) {
+        let mut rx = self.drain_tx.subscribe();
+        let _ = rx.wait_for(|&draining| draining).await;
     }
 
     /// Current active detached job count.

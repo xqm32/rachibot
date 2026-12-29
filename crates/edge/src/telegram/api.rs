@@ -428,9 +428,17 @@ impl TelegramApi {
             let resp_bytes = read_bytes_limited_for("Telegram", resp, MAX_TG_RESP_BYTES).await?;
             match decode_tg_response::<serde_json::Value>(status, retry_header, &resp_bytes) {
                 TgDecodeOutcome::Ok(_) => return Ok(()),
-                TgDecodeOutcome::RateLimited(secs) if attempt < TG_MAX_RATE_LIMIT_RETRIES => {
+                TgDecodeOutcome::RateLimited(secs)
+                    if attempt < TG_MAX_RATE_LIMIT_RETRIES && secs <= TG_MAX_RETRY_WAIT_SECS =>
+                {
                     attempt += 1;
-                    let delay = Duration::from_secs(secs.clamp(1, TG_MAX_RETRY_WAIT_SECS))
+                    tracing::warn!(
+                        method = "sendPhoto",
+                        attempt,
+                        retry_after_secs = secs,
+                        "telegram rate limited; retrying"
+                    );
+                    let delay = Duration::from_secs(secs.max(1))
                         + rb_core::media::jitter_duration(
                             Duration::ZERO,
                             Duration::from_millis(250),
@@ -438,6 +446,12 @@ impl TelegramApi {
                     tokio::time::sleep(delay).await;
                 }
                 TgDecodeOutcome::RateLimited(secs) => {
+                    tracing::warn!(
+                        method = "sendPhoto",
+                        attempt,
+                        retry_after_secs = secs,
+                        "telegram rate limited; failing fast"
+                    );
                     return Err(DomainError::new(
                         ErrorKind::RateLimited,
                         format!("telegram sendPhoto rate limited (retry after {secs}s)"),
@@ -703,6 +717,12 @@ impl TelegramApi {
                     if attempt < max_retries && wait_secs <= TG_MAX_RETRY_WAIT_SECS =>
                 {
                     attempt += 1;
+                    tracing::warn!(
+                        method,
+                        attempt,
+                        retry_after_secs = wait_secs,
+                        "telegram rate limited; retrying"
+                    );
                     let delay = Duration::from_secs(wait_secs.max(1))
                         + rb_core::media::jitter_duration(
                             Duration::ZERO,
@@ -710,7 +730,13 @@ impl TelegramApi {
                         );
                     tokio::time::sleep(delay).await;
                 }
-                TgDecodeOutcome::RateLimited(_) => {
+                TgDecodeOutcome::RateLimited(wait_secs) => {
+                    tracing::warn!(
+                        method,
+                        attempt,
+                        retry_after_secs = wait_secs,
+                        "telegram rate limited; failing fast"
+                    );
                     return Err(DomainError::new(
                         ErrorKind::RateLimited,
                         format!("telegram {method} rate limited"),

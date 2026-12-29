@@ -377,7 +377,7 @@ fn bind_listener(bind_addr: Option<&str>, port: u16) -> Result<tokio::net::TcpLi
 /// Starts the Axum HTTP server on `BIND_ADDR` or dual-stack `[::]:<PORT>` (plus Discord Gateway
 /// when configured) with graceful shutdown controlled by `cancel`.
 pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
-    let (drain_budget, _) = engine.config().server.effective_shutdown_budget();
+    let drain_budget = engine.config().server.shutdown_budget().http_drain;
     serve_with_drain_budget(engine, cancel, drain_budget).await
 }
 

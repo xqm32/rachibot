@@ -423,7 +423,7 @@ impl DiscordBot {
                 user_name,
                 custom_id,
             } => {
-                let is_card = custom_id.starts_with("c:") || custom_id.starts_with("card:");
+                let is_card = crate::common::parse_card_callback(&custom_id).is_some();
                 if let Err(err) = self
                     .api
                     .defer_interaction(&interaction_id, &token, !is_card)

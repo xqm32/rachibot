@@ -161,12 +161,12 @@ pub(crate) async fn run_free(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         "{EPIC_FREE_BASE_URL}?locale={}&country={}&allowCountries={}",
         txt.epic_locale, txt.epic_country, txt.epic_country
     );
-    let payload: EpicPayload = ctx
-        .get_json_with(
-            &url,
-            &[("Accept", "application/json"), ("User-Agent", BROWSER_UA)],
-        )
-        .await?;
+    let headers = [("Accept", "application/json"), ("User-Agent", BROWSER_UA)];
+    if ctx.has_tag("raw") {
+        let payload: serde_json::Value = ctx.get_json_with(&url, &headers).await?;
+        return ctx.reply_json(payload);
+    }
+    let payload: EpicPayload = ctx.get_json_with(&url, &headers).await?;
     ctx.reply(format_epic_free_games(ctx.locale, payload, ctx.now_unix))
 }
 

@@ -381,7 +381,7 @@ fn cmd_exec(
     let engine = Arc::new(Engine::from_config(cfg, db)?);
     let normalized_msg = normalize_exec_msg(&raw_msg);
 
-    rt.block_on(async move {
+    let res = rt.block_on(async move {
         let res = engine
             .execute(Request {
                 qq,
@@ -408,13 +408,15 @@ fn cmd_exec(
         let _ = tokio::time::timeout(Duration::from_secs(5), engine.shutdown()).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), engine.db().shutdown()).await;
         res.map(|_| ())
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(500));
+    res
 }
 
 fn cmd_serve_or_bot(cfg: Config, is_serve: bool) -> Result<()> {
     let otel_flush_budget = cfg.server.shutdown_budget().otel_flush;
     let rt = build_tokio_runtime(cfg.server.tokio_worker_threads)?;
-    rt.block_on(async move {
+    let res = rt.block_on(async move {
         let otel_guard = otel::init_tracing(&cfg.server, cfg.server.otel_enabled);
         log_config_warnings(&cfg.warnings);
 
@@ -424,7 +426,9 @@ fn cmd_serve_or_bot(cfg: Config, is_serve: bool) -> Result<()> {
         }
         otel_guard.shutdown_with_timeout(otel_flush_budget).await;
         res
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(500));
+    res
 }
 
 async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) -> Result<()> {

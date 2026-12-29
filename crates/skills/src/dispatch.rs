@@ -293,6 +293,13 @@ async fn run_skill_with_flags(
     now_unix: i64,
 ) -> Result<SkillOutcome> {
     if let Some((extra_tags, cleaned_arg)) = extract_skill_flags(arg, skill.flags()) {
+        let eff_locale = if extra_tags.has("en") {
+            Locale::En
+        } else if extra_tags.has("zh") {
+            Locale::Zh
+        } else {
+            locale
+        };
         let mut eff_inv = inv.clone();
         eff_inv.tags = eff_inv.tags.merge(&extra_tags);
         run_skill(
@@ -305,7 +312,7 @@ async fn run_skill_with_flags(
                     word,
                     arg: &cleaned_arg,
                 },
-                locale,
+                locale: eff_locale,
                 now_unix,
             },
         )
@@ -810,6 +817,31 @@ mod tests {
         match out {
             SkillOutcome::Prompt(p) => {
                 assert_eq!(p.consumed_tags, vec!["cheerio".to_string()]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_en_flag_overrides_help_locale() {
+        let rt = rb_infra::test_support::test_runtime().unwrap();
+        let pref = rb_store::UserPref::default();
+        let inv = rb_core::dsl::parse(rb_core::Request {
+            msg: "help #en".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = dispatch_message(&rt, &inv, &pref, &inv.msg, Locale::Zh, 1_796_947_200)
+            .await
+            .unwrap();
+        match out {
+            SkillOutcome::Reply(rb_core::Reply::Text { text, .. }) => {
+                assert!(
+                    text.contains("Quick Guide")
+                        || text.contains("Commands")
+                        || text.contains("Categories"),
+                    "expected English help output, got: {text}"
+                );
             }
             other => panic!("unexpected outcome: {other:?}"),
         }

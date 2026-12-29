@@ -454,7 +454,12 @@ async fn finalize_in_time(
         return Ok(reply);
     }
     if want_memo {
-        if let Some(memo_name) = create_memo_once(&rt, &memo_body).await {
+        let created = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => None,
+            res = create_memo_once(&rt, &memo_body) => res,
+        };
+        if let Some(memo_name) = created {
             let prefix = format!("📝 {}", rt.memos.memo_url(&memo_name));
             reply = prepend_memo_prefix(reply, &prefix);
         }

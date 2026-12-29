@@ -838,8 +838,8 @@ async fn flush_preview_if_ready<S: PreviewSink>(tracker: &mut PreviewTracker, si
     }
 }
 
-/// Drives a [`rb_engine::TurnStream`] uniformly across Telegram and Discord, skipping
-/// [`TypingHeartbeat`] whenever `stream.is_ready()` (fast cached / skill replies).
+/// Drives a [`rb_engine::TurnStream`] uniformly across Telegram and Discord.
+/// [`TypingHeartbeat`] delays its first tick so fast skill replies never emit typing events.
 pub(crate) async fn drive_turn_stream<S: PreviewSink>(
     mut stream: rb_engine::TurnStream,
     mut tracker: PreviewTracker,
@@ -848,11 +848,7 @@ pub(crate) async fn drive_turn_stream<S: PreviewSink>(
     use futures_util::StreamExt as _;
     use rb_core::TurnEvent;
 
-    let mut typing = if stream.is_ready() {
-        None
-    } else {
-        sink.start_typing()
-    };
+    let mut typing = sink.start_typing();
     loop {
         let flush_delay = tracker.next_flush_delay();
         let flush_fut = async {
@@ -957,42 +953,45 @@ pub(crate) async fn execute_callback_action(
     group: String,
     surface: rb_core::Surface,
 ) -> Option<rb_core::Result<rb_core::Reply>> {
+    let loc = engine.effective_locale(&qq, &group, "", surface).await;
     match action {
         rb_skills::CallbackAction::TodoComplete {
             group_mode,
             id,
             owner,
-        } => Some(
-            rb_skills::complete_todo_callback(
-                std::sync::Arc::clone(engine.runtime()),
-                qq,
-                group,
-                group_mode,
-                id,
-                owner,
-                surface,
-            )
-            .await,
-        ),
-        other => {
-            let loc = engine.effective_locale(&qq, &group, "", surface).await;
-            match other.into_verified_command(&qq, loc) {
-                Ok(Some(cmd_text)) => Some(
-                    engine
-                        .execute(rb_core::Request {
-                            qq,
-                            user_name,
-                            group,
-                            surface,
-                            msg: cmd_text,
-                            ..Default::default()
-                        })
-                        .await,
-                ),
-                Ok(None) => None,
-                Err(err) => Some(Err(err)),
+        } => {
+            if let Err(err) = engine.check_rate_limit(&qq, loc) {
+                return Some(Err(err));
             }
+            Some(
+                rb_skills::complete_todo_callback(
+                    std::sync::Arc::clone(engine.runtime()),
+                    qq,
+                    group,
+                    group_mode,
+                    id,
+                    owner,
+                    surface,
+                )
+                .await,
+            )
         }
+        other => match other.into_verified_command(&qq, loc) {
+            Ok(Some(cmd_text)) => Some(
+                engine
+                    .execute(rb_core::Request {
+                        qq,
+                        user_name,
+                        group,
+                        surface,
+                        msg: cmd_text,
+                        ..Default::default()
+                    })
+                    .await,
+            ),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        },
     }
 }
 

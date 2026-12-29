@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use rb_core::dsl::extract_urls;
-use rb_core::i18n::is_memo_pending;
+use rb_core::i18n::{MEMO_PENDING, is_memo_pending};
 use rb_core::{Result, locale_text};
 use rb_infra::http::service_not_configured;
 use url::Url;
@@ -74,9 +74,16 @@ async fn poll_memo_status_with(
 ) -> Result<SkillOutcome> {
     let use_auth = ctx.rt.is_admin_inv(ctx.inv) || ctx.rt.is_bot_memo(memo_name);
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut content;
+    let mut content = (*MEMO_PENDING.get(ctx.locale)).to_string();
     loop {
-        let raw = fetch_memo_content(ctx.rt, memo_name, use_auth).await?;
+        if ctx.rt.active_memo_jobs.is_draining() {
+            break;
+        }
+        let raw = tokio::select! {
+            biased;
+            () = ctx.rt.active_memo_jobs.wait_draining() => break,
+            res = fetch_memo_content(ctx.rt, memo_name, use_auth) => res?,
+        };
         content = raw.trim().to_string();
         if ctx.has_tag("now") || !is_memo_pending(&content) {
             break;
@@ -85,7 +92,11 @@ async fn poll_memo_status_with(
         if now >= deadline {
             break;
         }
-        tokio::time::sleep(interval.min(deadline - now)).await;
+        tokio::select! {
+            biased;
+            () = ctx.rt.active_memo_jobs.wait_draining() => break,
+            () = tokio::time::sleep(interval.min(deadline - now)) => {}
+        }
     }
     ctx.reply(content)
 }
@@ -396,5 +407,42 @@ mod tests {
         assert!(!reqs[0].header_contains_ci("authorization:"));
         assert!(reqs[1].header_contains_ci("authorization: bearer memo-tok"));
         assert!(reqs[2].header_contains_ci("authorization: bearer memo-tok"));
+    }
+
+    #[tokio::test]
+    async fn poll_memo_status_stops_promptly_on_drain() {
+        let pending = *MEMO_PENDING.get(Locale::En);
+        let srv = MockHttpServer::spawn_sequence(vec![MockResponse::json(format!(
+            r#"{{"name":"memos/p1","content":"{pending}"}}"#
+        ))])
+        .await
+        .unwrap();
+        let rt = runtime_with_memos(srv.url(), vec![]);
+        let inv = parse(Request {
+            qq: "u1".to_string(),
+            msg: "m".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ctx = SkillContext::for_test(&rt, &inv, "m", "", Locale::En, 100);
+        let drain_rt = std::sync::Arc::clone(&rt);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drain_rt.active_memo_jobs.begin_drain();
+        });
+        let started = tokio::time::Instant::now();
+        let out = poll_memo_status_with(
+            ctx,
+            "memos/p1",
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            out,
+            SkillOutcome::Reply(rb_core::Reply::Text { ref text, .. }) if text == pending
+        ));
     }
 }
