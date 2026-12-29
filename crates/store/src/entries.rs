@@ -723,45 +723,6 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Returns up to `limit` newest revisions for `(kind, name)` in reverse chronological order (newest -> oldest).
-    pub fn latest_revisions(
-        &self,
-        kind: EntryKind,
-        name: &str,
-        limit: usize,
-    ) -> Result<Vec<EntryRevision>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let capped = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, value, updated_by, updated_at
-                     FROM entry_revisions
-                     WHERE kind = ?1 AND name = ?2
-                     ORDER BY id DESC
-                     LIMIT ?3",
-                )
-                .map_err(sqlite_err("prepare latest_revisions"))?;
-            let rows = stmt
-                .query_map(params![kind.as_str(), name, capped], |row| {
-                    Ok(EntryRevision {
-                        id: row.get(0)?,
-                        value: row.get(1)?,
-                        updated_by: row.get(2)?,
-                        updated_at: row.get(3)?,
-                    })
-                })
-                .map_err(sqlite_err("query latest_revisions"))?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item.map_err(sqlite_err("read latest_revision row"))?);
-            }
-            Ok(out)
-        })
-    }
-
     /// Returns `(total_count, latest_revisions)` from a single consistent read snapshot.
     pub fn latest_revisions_snapshot(
         &self,
@@ -813,40 +774,6 @@ impl<'a> EntriesRepo<'a> {
             };
             let _ = tx.commit();
             Ok((total, out))
-        })
-    }
-
-    /// Fetches the 1-based chronological revision (`1` = oldest, `total` = newest).
-    pub fn revision_at(
-        &self,
-        kind: EntryKind,
-        name: &str,
-        version_1based: usize,
-    ) -> Result<Option<EntryRevision>> {
-        if version_1based == 0 {
-            return Ok(None);
-        }
-        let offset = i64::try_from(version_1based - 1).unwrap_or(i64::MAX);
-        self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, value, updated_by, updated_at
-                     FROM entry_revisions
-                     WHERE kind = ?1 AND name = ?2
-                     ORDER BY id ASC
-                     LIMIT 1 OFFSET ?3",
-                )
-                .map_err(sqlite_err("prepare revision_at"))?;
-            stmt.query_row(params![kind.as_str(), name, offset], |row| {
-                Ok(EntryRevision {
-                    id: row.get(0)?,
-                    value: row.get(1)?,
-                    updated_by: row.get(2)?,
-                    updated_at: row.get(3)?,
-                })
-            })
-            .optional()
-            .map_err(sqlite_err("query revision_at"))
         })
     }
 

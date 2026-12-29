@@ -23,7 +23,7 @@ pub use db::AsyncDb;
 pub use http::netguard;
 pub use http::{
     DEFAULT_MAX_MEDIA_BYTES, HttpClients, PublicFetchOutcome, PublicPage, fetch_media_limited,
-    read_bytes_limited, read_bytes_limited_for, resolve_mime_type, secret_eq, shared_tls_verifier,
+    read_bytes_limited, read_bytes_limited_for, resolve_mime_type, secret_eq,
 };
 use parking_lot::Mutex;
 pub use providers::deepseek::{DeepSeekBalance, DeepSeekBalanceInfo, DeepSeekClient};
@@ -31,7 +31,7 @@ pub use providers::gemini::GeminiClient;
 pub use providers::opencode::OpenCodeClient;
 pub use providers::openrouter::OpenRouterClient;
 pub use providers::{GenerateOutput, GenerateRequest, ProviderEvent, ProviderStream, Providers};
-use rb_core::{Request, Result};
+use rb_core::Result;
 use rb_store::Db;
 pub use stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
 pub use telemetry::{DailyUsageRollup, UsageSummary, UsageTelemetry};
@@ -183,12 +183,6 @@ impl Runtime {
         })
     }
 
-    /// Returns `true` if `req` is trusted local CLI or from a configured `ADMIN_USER_IDS` member.
-    #[must_use]
-    pub fn is_admin(&self, req: &Request) -> bool {
-        req.trusted_cli || self.cfg.server.is_admin(&req.qq)
-    }
-
     /// Returns `true` if `inv` is trusted local CLI or from a configured `ADMIN_USER_IDS` member.
     #[must_use]
     pub fn is_admin_inv(&self, inv: &rb_core::dsl::Invocation) -> bool {
@@ -202,12 +196,6 @@ impl Runtime {
         inv.trusted_cli
             || self.cfg.server.admin_user_ids.is_empty()
             || self.cfg.server.is_admin(&inv.qq)
-    }
-
-    /// Returns `true` when `user_id` is configured in `ADMIN_USER_IDS`.
-    #[must_use]
-    pub fn is_admin_user(&self, user_id: &str) -> bool {
-        self.cfg.server.is_admin(user_id)
     }
 
     /// Records a bot-created or detached Memos resource name in a bounded 256-entry ring buffer

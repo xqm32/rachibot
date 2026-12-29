@@ -105,17 +105,6 @@ impl<'a> RawNamespace<'a> {
         })
     }
 
-    /// Deletes all keys under `scope` in this namespace, returning deleted row count.
-    pub fn delete_scope(&self, scope: &str) -> Result<usize> {
-        self.db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(SQL_DELETE_SCOPE)
-                .map_err(sqlite_err("prepare plugin_kv delete_scope"))?;
-            stmt.execute(params![self.ns, scope])
-                .map_err(sqlite_err("plugin_kv delete_scope"))
-        })
-    }
-
     /// Lists up to 10,000 non-expired entries under `scope` ordered by key ascending.
     pub fn list_scope(&self, scope: &str, now_unix: i64) -> Result<Vec<PluginEntry>> {
         self.list_prefix(scope, "", 10_000, now_unix)
@@ -129,85 +118,31 @@ impl<'a> RawNamespace<'a> {
         limit: usize,
         now_unix: i64,
     ) -> Result<Vec<PluginEntry>> {
-        self.list_prefix_ordered(scope, prefix, limit, now_unix, false)
-    }
-
-    /// Lists non-expired entries under `(scope, prefix)` ordered by key descending up to `limit` (max 10,000).
-    pub fn list_prefix_desc(
-        &self,
-        scope: &str,
-        prefix: &str,
-        limit: usize,
-        now_unix: i64,
-    ) -> Result<Vec<PluginEntry>> {
-        self.list_prefix_ordered(scope, prefix, limit, now_unix, true)
-    }
-
-    fn list_prefix_ordered(
-        &self,
-        scope: &str,
-        prefix: &str,
-        limit: usize,
-        now_unix: i64,
-        desc: bool,
-    ) -> Result<Vec<PluginEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let capped = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
         self.db.with_read_conn(|conn| {
-            let (sql, bound) = match (prefix.is_empty(), desc) {
-                (true, false) => (SQL_LIST_SCOPE, None),
-                (true, true) => (
+            let (sql, bound) = if prefix.is_empty() {
+                (SQL_LIST_SCOPE, None)
+            } else if let Some(upper) = next_prefix_bound(prefix) {
+                (
                     "SELECT key, value, updated_at, expires_at
                      FROM plugin_kv
-                     WHERE ns = ?1 AND scope = ?2
-                       AND (expires_at IS NULL OR expires_at > ?3)
-                     ORDER BY key DESC LIMIT ?4",
+                     WHERE ns = ?1 AND scope = ?2 AND key >= ?3 AND key < ?4
+                       AND (expires_at IS NULL OR expires_at > ?5)
+                     ORDER BY key ASC LIMIT ?6",
+                    Some(upper),
+                )
+            } else {
+                (
+                    "SELECT key, value, updated_at, expires_at
+                     FROM plugin_kv
+                     WHERE ns = ?1 AND scope = ?2 AND key >= ?3
+                       AND (expires_at IS NULL OR expires_at > ?4)
+                     ORDER BY key ASC LIMIT ?5",
                     None,
-                ),
-                (false, false) => {
-                    if let Some(upper) = next_prefix_bound(prefix) {
-                        (
-                            "SELECT key, value, updated_at, expires_at
-                             FROM plugin_kv
-                             WHERE ns = ?1 AND scope = ?2 AND key >= ?3 AND key < ?4
-                               AND (expires_at IS NULL OR expires_at > ?5)
-                             ORDER BY key ASC LIMIT ?6",
-                            Some(upper),
-                        )
-                    } else {
-                        (
-                            "SELECT key, value, updated_at, expires_at
-                             FROM plugin_kv
-                             WHERE ns = ?1 AND scope = ?2 AND key >= ?3
-                               AND (expires_at IS NULL OR expires_at > ?4)
-                             ORDER BY key ASC LIMIT ?5",
-                            None,
-                        )
-                    }
-                }
-                (false, true) => {
-                    if let Some(upper) = next_prefix_bound(prefix) {
-                        (
-                            "SELECT key, value, updated_at, expires_at
-                             FROM plugin_kv
-                             WHERE ns = ?1 AND scope = ?2 AND key >= ?3 AND key < ?4
-                               AND (expires_at IS NULL OR expires_at > ?5)
-                             ORDER BY key DESC LIMIT ?6",
-                            Some(upper),
-                        )
-                    } else {
-                        (
-                            "SELECT key, value, updated_at, expires_at
-                             FROM plugin_kv
-                             WHERE ns = ?1 AND scope = ?2 AND key >= ?3
-                               AND (expires_at IS NULL OR expires_at > ?4)
-                             ORDER BY key DESC LIMIT ?5",
-                            None,
-                        )
-                    }
-                }
+                )
             };
             let mut stmt = conn
                 .prepare_cached(sql)
@@ -523,11 +458,6 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
     /// Deletes a single entry under `scope`.
     pub fn delete(&self, scope: &str, key: &str) -> Result<bool> {
         self.raw.delete(scope, key)
-    }
-
-    /// Deletes all entries under `scope`, returning the number of removed rows.
-    pub fn delete_scope(&self, scope: &str) -> Result<usize> {
-        self.raw.delete_scope(scope)
     }
 
     /// Lists and JSON-decodes all non-expired `(key, value)` pairs under `scope`.

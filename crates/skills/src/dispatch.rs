@@ -565,7 +565,9 @@ pub async fn complete_todo_callback(
         );
     }
 
-    rt.db
+    let telemetry = std::sync::Arc::clone(&rt.telemetry);
+    let res = rt
+        .db
         .write(move |db| {
             let loc = db
                 .prefs()
@@ -586,7 +588,11 @@ pub async fn complete_todo_callback(
                 rb_core::time::now_unix_secs(),
             )
         })
-        .await
+        .await;
+    if res.is_ok() {
+        telemetry.record_skill("todo");
+    }
+    res
 }
 
 #[cfg(test)]

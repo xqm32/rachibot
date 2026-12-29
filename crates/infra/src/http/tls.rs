@@ -1,7 +1,7 @@
 //! SSRF-hardened TLS certificate inspection handshake helper.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rb_core::{DomainError, Result};
@@ -78,11 +78,6 @@ impl ServerCertVerifier for InspectCertVerifier {
     }
 }
 
-fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-}
-
 /// Performs an SSRF-guarded TLS handshake against `host:port` (10s timeout) and returns metadata
 /// plus the raw leaf certificate DER for offline inspection.
 ///
@@ -90,15 +85,25 @@ fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
 /// return [`rb_core::ErrorKind::Unavailable`].
 pub async fn inspect_public_tls(host: &str, port: u16) -> Result<TlsInspection> {
     validate_public_port(port)?;
-    if let Ok(ip) = host.parse::<IpAddr>()
+    let trimmed = host.trim();
+    let normalized = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(trimmed);
+    let parsed_ip = normalized.parse::<IpAddr>().ok();
+    if let Some(ip) = parsed_ip
         && is_blocked_ip(ip)
     {
         return Err(DomainError::bad_input(
             "blocked private or reserved target address",
         ));
     }
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|_| DomainError::unavailable("invalid server name"))?;
+    let server_name = match parsed_ip {
+        Some(ip) => ServerName::IpAddress(ip.into()),
+        None => ServerName::try_from(normalized.to_string())
+            .map_err(|_| DomainError::unavailable("invalid server name"))?,
+    };
     let webpki = super::shared_tls_verifier()
         .ok_or_else(|| DomainError::internal("tls verifier init failed"))?;
     let trust_error = Arc::new(Mutex::new(None));
@@ -107,7 +112,7 @@ pub async fn inspect_public_tls(host: &str, port: u16) -> Result<TlsInspection> 
         trust_error: Arc::clone(&trust_error),
     });
     let mut tls_cfg =
-        rustls::ClientConfig::builder_with_provider(Arc::clone(shared_crypto_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::clone(super::shared_crypto_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|e| DomainError::internal(format!("tls protocol versions: {e}")))?
             .dangerous()
@@ -115,10 +120,10 @@ pub async fn inspect_public_tls(host: &str, port: u16) -> Result<TlsInspection> 
             .with_no_client_auth();
     tls_cfg.resumption = rustls::client::Resumption::disabled();
     let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let host_for_io = host.to_string();
+    let host_for_io = normalized.to_string();
 
     let io_future = async move {
-        let safe_addrs: Vec<SocketAddr> = if let Ok(ip) = host_for_io.parse::<IpAddr>() {
+        let safe_addrs: Vec<SocketAddr> = if let Some(ip) = parsed_ip {
             vec![SocketAddr::new(ip, port)]
         } else {
             resolve_public_socket_addrs(&host_for_io, port).await?
@@ -164,4 +169,25 @@ pub async fn inspect_public_tls(host: &str, port: u16) -> Result<TlsInspection> 
         leaf_cert_der: leaf.as_ref().to_vec(),
         trust_error: recorded_trust_err,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_core::ErrorKind;
+
+    #[tokio::test]
+    async fn inspect_public_tls_validates_ip_literals_brackets_and_ports() {
+        let ipv6_err = inspect_public_tls("[::1]", 443).await.unwrap_err();
+        assert_eq!(ipv6_err.kind(), ErrorKind::InvalidInput);
+
+        let ipv4_err = inspect_public_tls("127.0.0.1", 443).await.unwrap_err();
+        assert_eq!(ipv4_err.kind(), ErrorKind::InvalidInput);
+
+        let bracket_host_err = inspect_public_tls("[example.com]", 443).await.unwrap_err();
+        assert_eq!(bracket_host_err.kind(), ErrorKind::Unavailable);
+
+        let port_err = inspect_public_tls("example.com", 22).await.unwrap_err();
+        assert_eq!(port_err.kind(), ErrorKind::InvalidInput);
+    }
 }

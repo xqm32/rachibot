@@ -415,7 +415,8 @@ fn cmd_exec(
 
 fn cmd_serve_or_bot(cfg: Config, is_serve: bool) -> Result<()> {
     let otel_flush_budget = cfg.server.shutdown_budget().otel_flush;
-    let rt = build_tokio_runtime(cfg.server.tokio_worker_threads)?;
+    let rt = build_tokio_runtime(cfg.server.tokio_worker_threads)
+        .inspect_err(|err| eprintln!("{err}"))?;
     let res = rt.block_on(async move {
         let otel_guard = otel::init_tracing(&cfg.server, cfg.server.otel_enabled);
         log_config_warnings(&cfg.warnings);
@@ -515,6 +516,22 @@ async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) ->
     } else {
         budget.db_checkpoint
     };
+    let flush_budget = Duration::from_millis(250).min(db_budget);
+    if tokio::time::timeout(
+        flush_budget,
+        engine
+            .runtime()
+            .telemetry
+            .flush_to_db(engine.db(), rb_core::time::now_unix_secs()),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            timeout_ms = u64::try_from(flush_budget.as_millis()).unwrap_or(u64::MAX),
+            "post-drain telemetry flush timed out"
+        );
+    }
     if tokio::time::timeout(db_budget, engine.db().shutdown())
         .await
         .is_err()

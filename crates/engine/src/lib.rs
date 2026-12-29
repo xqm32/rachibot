@@ -53,6 +53,13 @@ fn surface_label(req: &Request) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOutcome {
+    Ok,
+    Err,
+    RateLimited,
+}
+
 struct TurnOutcomeGuard {
     metrics: Arc<Metrics>,
     telemetry: Arc<rb_infra::UsageTelemetry>,
@@ -68,14 +75,21 @@ impl TurnOutcomeGuard {
         }
     }
 
-    fn record(mut self, ok: bool) {
+    fn record(mut self, outcome: TurnOutcome) {
         self.finished = true;
-        if ok {
-            self.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-            self.telemetry.record_outcome("ok");
-        } else {
-            self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-            self.telemetry.record_outcome("err");
+        match outcome {
+            TurnOutcome::Ok => {
+                self.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_outcome("ok");
+            }
+            TurnOutcome::RateLimited => {
+                self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_outcome("rate_limited");
+            }
+            TurnOutcome::Err => {
+                self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_outcome("err");
+            }
         }
     }
 }
@@ -408,22 +422,30 @@ impl Engine {
         self.rt.telemetry.record_surface(surface_label(&req));
         let outcome =
             TurnOutcomeGuard::new(Arc::clone(&self.metrics), Arc::clone(&self.rt.telemetry));
-        let res = match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
-            Ok(TurnPreparation::Immediate(reply)) => Ok(reply),
-            Ok(TurnPreparation::Ai(plan)) => {
-                let deadlines = self.plan_timeouts(&plan);
-                race::execute_ai_with_race(
-                    Arc::clone(&self.rt),
-                    self.tasks.clone(),
-                    self.shutdown.clone(),
-                    plan,
-                    deadlines,
-                )
-                .await
-            }
-            Err(err) => Err(err),
-        };
-        outcome.record(res.is_ok());
+        let (res, res_outcome) =
+            match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
+                Ok(TurnPreparation::Immediate(reply)) => (Ok(reply), TurnOutcome::Ok),
+                Ok(TurnPreparation::RateLimited(err)) => (Err(err), TurnOutcome::RateLimited),
+                Ok(TurnPreparation::Ai(plan)) => {
+                    let deadlines = self.plan_timeouts(&plan);
+                    let out = race::execute_ai_with_race(
+                        Arc::clone(&self.rt),
+                        self.tasks.clone(),
+                        self.shutdown.clone(),
+                        plan,
+                        deadlines,
+                    )
+                    .await;
+                    let tag = if out.is_ok() {
+                        TurnOutcome::Ok
+                    } else {
+                        TurnOutcome::Err
+                    };
+                    (out, tag)
+                }
+                Err(err) => (Err(err), TurnOutcome::Err),
+            };
+        outcome.record(res_outcome);
         res
     }
 
@@ -493,11 +515,15 @@ impl Engine {
                 match prepared {
                     Ok(TurnPreparation::Immediate(reply)) => {
                         let _ = tx.send(Ok(TurnEvent::done(reply))).await;
-                        outcome.record(true);
+                        outcome.record(TurnOutcome::Ok);
+                    }
+                    Ok(TurnPreparation::RateLimited(err)) => {
+                        let _ = tx.send(Err(err)).await;
+                        outcome.record(TurnOutcome::RateLimited);
                     }
                     Err(err) => {
                         let _ = tx.send(Err(err)).await;
-                        outcome.record(false);
+                        outcome.record(TurnOutcome::Err);
                     }
                     Ok(TurnPreparation::Ai(plan)) => {
                         let deadlines = Self::resolve_plan_timeouts(
@@ -509,7 +535,11 @@ impl Engine {
                         let ok =
                             race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx)
                                 .await;
-                        outcome.record(ok);
+                        outcome.record(if ok {
+                            TurnOutcome::Ok
+                        } else {
+                            TurnOutcome::Err
+                        });
                     }
                 }
             },

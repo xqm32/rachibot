@@ -308,8 +308,8 @@ define_skills! {
     Usage    => "usage",    Session, Db,      async, core::ops::run_usage,    ["usage"] flags ["raw"],
         "查看当前会话 Token 与费用累计统计", "Show cumulative session token & cost stats";
 
-    Status   => "status",   Ops,     Db,      async, core::ops::run_status,   ["status"] flags ["raw", "stats"],
-        "查看运行时长、SQLite 状态与已启用能力", "Show runtime uptime, SQLite stats, and capabilities";
+    Status   => "status",   Ops,     Db,      async, core::ops::run_status,   ["status"] flags ["raw", "stats"] usage: "[#stats|#raw]",
+        "查看运行时长、SQLite 状态、能力与汇总统计（#stats / #raw）", "Show uptime, SQLite stats, capabilities & rollup stats (#stats / #raw)";
     Models   => "models",   Ops,     Network, async, core::ops::run_models,   ["models"] flags ["gemini", "deepseek", "price", "raw", "all"] explicit_only: true usage: "[#gemini|#deepseek|#price|#raw]",
         "列出可用上游模型列表（支持 #gemini / #deepseek / #price / #raw）", "List available models (#gemini / #deepseek / #price / #raw)";
     Credits  => "credits",  Ops,     Network, async, core::ops::run_credits,  ["credits"] flags ["deepseek", "raw"] explicit_only: true usage: "[#deepseek|#raw]",
@@ -324,7 +324,7 @@ define_skills! {
     Memo     => "memo",     Utility, Network, async, core::memo::run,         ["memo"] explicit_only: true usage: "<text>",
         "创建 Memos 笔记或查看回复中 Memos 的内容状态", "Create a Memos note or inspect a replied Memos link";
     MemoPoll => "memo_poll", Utility, Network, async, core::memo::run_poll,   ["m"] flags ["now"] explicit_only: true usage: "[memo_url]",
-        "轮询最近异步生成的 Memos 状态", "Poll latest pending async Memos status";
+        "轮询异步生成的 Memos 状态（支持 /xm、#now）", "Poll pending async Memos status (supports /xm, #now)";
     Links    => "links",    Utility, Network, async, core::links::run,        ["links"] tags ["links"] flags ["cheerio", "raw"] prefixed: true explicit_only: true usage: "[url]",
         "提取并抓取消息中网页/PDF 正文（支持 #links / #cheerio）", "Extract & fetch web/PDF links (#links / #cheerio)";
 
@@ -424,7 +424,7 @@ define_skills! {
 }
 
 fn rank_autocomplete_candidates(
-    candidates: Vec<(String, String)>,
+    candidates: Vec<(String, String, &'static [&'static str])>,
     query: &str,
     limit: usize,
 ) -> Vec<(String, String)> {
@@ -435,16 +435,25 @@ fn rank_autocomplete_candidates(
     let needle = query.trim().to_ascii_lowercase();
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
-    for (label, value) in candidates {
+    for (label, value, triggers) in candidates {
         if needle.is_empty() {
             prefix.push((label, value));
             continue;
         }
         let val_lower = value.to_ascii_lowercase();
         let lbl_lower = label.to_ascii_lowercase();
-        if val_lower.starts_with(&needle) {
+        if val_lower.starts_with(&needle)
+            || triggers
+                .iter()
+                .any(|t| t.to_ascii_lowercase().starts_with(&needle))
+        {
             prefix.push((label, value));
-        } else if val_lower.contains(&needle) || lbl_lower.contains(&needle) {
+        } else if val_lower.contains(&needle)
+            || lbl_lower.contains(&needle)
+            || triggers
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&needle))
+        {
             contains.push((label, value));
         }
     }
@@ -460,23 +469,32 @@ pub fn autocomplete_help_topics(
     locale: Locale,
     limit: usize,
 ) -> Vec<(String, String)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut candidates = Vec::with_capacity(1 + SkillCategory::ALL.len() + SkillId::ALL.len());
     let full_label = match locale {
         Locale::Zh => "full — 完整手册",
         Locale::En => "full — Full manual",
     };
-    candidates.push((full_label.to_string(), "full".to_string()));
+    candidates.push((full_label.to_string(), "full".to_string(), &[][..]));
     for &cat in SkillCategory::ALL {
         let slug = cat.slug();
-        candidates.push((format!("{slug} — {}", cat.label(locale)), slug.to_string()));
+        candidates.push((
+            format!("{slug} — {}", cat.label(locale)),
+            slug.to_string(),
+            &[][..],
+        ));
     }
     for &skill in SkillId::ALL {
-        let Some(&trigger) = skill.triggers().first() else {
+        let triggers = skill.triggers();
+        let Some(&trigger) = triggers.first() else {
             continue;
         };
         candidates.push((
             format!("{trigger} — {}", skill.summary(locale)),
             trigger.to_string(),
+            triggers,
         ));
     }
     rank_autocomplete_candidates(candidates, query, limit)
@@ -489,14 +507,19 @@ pub fn autocomplete_skill_commands(
     locale: Locale,
     limit: usize,
 ) -> Vec<(String, String)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut candidates = Vec::with_capacity(SkillId::ALL.len());
     for &skill in SkillId::ALL {
-        let Some(&trigger) = skill.triggers().first() else {
+        let triggers = skill.triggers();
+        let Some(&trigger) = triggers.first() else {
             continue;
         };
         candidates.push((
             format!("{trigger} — {}", skill.summary(locale)),
             trigger.to_string(),
+            triggers,
         ));
     }
     rank_autocomplete_candidates(candidates, query, limit)
@@ -577,6 +600,9 @@ mod tests {
 
     #[test]
     fn autocomplete_helpers_rank_prefix_first_and_cap_at_25() {
+        assert_eq!(autocomplete_help_topics("st", Locale::En, 0), []);
+        assert_eq!(autocomplete_skill_commands("to", Locale::Zh, 0), []);
+
         let all_help = autocomplete_help_topics("", Locale::En, 100);
         assert_eq!(all_help.len(), 25);
         assert_eq!(all_help[0].1, "full");
@@ -588,5 +614,11 @@ mod tests {
         let cmds_to = autocomplete_skill_commands("to", Locale::Zh, 10);
         assert_eq!(cmds_to[0].1, "todo");
         assert!(cmds_to.len() <= 10);
+
+        // Secondary trigger resolves to the canonical primary trigger once.
+        let cmds_cert = autocomplete_skill_commands("cert", Locale::En, 10);
+        assert_eq!(cmds_cert.iter().filter(|(_, v)| v == "tls").count(), 1);
+        let cmds_dns = autocomplete_help_topics("dns", Locale::En, 10);
+        assert_eq!(cmds_dns.iter().filter(|(_, v)| v == "resolve").count(), 1);
     }
 }

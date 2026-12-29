@@ -301,11 +301,6 @@ impl HttpClients {
                 HTTP_TEXT.get(loc).media_url_invalid
             })
         })?;
-        self.public_post_url(parsed)
-    }
-
-    /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on the `public` pool.
-    pub fn public_post_url(&self, parsed: Url) -> Result<reqwest::RequestBuilder> {
         validate_public_url(&parsed).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 HTTP_TEXT.get(loc).media_url_blocked
@@ -326,16 +321,6 @@ impl HttpClients {
                 HTTP_TEXT.get(loc).media_url_invalid
             })
         })?;
-        self.public_post_url_timeout(parsed, timeout)
-    }
-
-    /// Validates a parsed untrusted URL against SSRF rules and constructs a `POST` builder on
-    /// the `public` pool with an explicit per-request timeout override.
-    pub fn public_post_url_timeout(
-        &self,
-        parsed: Url,
-        timeout: Duration,
-    ) -> Result<reqwest::RequestBuilder> {
         validate_public_url(&parsed).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 HTTP_TEXT.get(loc).media_url_blocked
@@ -485,15 +470,19 @@ fn shared_root_store() -> &'static Arc<rustls::RootCertStore> {
     })
 }
 
+pub(super) fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
 /// Returns a cached process-wide `WebPkiServerVerifier` backed by `webpki-roots` and `aws-lc-rs`.
-pub fn shared_tls_verifier() -> Option<&'static Arc<rustls::client::WebPkiServerVerifier>> {
+pub(super) fn shared_tls_verifier() -> Option<&'static Arc<rustls::client::WebPkiServerVerifier>> {
     static VERIFIER: OnceLock<Option<Arc<rustls::client::WebPkiServerVerifier>>> = OnceLock::new();
     VERIFIER
         .get_or_init(|| {
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             rustls::client::WebPkiServerVerifier::builder_with_provider(
                 Arc::clone(shared_root_store()),
-                provider,
+                Arc::clone(shared_crypto_provider()),
             )
             .build()
             .ok()
@@ -507,15 +496,15 @@ pub fn shared_tls_config() -> &'static Arc<rustls::ClientConfig> {
     static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     TLS_CFG.get_or_init(|| {
         let roots = shared_root_store().as_ref().clone();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = match rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-        {
-            Ok(b) => b.with_root_certificates(roots).with_no_client_auth(),
-            Err(_) => rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        };
+        let mut cfg =
+            match rustls::ClientConfig::builder_with_provider(Arc::clone(shared_crypto_provider()))
+                .with_safe_default_protocol_versions()
+            {
+                Ok(b) => b.with_root_certificates(roots).with_no_client_auth(),
+                Err(_) => rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            };
         cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
         Arc::new(cfg)
     })
@@ -668,17 +657,7 @@ pub async fn send_json<T: DeserializeOwned>(
     req: reqwest::RequestBuilder,
     max_bytes: usize,
 ) -> Result<T> {
-    send_json_with_idle(service, req, max_bytes, CHUNK_IDLE_TIMEOUT).await
-}
-
-/// Executes `req` via [`send_bytes_with_idle`] and JSON-decodes `T` with unified error localization.
-pub async fn send_json_with_idle<T: DeserializeOwned>(
-    service: &str,
-    req: reqwest::RequestBuilder,
-    max_bytes: usize,
-    idle_timeout: Duration,
-) -> Result<T> {
-    let bytes = send_bytes_with_idle(service, req, max_bytes, idle_timeout).await?;
+    let bytes = send_bytes_with_idle(service, req, max_bytes, CHUNK_IDLE_TIMEOUT).await?;
     serde_json::from_slice(&bytes).map_err(|e| map_decode_error(service, e))
 }
 

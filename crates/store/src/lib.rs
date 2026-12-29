@@ -885,38 +885,31 @@ mod tests {
         assert_eq!(revs[49].value, "v49");
         assert_eq!(entries.revision_count(EntryKind::Kv, "k").unwrap(), 50);
 
-        let latest = entries.latest_revisions(EntryKind::Kv, "k", 5).unwrap();
+        let (latest_total, latest) = entries
+            .latest_revisions_snapshot(EntryKind::Kv, "k", 5)
+            .unwrap();
+        assert_eq!(latest_total, 50);
         assert_eq!(latest.len(), 5);
         assert_eq!(latest[0].value, "v49");
         assert_eq!(latest[4].value, "v45");
 
-        assert!(
-            entries
-                .revision_at(EntryKind::Kv, "k", 0)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            entries.revision_snapshot_at(EntryKind::Kv, "k", 0).unwrap(),
+            (50, None)
         );
+        let (t1, r1) = entries.revision_snapshot_at(EntryKind::Kv, "k", 1).unwrap();
+        assert_eq!(t1, 50);
+        assert_eq!(r1.unwrap().value, "v0");
+        let (t50, r50) = entries
+            .revision_snapshot_at(EntryKind::Kv, "k", 50)
+            .unwrap();
+        assert_eq!(t50, 50);
+        assert_eq!(r50.unwrap().value, "v49");
         assert_eq!(
             entries
-                .revision_at(EntryKind::Kv, "k", 1)
-                .unwrap()
-                .unwrap()
-                .value,
-            "v0"
-        );
-        assert_eq!(
-            entries
-                .revision_at(EntryKind::Kv, "k", 50)
-                .unwrap()
-                .unwrap()
-                .value,
-            "v49"
-        );
-        assert!(
-            entries
-                .revision_at(EntryKind::Kv, "k", 51)
-                .unwrap()
-                .is_none()
+                .revision_snapshot_at(EntryKind::Kv, "k", 51)
+                .unwrap(),
+            (50, None)
         );
 
         entries.set(EntryKind::Alias, "fast", "g", "u1", 1).unwrap();
@@ -1060,9 +1053,23 @@ mod tests {
             role: Role::User,
             parts: [Part::text("hi")].into_iter().collect(),
         }];
-        db.sessions()
-            .persist_turn_state(sess, None, Some(&turn), 4000, "m", &u_bad, 4000, 2300)
-            .unwrap();
+        let serialized = crate::SessionsRepo::prepare_turn_json(&turn).unwrap();
+        let epoch = db.sessions().clear_epoch(sess);
+        assert!(
+            db.sessions()
+                .persist_turn_state_json_guarded(
+                    sess,
+                    epoch,
+                    None,
+                    serialized.as_deref(),
+                    4000,
+                    "m",
+                    &u_bad,
+                    4000,
+                    2300,
+                )
+                .unwrap()
+        );
         let st_after = db.sessions().get_usage(sess, 2400).unwrap().unwrap();
         assert_eq!(st_after.total_calls, 2);
         assert!(st_after.last_cost.is_none());

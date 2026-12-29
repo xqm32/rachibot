@@ -154,23 +154,6 @@ impl AsyncDb {
         self.read(move |db| db.entries().get(kind, &owned)).await
     }
 
-    /// Reads multiple entries in order using the coherent cache, falling back to one SQLite pass on miss.
-    pub async fn get_entries_batch(
-        &self,
-        kind: rb_store::EntryKind,
-        names: &[&str],
-    ) -> Result<Vec<Option<String>>> {
-        if let Some(hits) = self.get_entries_batch_cached(kind, names) {
-            return Ok(hits);
-        }
-        let owned: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
-        self.read(move |db| {
-            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            db.entries().get_batch(kind, &refs)
-        })
-        .await
-    }
-
     /// Resolves an alias chain using the coherent cache, falling back to a SQLite snapshot on miss.
     pub async fn resolve_alias(
         &self,
@@ -219,15 +202,6 @@ impl AsyncDb {
                 .map(str::to_string))
         })
         .await
-    }
-
-    /// Synchronous shutdown fallback when no Tokio runtime is available.
-    pub fn sync_shutdown(&self) {
-        self.read_gate.close();
-        self.write_gate.close();
-        if let Err(err) = self.db.shutdown_checked() {
-            tracing::warn!(error = %err, "sync db shutdown checkpoint returned error");
-        }
     }
 
     /// Returns a reference to the underlying synchronous [`Db`] handle (tests only).

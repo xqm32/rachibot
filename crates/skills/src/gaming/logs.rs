@@ -614,17 +614,6 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     all_logs.truncate(if ctx.has_tag("all") { 50 } else { 5 });
 
     let keys: Vec<String> = all_logs.iter().map(|(o, _)| o.key.clone()).collect();
-    let batch_token = generate_batch_token();
-    let batch_key = format!("b:{batch_token}");
-    let (scope, now) = (ctx.group_scope(), ctx.now_unix);
-    ctx.db()
-        .write(move |db| {
-            let ns = db.namespace::<Vec<String>>("logs");
-            let exp = Some(now.saturating_add(3600));
-            ns.set_with_ttl(&scope, "latest", &keys, now, exp)?;
-            ns.set_with_ttl(&scope, &batch_key, &keys, now, exp)
-        })
-        .await?;
 
     let show_decks = super::tcg_deck::wants_decks(ctx);
     let catalog = if show_decks {
@@ -750,6 +739,17 @@ pub(crate) async fn run_logs(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !any_ok && let Some(err) = first_err {
         return Err(err);
     }
+    let batch_token = generate_batch_token();
+    let batch_key = format!("b:{batch_token}");
+    let (scope, now) = (ctx.group_scope(), ctx.now_unix);
+    ctx.db()
+        .write(move |db| {
+            let ns = db.namespace::<Vec<String>>("logs");
+            let exp = Some(now.saturating_add(3600));
+            ns.set_with_ttl(&scope, "latest", &keys, now, exp)?;
+            ns.set_with_ttl(&scope, &batch_key, &keys, now, exp)
+        })
+        .await?;
     indexed_rows.sort_by_key(|(idx, _)| *idx);
     let count = indexed_rows.len();
     let mut body = indexed_rows

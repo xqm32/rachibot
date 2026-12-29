@@ -106,6 +106,7 @@ pub struct UsageSummary {
 #[derive(Debug, Default)]
 pub struct UsageTelemetry {
     pending: Mutex<UsageBuckets>,
+    io_lock: tokio::sync::Mutex<()>,
 }
 
 impl UsageTelemetry {
@@ -139,6 +140,7 @@ impl UsageTelemetry {
     ///
     /// Restores the delta back into memory if the SQLite write fails.
     pub async fn flush_to_db(&self, db: &AsyncDb, now_unix: i64) -> Result<()> {
+        let _io = self.io_lock.lock().await;
         let delta = {
             let mut guard = self.pending.lock();
             if guard.is_empty() {
@@ -179,6 +181,7 @@ impl UsageTelemetry {
         now_unix: i64,
         days: usize,
     ) -> Result<UsageSummary> {
+        let _io = self.io_lock.lock().await;
         let window_days = days.clamp(1, MAX_WINDOW_DAYS);
         let back_days = i64::try_from(window_days.saturating_sub(1)).unwrap_or(0);
         let cutoff = format_utc_date(now_unix.saturating_sub(back_days.saturating_mul(86_400)));
@@ -218,11 +221,6 @@ impl UsageTelemetry {
             merge_string_from_static(&mut summary.outcomes, &pending.outcomes);
         }
         Ok(summary)
-    }
-
-    #[cfg(test)]
-    fn restore_delta(&self, delta: &UsageBuckets) {
-        self.pending.lock().merge_from(delta);
     }
 }
 
@@ -275,11 +273,15 @@ mod tests {
         assert_eq!(summary.outcomes.get("ok"), Some(&2));
         assert_eq!(summary.outcomes.get("rate_limited"), Some(&1));
 
-        // Verify restore_delta helper preserves counts.
-        let mut extra = UsageBuckets::default();
-        inc_static(&mut extra.skills, "calc");
-        tel.restore_delta(&extra);
+        // Failing flush against a shut-down AsyncDb restores pending deltas intact.
+        let closed_db = AsyncDb::new(Db::open_in_memory().unwrap());
+        closed_db.shutdown().await;
+        tel.record_skill("calc");
+        assert!(tel.flush_to_db(&closed_db, day_0 + 120).await.is_err());
+
         let summary2 = tel.read_summary(&db, day_0 + 120, 30).await.unwrap();
+        assert_eq!(summary2.surfaces.get("discord"), Some(&1));
+        assert_eq!(summary2.outcomes.get("rate_limited"), Some(&1));
         assert_eq!(summary2.skills.get("calc"), Some(&1));
     }
 }

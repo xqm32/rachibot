@@ -340,10 +340,20 @@ fn parse_x509_der(der: &[u8]) -> Option<X509Info> {
             {
                 while let Some((st, sval, srest)) = der_tlv(san_seq) {
                     san_seq = srest;
-                    if st == 0x82
-                        && let Ok(dns) = std::str::from_utf8(sval)
-                    {
-                        info.sans.push(dns.to_string());
+                    match st {
+                        0x82 => {
+                            if let Ok(dns) = std::str::from_utf8(sval) {
+                                info.sans.push(dns.to_string());
+                            }
+                        }
+                        0x87 => {
+                            if let Ok(octets) = <[u8; 4]>::try_from(sval) {
+                                info.sans.push(std::net::Ipv4Addr::from(octets).to_string());
+                            } else if let Ok(octets) = <[u8; 16]>::try_from(sval) {
+                                info.sans.push(std::net::Ipv6Addr::from(octets).to_string());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -356,8 +366,17 @@ fn parse_x509_der(der: &[u8]) -> Option<X509Info> {
 mod tests {
     use super::*;
 
+    fn der_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + body.len());
+        out.push(tag);
+        assert!(body.len() < 128, "test helper expects short DER lengths");
+        out.push(u8::try_from(body.len()).unwrap());
+        out.extend_from_slice(body);
+        out
+    }
+
     #[test]
-    fn parse_tls_targets_der_time_and_shared_verifier() {
+    fn parse_tls_targets_der_time_and_ip_sans() {
         assert_eq!(
             parse_tls_target("https://example.com:8443/path"),
             Some(("example.com".to_string(), 8443))
@@ -385,6 +404,32 @@ mod tests {
         assert!(rb_infra::http::netguard::validate_public_port(22).is_err());
         assert!(rb_infra::http::netguard::validate_public_port(3306).is_err());
         assert!(rb_infra::http::netguard::validate_public_port(443).is_ok());
-        assert!(rb_infra::shared_tls_verifier().is_some());
+
+        let mut san_items = Vec::new();
+        san_items.extend(der_wrap(0x82, b"example.com"));
+        san_items.extend(der_wrap(0x87, &[1, 1, 1, 1]));
+        san_items.extend(der_wrap(
+            0x87,
+            &std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111).octets(),
+        ));
+        let mut ext_body = der_wrap(0x06, &[0x55, 0x1D, 0x11]);
+        ext_body.extend(der_wrap(0x04, &der_wrap(0x30, &san_items)));
+        let exts_field = der_wrap(0xA3, &der_wrap(0x30, &der_wrap(0x30, &ext_body)));
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend(der_wrap(0x02, &[1])); // serial
+        tbs_body.extend(der_wrap(0x30, &[])); // sig alg
+        tbs_body.extend(der_wrap(0x30, &[])); // issuer
+        let mut validity = der_wrap(0x17, b"260101000000Z");
+        validity.extend(der_wrap(0x17, b"270101000000Z"));
+        tbs_body.extend(der_wrap(0x30, &validity));
+        tbs_body.extend(der_wrap(0x30, &[])); // subject
+        tbs_body.extend(exts_field);
+        let cert = der_wrap(0x30, &der_wrap(0x30, &tbs_body));
+        let parsed = parse_x509_der(&cert).unwrap();
+        assert_eq!(
+            parsed.sans,
+            vec!["example.com", "1.1.1.1", "2606:4700:4700::1111"]
+        );
     }
 }

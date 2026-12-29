@@ -153,39 +153,6 @@ impl<'a> SessionsRepo<'a> {
         serialize_turn(turn)
     }
 
-    /// Atomically persists optional explicit context length, pre-serialized turn JSON, and usage stats.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "atomic turn-state persistence API mirrors SQLite columns"
-    )]
-    pub fn persist_turn_state_json(
-        &self,
-        session: SessionKey<'_>,
-        explicit_len: Option<u8>,
-        serialized_turn: Option<&str>,
-        context_expires_at: i64,
-        model_id: &str,
-        usage: &Usage,
-        usage_expires_at: i64,
-        now_unix: i64,
-    ) -> Result<()> {
-        self.db.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err("begin persist_turn_state"))?;
-            if let Some(len) = explicit_len {
-                crate::prefs::upsert_context_len_tx(&tx, session.qq, session.pref_scope(), len)?;
-            }
-            if let Some(messages_json) = serialized_turn {
-                append_turn_tx(&tx, session, messages_json, context_expires_at, now_unix)?;
-            }
-            record_usage_conn(&tx, session, model_id, usage, usage_expires_at, now_unix)?;
-            tx.commit()
-                .map_err(sqlite_err("commit persist_turn_state"))?;
-            Ok(())
-        })
-    }
-
     /// Atomically persists turn state only if `session` was not cleared since `expected_clear_epoch`.
     /// Usage metrics are always recorded even if history resurrection was skipped.
     #[allow(
@@ -227,39 +194,6 @@ impl<'a> SessionsRepo<'a> {
                 .map_err(sqlite_err("commit persist_turn_state_guarded"))?;
             Ok(!stale)
         })
-    }
-
-    /// Atomically persists optional explicit context length, conversation turn, and usage stats
-    /// in a single `BEGIN IMMEDIATE` transaction (pre-serializing JSON before locking SQLite).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "atomic turn-state persistence API mirrors SQLite columns"
-    )]
-    pub fn persist_turn_state(
-        &self,
-        session: SessionKey<'_>,
-        explicit_len: Option<u8>,
-        turn: Option<&[Message]>,
-        context_expires_at: i64,
-        model_id: &str,
-        usage: &Usage,
-        usage_expires_at: i64,
-        now_unix: i64,
-    ) -> Result<()> {
-        let serialized_turn = match turn {
-            Some(msgs) => serialize_turn(msgs)?,
-            None => None,
-        };
-        self.persist_turn_state_json(
-            session,
-            explicit_len,
-            serialized_turn.as_deref(),
-            context_expires_at,
-            model_id,
-            usage,
-            usage_expires_at,
-            now_unix,
-        )
     }
 
     /// Reads non-expired typed usage stats for `session`.

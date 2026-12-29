@@ -56,6 +56,7 @@ locale_text!(pub(crate) PREPARE_TEXT (PrepareText) => {
 pub(crate) enum TurnPreparation {
     Immediate(Reply),
     Ai(ExecutionPlan),
+    RateLimited(DomainError),
 }
 
 pub(crate) async fn prepare_turn(
@@ -66,13 +67,14 @@ pub(crate) async fn prepare_turn(
 ) -> Result<TurnPreparation> {
     if !guards.limiter.allow(&req.qq) {
         metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
-        rt.telemetry.record_outcome("rate_limited");
         let raw_loc =
             peek_raw_header_locale(&req.msg).unwrap_or_else(|| req.surface.default_locale());
-        return Err(DomainError::i18n(ErrorKind::RateLimited, |loc| {
-            PREPARE_TEXT.get(loc).rate_limited
-        })
-        .with_locale(raw_loc));
+        return Ok(TurnPreparation::RateLimited(
+            DomainError::i18n(ErrorKind::RateLimited, |loc| {
+                PREPARE_TEXT.get(loc).rate_limited
+            })
+            .with_locale(raw_loc),
+        ));
     }
 
     let default_loc = req.surface.default_locale();
