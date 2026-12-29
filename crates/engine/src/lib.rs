@@ -292,6 +292,38 @@ impl Engine {
         Ok(resolved.target_spec)
     }
 
+    /// Lists up to `limit` saved model aliases matching `prefix` as `(name, target)` pairs.
+    pub async fn list_aliases(&self, prefix: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let p = prefix.to_string();
+        self.rt
+            .db
+            .read(move |db| {
+                Ok(db
+                    .entries()
+                    .list(rb_store::EntryKind::Alias, &p, limit)?
+                    .into_iter()
+                    .map(|e| (e.name, e.value))
+                    .collect())
+            })
+            .await
+    }
+
+    /// Lists up to `limit` saved `#prompt` preset names matching `prefix`.
+    pub async fn list_prompts(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        let p = prefix.to_string();
+        self.rt
+            .db
+            .read(move |db| {
+                Ok(db
+                    .entries()
+                    .list(rb_store::EntryKind::Prompt, &p, limit)?
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect())
+            })
+            .await
+    }
+
     /// Spawns a periodic background janitor pruning expired SQLite rows and in-memory guards,
     /// flushing zero-PII telemetry rollups, and emitting an hourly metrics summary when non-idle.
     pub fn start_janitor(&self, cancel: CancellationToken) {

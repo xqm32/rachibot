@@ -46,6 +46,15 @@ pub enum DiscordCommand {
         user_name: String,
         custom_id: String,
     },
+    Autocomplete {
+        interaction_id: String,
+        token: String,
+        command: String,
+        option: String,
+        focused_value: String,
+        qq: String,
+        group: String,
+    },
 }
 
 fn display_name(user: &DcUser, member: Option<&DcMember>) -> String {
@@ -389,8 +398,49 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
     let data = inter.data.as_ref()?;
 
     match inter.kind {
-        // Application Command (Slash Command)
+        // Application Command (Slash Command or Message Context Menu)
         2 => {
+            if data.cmd_type == 3 {
+                let target_id = data.target_id.as_deref()?;
+                let target_msg = data.resolved.as_ref()?.messages.get(target_id)?;
+                let ref_text = target_msg.content.clone();
+                let ref_author = display_name(&target_msg.author, target_msg.member.as_ref());
+                let attachment = pick_attachment(target_msg);
+                let msg = match data.name.as_str() {
+                    "Ask Rachibot" => {
+                        if ref_text.trim().is_empty() {
+                            "Please describe or analyze the attached file.".to_string()
+                        } else {
+                            "Please explain or respond to the referenced message.".to_string()
+                        }
+                    }
+                    "Add to Todo" => {
+                        let trimmed = ref_text.trim();
+                        if trimmed.is_empty() {
+                            "todo add".to_string()
+                        } else {
+                            format!("todo add {trimmed}")
+                        }
+                    }
+                    _ => return None,
+                };
+                return Some(DiscordCommand::SlashX {
+                    interaction_id: inter.id.clone(),
+                    token: inter.token.clone(),
+                    channel_id: channel_id.to_string(),
+                    req: Request {
+                        qq: user_qq(&actor.id),
+                        user_name: actor_name,
+                        group: channel_group(inter.guild_id.as_deref(), channel_id),
+                        surface: Surface::Discord,
+                        msg,
+                        ref_text,
+                        ref_author,
+                        ..Default::default()
+                    },
+                    attachment,
+                });
+            }
             let cmd = data.name.to_ascii_lowercase();
             if cmd == "7s" || cmd == "card" {
                 let raw_query = option_string(inter, "query");
@@ -457,6 +507,34 @@ pub fn parse_interaction(inter: &DcInteraction) -> Option<DiscordCommand> {
                 user_id: actor.id.clone(),
                 user_name: actor_name,
                 custom_id: data.custom_id.clone(),
+            })
+        }
+        // Application Command Autocomplete
+        4 => {
+            let opt = data
+                .options
+                .iter()
+                .find(|o| o.focused)
+                .or_else(|| data.options.first());
+            let (option, focused_value) = match opt {
+                Some(o) => (
+                    o.name.clone(),
+                    o.value
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            Some(DiscordCommand::Autocomplete {
+                interaction_id: inter.id.clone(),
+                token: inter.token.clone(),
+                command: data.name.to_ascii_lowercase(),
+                option,
+                focused_value,
+                qq: user_qq(&actor.id),
+                group: channel_group(inter.guild_id.as_deref(), channel_id),
             })
         }
         _ => None,
@@ -586,6 +664,7 @@ mod tests {
                 options: vec![DcCommandOption {
                     name: "input".to_string(),
                     value: Some(serde_json::Value::String("add buy milk".to_string())),
+                    focused: false,
                 }],
                 ..Default::default()
             }),
@@ -696,6 +775,7 @@ mod tests {
                 options: vec![DcCommandOption {
                     name: opt_name.to_string(),
                     value: Some(serde_json::Value::String(val.to_string())),
+                    focused: false,
                 }],
                 ..Default::default()
             }),
@@ -810,14 +890,17 @@ mod tests {
                     DcCommandOption {
                         name: "input".to_string(),
                         value: Some(serde_json::Value::String("describe".to_string())),
+                        focused: false,
                     },
                     DcCommandOption {
                         name: "file".to_string(),
                         value: Some(serde_json::Value::String("att1".to_string())),
+                        focused: false,
                     },
                 ],
                 resolved: Some(crate::discord::types::DcResolvedData {
                     attachments: att_map,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -875,5 +958,126 @@ mod tests {
             DiscordCommand::MessageX { req, .. } => assert!(req.conversational),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_context_menus_and_autocomplete() {
+        let mut messages = std::collections::HashMap::new();
+        messages.insert(
+            "m42".to_string(),
+            DcMessage {
+                id: "m42".to_string(),
+                author: DcUser {
+                    id: "u9".to_string(),
+                    username: "bob".to_string(),
+                    ..Default::default()
+                },
+                content: "buy coffee beans".to_string(),
+                attachments: vec![DcAttachment {
+                    id: "a1".to_string(),
+                    filename: "shot.png".to_string(),
+                    content_type: Some("image/png".to_string()),
+                    size: 50,
+                    url: "https://cdn.discordapp.com/attachments/1/shot.png".to_string(),
+                }],
+                ..Default::default()
+            },
+        );
+        let ask = DcInteraction {
+            id: "cm1".to_string(),
+            kind: 2,
+            token: "t1".to_string(),
+            channel_id: Some("ch1".to_string()),
+            user: Some(DcUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            }),
+            data: Some(DcInteractionData {
+                name: "Ask Rachibot".to_string(),
+                cmd_type: 3,
+                target_id: Some("m42".to_string()),
+                resolved: Some(crate::discord::types::DcResolvedData {
+                    messages: messages.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match parse_interaction(&ask).unwrap() {
+            DiscordCommand::SlashX {
+                req, attachment, ..
+            } => {
+                assert_eq!(req.ref_text, "buy coffee beans");
+                assert_eq!(req.ref_author, "bob");
+                assert_ne!(req.msg, "");
+                assert!(attachment.is_some());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let todo = DcInteraction {
+            id: "cm2".to_string(),
+            data: Some(DcInteractionData {
+                name: "Add to Todo".to_string(),
+                cmd_type: 3,
+                target_id: Some("m42".to_string()),
+                resolved: Some(crate::discord::types::DcResolvedData {
+                    messages,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..ask
+        };
+        match parse_interaction(&todo).unwrap() {
+            DiscordCommand::SlashX { req, .. } => {
+                assert_eq!(req.msg, "todo add buy coffee beans");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let ac = DcInteraction {
+            id: "ac1".to_string(),
+            kind: 4,
+            token: "t2".to_string(),
+            channel_id: Some("ch1".to_string()),
+            guild_id: Some("g1".to_string()),
+            user: Some(DcUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            }),
+            data: Some(DcInteractionData {
+                name: "x".to_string(),
+                options: vec![
+                    DcCommandOption {
+                        name: "file".to_string(),
+                        value: None,
+                        focused: false,
+                    },
+                    DcCommandOption {
+                        name: "input".to_string(),
+                        value: Some(serde_json::Value::String("/g".to_string())),
+                        focused: true,
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_interaction(&ac),
+            Some(DiscordCommand::Autocomplete {
+                interaction_id: "ac1".to_string(),
+                token: "t2".to_string(),
+                command: "x".to_string(),
+                option: "input".to_string(),
+                focused_value: "/g".to_string(),
+                qq: "dc_u1".to_string(),
+                group: "dc_ch1".to_string(),
+            })
+        );
     }
 }

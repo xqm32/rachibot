@@ -30,4 +30,6 @@ pub use dispatch::{
     enrich_inline_context, inspect_bare_context, intercept_turn, is_known_command,
     lookup_trigger_for_message,
 };
-pub use registry::{IoKind, SkillCategory, SkillId};
+pub use registry::{
+    IoKind, SkillCategory, SkillId, autocomplete_help_topics, autocomplete_skill_commands,
+};

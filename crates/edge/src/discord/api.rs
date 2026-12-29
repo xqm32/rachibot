@@ -197,96 +197,10 @@ impl DiscordApi {
         Ok(resp)
     }
 
-    /// Registers global Discord Slash Commands (`/x`, `/todo`, `/vote`, `/card`, `/7s`, `/help`).
+    /// Registers global Discord Slash Commands (`/x`, `/todo`, `/vote`, `/card`, `/7s`, `/help`)
+    /// and Message Context Menus (`Ask Rachibot`, `Add to Todo`) across guild, bot DM, and private channels.
     pub async fn register_global_commands(&self, app_id: &str) -> Result<()> {
-        let commands = serde_json::json!([
-            {
-                "name": "x",
-                "description": "AI chat or skill command (e.g. /g hello, news, match)",
-                "type": 1,
-                "options": [
-                    {
-                        "name": "input",
-                        "description": "DSL route, prompt, or command arguments",
-                        "type": 3,
-                        "required": false
-                    },
-                    {
-                        "name": "file",
-                        "description": "Optional image or PDF attachment",
-                        "type": 11,
-                        "required": false
-                    }
-                ]
-            },
-            {
-                "name": "todo",
-                "description": "View or manage todos in natural language",
-                "type": 1,
-                "options": [
-                    {
-                        "name": "input",
-                        "description": "Leave empty to view board, or enter natural language request",
-                        "type": 3,
-                        "required": false
-                    },
-                    {
-                        "name": "file",
-                        "description": "Optional image or PDF attachment",
-                        "type": 11,
-                        "required": false
-                    }
-                ]
-            },
-            {
-                "name": "vote",
-                "description": "Start, inspect, vote on, or close a group poll",
-                "type": 1,
-                "options": [{
-                    "name": "input",
-                    "description": "topic | opt1 | opt2, option number, or close",
-                    "type": 3,
-                    "required": false
-                }]
-            },
-            {
-                "name": "card",
-                "description": "Lookup Genius Invokation TCG card (EN)",
-                "type": 1,
-                "options": [{
-                    "name": "query",
-                    "description": "Card name",
-                    "type": 3,
-                    "required": true
-                }]
-            },
-            {
-                "name": "7s",
-                "description": "Lookup Genius Invokation TCG card (ZH)",
-                "type": 1,
-                "options": [{
-                    "name": "query",
-                    "description": "Card name (ZH)",
-                    "description_localizations": {
-                        "zh-CN": "卡牌名称",
-                        "zh-TW": "卡牌名稱"
-                    },
-                    "type": 3,
-                    "required": true
-                }]
-            },
-            {
-                "name": "help",
-                "description": "Show quick guide, category commands, or ask AI",
-                "type": 1,
-                "options": [{
-                    "name": "topic",
-                    "description": "Category, command name, full, or question",
-                    "type": 3,
-                    "required": false
-                }]
-            }
-        ]);
+        let commands = build_global_commands_payload();
         let path = format!("/applications/{app_id}/commands");
         let _: serde_json::Value = self
             .request_json(
@@ -515,6 +429,41 @@ impl DiscordApi {
                 "/interactions/{id}/callback",
                 Some(&body),
                 RequestPolicy::InteractionAck,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sends an immediate autocomplete callback (`type: 8`, max 25 choices, 100-char caps).
+    pub async fn respond_autocomplete(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        choices: &[(String, String)],
+    ) -> Result<()> {
+        let items: Vec<serde_json::Value> = choices
+            .iter()
+            .filter(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
+            .take(25)
+            .map(|(name, value)| {
+                serde_json::json!({
+                    "name": truncate_chars(name, 100),
+                    "value": truncate_chars(value, 100),
+                })
+            })
+            .collect();
+        let path = format!("/interactions/{interaction_id}/{token}/callback");
+        let body = serde_json::json!({
+            "type": 8,
+            "data": { "choices": items }
+        });
+        let _: serde_json::Value = self
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                "/interactions/{id}/callback",
+                Some(&body),
+                RequestPolicy::BestEffort,
             )
             .await?;
         Ok(())
@@ -1073,10 +1022,173 @@ pub fn build_components(buttons: &[Vec<ActionButton>]) -> Vec<serde_json::Value>
     rows
 }
 
+fn build_global_commands_payload() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "name": "x",
+            "description": "AI chat or skill command (e.g. /g hello, news, match)",
+            "type": 1,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                {
+                    "name": "input",
+                    "description": "DSL route, prompt, or command arguments",
+                    "type": 3,
+                    "required": false,
+                    "autocomplete": true
+                },
+                {
+                    "name": "file",
+                    "description": "Optional image or PDF attachment",
+                    "type": 11,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "todo",
+            "description": "View or manage todos in natural language",
+            "type": 1,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                {
+                    "name": "input",
+                    "description": "Leave empty to view board, or enter natural language request",
+                    "type": 3,
+                    "required": false
+                },
+                {
+                    "name": "file",
+                    "description": "Optional image or PDF attachment",
+                    "type": 11,
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "vote",
+            "description": "Start, inspect, vote on, or close a group poll",
+            "type": 1,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [{
+                "name": "input",
+                "description": "topic | opt1 | opt2, option number, or close",
+                "type": 3,
+                "required": false
+            }]
+        },
+        {
+            "name": "card",
+            "description": "Lookup Genius Invokation TCG card (EN)",
+            "type": 1,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [{
+                "name": "query",
+                "description": "Card name",
+                "type": 3,
+                "required": true
+            }]
+        },
+        {
+            "name": "7s",
+            "description": "Lookup Genius Invokation TCG card (ZH)",
+            "type": 1,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [{
+                "name": "query",
+                "description": "Card name (ZH)",
+                "description_localizations": {
+                    "zh-CN": "卡牌名称",
+                    "zh-TW": "卡牌名稱"
+                },
+                "type": 3,
+                "required": true
+            }]
+        },
+        {
+            "name": "help",
+            "description": "Show quick guide, category commands, or ask AI",
+            "type": 1,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [{
+                "name": "topic",
+                "description": "Category, command name, full, or question",
+                "type": 3,
+                "required": false,
+                "autocomplete": true
+            }]
+        },
+        {
+            "name": "Ask Rachibot",
+            "type": 3,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "Add to Todo",
+            "type": 3,
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        }
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rb_infra::test_support::{MockHttpServer, MockResponse, shared_http};
+
+    #[tokio::test]
+    async fn global_commands_and_autocomplete_payload_constraints() {
+        let cmds = build_global_commands_payload();
+        let arr = cmds.as_array().unwrap();
+        assert_eq!(arr.len(), 8);
+        for cmd in arr {
+            assert_eq!(cmd["integration_types"], serde_json::json!([0, 1]));
+            assert_eq!(cmd["contexts"], serde_json::json!([0, 1, 2]));
+        }
+        let x_cmd = arr.iter().find(|c| c["name"] == "x").unwrap();
+        assert_eq!(x_cmd["options"][0]["autocomplete"], true);
+        let help_cmd = arr.iter().find(|c| c["name"] == "help").unwrap();
+        assert_eq!(help_cmd["options"][0]["autocomplete"], true);
+        assert!(
+            arr.iter()
+                .any(|c| c["name"] == "Ask Rachibot" && c["type"] == 3)
+        );
+        assert!(
+            arr.iter()
+                .any(|c| c["name"] == "Add to Todo" && c["type"] == 3)
+        );
+
+        let srv =
+            MockHttpServer::spawn_handler(|_, _| MockResponse::status(204, "No Content", "", ""))
+                .await
+                .unwrap();
+        let api = DiscordApi::new("tok", shared_http().unwrap()).with_api_base(srv.url());
+        let long_name = "a".repeat(120);
+        let long_val = "b".repeat(120);
+        let mut choices: Vec<(String, String)> = (0..30)
+            .map(|i| (format!("{i}-{long_name}"), format!("{i}-{long_val}")))
+            .collect();
+        choices.push(("  ".to_string(), "skip".to_string()));
+        api.respond_autocomplete("int1", "tok1", &choices)
+            .await
+            .unwrap();
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(body["type"], 8);
+        let list = body["data"]["choices"].as_array().unwrap();
+        assert_eq!(list.len(), 25);
+        assert_eq!(list[0]["name"].as_str().unwrap().chars().count(), 100);
+        assert_eq!(list[0]["value"].as_str().unwrap().chars().count(), 100);
+    }
 
     #[test]
     fn decode_discord_json_checks_error_status_before_empty_body() {

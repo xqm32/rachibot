@@ -230,6 +230,7 @@ async fn deterministic_adversarial_fuzz_500_plus() {
                 options: vec![DcCommandOption {
                     name: "input".to_string(),
                     value: Some(serde_json::Value::String(s.clone())),
+                    focused: false,
                 }],
                 ..Default::default()
             }),

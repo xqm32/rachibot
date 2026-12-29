@@ -423,13 +423,93 @@ define_skills! {
         "查询 VALORANT 赛事赛程与评分（/x match val 快捷命令）", "Show VALORANT esports schedule & grades (shorthand for /x match val)";
 }
 
+fn rank_autocomplete_candidates(
+    candidates: Vec<(String, String)>,
+    query: &str,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let cap = limit.min(25);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().to_ascii_lowercase();
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for (label, value) in candidates {
+        if needle.is_empty() {
+            prefix.push((label, value));
+            continue;
+        }
+        let val_lower = value.to_ascii_lowercase();
+        let lbl_lower = label.to_ascii_lowercase();
+        if val_lower.starts_with(&needle) {
+            prefix.push((label, value));
+        } else if val_lower.contains(&needle) || lbl_lower.contains(&needle) {
+            contains.push((label, value));
+        }
+    }
+    prefix.extend(contains);
+    prefix.truncate(cap);
+    prefix
+}
+
+/// Returns up to `limit.min(25)` `(label, value)` choices for `/help` autocomplete.
+#[must_use]
+pub fn autocomplete_help_topics(
+    query: &str,
+    locale: Locale,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let mut candidates = Vec::with_capacity(1 + SkillCategory::ALL.len() + SkillId::ALL.len());
+    let full_label = match locale {
+        Locale::Zh => "full — 完整手册",
+        Locale::En => "full — Full manual",
+    };
+    candidates.push((full_label.to_string(), "full".to_string()));
+    for &cat in SkillCategory::ALL {
+        let slug = cat.slug();
+        candidates.push((format!("{slug} — {}", cat.label(locale)), slug.to_string()));
+    }
+    for &skill in SkillId::ALL {
+        let Some(&trigger) = skill.triggers().first() else {
+            continue;
+        };
+        candidates.push((
+            format!("{trigger} — {}", skill.summary(locale)),
+            trigger.to_string(),
+        ));
+    }
+    rank_autocomplete_candidates(candidates, query, limit)
+}
+
+/// Returns up to `limit.min(25)` `(label, value)` choices for `/x` skill command autocomplete.
+#[must_use]
+pub fn autocomplete_skill_commands(
+    query: &str,
+    locale: Locale,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let mut candidates = Vec::with_capacity(SkillId::ALL.len());
+    for &skill in SkillId::ALL {
+        let Some(&trigger) = skill.triggers().first() else {
+            continue;
+        };
+        candidates.push((
+            format!("{trigger} — {}", skill.summary(locale)),
+            trigger.to_string(),
+        ));
+    }
+    rank_autocomplete_candidates(candidates, query, limit)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
 
-    use super::SkillId;
+    use super::{SkillId, autocomplete_help_topics, autocomplete_skill_commands};
+    use rb_core::i18n::Locale;
 
     fn collect_has_tags(dir: &Path, out: &mut BTreeSet<String>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -493,5 +573,20 @@ mod tests {
         assert!(SkillId::Hoyo.flags().contains(&"banner"));
         assert!(SkillId::Hoyo.flags().contains(&"days"));
         assert!(SkillId::Piovision.flags().contains(&"force"));
+    }
+
+    #[test]
+    fn autocomplete_helpers_rank_prefix_first_and_cap_at_25() {
+        let all_help = autocomplete_help_topics("", Locale::En, 100);
+        assert_eq!(all_help.len(), 25);
+        assert_eq!(all_help[0].1, "full");
+
+        let help_st = autocomplete_help_topics("st", Locale::En, 10);
+        assert!(help_st.iter().any(|(_, v)| v == "status"));
+        assert!(help_st[0].1.to_ascii_lowercase().starts_with("st"));
+
+        let cmds_to = autocomplete_skill_commands("to", Locale::Zh, 10);
+        assert_eq!(cmds_to[0].1, "todo");
+        assert!(cmds_to.len() <= 10);
     }
 }

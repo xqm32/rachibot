@@ -169,6 +169,38 @@ impl DiscordBot {
         let Some(cmd) = parse_interaction(&inter) else {
             return;
         };
+        if let DiscordCommand::Autocomplete {
+            interaction_id,
+            token,
+            command,
+            option,
+            focused_value,
+            qq,
+            group,
+        } = cmd
+        {
+            let bot = Arc::clone(self);
+            let span =
+                tracing::info_span!(parent: None, "discord.autocomplete", command = %command);
+            spawn_guarded(
+                self.engine.tasks(),
+                span,
+                "discord autocomplete handler",
+                async move {
+                    bot.handle_autocomplete(
+                        &interaction_id,
+                        &token,
+                        &command,
+                        &option,
+                        &focused_value,
+                        &qq,
+                        &group,
+                    )
+                    .await;
+                },
+            );
+            return;
+        }
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             let api = self.api.clone();
             let inter_id = inter.id;
@@ -180,6 +212,7 @@ impl DiscordBot {
                         .unwrap_or_else(|| req.surface.default_locale())
                 }
                 DiscordCommand::Button { .. }
+                | DiscordCommand::Autocomplete { .. }
                 | DiscordCommand::MessageX { .. }
                 | DiscordCommand::MessageCard { .. } => rb_core::Surface::Discord.default_locale(),
             };
@@ -297,10 +330,109 @@ impl DiscordBot {
             }
             DiscordCommand::SlashX { .. }
             | DiscordCommand::SlashCard { .. }
-            | DiscordCommand::Button { .. } => {}
+            | DiscordCommand::Button { .. }
+            | DiscordCommand::Autocomplete { .. } => {}
         }
 
         lease.commit();
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal Discord autocomplete handler mirrors parsed interaction fields"
+    )]
+    async fn handle_autocomplete(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        command: &str,
+        _option: &str,
+        focused_value: &str,
+        qq: &str,
+        group: &str,
+    ) {
+        use rb_core::Surface;
+
+        let loc = self
+            .engine
+            .effective_locale(qq, group, "", Surface::Discord)
+            .await;
+        let choices = match command {
+            "help" => rb_skills::autocomplete_help_topics(focused_value, loc, 25),
+            "x" => {
+                let trimmed = focused_value.trim_start();
+                if let Some(prefix) = trimmed.strip_prefix('/') {
+                    self.engine
+                        .list_aliases(prefix, 25)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(name, value)| {
+                            let val = format!("/{name}");
+                            let label = format!(
+                                "/{name} -> {}",
+                                rb_core::media::truncate_chars(&value, 60)
+                            );
+                            (label, val)
+                        })
+                        .collect()
+                } else if let Some(prefix) = trimmed.strip_prefix('#') {
+                    self.engine
+                        .list_prompts(prefix, 25)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|name| {
+                            let tag = format!("#{name}");
+                            (tag.clone(), tag)
+                        })
+                        .collect()
+                } else {
+                    let needle = trimmed.to_ascii_lowercase();
+                    let aliases = self.engine.list_aliases("", 25).await.unwrap_or_default();
+                    let mut out = Vec::with_capacity(25);
+                    let mut seen = std::collections::HashSet::new();
+                    for (name, value) in aliases {
+                        let val = format!("/{name}");
+                        if (needle.is_empty()
+                            || name.to_ascii_lowercase().contains(&needle)
+                            || val.to_ascii_lowercase().contains(&needle))
+                            && seen.insert(val.clone())
+                        {
+                            let label = format!(
+                                "/{name} -> {}",
+                                rb_core::media::truncate_chars(&value, 60)
+                            );
+                            out.push((label, val));
+                        }
+                        if out.len() >= 25 {
+                            break;
+                        }
+                    }
+                    if out.len() < 25 {
+                        for (label, val) in
+                            rb_skills::autocomplete_skill_commands(trimmed, loc, 25 - out.len())
+                        {
+                            if seen.insert(val.clone()) {
+                                out.push((label, val));
+                            }
+                            if out.len() >= 25 {
+                                break;
+                            }
+                        }
+                    }
+                    out
+                }
+            }
+            _ => Vec::new(),
+        };
+        if let Err(err) = self
+            .api
+            .respond_autocomplete(interaction_id, token, &choices)
+            .await
+        {
+            tracing::debug!(error = %err, command, "discord respond_autocomplete failed");
+        }
     }
 
     async fn process_interaction(&self, inter_id: String, mut app_id: String, cmd: DiscordCommand) {
@@ -444,7 +576,9 @@ impl DiscordBot {
                 )
                 .await;
             }
-            DiscordCommand::MessageX { .. } | DiscordCommand::MessageCard { .. } => {}
+            DiscordCommand::MessageX { .. }
+            | DiscordCommand::MessageCard { .. }
+            | DiscordCommand::Autocomplete { .. } => {}
         }
 
         lease.commit();

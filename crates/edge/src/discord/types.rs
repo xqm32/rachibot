@@ -153,6 +153,7 @@ json_struct! {
     #[derive(Debug, Clone)]
     pub struct DcResolvedData {
         pub attachments: std::collections::HashMap<String, DcAttachment>,
+        pub messages: std::collections::HashMap<String, DcMessage>,
     }
 }
 
@@ -160,6 +161,9 @@ json_struct! {
     #[derive(Debug, Clone)]
     pub struct DcInteractionData {
         pub name: String,
+        #[serde(rename = "type")]
+        pub cmd_type: u8,
+        pub target_id: Option<String>,
         pub custom_id: String,
         pub options: Vec<DcCommandOption>,
         pub resolved: Option<DcResolvedData>,
@@ -171,5 +175,6 @@ json_struct! {
     pub struct DcCommandOption {
         pub name: String,
         pub value: Option<serde_json::Value>,
+        pub focused: bool,
     }
 }
