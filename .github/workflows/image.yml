@@ -44,35 +44,11 @@ jobs:
           load: true
           push: false
           tags: rachibot:smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke test container (migrate, doctor, serve, SIGTERM)
-        run: |
-          set -euo pipefail
-          SMOKE_DIR="$(mktemp -d)"
-          CID=""
-          cleanup() {
-            if [ -n "${CID}" ]; then
-              docker rm -f "${CID}" >/dev/null 2>&1 || true
-            fi
-            rm -rf "${SMOKE_DIR}"
-          }
-          trap cleanup EXIT
-          docker run --rm -v "${SMOKE_DIR}:/data" rachibot:smoke migrate
-          docker run --rm -v "${SMOKE_DIR}:/data" rachibot:smoke doctor --strict --integrity
-          CID="$(docker run -d -p 127.0.0.1:13000:3000 -v "${SMOKE_DIR}:/data" rachibot:smoke serve)"
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:13000/healthz >/dev/null && curl -sf http://127.0.0.1:13000/readyz >/dev/null; then
-              break
-            fi
-            sleep 0.5
-          done
-          curl -sf http://127.0.0.1:13000/healthz >/dev/null
-          curl -sf http://127.0.0.1:13000/readyz >/dev/null
-          docker stop -t 10 "${CID}" >/dev/null
-          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "${CID}")"
-          test "${EXIT_CODE}" = "0"
-      - uses: docker/build-push-action@v7
+          cache-from: type=gha,scope=docker-dist
+      - name: Smoke test container (migrate, doctor, serve, HTTP/SSE, SIGTERM)
+        run: ./.github/scripts/container-smoke.sh rachibot:smoke
+      - name: Build and push dist image
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: server
@@ -84,5 +60,5 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-dist
+          cache-to: type=gha,mode=max,scope=docker-dist

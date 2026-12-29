@@ -15,6 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   AWS_LC_SYS_CMAKE_BUILDER: "0"
 
 jobs:
@@ -33,17 +34,12 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy (all features)
-        env:
-          CARGO_INCREMENTAL: "0"
         run: cargo clippy --workspace --all-targets --all-features --profile ci --locked -- -D warnings
       - name: Run clippy (default features)
-        env:
-          CARGO_INCREMENTAL: "0"
         run: cargo clippy --workspace --lib --bins --profile ci --locked -- -D warnings
       - name: Check docs
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_INCREMENTAL: "0"
         run: cargo doc --workspace --no-deps --all-features --profile ci --locked
 
   test:
@@ -52,8 +48,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-ci
@@ -62,12 +56,8 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Run workspace tests
-        env:
-          CARGO_INCREMENTAL: "0"
         run: cargo nextest run --workspace --all-features --cargo-profile ci --locked --no-fail-fast
       - name: Run doctests
-        env:
-          CARGO_INCREMENTAL: "0"
         run: cargo test --doc --workspace --all-features --profile ci --locked
 
   audit:
@@ -95,8 +85,6 @@ jobs:
           prefix-key: v1-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build release binary
-        env:
-          CARGO_INCREMENTAL: "0"
         run: cargo build --workspace --release --locked
 
   container-smoke:
@@ -117,31 +105,7 @@ jobs:
           load: true
           push: false
           tags: rachibot:smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke test container (migrate, doctor, serve, SIGTERM)
-        run: |
-          set -euo pipefail
-          SMOKE_DIR="$(mktemp -d)"
-          CID=""
-          cleanup() {
-            if [ -n "${CID}" ]; then
-              docker rm -f "${CID}" >/dev/null 2>&1 || true
-            fi
-            rm -rf "${SMOKE_DIR}"
-          }
-          trap cleanup EXIT
-          docker run --rm -v "${SMOKE_DIR}:/data" rachibot:smoke migrate
-          docker run --rm -v "${SMOKE_DIR}:/data" rachibot:smoke doctor --strict --integrity
-          CID="$(docker run -d -p 127.0.0.1:13000:3000 -v "${SMOKE_DIR}:/data" rachibot:smoke serve)"
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:13000/healthz >/dev/null && curl -sf http://127.0.0.1:13000/readyz >/dev/null; then
-              break
-            fi
-            sleep 0.5
-          done
-          curl -sf http://127.0.0.1:13000/healthz >/dev/null
-          curl -sf http://127.0.0.1:13000/readyz >/dev/null
-          docker stop -t 10 "${CID}" >/dev/null
-          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "${CID}")"
-          test "${EXIT_CODE}" = "0"
+          cache-from: type=gha,scope=docker-release
+          cache-to: type=gha,mode=max,scope=docker-release
+      - name: Smoke test container (migrate, doctor, serve, HTTP/SSE, SIGTERM)
+        run: ./.github/scripts/container-smoke.sh rachibot:smoke

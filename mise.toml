@@ -10,7 +10,7 @@ run = "cargo fmt --all -- --check"
 
 [tasks.check]
 description = "Format check, strict pedantic clippy lints, and rustdoc check"
-run = 'cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked'
+run = 'cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo clippy --workspace --lib --bins --locked -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked'
 
 [tasks.test]
 description = "Run workspace unit tests and doctests"
@@ -35,17 +35,24 @@ run = "cargo build --profile dist --locked --bin rachibot"
 [tasks.canary]
 description = "Verify deployed instance /healthz, /readyz, and POST / ping (requires CANARY_URL)"
 run = '''
-set -euo pipefail
+set -eu
 : "${CANARY_URL:?Set CANARY_URL (e.g. https://your-instance.example)}"
 BASE="${CANARY_URL%/}"
-curl -sf "${BASE}/healthz" >/dev/null
-curl -sf "${BASE}/readyz" >/dev/null
-if [ -n "${API_TOKEN:-}" ]; then
-  curl -sf -H "Authorization: Bearer ${API_TOKEN}" -H "Content-Type: application/json" \
-    -d '{"msg":"ping","qq":"canary"}' "${BASE}/"
+curl -fsS --connect-timeout 5 --max-time 15 "${BASE}/healthz" >/dev/null
+curl -fsS --connect-timeout 5 --max-time 15 "${BASE}/readyz" >/dev/null
+TOKEN="${API_TOKEN:-${RACHIBOT_API_TOKEN:-}}"
+if [ -n "${TOKEN}" ]; then
+  BODY="$(curl -fsS --connect-timeout 5 --max-time 15 \
+    -H "Authorization: Bearer ${TOKEN}" -H "Content-Type: application/json" \
+    -d '{"msg":"ping","qq":"canary"}' "${BASE}/")"
 else
-  curl -sf -H "Content-Type: application/json" \
-    -d '{"msg":"ping","qq":"canary"}' "${BASE}/"
+  BODY="$(curl -fsS --connect-timeout 5 --max-time 15 \
+    -H "Content-Type: application/json" \
+    -d '{"msg":"ping","qq":"canary"}' "${BASE}/")"
 fi
-echo ""
+case "${BODY}" in
+  *[Pp][Oo][Nn][Gg]*) ;;
+  *) printf 'unexpected ping response: %s\n' "${BODY}" >&2; exit 1 ;;
+esac
+printf '%s\n' "${BODY}"
 '''

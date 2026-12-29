@@ -16,7 +16,6 @@ RUN cargo chef prepare --recipe-path recipe.json --bin rachibot
 FROM chef AS builder
 ARG CARGO_PROFILE=release
 COPY --from=planner /app/recipe.json recipe.json
-COPY .cargo ./.cargo
 RUN cargo chef cook --profile "${CARGO_PROFILE}" --locked --target x86_64-unknown-linux-musl --bin rachibot --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

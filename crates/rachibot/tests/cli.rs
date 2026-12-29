@@ -36,7 +36,17 @@ fn rachibot_cmd() -> Command {
     cmd.env_remove("BOT_TOKEN")
         .env_remove("DISCORD_BOT_TOKEN")
         .env_remove("API_TOKEN")
+        .env_remove("RACHIBOT_API_TOKEN")
         .env_remove("ADMIN_USER_IDS")
+        .env_remove("RATE_LIMIT_PER_MIN")
+        .env_remove("RAILWAY_DEPLOYMENT_DRAINING_SECONDS")
+        .env_remove("SHUTDOWN_TIMEOUT_SECS")
+        .env_remove("DB_PATH")
+        .env_remove("PORT")
+        .env_remove("BIND_ADDR")
+        .env_remove("TOKIO_WORKER_THREADS")
+        .env_remove("OTEL_SDK_DISABLED")
+        .env_remove("OTEL_TRACES_EXPORTER")
         .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
         .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
     cmd
@@ -102,7 +112,10 @@ fn cli_migrate_doctor_exec_and_future_schema_guard() {
         String::from_utf8_lossy(&ping.stderr)
     );
     let ping_out = String::from_utf8_lossy(&ping.stdout);
-    assert_ne!(ping_out.trim(), "");
+    assert!(
+        ping_out.to_ascii_lowercase().contains("pong"),
+        "expected pong in exec ping output, got: {ping_out}"
+    );
 
     // 5. doctor rejects databases whose PRAGMA user_version exceeds binary schema version.
     {
@@ -162,8 +175,12 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
     use std::time::{Duration, Instant};
 
     let dir = TempDirGuard::new("rb-cli-serve-test");
+    fs::create_dir_all(dir.path()).expect("create serve temp dir");
     let db_path = dir.path().join("serve.db");
     let db_arg = db_path.to_str().expect("utf-8 temp db path");
+    let stderr_path = dir.path().join("serve.stderr");
+    let stderr_file = fs::File::create(&stderr_path).expect("create serve stderr file");
+    let read_stderr = || fs::read_to_string(&stderr_path).unwrap_or_default();
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().expect("local addr").port();
@@ -176,7 +193,7 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
         .env("TOKIO_WORKER_THREADS", "2")
         .env("SHUTDOWN_TIMEOUT_SECS", "5")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .expect("spawn rachibot serve");
     let pid = child.id();
@@ -195,7 +212,11 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(ready, "rachibot serve did not become healthy at {addr}");
+    assert!(
+        ready,
+        "rachibot serve did not become healthy at {addr}\nstderr:\n{}",
+        read_stderr()
+    );
 
     let readyz = send_http_request(
         &addr,
@@ -204,7 +225,8 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
     .expect("GET /readyz");
     assert!(
         readyz.starts_with("HTTP/1.1 200"),
-        "unexpected /readyz: {readyz}"
+        "unexpected /readyz: {readyz}\nstderr:\n{}",
+        read_stderr()
     );
 
     let body = r#"{"msg":"ping","qq":"u1"}"#;
@@ -218,11 +240,13 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
     .expect("POST / buffered");
     assert!(
         buffered.starts_with("HTTP/1.1 200"),
-        "unexpected POST /: {buffered}"
+        "unexpected POST /: {buffered}\nstderr:\n{}",
+        read_stderr()
     );
     assert!(
         buffered.to_ascii_lowercase().contains("pong"),
-        "expected pong in buffered reply: {buffered}"
+        "expected pong in buffered reply: {buffered}\nstderr:\n{}",
+        read_stderr()
     );
 
     let sse = send_http_request(
@@ -233,12 +257,21 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
         ),
     )
     .expect("POST / SSE");
-    assert!(sse.starts_with("HTTP/1.1 200"), "unexpected SSE: {sse}");
+    assert!(
+        sse.starts_with("HTTP/1.1 200"),
+        "unexpected SSE: {sse}\nstderr:\n{}",
+        read_stderr()
+    );
     assert!(
         sse.to_ascii_lowercase().contains("text/event-stream"),
-        "missing SSE content-type: {sse}"
+        "missing SSE content-type: {sse}\nstderr:\n{}",
+        read_stderr()
     );
-    assert!(sse.contains("event: done"), "missing event: done: {sse}");
+    assert!(
+        sse.contains("event: done"),
+        "missing event: done: {sse}\nstderr:\n{}",
+        read_stderr()
+    );
 
     let kill_status = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -253,11 +286,16 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
         }
         assert!(
             Instant::now() < exit_deadline,
-            "rachibot serve did not exit within 6s after SIGTERM"
+            "rachibot serve did not exit within 6s after SIGTERM\nstderr:\n{}",
+            read_stderr()
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert!(status.success(), "unexpected exit status: {status}");
+    assert!(
+        status.success(),
+        "unexpected exit status: {status}\nstderr:\n{}",
+        read_stderr()
+    );
 
     let wal_path = PathBuf::from(format!("{db_arg}-wal"));
     if wal_path.exists() {
@@ -274,4 +312,21 @@ fn cli_serve_http_sse_and_sigterm_graceful_shutdown() {
         "doctor failed after SIGTERM: {}",
         String::from_utf8_lossy(&doc_ok.stderr)
     );
+
+    // Post-SIGTERM telemetry flush persisted HTTP ping counts, and trusted CLI bypasses ADMIN_USER_IDS.
+    let stats_out = rachibot_cmd()
+        .args(["exec", "--db-path", db_arg, "--", "status #stats #raw"])
+        .env("ADMIN_USER_IDS", "someone_else")
+        .output()
+        .expect("run exec status #stats #raw");
+    assert!(
+        stats_out.status.success(),
+        "exec status #stats #raw failed: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let rollup: serde_json::Value =
+        serde_json::from_slice(&stats_out.stdout).expect("parse status stats json");
+    assert_eq!(rollup["surfaces"]["http"], 2, "rollup: {rollup}");
+    assert_eq!(rollup["skills"]["ping"], 2, "rollup: {rollup}");
+    assert_eq!(rollup["outcomes"]["ok"], 2, "rollup: {rollup}");
 }
