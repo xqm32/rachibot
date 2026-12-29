@@ -41,15 +41,29 @@ impl std::fmt::Debug for TurnStream {
     }
 }
 
+fn surface_label(req: &Request) -> &'static str {
+    if req.trusted_cli {
+        "cli"
+    } else {
+        match req.surface {
+            Surface::Http => "http",
+            Surface::Telegram => "telegram",
+            Surface::Discord => "discord",
+        }
+    }
+}
+
 struct TurnOutcomeGuard {
     metrics: Arc<Metrics>,
+    telemetry: Arc<rb_infra::UsageTelemetry>,
     finished: bool,
 }
 
 impl TurnOutcomeGuard {
-    fn new(metrics: Arc<Metrics>) -> Self {
+    fn new(metrics: Arc<Metrics>, telemetry: Arc<rb_infra::UsageTelemetry>) -> Self {
         Self {
             metrics,
+            telemetry,
             finished: false,
         }
     }
@@ -58,8 +72,10 @@ impl TurnOutcomeGuard {
         self.finished = true;
         if ok {
             self.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_outcome("ok");
         } else {
             self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_outcome("err");
         }
     }
 }
@@ -68,6 +84,7 @@ impl Drop for TurnOutcomeGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_outcome("err");
         }
     }
 }
@@ -210,6 +227,7 @@ impl Engine {
     /// Increments the webhook/update deduplication hit counter.
     pub fn record_dedup_hit(&self) {
         self.metrics.dedup_hits.fetch_add(1, Ordering::Relaxed);
+        self.rt.telemetry.record_outcome("dedup");
     }
 
     /// Checks the per-sender rate limit outside the turn pipeline (e.g., `/7s` / `/card`),
@@ -219,6 +237,7 @@ impl Engine {
             return Ok(());
         }
         self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+        self.rt.telemetry.record_outcome("rate_limited");
         Err(
             rb_core::DomainError::i18n(rb_core::ErrorKind::RateLimited, |l| {
                 prepare::PREPARE_TEXT.get(l).rate_limited
@@ -242,11 +261,19 @@ impl Engine {
         self.shutdown.clone()
     }
 
-    /// Closes the task tracker and awaits all tracked background tasks to drain cleanly.
+    /// Closes the task tracker, awaits all tracked background tasks, and flushes telemetry counters.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         self.tasks.close();
         self.tasks.wait().await;
+        if let Err(err) = self
+            .rt
+            .telemetry
+            .flush_to_db(&self.rt.db, now_unix_secs())
+            .await
+        {
+            tracing::warn!(error = %err, "failed to flush telemetry on shutdown");
+        }
     }
 
     /// Verifies SQLite readiness for health probes.
@@ -266,7 +293,7 @@ impl Engine {
     }
 
     /// Spawns a periodic background janitor pruning expired SQLite rows and in-memory guards,
-    /// and emitting an hourly metrics summary when non-idle.
+    /// flushing zero-PII telemetry rollups, and emitting an hourly metrics summary when non-idle.
     pub fn start_janitor(&self, cancel: CancellationToken) {
         let rt = Arc::clone(&self.rt);
         let guards = Arc::clone(&self.guards);
@@ -283,6 +310,9 @@ impl Engine {
                         ticks = ticks.wrapping_add(1);
                         let _ = rb_infra::task::catch_unwind_logged("engine janitor", async {
                             let now = now_unix_secs();
+                            if let Err(err) = rt.telemetry.flush_to_db(&rt.db, now).await {
+                                tracing::warn!(error = %err, "janitor telemetry flush failed");
+                            }
                             let has_work = match rt.db.read(move |db| db.has_expired_work(now)).await
                             {
                                 Ok(v) => v,
@@ -343,7 +373,9 @@ impl Engine {
     /// Executes `req` via the streaming core, racing against the 90s Memos async fallback.
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        let outcome = TurnOutcomeGuard::new(Arc::clone(&self.metrics));
+        self.rt.telemetry.record_surface(surface_label(&req));
+        let outcome =
+            TurnOutcomeGuard::new(Arc::clone(&self.metrics), Arc::clone(&self.rt.telemetry));
         let res = match prepare_turn(&self.rt, &self.guards, &self.metrics, req).await {
             Ok(TurnPreparation::Immediate(reply)) => Ok(reply),
             Ok(TurnPreparation::Ai(plan)) => {
@@ -413,7 +445,9 @@ impl Engine {
         max_hard_timeout: Option<Duration>,
     ) -> TurnStream {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        let outcome = TurnOutcomeGuard::new(Arc::clone(&self.metrics));
+        self.rt.telemetry.record_surface(surface_label(&req));
+        let outcome =
+            TurnOutcomeGuard::new(Arc::clone(&self.metrics), Arc::clone(&self.rt.telemetry));
         let rt = Arc::clone(&self.rt);
         let guards = Arc::clone(&self.guards);
         let metrics = Arc::clone(&self.metrics);

@@ -929,6 +929,7 @@ pub(crate) async fn render_card_or_suggestions(
         .render_card(query, is_chs)
         .await
         .map_err(|e| e.with_locale(loc))?;
+    engine.runtime().telemetry.record_skill("card_slash");
     Ok(match output {
         rb_infra::CardRenderOutput::Image(bytes) => CardOutcome::Image(bytes),
         rb_infra::CardRenderOutput::Suggestions(names) => {

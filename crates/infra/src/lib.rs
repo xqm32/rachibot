@@ -9,6 +9,7 @@ pub mod otel;
 pub mod providers;
 pub mod stream;
 pub mod task;
+pub mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -33,6 +34,7 @@ pub use providers::{GenerateOutput, GenerateRequest, ProviderEvent, ProviderStre
 use rb_core::{Request, Result};
 use rb_store::Db;
 pub use stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
+pub use telemetry::{DailyUsageRollup, UsageSummary, UsageTelemetry};
 use tokio::sync::watch;
 
 use crate::config::Config;
@@ -138,6 +140,7 @@ pub struct Runtime {
     pub providers: Providers,
     pub started_at: i64,
     pub active_memo_jobs: Arc<ActiveMemoJobs>,
+    pub telemetry: Arc<UsageTelemetry>,
     bot_memos: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -175,6 +178,7 @@ impl Runtime {
             providers,
             started_at: rb_core::time::now_unix_secs(),
             active_memo_jobs: ActiveMemoJobs::new(),
+            telemetry: Arc::new(UsageTelemetry::new()),
             bot_memos: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
         })
     }

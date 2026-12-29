@@ -32,6 +32,19 @@ locale_text!(TEXT (OpsText) => {
         en: "🩺 rachibot Runtime Status\n• Uptime: {uptime}\n• SQLite: schema v{ver} ({kib} KiB)\n• Rows: entries {entries} / revisions {revs} / prefs {prefs} / sessions {sessions} / usage {usage} / plugin_kv {pkv}\n• Active capabilities: {caps}",
     },
     status_no_caps: { zh: "无外部集成", en: "none" },
+    stats_header: {
+        zh: "📊 近 {days} 天匿名聚合统计（已记录 {recorded} 天）",
+        en: "📊 Trailing {days}-day zero-PII usage stats ({recorded} day(s) recorded)",
+    },
+    stats_surfaces: { zh: "入口", en: "Surfaces" },
+    stats_providers: { zh: "模型后端", en: "Providers" },
+    stats_outcomes: { zh: "结果", en: "Outcomes" },
+    stats_top_skills: { zh: "热门技能", en: "Top skills" },
+    stats_zero_skills: {
+        zh: "零命中技能（{count}）：{sample}",
+        en: "Zero-hit skills ({count}): {sample}",
+    },
+    stats_none: { zh: "无", en: "none" },
     deepseek_balance_unavailable: {
         zh: "DeepSeek 账户状态：不可用 / 余额不足",
         en: "DeepSeek account: unavailable / insufficient balance",
@@ -60,9 +73,106 @@ fn format_uptime(secs: i64) -> String {
     }
 }
 
+fn format_kv_counts(map: &std::collections::BTreeMap<String, u64>, none_label: &str) -> String {
+    if map.is_empty() {
+        return none_label.to_string();
+    }
+    let mut items: Vec<(&str, u64)> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    items
+        .into_iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+async fn run_status_stats(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    const WINDOW_DAYS: usize = 30;
+    ctx.require_admin_if_configured()?;
+    let txt = ctx.text(&TEXT);
+    let summary = ctx
+        .rt
+        .telemetry
+        .read_summary(ctx.db(), ctx.now_unix, WINDOW_DAYS)
+        .await?;
+    let zero_hit_skills: Vec<&'static str> = crate::SkillId::ALL
+        .iter()
+        .copied()
+        .map(crate::SkillId::name)
+        .filter(|name| summary.skills.get(*name).copied().unwrap_or(0) == 0)
+        .collect();
+    if ctx.has_tag("raw") {
+        return ctx.reply_json(serde_json::json!({
+            "windowDays": WINDOW_DAYS,
+            "daysRecorded": summary.days_recorded,
+            "surfaces": summary.surfaces,
+            "providers": summary.providers,
+            "skills": summary.skills,
+            "outcomes": summary.outcomes,
+            "zeroHitSkillCount": zero_hit_skills.len(),
+            "zeroHitSkills": zero_hit_skills,
+        }));
+    }
+    let mut out = ctx.render_fmt(
+        txt.stats_header,
+        &[("days", &WINDOW_DAYS), ("recorded", &summary.days_recorded)],
+    );
+    let surfaces_s = format_kv_counts(&summary.surfaces, txt.stats_none);
+    let providers_s = format_kv_counts(&summary.providers, txt.stats_none);
+    let outcomes_s = format_kv_counts(&summary.outcomes, txt.stats_none);
+    let _ = write!(
+        out,
+        "\n• {}: {surfaces_s}\n• {}: {providers_s}\n• {}: {outcomes_s}",
+        txt.stats_surfaces, txt.stats_providers, txt.stats_outcomes
+    );
+    let mut top_skills: Vec<(&str, u64)> = summary
+        .skills
+        .iter()
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
+    top_skills.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let top_s = if top_skills.is_empty() {
+        txt.stats_none.to_string()
+    } else {
+        top_skills
+            .into_iter()
+            .take(12)
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let _ = write!(out, "\n• {}: {top_s}", txt.stats_top_skills);
+    let sample_s = if zero_hit_skills.is_empty() {
+        txt.stats_none.to_string()
+    } else {
+        let mut s = zero_hit_skills
+            .iter()
+            .copied()
+            .take(12)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if zero_hit_skills.len() > 12 {
+            s.push_str(", …");
+        }
+        s
+    };
+    let _ = write!(
+        out,
+        "\n• {}",
+        ctx.render_fmt(
+            txt.stats_zero_skills,
+            &[("count", &zero_hit_skills.len()), ("sample", &sample_s)],
+        )
+    );
+    ctx.reply(out)
+}
+
 pub(crate) async fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     if !ctx.arg().trim().is_empty() {
         return Ok(SkillOutcome::Pass);
+    }
+    if ctx.has_tag("stats") {
+        return run_status_stats(ctx).await;
     }
     let txt = ctx.text(&TEXT);
     let (schema_ver, st) = ctx
@@ -408,5 +518,73 @@ mod tests {
         assert!(
             matches!(dispatch_message(&rt, &inv_s, &pref, &inv_s.msg, Locale::Zh, rt.started_at + 65).await.unwrap(), SkillOutcome::Reply(Reply::Text { text, .. }) if text.contains("1m5s") && text.contains("SQLite schema v"))
         );
+    }
+
+    #[tokio::test]
+    async fn status_stats_markdown_json_and_admin_gate() {
+        let mut cfg = rb_infra::config::Config::default();
+        cfg.server.admin_user_ids.push("admin_1".to_string());
+        let rt = rb_infra::test_support::runtime_with_config(cfg).unwrap();
+        let pref = rb_store::UserPref::default();
+        let now = 1_798_502_400;
+
+        rt.telemetry.record_surface("discord");
+        rt.telemetry.record_provider("gemini");
+        rt.telemetry.record_skill("help");
+        rt.telemetry.record_outcome("ok");
+        rt.telemetry.flush_to_db(&rt.db, now).await.unwrap();
+
+        // Non-admin rejected when ADMIN_USER_IDS is configured.
+        let inv_denied = parse(Request {
+            qq: "user_9".to_string(),
+            msg: "status #stats".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = dispatch_message(&rt, &inv_denied, &pref, &inv_denied.msg, Locale::En, now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), rb_core::ErrorKind::Forbidden);
+
+        // Admin receives Markdown summary.
+        let inv_md = parse(Request {
+            qq: "admin_1".to_string(),
+            msg: "status #stats".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        match dispatch_message(&rt, &inv_md, &pref, &inv_md.msg, Locale::En, now)
+            .await
+            .unwrap()
+        {
+            SkillOutcome::Reply(Reply::Text { text, .. }) => {
+                assert!(text.contains("30-day zero-PII"), "got: {text}");
+                assert!(text.contains("discord: 1"), "got: {text}");
+                assert!(text.contains("gemini: 1"), "got: {text}");
+                assert!(text.contains("help: 1"), "got: {text}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Admin with #raw receives JSON payload including zeroHitSkillCount.
+        let inv_json = parse(Request {
+            qq: "admin_1".to_string(),
+            msg: "status #stats #raw".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        match dispatch_message(&rt, &inv_json, &pref, &inv_json.msg, Locale::En, now)
+            .await
+            .unwrap()
+        {
+            SkillOutcome::Reply(Reply::Json(val)) => {
+                assert_eq!(val["windowDays"], 30);
+                assert_eq!(val["surfaces"]["discord"], 1);
+                assert_eq!(val["providers"]["gemini"], 1);
+                assert_eq!(val["skills"]["help"], 1);
+                assert!(val["zeroHitSkillCount"].as_u64().unwrap() > 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

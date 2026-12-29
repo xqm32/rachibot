@@ -274,8 +274,13 @@ fn extract_skill_flags(arg: &str, allowed: &[&str]) -> Option<(rb_core::dsl::Tag
 }
 
 async fn run_skill(skill: SkillId, ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let rt = ctx.rt;
     let span = tracing::info_span!("skill.run", skill = skill.name());
-    Box::pin(skill.run(ctx)).instrument(span).await
+    let res = Box::pin(skill.run(ctx)).instrument(span).await;
+    if matches!(res, Ok(SkillOutcome::Reply(_) | SkillOutcome::Prompt(_))) {
+        rt.telemetry.record_skill(skill.name());
+    }
+    res
 }
 
 #[allow(
@@ -335,10 +340,20 @@ async fn run_skill_with_flags(
 
 async fn dispatch_pattern_skills(ctx: SkillContext<'_>, msg: &str) -> Result<SkillOutcome> {
     if let Some(quotes) = market::quotes::parse_market_query(msg) {
-        return market::quotes::run_quotes(ctx, &quotes).await;
+        let rt = ctx.rt;
+        let res = market::quotes::run_quotes(ctx, &quotes).await;
+        if matches!(res, Ok(SkillOutcome::Reply(_) | SkillOutcome::Prompt(_))) {
+            rt.telemetry.record_skill("quotes");
+        }
+        return res;
     }
     if let Some(fx_q) = market::fx::parse_fx_query(msg) {
-        return market::fx::run_fx(ctx, &fx_q).await;
+        let rt = ctx.rt;
+        let res = market::fx::run_fx(ctx, &fx_q).await;
+        if matches!(res, Ok(SkillOutcome::Reply(_) | SkillOutcome::Prompt(_))) {
+            rt.telemetry.record_skill("fx");
+        }
+        return res;
     }
     let trimmed = msg.trim();
     if !ctx.inv.conversational
@@ -347,6 +362,7 @@ async fn dispatch_pattern_skills(ctx: SkillContext<'_>, msg: &str) -> Result<Ski
         && ctx.inv.attachment.is_none()
         && dev::registry::is_http_cat_code(trimmed)
     {
+        ctx.rt.telemetry.record_skill("http_cat");
         return ctx.reply(dev::registry::http_cat_url(trimmed));
     }
     Ok(SkillOutcome::Pass)

@@ -207,6 +207,7 @@ async fn stream_single_target(
     let loc = input.locale;
     let has_post_process = input.post_process.is_some();
 
+    rt.telemetry.record_provider(input.target.backend());
     let mut prov_stream = match rt
         .providers
         .generate_stream(GenerateRequest {
@@ -370,6 +371,7 @@ async fn evaluate_versus_and_persist(rt: &Runtime, mut plan: StandardPlan) -> Re
             let jev_rule = validate_target(target, &plan_ref.instructions)
                 .ok()
                 .flatten();
+            rt_ref.telemetry.record_provider(target.backend());
             let res = rt_ref
                 .providers
                 .generate(GenerateRequest {
@@ -431,6 +433,7 @@ async fn evaluate_versus_and_persist(rt: &Runtime, mut plan: StandardPlan) -> Re
             role: Role::User,
             parts: smallvec![Part::text(judge_prompt.clone())],
         }];
+        rt.telemetry.record_provider(judge_target.backend());
         match rt
             .providers
             .generate(GenerateRequest {

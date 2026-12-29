@@ -66,6 +66,7 @@ pub(crate) async fn prepare_turn(
 ) -> Result<TurnPreparation> {
     if !guards.limiter.allow(&req.qq) {
         metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+        rt.telemetry.record_outcome("rate_limited");
         let raw_loc =
             peek_raw_header_locale(&req.msg).unwrap_or_else(|| req.surface.default_locale());
         return Err(DomainError::i18n(ErrorKind::RateLimited, |loc| {

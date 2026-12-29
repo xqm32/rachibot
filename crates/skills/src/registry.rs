@@ -308,7 +308,7 @@ define_skills! {
     Usage    => "usage",    Session, Db,      async, core::ops::run_usage,    ["usage"] flags ["raw"],
         "查看当前会话 Token 与费用累计统计", "Show cumulative session token & cost stats";
 
-    Status   => "status",   Ops,     Db,      async, core::ops::run_status,   ["status"] flags ["raw"],
+    Status   => "status",   Ops,     Db,      async, core::ops::run_status,   ["status"] flags ["raw", "stats"],
         "查看运行时长、SQLite 状态与已启用能力", "Show runtime uptime, SQLite stats, and capabilities";
     Models   => "models",   Ops,     Network, async, core::ops::run_models,   ["models"] flags ["gemini", "deepseek", "price", "raw", "all"] explicit_only: true usage: "[#gemini|#deepseek|#price|#raw]",
         "列出可用上游模型列表（支持 #gemini / #deepseek / #price / #raw）", "List available models (#gemini / #deepseek / #price / #raw)";
