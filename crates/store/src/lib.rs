@@ -10,16 +10,13 @@ pub mod plugin_kv;
 pub mod prefs;
 pub mod sessions;
 
-use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rb_core::{DomainError, ErrorKind, Result, SessionKey};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -36,121 +33,22 @@ pub use prefs::{PrefsRepo, UserPref};
 pub use sessions::{SessionsRepo, UsageSummary};
 
 const STMT_CACHE_CAPACITY: usize = 64;
-const ENTRIES_CACHE_TTL: Duration = Duration::from_secs(30);
-const ENTRIES_CACHE_MAX: usize = 512;
 const OPTIMIZE_INTERVAL_SECS: i64 = 3600;
 
-trait SessionLookupKey {
-    fn as_pair(&self) -> (&str, &str);
-}
-
-impl PartialEq for dyn SessionLookupKey + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_pair() == other.as_pair()
-    }
-}
-
-impl Eq for dyn SessionLookupKey + '_ {}
-
-impl Hash for dyn SessionLookupKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_pair().hash(state);
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct OwnedSessionKey(String, String);
-
-impl SessionLookupKey for OwnedSessionKey {
-    fn as_pair(&self) -> (&str, &str) {
-        (&self.0, &self.1)
-    }
-}
-
-struct BorrowedSessionKey<'a>(&'a str, &'a str);
-
-impl SessionLookupKey for BorrowedSessionKey<'_> {
-    fn as_pair(&self) -> (&str, &str) {
-        (self.0, self.1)
-    }
-}
-
-impl<'a> Borrow<dyn SessionLookupKey + 'a> for OwnedSessionKey {
-    fn borrow(&self) -> &(dyn SessionLookupKey + 'a) {
-        self
-    }
-}
-
-/// Tri-state coherent cache lookup result distinguishing a cache miss from a cached absence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CacheLookup<T> {
-    Miss,
-    Hit(Option<T>),
-}
-
-#[derive(Debug, Default)]
-struct EntriesCache {
-    buckets: [HashMap<String, (Option<String>, Instant)>; 4],
-}
-
-impl EntriesCache {
-    fn get(&self, kind: EntryKind, name: &str, now: Instant) -> CacheLookup<&str> {
-        let Some((val, expires_at)) = self.buckets[kind as usize].get(name) else {
-            return CacheLookup::Miss;
-        };
-        if *expires_at > now {
-            CacheLookup::Hit(val.as_deref())
-        } else {
-            CacheLookup::Miss
-        }
-    }
-
-    fn insert(&mut self, kind: EntryKind, name: &str, value: Option<String>, now: Instant) {
-        let total: usize = self.buckets.iter().map(HashMap::len).sum();
-        if total >= ENTRIES_CACHE_MAX {
-            for map in &mut self.buckets {
-                map.retain(|_, (_, exp)| *exp > now);
-            }
-            let remaining: usize = self.buckets.iter().map(HashMap::len).sum();
-            if remaining >= ENTRIES_CACHE_MAX {
-                for map in &mut self.buckets {
-                    map.retain(|_, (val, _)| val.is_some());
-                }
-                let after_neg: usize = self.buckets.iter().map(HashMap::len).sum();
-                if after_neg >= ENTRIES_CACHE_MAX {
-                    for map in &mut self.buckets {
-                        let drop_n = map.len() / 2;
-                        let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
-                        for k in keys {
-                            map.remove(&k);
-                        }
-                    }
-                }
-            }
-        }
-        let exp = now + ENTRIES_CACHE_TTL;
-        let map = &mut self.buckets[kind as usize];
-        if let Some(slot) = map.get_mut(name) {
-            *slot = (value, exp);
-        } else {
-            map.insert(name.to_string(), (value, exp));
-        }
-    }
-
-    fn remove(&mut self, kind: EntryKind, name: &str) {
-        self.buckets[kind as usize].remove(name);
-    }
-}
+rb_core::locale_text!(STORE_TEXT (StoreText) => {
+    storage_unavailable: {
+        zh: "本地存储暂时不可用，请稍后重试",
+        en: "Local storage is temporarily unavailable; please retry",
+    },
+});
 
 #[derive(Debug)]
 struct DbInner {
     // Declare `read_conn` before `conn` so Rust drops the reader handle before the writer handle.
     read_conn: Mutex<Option<Connection>>,
     conn: Mutex<Connection>,
-    entries_cache: RwLock<EntriesCache>,
-    entries_cache_gen: AtomicU64,
     clear_seq: AtomicU64,
-    recent_clears: Mutex<HashMap<OwnedSessionKey, u64>>,
+    recent_clears: Mutex<HashMap<(String, String), u64>>,
     last_optimize_unix: AtomicI64,
     is_memory: bool,
     read_only: bool,
@@ -329,8 +227,6 @@ impl Db {
                 inner: Arc::new(DbInner {
                     read_conn: Mutex::new(Some(read_conn)),
                     conn: Mutex::new(conn),
-                    entries_cache: RwLock::new(EntriesCache::default()),
-                    entries_cache_gen: AtomicU64::new(0),
                     clear_seq: AtomicU64::new(0),
                     recent_clears: Mutex::new(HashMap::new()),
                     last_optimize_unix: AtomicI64::new(opened_at),
@@ -365,8 +261,6 @@ impl Db {
             inner: Arc::new(DbInner {
                 read_conn: Mutex::new(None),
                 conn: Mutex::new(read_conn),
-                entries_cache: RwLock::new(EntriesCache::default()),
-                entries_cache_gen: AtomicU64::new(0),
                 clear_seq: AtomicU64::new(0),
                 recent_clears: Mutex::new(HashMap::new()),
                 last_optimize_unix: AtomicI64::new(0),
@@ -394,8 +288,6 @@ impl Db {
                 inner: Arc::new(DbInner {
                     read_conn: Mutex::new(None),
                     conn: Mutex::new(conn),
-                    entries_cache: RwLock::new(EntriesCache::default()),
-                    entries_cache_gen: AtomicU64::new(0),
                     clear_seq: AtomicU64::new(0),
                     recent_clears: Mutex::new(HashMap::new()),
                     last_optimize_unix: AtomicI64::new(0),
@@ -424,60 +316,6 @@ impl Db {
         self.inner.shutdown_inner()
     }
 
-    pub(crate) fn entries_cache_gen(&self) -> u64 {
-        self.inner.entries_cache_gen.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn cached_entry(&self, kind: EntryKind, name: &str) -> CacheLookup<String> {
-        let guard = self.inner.entries_cache.read();
-        match guard.get(kind, name, Instant::now()) {
-            CacheLookup::Hit(opt) => CacheLookup::Hit(opt.map(str::to_string)),
-            CacheLookup::Miss => CacheLookup::Miss,
-        }
-    }
-
-    pub(crate) fn cache_entry_if_gen(
-        &self,
-        expected_gen: u64,
-        kind: EntryKind,
-        name: &str,
-        value: Option<String>,
-    ) {
-        if self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen {
-            return;
-        }
-        let mut guard = self.inner.entries_cache.write();
-        if self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen {
-            return;
-        }
-        guard.insert(kind, name, value, Instant::now());
-    }
-
-    pub(crate) fn cache_entries_if_gen(
-        &self,
-        expected_gen: u64,
-        entries: Vec<(EntryKind, String, Option<String>)>,
-    ) {
-        if entries.is_empty()
-            || self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen
-        {
-            return;
-        }
-        let mut guard = self.inner.entries_cache.write();
-        if self.inner.entries_cache_gen.load(Ordering::Acquire) != expected_gen {
-            return;
-        }
-        let now = Instant::now();
-        for (kind, name, value) in entries {
-            guard.insert(kind, &name, value, now);
-        }
-    }
-
-    pub(crate) fn invalidate_entry(&self, kind: EntryKind, name: &str) {
-        self.inner.entries_cache_gen.fetch_add(1, Ordering::AcqRel);
-        self.inner.entries_cache.write().remove(kind, name);
-    }
-
     pub(crate) fn record_clear_fence(&self, session: SessionKey<'_>) -> u64 {
         let seq = self.inner.clear_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut map = self.inner.recent_clears.lock();
@@ -485,10 +323,7 @@ impl Db {
             let cutoff = seq.saturating_sub(2048);
             map.retain(|_, v| *v > cutoff);
         }
-        map.insert(
-            OwnedSessionKey(session.qq.to_string(), session.group.to_string()),
-            seq,
-        );
+        map.insert((session.qq.to_string(), session.group.to_string()), seq);
         seq
     }
 
@@ -496,11 +331,8 @@ impl Db {
         if self.inner.clear_seq.load(Ordering::Acquire) == 0 {
             return 0;
         }
-        let key = BorrowedSessionKey(session.qq, session.group);
-        self.inner
-            .recent_clears
-            .lock()
-            .get(&key as &dyn SessionLookupKey)
+        let map = self.inner.recent_clears.lock();
+        map.get(&(session.qq.to_string(), session.group.to_string()))
             .copied()
             .unwrap_or(0)
     }
@@ -810,7 +642,16 @@ impl Db {
 }
 
 pub(crate) fn sqlite_err(op: &'static str) -> impl FnOnce(rusqlite::Error) -> DomainError {
-    move |err| DomainError::wrap(ErrorKind::Unavailable, format!("{op}: {err}"), err)
+    move |err| {
+        let diag = format!("{op}: {err}");
+        DomainError::i18n_wrap(
+            ErrorKind::Unavailable,
+            |loc| STORE_TEXT.get(loc).storage_unavailable,
+            &[],
+            err,
+        )
+        .with_diagnostic(diag)
+    }
 }
 
 pub(crate) fn next_prefix_bound(prefix: &str) -> Option<String> {
@@ -877,13 +718,16 @@ mod tests {
             entries.get(EntryKind::Kv, "k").unwrap().as_deref(),
             Some("v49")
         );
-        let revs = entries.revisions(EntryKind::Kv, "k").unwrap();
+        let (rev_total, mut revs) = entries
+            .latest_revisions_snapshot(EntryKind::Kv, "k", 500)
+            .unwrap();
+        revs.reverse();
+        assert_eq!(rev_total, 50);
         assert_eq!(revs.len(), 50);
         assert_eq!(revs[0].value, "v0");
         assert_eq!(revs[0].updated_by, "u1");
         assert_eq!(revs[0].updated_at, 100);
         assert_eq!(revs[49].value, "v49");
-        assert_eq!(entries.revision_count(EntryKind::Kv, "k").unwrap(), 50);
 
         let (latest_total, latest) = entries
             .latest_revisions_snapshot(EntryKind::Kv, "k", 5)
@@ -1142,24 +986,17 @@ mod tests {
             .update("u1", "global", |p| {
                 p.lang = Some(Locale::En);
                 p.context_len = Some(10);
-                p.set_extra("theme", serde_json::json!("dark"));
             })
             .unwrap();
         db.prefs()
             .update("u1", "grp1", |p| {
                 p.context_enabled = Some(true);
-                p.set_extra("model_hint", serde_json::json!("fast"));
             })
             .unwrap();
         let eff = db.prefs().effective(sess).unwrap();
         assert_eq!(eff.lang, Some(Locale::En));
         assert_eq!(eff.context_len, Some(10));
         assert_eq!(eff.context_enabled, Some(true));
-        assert_eq!(eff.get_extra("theme"), Some(&serde_json::json!("dark")));
-        assert_eq!(
-            eff.get_extra("model_hint"),
-            Some(&serde_json::json!("fast"))
-        );
 
         let notes = db.namespace::<Note>("notes");
         notes
@@ -1372,12 +1209,14 @@ mod tests {
         assert_eq!(del_pref.len(), 1);
         assert_eq!(del_pref[0].name, "a\u{007f}1");
 
-        let pkv = db
+        let pkv: Vec<_> = db
             .raw_namespace("notes")
-            .list_prefix("s1", "西", 10, 10)
-            .unwrap();
+            .list_scope("s1", 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.key.starts_with('西'))
+            .collect();
         assert_eq!(pkv.len(), 2);
-        assert!(pkv.iter().all(|e| e.key.starts_with('西')));
     }
 
     #[test]
@@ -1459,7 +1298,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            db.entries().revision_count(EntryKind::Kv, "hist").unwrap(),
+            db.entries()
+                .latest_revisions_snapshot(EntryKind::Kv, "hist", 0)
+                .unwrap()
+                .0,
             MAX_REVISIONS_PER_KEY
         );
         let rb = db
@@ -1489,89 +1331,19 @@ mod tests {
     }
 
     #[test]
-    fn entries_cache_ttl_negative_hit_eviction_and_gen_invalidation() {
-        let mut cache = EntriesCache::default();
-        let t0 = Instant::now();
-        assert_eq!(
-            cache.get(EntryKind::Alias, "missing", t0),
-            CacheLookup::Miss
-        );
-
-        // Negative-hit caching distinguishes known absence from miss.
-        cache.insert(EntryKind::Alias, "missing", None, t0);
-        assert_eq!(
-            cache.get(EntryKind::Alias, "missing", t0),
-            CacheLookup::Hit(None)
-        );
-        assert_eq!(
-            cache.get(EntryKind::Alias, "missing", t0 + ENTRIES_CACHE_TTL),
-            CacheLookup::Miss
-        );
-
-        // Value hit expires exactly at TTL boundary.
-        cache.insert(EntryKind::Kv, "k", Some("v".to_string()), t0);
-        assert_eq!(
-            cache.get(
-                EntryKind::Kv,
-                "k",
-                (t0 + ENTRIES_CACHE_TTL)
-                    .checked_sub(Duration::from_millis(1))
-                    .unwrap()
-            ),
-            CacheLookup::Hit(Some("v"))
-        );
-        assert_eq!(
-            cache.get(EntryKind::Kv, "k", t0 + ENTRIES_CACHE_TTL),
-            CacheLookup::Miss
-        );
-
-        // Eviction drops half when full of live entries.
-        let mut full = EntriesCache::default();
-        for i in 0..ENTRIES_CACHE_MAX {
-            full.insert(EntryKind::Kv, &format!("k{i}"), Some("x".to_string()), t0);
-        }
-        full.insert(EntryKind::Kv, "overflow", Some("y".to_string()), t0);
-        let total: usize = full.buckets.iter().map(HashMap::len).sum();
-        assert!(total <= ENTRIES_CACHE_MAX);
-        assert_eq!(
-            full.get(EntryKind::Kv, "overflow", t0),
-            CacheLookup::Hit(Some("y"))
-        );
-
-        // Stale generation write is rejected after invalidation.
-        let db = Db::open_in_memory().unwrap();
-        let gen0 = db.entries_cache_gen();
-        db.invalidate_entry(EntryKind::Alias, "fast");
-        db.cache_entry_if_gen(gen0, EntryKind::Alias, "fast", Some("stale".to_string()));
-        assert_eq!(db.cached_entry(EntryKind::Alias, "fast"), CacheLookup::Miss);
+    fn sqlite_err_redacts_user_copy_and_keeps_diagnostic() {
+        let err = sqlite_err("query secret_table")(rusqlite::Error::QueryReturnedNoRows);
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        assert!(err.has_diagnostic());
+        let zh = err.render(rb_core::Locale::Zh);
+        let en = err.render(rb_core::Locale::En);
+        assert!(!zh.contains("secret_table"));
+        assert!(!en.contains("secret_table"));
+        assert!(err.diagnostic().contains("secret_table"));
     }
 
     #[test]
-    fn entries_cache_evicts_negative_entries_before_positive() {
-        let mut cache = EntriesCache::default();
-        let t0 = Instant::now();
-        for i in 0..ENTRIES_CACHE_MAX {
-            let val = if i % 2 == 0 {
-                None
-            } else {
-                Some("pos".to_string())
-            };
-            cache.insert(EntryKind::Kv, &format!("k{i}"), val, t0);
-        }
-        cache.insert(EntryKind::Kv, "new_pos", Some("yes".to_string()), t0);
-        assert_eq!(
-            cache.get(EntryKind::Kv, "k1", t0),
-            CacheLookup::Hit(Some("pos"))
-        );
-        assert_eq!(cache.get(EntryKind::Kv, "k0", t0), CacheLookup::Miss);
-        assert_eq!(
-            cache.get(EntryKind::Kv, "new_pos", t0),
-            CacheLookup::Hit(Some("yes"))
-        );
-    }
-
-    #[test]
-    fn find_first_non_empty_preserves_candidate_priority_across_cache_miss() {
+    fn find_first_non_empty_preserves_candidate_priority() {
         let db = Db::open_in_memory().unwrap();
         db.entries()
             .set(EntryKind::Prompt, "first", "v1", "u1", 10)
@@ -1579,7 +1351,6 @@ mod tests {
         db.entries()
             .set(EntryKind::Prompt, "second", "v2", "u1", 10)
             .unwrap();
-        // Warm cache for both keys.
         assert_eq!(
             db.entries().get(EntryKind::Prompt, "first").unwrap(),
             Some("v1".to_string())
@@ -1588,7 +1359,6 @@ mod tests {
             db.entries().get(EntryKind::Prompt, "second").unwrap(),
             Some("v2".to_string())
         );
-        // Updating "first" invalidates only "first"; "second" stays warm in cache.
         db.entries()
             .set(EntryKind::Prompt, "first", "v1-updated", "u1", 20)
             .unwrap();

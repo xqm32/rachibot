@@ -34,24 +34,12 @@ fn shrink_if_oversized(len: usize, cap: usize, shrink: impl FnOnce(usize)) {
 }
 
 #[derive(Debug)]
-struct GcraNode {
-    key: u64,
-    tat: Instant,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-#[derive(Debug)]
 struct GcraInner {
     interval: Duration,
     delay_variation: Duration,
     max_entries: usize,
     hash_state: RandomState,
-    index: HashMap<u64, usize>,
-    nodes: Vec<Option<GcraNode>>,
-    free: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
+    entries: HashMap<u64, Instant>,
 }
 
 impl GcraInner {
@@ -67,11 +55,7 @@ impl GcraInner {
             delay_variation: interval.saturating_mul(burst.saturating_sub(1)),
             max_entries: max_entries.max(1),
             hash_state: RandomState::new(),
-            index: HashMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: None,
-            tail: None,
+            entries: HashMap::new(),
         }
     }
 
@@ -80,69 +64,16 @@ impl GcraInner {
             .hash_one(if key.is_empty() { "_anonymous" } else { key })
     }
 
-    fn detach(&mut self, idx: usize) {
-        let Some(node) = self.nodes.get(idx).and_then(Option::as_ref) else {
-            return;
-        };
-        let (prev, next) = (node.prev, node.next);
-        match prev.and_then(|p| self.nodes.get_mut(p)?.as_mut()) {
-            Some(pn) => pn.next = next,
-            None => self.head = next,
-        }
-        match next.and_then(|n| self.nodes.get_mut(n)?.as_mut()) {
-            Some(nn) => nn.prev = prev,
-            None => self.tail = prev,
-        }
-        if let Some(Some(cur)) = self.nodes.get_mut(idx) {
-            cur.prev = None;
-            cur.next = None;
-        }
-    }
-
-    fn push_front(&mut self, idx: usize) {
-        let old_head = self.head;
-        if let Some(Some(cur)) = self.nodes.get_mut(idx) {
-            cur.prev = None;
-            cur.next = old_head;
-        }
-        if let Some(Some(hn)) = old_head.and_then(|h| self.nodes.get_mut(h)) {
-            hn.prev = Some(idx);
-        }
-        self.head = Some(idx);
-        if self.tail.is_none() {
-            self.tail = Some(idx);
-        }
-    }
-
-    fn move_to_front(&mut self, idx: usize) {
-        if self.head == Some(idx) {
-            return;
-        }
-        self.detach(idx);
-        self.push_front(idx);
-    }
-
-    fn evict_slot(&mut self, idx: usize) {
-        self.detach(idx);
-        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) {
-            self.index.remove(&node.key);
-            self.free.push(idx);
-        }
-    }
-
     fn would_allow_at(&self, key: &str, now: Instant) -> bool {
         if self.interval.is_zero() {
             return true;
         }
         let hashed = self.key_hash(key);
-        let Some(&idx) = self.index.get(&hashed) else {
-            return true;
-        };
-        let Some(Some(node)) = self.nodes.get(idx) else {
+        let Some(&tat) = self.entries.get(&hashed) else {
             return true;
         };
         now.checked_add(self.delay_variation)
-            .is_none_or(|limit| node.tat <= limit)
+            .is_none_or(|limit| tat <= limit)
     }
 
     fn allow_at(&mut self, key: &str, now: Instant) -> bool {
@@ -150,73 +81,40 @@ impl GcraInner {
             return true;
         }
         let hashed = self.key_hash(key);
-        if let Some(&idx) = self.index.get(&hashed) {
-            self.move_to_front(idx);
-            let Some(Some(node)) = self.nodes.get_mut(idx) else {
-                return true;
-            };
+        if let Some(tat) = self.entries.get_mut(&hashed) {
             if now
                 .checked_add(self.delay_variation)
-                .is_some_and(|limit| node.tat > limit)
+                .is_some_and(|limit| *tat > limit)
             {
                 return false;
             }
-            node.tat = node.tat.max(now) + self.interval;
+            *tat = (*tat).max(now) + self.interval;
             return true;
         }
 
-        if self.index.len() >= self.max_entries {
+        if self.entries.len() >= self.max_entries {
             self.prune(now);
         }
-        while self.index.len() >= self.max_entries {
-            let Some(tail_idx) = self.tail else { break };
-            self.evict_slot(tail_idx);
+        while self.entries.len() >= self.max_entries {
+            // Evict the entry closest to natural expiry so active/rate-limited abusers cannot be evicted by churn.
+            let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, tat)| **tat) else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
         }
 
-        let node = GcraNode {
-            key: hashed,
-            tat: now + self.interval,
-            prev: None,
-            next: None,
-        };
-        let idx = if let Some(reused) = self.free.pop() {
-            self.nodes[reused] = Some(node);
-            reused
-        } else {
-            self.nodes.push(Some(node));
-            self.nodes.len() - 1
-        };
-        self.index.insert(hashed, idx);
-        self.push_front(idx);
+        self.entries.insert(hashed, now + self.interval);
         true
     }
 
     fn prune(&mut self, now: Instant) {
-        let mut cur = self.tail;
-        while let Some(idx) = cur {
-            let Some(node) = self.nodes.get(idx).and_then(Option::as_ref) else {
-                break;
-            };
-            let (prev, expired) = (node.prev, node.tat <= now);
-            if expired {
-                self.evict_slot(idx);
-            }
-            cur = prev;
-        }
-        if self.index.is_empty() {
-            self.nodes.clear();
-            self.free.clear();
-            self.head = None;
-            self.tail = None;
-            shrink_if_oversized(0, self.nodes.capacity(), |n| self.nodes.shrink_to(n));
-            shrink_if_oversized(0, self.free.capacity(), |n| self.free.shrink_to(n));
-        }
-        let len = self.index.len();
-        shrink_if_oversized(len, self.index.capacity(), |n| self.index.shrink_to(n));
+        self.entries.retain(|_, tat| *tat > now);
+        let len = self.entries.len();
+        shrink_if_oversized(len, self.entries.capacity(), |n| self.entries.shrink_to(n));
     }
 }
 
-/// Safe, zero-`unsafe`, bounded O(1) GCRA per-sender rate limiter.
+/// Safe, zero-`unsafe`, bounded GCRA per-sender rate limiter with min-`tat` eviction.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
     enabled: bool,
@@ -528,10 +426,10 @@ mod tests {
         assert!(inner.allow_at("u2", t0));
         assert!(inner.allow_at("u1", t0));
         assert!(inner.allow_at("u3", t0));
-        assert_eq!(inner.index.len(), 2);
-        assert!(inner.index.contains_key(&inner.key_hash("u1")));
-        assert!(!inner.index.contains_key(&inner.key_hash("u2")));
-        assert!(inner.index.contains_key(&inner.key_hash("u3")));
+        assert_eq!(inner.entries.len(), 2);
+        assert!(inner.entries.contains_key(&inner.key_hash("u1")));
+        assert!(!inner.entries.contains_key(&inner.key_hash("u2")));
+        assert!(inner.entries.contains_key(&inner.key_hash("u3")));
 
         let mut tight = GcraInner::new(12, 16);
         assert!(tight.would_allow_at("flood", t0));
@@ -550,16 +448,16 @@ mod tests {
         }
         assert!(!slow.allow_at("u-slow", t0));
 
-        // Prunes expired nodes before evicting active ones (including behind an active tail).
+        // Prunes expired entries before evicting active ones.
         let mut exp = GcraInner::new(60, 2);
         for _ in 0..10 {
             assert!(exp.allow_at("active", t0));
         }
         assert!(exp.allow_at("stale", t0));
         assert!(exp.allow_at("fresh", t0 + Duration::from_secs(2)));
-        assert!(exp.index.contains_key(&exp.key_hash("active")));
-        assert!(!exp.index.contains_key(&exp.key_hash("stale")));
-        assert!(exp.index.contains_key(&exp.key_hash("fresh")));
+        assert!(exp.entries.contains_key(&exp.key_hash("active")));
+        assert!(!exp.entries.contains_key(&exp.key_hash("stale")));
+        assert!(exp.entries.contains_key(&exp.key_hash("fresh")));
     }
 
     #[test]
@@ -618,10 +516,8 @@ mod tests {
             assert!(gcra.allow_at(&format!("user-{i}"), t0));
         }
         gcra.prune(t0 + Duration::from_secs(120));
-        assert!(gcra.index.is_empty());
-        assert!(gcra.index.capacity() <= SHRINK_MIN_CAPACITY);
-        assert!(gcra.nodes.capacity() <= SHRINK_MIN_CAPACITY);
-        assert!(gcra.free.capacity() <= SHRINK_MIN_CAPACITY);
+        assert!(gcra.entries.is_empty());
+        assert!(gcra.entries.capacity() <= SHRINK_MIN_CAPACITY);
 
         let mut dedup = DedupInner::new(Duration::from_secs(60), 1024);
         let mut claimed = Vec::with_capacity(256);

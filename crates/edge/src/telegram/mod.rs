@@ -458,7 +458,7 @@ impl TelegramBot {
                         }
                     }
                 }
-                let turn_stream = self.engine.run_stream(req).await;
+                let turn_stream = self.engine.run_stream(req);
                 if target.is_private {
                     let draft_id = self.alloc_draft_id();
                     let key = (target.chat_id, draft_id);

@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Db, next_prefix_bound, sqlite_err};
+use crate::{Db, sqlite_err};
 
 const SQL_GET: &str = "SELECT value FROM plugin_kv
      WHERE ns = ?1 AND scope = ?2 AND key = ?3
@@ -57,10 +57,6 @@ impl<'a> RawNamespace<'a> {
         Self { db, ns }
     }
 
-    pub const fn ns(&self) -> &'static str {
-        self.ns
-    }
-
     /// Reads a non-expired value for `(scope, key)`.
     pub fn get(&self, scope: &str, key: &str, now_unix: i64) -> Result<Option<String>> {
         self.db.with_read_conn(|conn| {
@@ -107,60 +103,16 @@ impl<'a> RawNamespace<'a> {
 
     /// Lists up to 10,000 non-expired entries under `scope` ordered by key ascending.
     pub fn list_scope(&self, scope: &str, now_unix: i64) -> Result<Vec<PluginEntry>> {
-        self.list_prefix(scope, "", 10_000, now_unix)
-    }
-
-    /// Lists non-expired entries under `(scope, prefix)` ordered by key ascending up to `limit` (max 10,000).
-    pub fn list_prefix(
-        &self,
-        scope: &str,
-        prefix: &str,
-        limit: usize,
-        now_unix: i64,
-    ) -> Result<Vec<PluginEntry>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let capped = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
         self.db.with_read_conn(|conn| {
-            let (sql, bound) = if prefix.is_empty() {
-                (SQL_LIST_SCOPE, None)
-            } else if let Some(upper) = next_prefix_bound(prefix) {
-                (
-                    "SELECT key, value, updated_at, expires_at
-                     FROM plugin_kv
-                     WHERE ns = ?1 AND scope = ?2 AND key >= ?3 AND key < ?4
-                       AND (expires_at IS NULL OR expires_at > ?5)
-                     ORDER BY key ASC LIMIT ?6",
-                    Some(upper),
-                )
-            } else {
-                (
-                    "SELECT key, value, updated_at, expires_at
-                     FROM plugin_kv
-                     WHERE ns = ?1 AND scope = ?2 AND key >= ?3
-                       AND (expires_at IS NULL OR expires_at > ?4)
-                     ORDER BY key ASC LIMIT ?5",
-                    None,
-                )
-            };
             let mut stmt = conn
-                .prepare_cached(sql)
-                .map_err(sqlite_err("prepare plugin_kv list_prefix"))?;
-            let rows = if prefix.is_empty() {
-                stmt.query_map(params![self.ns, scope, now_unix, capped], map_plugin_entry)
-            } else if let Some(upper) = bound {
-                stmt.query_map(
-                    params![self.ns, scope, prefix, upper, now_unix, capped],
+                .prepare_cached(SQL_LIST_SCOPE)
+                .map_err(sqlite_err("prepare plugin_kv list_scope"))?;
+            let rows = stmt
+                .query_map(
+                    params![self.ns, scope, now_unix, 10_000i64],
                     map_plugin_entry,
                 )
-            } else {
-                stmt.query_map(
-                    params![self.ns, scope, prefix, now_unix, capped],
-                    map_plugin_entry,
-                )
-            }
-            .map_err(sqlite_err("query plugin_kv list_prefix"))?;
+                .map_err(sqlite_err("query plugin_kv list_scope"))?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r.map_err(sqlite_err("read plugin_kv row"))?);
@@ -194,7 +146,7 @@ impl<'a> RawNamespace<'a> {
     }
 
     /// Atomically reads, mutates, and writes/deletes `(scope, key)` inside `BEGIN IMMEDIATE`.
-    pub fn update_raw<R>(
+    fn update_raw<R>(
         &self,
         scope: &str,
         key: &str,
@@ -436,23 +388,16 @@ impl<'a, T: Serialize + DeserializeOwned> Namespace<'a, T> {
         expires_at: Option<i64>,
         f: impl FnOnce(&mut Option<T>) -> Result<R>,
     ) -> Result<R> {
-        let ns = self.raw.ns;
-        self.raw
-            .update_raw(scope, key, now_unix, expires_at, |raw| {
-                let mut val: Option<T> = match raw {
-                    Some(s) => Some(serde_json::from_str(s).map_err(|e| decode_err(ns, e))?),
-                    None => None,
-                };
-                let out = f(&mut val)?;
-                let serialized = match val {
-                    Some(ref inner) => Some(Some(
-                        serde_json::to_string(inner).map_err(|e| encode_err(ns, e))?,
-                    )),
-                    None if raw.is_some() => Some(None),
-                    None => None,
-                };
-                Ok((serialized, out))
-            })
+        self.mutate(scope, key, now_unix, expires_at, |mut val| {
+            let was_some = val.is_some();
+            let out = f(&mut val)?;
+            let action = match val {
+                Some(next) => KvMutation::Set(next),
+                None if was_some => KvMutation::Delete,
+                None => KvMutation::Unchanged,
+            };
+            Ok((action, out))
+        })
     }
 
     /// Deletes a single entry under `scope`.
@@ -491,9 +436,12 @@ fn encode_err(ns: &str, err: serde_json::Error) -> DomainError {
 }
 
 fn decode_err(ns: &str, err: serde_json::Error) -> DomainError {
-    DomainError::wrap(
+    let diag = format!("decode plugin_kv namespace {ns:?}: {err}");
+    DomainError::i18n_wrap(
         ErrorKind::Unavailable,
-        format!("decode plugin_kv namespace {ns:?}: {err}"),
+        |loc| crate::STORE_TEXT.get(loc).storage_unavailable,
+        &[],
         err,
     )
+    .with_diagnostic(diag)
 }

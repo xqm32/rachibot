@@ -305,15 +305,6 @@ impl DomainError {
         self
     }
 
-    /// Attaches an underlying error source cause.
-    pub fn with_source<E>(mut self, source: E) -> Self
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.0.source = Some(Box::new(source));
-        self
-    }
-
     /// Returns `true` when this error carries an explicit operator diagnostic distinct from user copy.
     pub fn has_diagnostic(&self) -> bool {
         self.0.diagnostic.is_some()

@@ -201,7 +201,12 @@ pub async fn handle_command(
     CommandRequest(req): CommandRequest,
 ) -> std::result::Result<Response, HttpError> {
     if wants_sse(&headers) {
-        return Ok(handle_sse(&state.engine, req, state.hard_cancel.clone(), permit).await);
+        return Ok(handle_sse(
+            &state.engine,
+            req,
+            state.hard_cancel.clone(),
+            permit,
+        ));
     }
 
     let raw_md = wants_markdown(&headers);
@@ -293,13 +298,13 @@ impl Drop for SseCompletionLog {
     }
 }
 
-async fn handle_sse(
+fn handle_sse(
     engine: &Arc<Engine>,
     req: Request,
     cancel: tokio_util::sync::CancellationToken,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
-    let raw_stream = engine.run_stream(req).await;
+    let raw_stream = engine.run_stream(req);
     let completion = SseCompletionLog {
         started: tokio::time::Instant::now(),
         outcome: "client_closed",

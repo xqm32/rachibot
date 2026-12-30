@@ -107,105 +107,86 @@ enum StreamDrainOutcome {
     ClientClosed,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal event drain helper threads race state without extra heap indirection"
-)]
-async fn handle_inner_event(
-    rt: &Arc<Runtime>,
-    tasks: &TaskTracker,
-    shutdown: &CancellationToken,
+struct RaceCtx<'a> {
+    rt: &'a Arc<Runtime>,
+    tasks: &'a TaskTracker,
+    shutdown: &'a CancellationToken,
     loc: rb_core::i18n::Locale,
     want_memo: bool,
-    item: Option<Result<TurnEvent>>,
-    abort_guard: &mut AbortOnDrop,
-    tx: &mpsc::Sender<Result<TurnEvent>>,
-    pending_ev: Option<&mut Option<Result<TurnEvent>>>,
-) -> StreamDrainOutcome {
-    match item {
-        Some(Ok(TurnEvent::Done(reply))) => {
-            abort_guard.disarm();
-            match finalize_in_time(
-                Arc::clone(rt),
-                tasks.clone(),
-                shutdown.clone(),
-                want_memo,
-                Ok(*reply),
-            )
-            .await
-            {
-                Ok(final_reply) => {
-                    let _ = tx.send(Ok(TurnEvent::done(final_reply))).await;
-                    StreamDrainOutcome::Finished(true)
-                }
-                Err(err) => {
-                    let _ = tx.send(Err(err)).await;
-                    StreamDrainOutcome::Finished(false)
-                }
-            }
-        }
-        Some(Err(err)) => {
-            abort_guard.disarm();
-            let _ = tx.send(Err(err)).await;
-            StreamDrainOutcome::Finished(false)
-        }
-        Some(other) => {
-            let Some(slot) = pending_ev else {
-                // During timeout/detach drain, discard non-terminal deltas so slow clients cannot stall transition.
-                return StreamDrainOutcome::Pending;
-            };
-            match tx.try_send(other) {
-                Ok(()) => StreamDrainOutcome::Pending,
-                Err(mpsc::error::TrySendError::Closed(_)) => StreamDrainOutcome::ClientClosed,
-                Err(mpsc::error::TrySendError::Full(ev)) => {
-                    *slot = Some(ev);
-                    StreamDrainOutcome::Pending
-                }
-            }
-        }
-        None => {
-            abort_guard.disarm();
-            let _ = tx.send(Err(timeout_err(loc))).await;
-            StreamDrainOutcome::Finished(false)
-        }
-    }
+    tx: &'a mpsc::Sender<Result<TurnEvent>>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal event drain helper threads race state without extra heap indirection"
-)]
-async fn drain_ready_stream_events(
-    rt: &Arc<Runtime>,
-    tasks: &TaskTracker,
-    shutdown: &CancellationToken,
-    loc: rb_core::i18n::Locale,
-    want_memo: bool,
-    inner_rx: &mut mpsc::Receiver<Result<TurnEvent>>,
-    abort_guard: &mut AbortOnDrop,
-    tx: &mpsc::Sender<Result<TurnEvent>>,
-) -> StreamDrainOutcome {
-    loop {
-        let item = match inner_rx.try_recv() {
-            Ok(ev) => Some(ev),
-            Err(mpsc::error::TryRecvError::Empty) => return StreamDrainOutcome::Pending,
-            Err(mpsc::error::TryRecvError::Disconnected) => None,
-        };
-        match handle_inner_event(
-            rt,
-            tasks,
-            shutdown,
-            loc,
-            want_memo,
-            item,
-            abort_guard,
-            tx,
-            None,
-        )
-        .await
-        {
-            StreamDrainOutcome::Pending => {}
-            terminal => return terminal,
+impl RaceCtx<'_> {
+    async fn handle_inner_event(
+        &self,
+        item: Option<Result<TurnEvent>>,
+        abort_guard: &mut AbortOnDrop,
+        pending_ev: Option<&mut Option<Result<TurnEvent>>>,
+    ) -> StreamDrainOutcome {
+        match item {
+            Some(Ok(TurnEvent::Done(reply))) => {
+                abort_guard.disarm();
+                match finalize_in_time(
+                    Arc::clone(self.rt),
+                    self.tasks.clone(),
+                    self.shutdown.clone(),
+                    self.want_memo,
+                    Ok(*reply),
+                )
+                .await
+                {
+                    Ok(final_reply) => {
+                        let _ = self.tx.send(Ok(TurnEvent::done(final_reply))).await;
+                        StreamDrainOutcome::Finished(true)
+                    }
+                    Err(err) => {
+                        let _ = self.tx.send(Err(err)).await;
+                        StreamDrainOutcome::Finished(false)
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                abort_guard.disarm();
+                let _ = self.tx.send(Err(err)).await;
+                StreamDrainOutcome::Finished(false)
+            }
+            Some(other) => {
+                let Some(slot) = pending_ev else {
+                    // During timeout/detach drain, discard non-terminal deltas so slow clients cannot stall transition.
+                    return StreamDrainOutcome::Pending;
+                };
+                match self.tx.try_send(other) {
+                    Ok(()) => StreamDrainOutcome::Pending,
+                    Err(mpsc::error::TrySendError::Closed(_)) => StreamDrainOutcome::ClientClosed,
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        *slot = Some(ev);
+                        StreamDrainOutcome::Pending
+                    }
+                }
+            }
+            None => {
+                abort_guard.disarm();
+                let _ = self.tx.send(Err(timeout_err(self.loc))).await;
+                StreamDrainOutcome::Finished(false)
+            }
+        }
+    }
+
+    async fn drain_ready_stream_events(
+        &self,
+        inner_rx: &mut mpsc::Receiver<Result<TurnEvent>>,
+        abort_guard: &mut AbortOnDrop,
+    ) -> StreamDrainOutcome {
+        loop {
+            let item = match inner_rx.try_recv() {
+                Ok(ev) => Some(ev),
+                Err(mpsc::error::TryRecvError::Empty) => return StreamDrainOutcome::Pending,
+                Err(mpsc::error::TryRecvError::Disconnected) => None,
+            };
+            match self.handle_inner_event(item, abort_guard, None).await {
+                StreamDrainOutcome::Pending => {}
+                terminal => return terminal,
+            }
         }
     }
 }
@@ -257,6 +238,15 @@ pub(crate) async fn stream_ai_with_race(
     tokio::pin!(fg_hard_sleep);
     let mut pending_ev: Option<Result<TurnEvent>> = None;
 
+    let race_ctx = RaceCtx {
+        rt: &rt,
+        tasks: &tasks,
+        shutdown: &shutdown,
+        loc,
+        want_memo,
+        tx: &tx,
+    };
+
     loop {
         tokio::select! {
             biased;
@@ -271,7 +261,7 @@ pub(crate) async fn stream_ai_with_race(
             }
             () = &mut detach_sleep, if !detach_attempted => {
                 detach_attempted = true;
-                match drain_ready_stream_events(&rt, &tasks, &shutdown, loc, want_memo, &mut inner_rx, &mut abort_guard, &tx).await {
+                match race_ctx.drain_ready_stream_events(&mut inner_rx, &mut abort_guard).await {
                     StreamDrainOutcome::Finished(ok) => return ok,
                     StreamDrainOutcome::ClientClosed => {
                         drop(abort_guard);
@@ -396,17 +386,7 @@ pub(crate) async fn stream_ai_with_race(
                 }
             }
             item = inner_rx.recv(), if pending_ev.is_none() => {
-                match handle_inner_event(
-                    &rt,
-                    &tasks,
-                    &shutdown,
-                    loc,
-                    want_memo,
-                    item,
-                    &mut abort_guard,
-                    &tx,
-                    Some(&mut pending_ev),
-                ).await {
+                match race_ctx.handle_inner_event(item, &mut abort_guard, Some(&mut pending_ev)).await {
                     StreamDrainOutcome::Pending => {}
                     StreamDrainOutcome::Finished(ok) => return ok,
                     StreamDrainOutcome::ClientClosed => {
@@ -418,17 +398,9 @@ pub(crate) async fn stream_ai_with_race(
         }
     }
 
-    match drain_ready_stream_events(
-        &rt,
-        &tasks,
-        &shutdown,
-        loc,
-        want_memo,
-        &mut inner_rx,
-        &mut abort_guard,
-        &tx,
-    )
-    .await
+    match race_ctx
+        .drain_ready_stream_events(&mut inner_rx, &mut abort_guard)
+        .await
     {
         StreamDrainOutcome::Finished(ok) => return ok,
         StreamDrainOutcome::ClientClosed | StreamDrainOutcome::Pending => {}
@@ -627,17 +599,18 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel::<Result<TurnEvent>>(4);
         let mut abort_guard = AbortOnDrop(None);
 
-        let outcome = drain_ready_stream_events(
-            &rt,
-            &tasks,
-            &CancellationToken::new(),
-            Locale::En,
-            false,
-            &mut inner_rx,
-            &mut abort_guard,
-            &out_tx,
-        )
-        .await;
+        let shutdown = CancellationToken::new();
+        let race_ctx = RaceCtx {
+            rt: &rt,
+            tasks: &tasks,
+            shutdown: &shutdown,
+            loc: Locale::En,
+            want_memo: false,
+            tx: &out_tx,
+        };
+        let outcome = race_ctx
+            .drain_ready_stream_events(&mut inner_rx, &mut abort_guard)
+            .await;
         assert!(matches!(outcome, StreamDrainOutcome::Finished(false)));
         let err = out_rx.recv().await.unwrap().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unavailable);

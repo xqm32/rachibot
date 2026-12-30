@@ -118,79 +118,37 @@ impl AsyncDb {
         .await;
     }
 
-    /// Reads a cached entry synchronously without entering `spawn_blocking` on cache hit.
-    pub fn get_entry_cached(
-        &self,
-        kind: rb_store::EntryKind,
-        name: &str,
-    ) -> rb_store::CacheLookup<String> {
-        self.db.entries().get_cached(kind, name)
-    }
-
-    /// Reads multiple entries synchronously when all requested names are hot in cache.
-    pub fn get_entries_batch_cached(
-        &self,
-        kind: rb_store::EntryKind,
-        names: &[&str],
-    ) -> Option<Vec<Option<String>>> {
-        self.db.entries().get_batch_cached(kind, names)
-    }
-
-    /// Resolves an alias chain synchronously when all hops are hot in cache or direct `provider/model`.
-    pub fn resolve_alias_cached(
-        &self,
-        start: &str,
-        max_hops: usize,
-    ) -> Option<Result<rb_store::ResolvedChain>> {
-        self.db.entries().resolve_alias_cached(start, max_hops)
-    }
-
-    /// Reads an entry using the coherent cache, falling back to `spawn_blocking` only on miss.
+    /// Reads an entry from SQLite via `spawn_blocking`.
     pub async fn get_entry(&self, kind: rb_store::EntryKind, name: &str) -> Result<Option<String>> {
-        if let rb_store::CacheLookup::Hit(hit) = self.get_entry_cached(kind, name) {
-            return Ok(hit);
-        }
         let owned = name.to_string();
         self.read(move |db| db.entries().get(kind, &owned)).await
     }
 
-    /// Resolves an alias chain using the coherent cache, falling back to a SQLite snapshot on miss.
+    /// Resolves an alias chain, short-circuiting direct `provider/model` specs before `spawn_blocking`.
     pub async fn resolve_alias(
         &self,
         start: &str,
         max_hops: usize,
     ) -> Result<rb_store::ResolvedChain> {
-        if let Some(hit) = self.resolve_alias_cached(start, max_hops) {
-            return hit;
+        let norm = rb_store::normalize_alias_name(start);
+        if norm.contains('/') {
+            return Ok(rb_store::ResolvedChain {
+                target_spec: norm,
+                chain: vec![start.to_string()],
+            });
         }
         let owned = start.to_string();
         self.read(move |db| db.entries().resolve_alias(&owned, max_hops))
             .await
     }
 
-    /// Returns the first name in `names` whose entry exists and is non-whitespace, using cache first.
+    /// Returns the first name in `names` whose entry exists and is non-whitespace.
     pub async fn find_first_non_empty_entry(
         &self,
         kind: rb_store::EntryKind,
         names: &[&str],
     ) -> Result<Option<String>> {
         if names.is_empty() {
-            return Ok(None);
-        }
-        let mut all_cached = true;
-        for &name in names {
-            match self.get_entry_cached(kind, name) {
-                rb_store::CacheLookup::Hit(Some(v)) if !v.trim().is_empty() => {
-                    return Ok(Some(name.to_string()));
-                }
-                rb_store::CacheLookup::Hit(_) => {}
-                rb_store::CacheLookup::Miss => {
-                    all_cached = false;
-                    break;
-                }
-            }
-        }
-        if all_cached {
             return Ok(None);
         }
         let owned: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
@@ -252,18 +210,10 @@ mod tests {
         }
         assert_eq!(max_seen.load(Ordering::Acquire), 1);
 
-        // Cache hit after DB read fallback.
-        assert_eq!(
-            adb.get_entry_cached(EntryKind::Kv, "k0"),
-            rb_store::CacheLookup::Miss
-        );
+        // AsyncDb read helpers delegate cleanly to SQLite.
         assert_eq!(
             adb.get_entry(EntryKind::Kv, "k0").await.unwrap().as_deref(),
             Some("v")
-        );
-        assert_eq!(
-            adb.get_entry_cached(EntryKind::Kv, "k0"),
-            rb_store::CacheLookup::Hit(Some("v".to_string()))
         );
         assert_eq!(
             adb.find_first_non_empty_entry(EntryKind::Kv, &["missing", "k1"])

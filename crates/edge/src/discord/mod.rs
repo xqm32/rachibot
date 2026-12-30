@@ -335,7 +335,7 @@ impl DiscordBot {
                         }
                     }
                 }
-                let turn_stream = self.engine.run_stream(req).await;
+                let turn_stream = self.engine.run_stream(req);
                 stream::deliver_channel_stream(&self.api, &channel_id, &message_id, turn_stream)
                     .await;
             }
@@ -538,8 +538,7 @@ impl DiscordBot {
         }
         let turn_stream = self
             .engine
-            .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)))
-            .await;
+            .run_stream_with_hard_cap(req, Some(Duration::from_mins(14)));
         let fallback_ch = (!channel_id.is_empty()).then_some(channel_id);
         stream::deliver_interaction_stream(&self.api, app_id, token, fallback_ch, turn_stream)
             .await;

@@ -350,11 +350,9 @@ async fn exec_history_list(
         .read(move |db| {
             let entries = db.entries();
             if raw_mode {
-                let total = entries.revision_count(kind, &name_owned)?;
-                if total == 0 {
-                    return Ok((0, Vec::new()));
-                }
-                let revs = entries.revisions(kind, &name_owned)?;
+                let (total, mut revs) =
+                    entries.latest_revisions_snapshot(kind, &name_owned, 500)?;
+                revs.reverse();
                 Ok((total, revs))
             } else {
                 entries.latest_revisions_snapshot(kind, &name_owned, limit)

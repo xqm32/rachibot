@@ -138,7 +138,6 @@ pub struct ResolvedChain {
 
 /// Maximum historical revisions retained per `(kind, name)` key on write.
 pub const MAX_REVISIONS_PER_KEY: usize = 100;
-const MAX_REVISIONS_QUERY_LIMIT: i64 = 500;
 
 /// Outcome of an atomic [`EntriesRepo::rollback_revision`] operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,65 +224,25 @@ impl<'a> EntriesRepo<'a> {
         Self { db }
     }
 
-    /// Reads an entry value from the coherent cache without touching SQLite when hot.
-    pub fn get_cached(&self, kind: EntryKind, name: &str) -> crate::CacheLookup<String> {
-        self.db.cached_entry(kind, name)
-    }
-
-    /// Reads multiple entries from the coherent cache only when every key is cached.
-    pub fn get_batch_cached(&self, kind: EntryKind, names: &[&str]) -> Option<Vec<Option<String>>> {
-        if names.is_empty() {
-            return Some(Vec::new());
-        }
-        let mut out = Vec::with_capacity(names.len());
-        for &name in names {
-            match self.db.cached_entry(kind, name) {
-                crate::CacheLookup::Hit(val) => out.push(val),
-                crate::CacheLookup::Miss => return None,
-            }
-        }
-        Some(out)
-    }
-
-    /// Reads a single entry value using the coherent 30s cache backed by SQLite.
+    /// Reads a single entry value from SQLite.
     pub fn get(&self, kind: EntryKind, name: &str) -> Result<Option<String>> {
-        if let crate::CacheLookup::Hit(hit) = self.db.cached_entry(kind, name) {
-            return Ok(hit);
-        }
-        let cache_gen = self.db.entries_cache_gen();
-        let val = self.db.with_read_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(SQL_GET_ENTRY)
                 .map_err(sqlite_err("prepare get entry"))?;
             stmt.query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
                 .optional()
                 .map_err(sqlite_err("get entry"))
-        })?;
-        self.db
-            .cache_entry_if_gen(cache_gen, kind, name, val.clone());
-        Ok(val)
+        })
     }
 
-    /// Checks whether a non-empty entry exists at `(kind, name)` without cloning the value on cache hit.
+    /// Checks whether a non-empty entry exists at `(kind, name)`.
     pub fn has_non_empty(&self, kind: EntryKind, name: &str) -> Result<bool> {
-        if let crate::CacheLookup::Hit(hit) = self.db.cached_entry(kind, name) {
-            return Ok(hit.is_some_and(|v| !v.trim().is_empty()));
-        }
-        let cache_gen = self.db.entries_cache_gen();
-        let val = self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(SQL_GET_ENTRY)
-                .map_err(sqlite_err("prepare has_non_empty entry"))?;
-            stmt.query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(sqlite_err("has_non_empty entry"))
-        })?;
-        let present = val.as_deref().is_some_and(|s| !s.trim().is_empty());
-        self.db.cache_entry_if_gen(cache_gen, kind, name, val);
-        Ok(present)
+        let val = self.get(kind, name)?;
+        Ok(val.as_deref().is_some_and(|s| !s.trim().is_empty()))
     }
 
-    /// Returns the first name in `names` whose entry exists and is non-whitespace, populating cache on misses.
+    /// Returns the first name in `names` whose entry exists and is non-whitespace.
     pub fn find_first_non_empty<'n>(
         &self,
         kind: EntryKind,
@@ -292,87 +251,42 @@ impl<'a> EntriesRepo<'a> {
         if names.is_empty() {
             return Ok(None);
         }
-        let mut misses = Vec::new();
-        let mut first_cached_hit: Option<&'n str> = None;
-        for &name in names {
-            match self.db.cached_entry(kind, name) {
-                crate::CacheLookup::Hit(Some(v)) if !v.trim().is_empty() => {
-                    if misses.is_empty() {
-                        return Ok(Some(name));
-                    }
-                    first_cached_hit = Some(name);
-                    break;
-                }
-                crate::CacheLookup::Hit(_) => {}
-                crate::CacheLookup::Miss => misses.push(name),
-            }
-        }
-        if misses.is_empty() {
-            return Ok(first_cached_hit);
-        }
-        let cache_gen = self.db.entries_cache_gen();
-        let mut fetched = Vec::with_capacity(misses.len());
-        let found = self.db.with_read_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(SQL_GET_ENTRY)
                 .map_err(sqlite_err("prepare find_first_non_empty entry"))?;
-            for &name in &misses {
+            for &name in names {
                 let val = stmt
                     .query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
                     .optional()
                     .map_err(sqlite_err("query find_first_non_empty entry"))?;
-                let non_empty = val.as_deref().is_some_and(|s| !s.trim().is_empty());
-                fetched.push((kind, name.to_string(), val));
-                if non_empty {
+                if val.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                     return Ok(Some(name));
                 }
             }
             Ok(None)
-        })?;
-        self.db.cache_entries_if_gen(cache_gen, fetched);
-        Ok(found.or(first_cached_hit))
+        })
     }
 
-    /// Reads multiple entries of `kind` in order using the coherent cache and one SQLite pass for misses.
+    /// Reads multiple entries of `kind` in order in one SQLite pass.
     pub fn get_batch(&self, kind: EntryKind, names: &[&str]) -> Result<Vec<Option<String>>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(names.len());
-        let mut misses = Vec::new();
-        for (idx, &name) in names.iter().enumerate() {
-            if let crate::CacheLookup::Hit(hit) = self.db.cached_entry(kind, name) {
-                out.push(hit);
-            } else {
-                out.push(None);
-                misses.push((idx, name));
-            }
-        }
-        if misses.is_empty() {
-            return Ok(out);
-        }
-        let cache_gen = self.db.entries_cache_gen();
-        let fetched = self.db.with_read_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(SQL_GET_ENTRY)
                 .map_err(sqlite_err("prepare get_batch entries"))?;
-            let mut rows = Vec::with_capacity(misses.len());
-            for &(idx, name) in &misses {
+            let mut out = Vec::with_capacity(names.len());
+            for &name in names {
                 let val = stmt
                     .query_row(params![kind.as_str(), name], |row| row.get::<_, String>(0))
                     .optional()
                     .map_err(sqlite_err("query get_batch entries"))?;
-                rows.push((idx, name, val));
+                out.push(val);
             }
-            Ok(rows)
-        })?;
-        let mut to_cache = Vec::with_capacity(fetched.len());
-        for (idx, name, val) in fetched {
-            out[idx].clone_from(&val);
-            to_cache.push((kind, name.to_string(), val));
-        }
-        self.db.cache_entries_if_gen(cache_gen, to_cache);
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Lists entries under `kind` matching optional name `prefix` using an index-backed range scan.
@@ -494,8 +408,7 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Atomically upserts an entry, appends an immutable revision, retains newest 100 revisions per key,
-    /// and invalidates the coherent cache strictly after commit.
+    /// Atomically upserts an entry, appends an immutable revision, and retains newest 100 revisions per key.
     pub fn set(
         &self,
         kind: EntryKind,
@@ -523,9 +436,7 @@ impl<'a> EntriesRepo<'a> {
             upsert_and_insert_revision_tx(&tx, kind, name, value, updated_by, now_unix)?;
             tx.commit().map_err(sqlite_err("commit entries::set"))?;
             Ok(())
-        })?;
-        self.db.invalidate_entry(kind, name);
-        Ok(())
+        })
     }
 
     /// Atomically resolves 1-based revision `version_1based` and applies it as a new revision.
@@ -537,58 +448,13 @@ impl<'a> EntriesRepo<'a> {
         updated_by: &str,
         now_unix: i64,
     ) -> Result<RollbackOutcome> {
-        let outcome = self.db.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err("begin rollback_revision"))?;
-            let total_i64: i64 = {
-                let mut cnt_stmt = tx
-                    .prepare_cached(SQL_REV_COUNT)
-                    .map_err(sqlite_err("prepare rollback revision_count"))?;
-                cnt_stmt
-                    .query_row(params![kind.as_str(), name], |row| row.get(0))
-                    .map_err(sqlite_err("query rollback revision_count"))?
-            };
-            let total = usize::try_from(to_u64(total_i64)).unwrap_or(usize::MAX);
-            if total == 0 {
-                return Ok(RollbackOutcome::EmptyHistory);
-            }
-            if version_1based == 0 || version_1based > total {
-                return Ok(RollbackOutcome::VersionNotFound { total });
-            }
-            let offset = i64::try_from(version_1based - 1).unwrap_or(i64::MAX);
-            let value_opt: Option<String> = {
-                let mut rev_stmt = tx
-                    .prepare_cached(
-                        "SELECT value
-                         FROM entry_revisions
-                         WHERE kind = ?1 AND name = ?2
-                         ORDER BY id ASC
-                         LIMIT 1 OFFSET ?3",
-                    )
-                    .map_err(sqlite_err("prepare rollback revision_at"))?;
-                rev_stmt
-                    .query_row(params![kind.as_str(), name, offset], |row| row.get(0))
-                    .optional()
-                    .map_err(sqlite_err("query rollback revision_at"))?
-            };
-            let Some(value) = value_opt else {
-                return Ok(RollbackOutcome::VersionNotFound { total });
-            };
-            upsert_and_insert_revision_tx(&tx, kind, name, &value, updated_by, now_unix)?;
-            tx.commit()
-                .map_err(sqlite_err("commit rollback_revision"))?;
-            let new_ver = total.saturating_add(1).min(MAX_REVISIONS_PER_KEY);
-            Ok(RollbackOutcome::Applied {
-                value,
-                new_ver,
-                total: new_ver,
-            })
-        })?;
-        if matches!(outcome, RollbackOutcome::Applied { .. }) {
-            self.db.invalidate_entry(kind, name);
-        }
-        Ok(outcome)
+        self.apply_rollback(
+            kind,
+            name,
+            updated_by,
+            now_unix,
+            RollbackLookup::Version(version_1based),
+        )
     }
 
     /// Atomically rolls back `(kind, name)` to a specific immutable revision `rev_id`,
@@ -601,66 +467,90 @@ impl<'a> EntriesRepo<'a> {
         updated_by: &str,
         now_unix: i64,
     ) -> Result<RollbackOutcome> {
-        let outcome = self.db.with_conn(|conn| {
+        self.apply_rollback(kind, name, updated_by, now_unix, RollbackLookup::Id(rev_id))
+    }
+
+    fn apply_rollback(
+        self,
+        kind: EntryKind,
+        name: &str,
+        updated_by: &str,
+        now_unix: i64,
+        target: RollbackLookup,
+    ) -> Result<RollbackOutcome> {
+        self.db.with_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err("begin rollback_revision_by_id"))?;
-            let value_opt: Option<String> = {
-                let mut rev_stmt = tx
-                    .prepare_cached(
-                        "SELECT value
-                         FROM entry_revisions
-                         WHERE kind = ?1 AND name = ?2 AND id = ?3",
-                    )
-                    .map_err(sqlite_err("prepare rollback_revision_by_id lookup"))?;
-                rev_stmt
-                    .query_row(params![kind.as_str(), name, rev_id], |row| row.get(0))
-                    .optional()
-                    .map_err(sqlite_err("query rollback_revision_by_id lookup"))?
+                .map_err(sqlite_err("begin rollback_revision"))?;
+            let (value_opt, total_before) = match target {
+                RollbackLookup::Version(ver) => {
+                    let total = query_rev_count_tx(&tx, kind, name)?;
+                    if total == 0 {
+                        return Ok(RollbackOutcome::EmptyHistory);
+                    }
+                    if ver == 0 || ver > total {
+                        return Ok(RollbackOutcome::VersionNotFound { total });
+                    }
+                    let offset = i64::try_from(ver - 1).unwrap_or(i64::MAX);
+                    let mut rev_stmt = tx
+                        .prepare_cached(
+                            "SELECT value
+                             FROM entry_revisions
+                             WHERE kind = ?1 AND name = ?2
+                             ORDER BY id ASC
+                             LIMIT 1 OFFSET ?3",
+                        )
+                        .map_err(sqlite_err("prepare rollback revision_at"))?;
+                    let val: Option<String> = rev_stmt
+                        .query_row(params![kind.as_str(), name, offset], |row| row.get(0))
+                        .optional()
+                        .map_err(sqlite_err("query rollback revision_at"))?;
+                    (val, Some(total))
+                }
+                RollbackLookup::Id(rev_id) => {
+                    let mut rev_stmt = tx
+                        .prepare_cached(
+                            "SELECT value
+                             FROM entry_revisions
+                             WHERE kind = ?1 AND name = ?2 AND id = ?3",
+                        )
+                        .map_err(sqlite_err("prepare rollback_revision_by_id lookup"))?;
+                    let val: Option<String> = rev_stmt
+                        .query_row(params![kind.as_str(), name, rev_id], |row| row.get(0))
+                        .optional()
+                        .map_err(sqlite_err("query rollback_revision_by_id lookup"))?;
+                    (val, None)
+                }
             };
             let Some(value) = value_opt else {
-                let total_i64: i64 = {
-                    let mut cnt_stmt = tx
-                        .prepare_cached(SQL_REV_COUNT)
-                        .map_err(sqlite_err("prepare rollback_revision_by_id count"))?;
-                    cnt_stmt
-                        .query_row(params![kind.as_str(), name], |row| row.get(0))
-                        .map_err(sqlite_err("query rollback_revision_by_id count"))?
+                let total = match total_before {
+                    Some(t) => t,
+                    None => query_rev_count_tx(&tx, kind, name)?,
                 };
-                let total = usize::try_from(to_u64(total_i64)).unwrap_or(usize::MAX);
-                return if total == 0 {
-                    Ok(RollbackOutcome::EmptyHistory)
+                return Ok(if total == 0 {
+                    RollbackOutcome::EmptyHistory
                 } else {
-                    Ok(RollbackOutcome::VersionNotFound { total })
-                };
+                    RollbackOutcome::VersionNotFound { total }
+                });
             };
             upsert_and_insert_revision_tx(&tx, kind, name, &value, updated_by, now_unix)?;
-            let new_total_i64: i64 = {
-                let mut cnt_stmt = tx
-                    .prepare_cached(SQL_REV_COUNT)
-                    .map_err(sqlite_err("prepare rollback_revision_by_id post-count"))?;
-                cnt_stmt
-                    .query_row(params![kind.as_str(), name], |row| row.get(0))
-                    .map_err(sqlite_err("query rollback_revision_by_id post-count"))?
+            let new_ver = match total_before {
+                Some(t) => t.saturating_add(1).min(MAX_REVISIONS_PER_KEY),
+                None => query_rev_count_tx(&tx, kind, name)?,
             };
             tx.commit()
-                .map_err(sqlite_err("commit rollback_revision_by_id"))?;
-            let new_ver = usize::try_from(to_u64(new_total_i64)).unwrap_or(MAX_REVISIONS_PER_KEY);
+                .map_err(sqlite_err("commit rollback_revision"))?;
             Ok(RollbackOutcome::Applied {
                 value,
                 new_ver,
                 total: new_ver,
             })
-        })?;
-        if matches!(outcome, RollbackOutcome::Applied { .. }) {
-            self.db.invalidate_entry(kind, name);
-        }
-        Ok(outcome)
+        })
     }
 
-    /// Deletes an entry (returns `true` if deleted) and invalidates cache strictly after commit.
+    /// Deletes an entry, returning `true` if a row was removed.
     pub fn delete(&self, kind: EntryKind, name: &str) -> Result<bool> {
-        let deleted = self.db.with_conn(|conn| {
+        self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached("DELETE FROM entries WHERE kind = ?1 AND name = ?2")
                 .map_err(sqlite_err("prepare delete entry"))?;
@@ -668,58 +558,6 @@ impl<'a> EntriesRepo<'a> {
                 .execute(params![kind.as_str(), name])
                 .map_err(sqlite_err("delete entry"))?;
             Ok(count > 0)
-        })?;
-        if deleted {
-            self.db.invalidate_entry(kind, name);
-        }
-        Ok(deleted)
-    }
-
-    /// Returns up to 500 typed revisions in chronological order (oldest -> newest).
-    pub fn revisions(&self, kind: EntryKind, name: &str) -> Result<Vec<EntryRevision>> {
-        let mut out = self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, value, updated_by, updated_at
-                     FROM entry_revisions
-                     WHERE kind = ?1 AND name = ?2
-                     ORDER BY id DESC
-                     LIMIT ?3",
-                )
-                .map_err(sqlite_err("prepare get entry_revisions"))?;
-            let rows = stmt
-                .query_map(
-                    params![kind.as_str(), name, MAX_REVISIONS_QUERY_LIMIT],
-                    |row| {
-                        Ok(EntryRevision {
-                            id: row.get(0)?,
-                            value: row.get(1)?,
-                            updated_by: row.get(2)?,
-                            updated_at: row.get(3)?,
-                        })
-                    },
-                )
-                .map_err(sqlite_err("query entry_revisions"))?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item.map_err(sqlite_err("read entry_revision row"))?);
-            }
-            Ok(out)
-        })?;
-        out.reverse();
-        Ok(out)
-    }
-
-    /// Counts recorded revisions for `(kind, name)` using `idx_entry_revisions_lookup`.
-    pub fn revision_count(&self, kind: EntryKind, name: &str) -> Result<usize> {
-        self.db.with_read_conn(|conn| {
-            let mut stmt = conn
-                .prepare_cached(SQL_REV_COUNT)
-                .map_err(sqlite_err("prepare revision_count"))?;
-            let cnt: i64 = stmt
-                .query_row(params![kind.as_str(), name], |row| row.get(0))
-                .map_err(sqlite_err("query revision_count"))?;
-            Ok(usize::try_from(to_u64(cnt)).unwrap_or(usize::MAX))
         })
     }
 
@@ -878,31 +716,17 @@ impl<'a> EntriesRepo<'a> {
         })
     }
 
-    /// Resolves an alias chain purely from the coherent cache or direct `provider/model` spec.
-    /// Returns `None` if any alias hop is absent from cache.
-    pub fn resolve_alias_cached(
-        &self,
-        start: &str,
-        max_hops: usize,
-    ) -> Option<Result<ResolvedChain>> {
-        walk_alias_chain(start, max_hops, |name| {
-            match self.db.cached_entry(EntryKind::Alias, name) {
-                crate::CacheLookup::Hit(val) => Some(Ok(val)),
-                crate::CacheLookup::Miss => None,
-            }
-        })
-    }
-
     /// Resolves alias chains up to `max_hops` (`42`), short-circuiting direct `provider/model` specs
-    /// and coherent cache hits before falling back to a SQLite read snapshot.
+    /// before querying a SQLite read snapshot.
     pub fn resolve_alias(&self, start: &str, max_hops: usize) -> Result<ResolvedChain> {
-        if let Some(hit) = self.resolve_alias_cached(start, max_hops) {
-            return hit;
+        let norm = normalize_alias_name(start);
+        if norm.contains('/') {
+            return Ok(ResolvedChain {
+                target_spec: norm,
+                chain: vec![start.to_string()],
+            });
         }
-
-        let cache_gen = self.db.entries_cache_gen();
-        let mut fetched_hops = Vec::new();
-        let result = self.db.with_read_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Deferred)
                 .map_err(sqlite_err("begin read snapshot for resolve_alias"))?;
@@ -910,66 +734,74 @@ impl<'a> EntriesRepo<'a> {
                 let mut stmt = tx
                     .prepare_cached("SELECT value FROM entries WHERE kind = 'alias' AND name = ?1")
                     .map_err(sqlite_err("prepare resolve_alias"))?;
-                let walked = walk_alias_chain(start, max_hops, |name| {
-                    let res = stmt
-                        .query_row(params![name], |row| row.get::<_, String>(0))
+                walk_alias_chain(start, max_hops, |name| {
+                    stmt.query_row(params![name], |row| row.get::<_, String>(0))
                         .optional()
-                        .map_err(sqlite_err("query resolve_alias"));
-                    if let Ok(ref raw_val) = res {
-                        fetched_hops.push((EntryKind::Alias, name.to_string(), raw_val.clone()));
-                    }
-                    Some(res)
-                });
-                walked.unwrap_or_else(|| Err(alias_not_found_err(&[start.to_string()])))?
+                        .map_err(sqlite_err("query resolve_alias"))
+                })?
             };
             let _ = tx.commit();
             Ok(resolved)
-        });
-        self.db.cache_entries_if_gen(cache_gen, fetched_hops);
-        result
+        })
     }
+}
+
+#[derive(Clone, Copy)]
+enum RollbackLookup {
+    Version(usize),
+    Id(i64),
+}
+
+fn query_rev_count_tx(
+    tx: &rusqlite::Transaction<'_>,
+    kind: EntryKind,
+    name: &str,
+) -> Result<usize> {
+    let mut cnt_stmt = tx
+        .prepare_cached(SQL_REV_COUNT)
+        .map_err(sqlite_err("prepare revision count"))?;
+    let cnt: i64 = cnt_stmt
+        .query_row(params![kind.as_str(), name], |row| row.get(0))
+        .map_err(sqlite_err("query revision count"))?;
+    Ok(usize::try_from(to_u64(cnt)).unwrap_or(usize::MAX))
 }
 
 fn walk_alias_chain(
     start: &str,
     max_hops: usize,
-    mut lookup: impl FnMut(&str) -> Option<Result<Option<String>>>,
-) -> Option<Result<ResolvedChain>> {
+    mut lookup: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<ResolvedChain> {
     let mut name = normalize_alias_name(start);
     if name.contains('/') {
-        return Some(Ok(ResolvedChain {
+        return Ok(ResolvedChain {
             target_spec: name,
             chain: vec![start.to_string()],
-        }));
+        });
     }
     let mut chain = vec![start.to_string()];
     while !name.contains('/') {
         if chain.len() > max_hops {
-            return Some(Err(alias_depth_err(max_hops)));
+            return Err(alias_depth_err(max_hops));
         }
-        let raw_val = match lookup(&name)? {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        };
-        let Some(raw_val) = raw_val else {
-            return Some(Err(alias_not_found_err(&chain)));
+        let Some(raw_val) = lookup(&name)? else {
+            return Err(alias_not_found_err(&chain));
         };
         let trimmed = raw_val.trim();
         if trimmed.is_empty() {
-            return Some(Err(alias_empty_err(&name)));
+            return Err(alias_empty_err(&name));
         }
         let next = normalize_alias_name(trimmed);
         let cycle = chain.iter().any(|c| normalize_alias_name(c) == next);
         chain.push(next.clone());
         if cycle {
-            return Some(Err(alias_cycle_err(&chain)));
+            return Err(alias_cycle_err(&chain));
         }
         name = next;
     }
-    Some(Ok(ResolvedChain {
+    Ok(ResolvedChain {
         target_spec: name,
         chain,
-    }))
+    })
 }
 
 fn upsert_and_insert_revision_tx(

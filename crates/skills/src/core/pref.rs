@@ -122,7 +122,7 @@ pub(crate) async fn inspect_context_async(
     let explicit_len = inv.context.length();
     let inv_enabled = inv.context.enabled();
     let is_raw = inv.tags.has_ignore_ascii_case("raw");
-    let pref_owned = preloaded_pref.cloned();
+    let pref_owned = preloaded_pref.copied();
 
     let (pref, msgs) = async_db
         .read(move |db| {
@@ -140,11 +140,11 @@ pub(crate) async fn inspect_context_async(
         })
         .await?;
 
-    render_context_panel(&pref, inv_enabled, explicit_len, is_raw, loc, msgs)
+    render_context_panel(pref, inv_enabled, explicit_len, is_raw, loc, msgs)
 }
 
 fn render_context_panel(
-    pref: &UserPref,
+    pref: UserPref,
     inv_enabled: bool,
     explicit_len: Option<u8>,
     is_raw: bool,
@@ -223,7 +223,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
                 })
             })
             .await?;
-        return inspect_single_pref(ctx, &pref, &key_lower);
+        return inspect_single_pref(ctx, pref, &key_lower);
     }
 
     let pref = ctx
@@ -236,12 +236,12 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         })
         .await?;
     if ctx.has_tag("raw") {
-        return ctx.reply_json(pref_to_json(&pref));
+        return ctx.reply_json(pref_to_json(pref));
     }
-    ctx.reply(format_effective_pref_lines(&pref, ctx.surface().default_locale()).join("\n"))
+    ctx.reply(format_effective_pref_lines(pref, ctx.surface().default_locale()).join("\n"))
 }
 
-fn inspect_single_pref(ctx: SkillContext<'_>, pref: &UserPref, key: &str) -> Result<SkillOutcome> {
+fn inspect_single_pref(ctx: SkillContext<'_>, pref: UserPref, key: &str) -> Result<SkillOutcome> {
     let default_loc = ctx.surface().default_locale();
     let (canonical, line, raw_val) = match key {
         "lang" => (
@@ -360,7 +360,7 @@ async fn handle_pref_update(
             })
         })
         .await?;
-    let lines = format_pref_lines(&updated);
+    let lines = format_pref_lines(updated);
     let body = if lines.is_empty() {
         txt.updated.to_string()
     } else {
@@ -385,7 +385,7 @@ fn parse_bool_token(raw: &str) -> Option<bool> {
     }
 }
 
-fn pref_to_json(pref: &UserPref) -> serde_json::Value {
+fn pref_to_json(pref: UserPref) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     if let Some(v) = pref.context_enabled {
         map.insert("context".to_string(), serde_json::Value::Bool(v));
@@ -402,16 +402,11 @@ fn pref_to_json(pref: &UserPref) -> serde_json::Value {
             serde_json::Value::String(v.as_str().to_string()),
         );
     }
-    if let Some(extra) = &pref.extra {
-        for (k, v) in extra.iter() {
-            map.insert(k.clone(), v.clone());
-        }
-    }
     serde_json::Value::Object(map)
 }
 
-fn format_effective_pref_lines(pref: &UserPref, default_loc: Locale) -> Vec<String> {
-    let mut out = vec![
+fn format_effective_pref_lines(pref: UserPref, default_loc: Locale) -> Vec<String> {
+    vec![
         format!(
             "lang: {}{}",
             pref.lang.unwrap_or(default_loc).as_str(),
@@ -432,16 +427,10 @@ fn format_effective_pref_lines(pref: &UserPref, default_loc: Locale) -> Vec<Stri
                 ""
             }
         ),
-    ];
-    if let Some(extra) = &pref.extra {
-        for (k, v) in extra.iter() {
-            out.push(format!("{k}: {v}"));
-        }
-    }
-    out
+    ]
 }
 
-fn format_pref_lines(pref: &UserPref) -> Vec<String> {
+fn format_pref_lines(pref: UserPref) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(v) = pref.cheerio_enabled {
         out.push(format!("cheerio: {v}"));
@@ -454,11 +443,6 @@ fn format_pref_lines(pref: &UserPref) -> Vec<String> {
     }
     if let Some(v) = pref.context_len {
         out.push(format!("length: {v}"));
-    }
-    if let Some(extra) = &pref.extra {
-        for (k, v) in extra.iter() {
-            out.push(format!("{k}: {v}"));
-        }
     }
     out
 }

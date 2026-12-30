@@ -6,13 +6,10 @@ pub mod plan;
 mod prepare;
 pub mod race;
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::Stream;
 use rb_core::dsl::peek_raw_header_locale;
 use rb_core::i18n::Locale;
 use rb_core::time::now_unix_secs;
@@ -33,13 +30,7 @@ use rb_infra::{AsyncDb, ChannelStream, Runtime, STREAM_CHANNEL_CAPACITY};
 const JANITOR_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Concrete, cancellable [`TurnEvent`] stream returned by [`Engine::run_stream`].
-pub struct TurnStream(ChannelStream<TurnEvent>);
-
-impl std::fmt::Debug for TurnStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("TurnStream").field(&self.0).finish()
-    }
-}
+pub type TurnStream = ChannelStream<TurnEvent>;
 
 fn surface_label(req: &Request) -> &'static str {
     if req.trusted_cli {
@@ -100,14 +91,6 @@ impl Drop for TurnOutcomeGuard {
             self.metrics.requests_err.fetch_add(1, Ordering::Relaxed);
             self.telemetry.record_outcome("err");
         }
-    }
-}
-
-impl Stream for TurnStream {
-    type Item = Result<TurnEvent>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.get_mut().0).poll_next(cx)
     }
 }
 
@@ -480,20 +463,15 @@ impl Engine {
     }
 
     /// Runs `req` and yields incremental [`TurnEvent`]s for `curl` SSE and Telegram/Discord progressive editing.
-    pub async fn run_stream(&self, req: Request) -> TurnStream {
-        self.run_stream_with_hard_cap(req, None).await
+    pub fn run_stream(&self, req: Request) -> TurnStream {
+        self.run_stream_with_hard_cap(req, None)
     }
 
     /// Runs `req` and yields incremental [`TurnEvent`]s while optionally clamping the hard wait ceiling.
     ///
     /// Spawns a background channel immediately so slow skills allow typing indicators and SSE
     /// response headers to start without blocking on `prepare_turn`.
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "preserve public async API signature while deferring prepare_turn into spawned channel (Clippy 1.100 triggers both lints)"
-    )]
-    pub async fn run_stream_with_hard_cap(
+    pub fn run_stream_with_hard_cap(
         &self,
         req: Request,
         max_hard_timeout: Option<Duration>,
@@ -508,42 +486,34 @@ impl Engine {
         let tasks = self.tasks.clone();
         let shutdown = self.shutdown.clone();
         let race_override = self.race_timeout_override;
-        TurnStream(ChannelStream::spawn_channel(
-            STREAM_CHANNEL_CAPACITY,
-            move |tx| async move {
-                let prepared = prepare_turn(&rt, &guards, &metrics, req).await;
-                match prepared {
-                    Ok(TurnPreparation::Immediate(reply)) => {
-                        let _ = tx.send(Ok(TurnEvent::done(reply))).await;
-                        outcome.record(TurnOutcome::Ok);
-                    }
-                    Ok(TurnPreparation::RateLimited(err)) => {
-                        let _ = tx.send(Err(err)).await;
-                        outcome.record(TurnOutcome::RateLimited);
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        outcome.record(TurnOutcome::Err);
-                    }
-                    Ok(TurnPreparation::Ai(plan)) => {
-                        let deadlines = Self::resolve_plan_timeouts(
-                            &rt,
-                            race_override,
-                            &plan,
-                            max_hard_timeout,
-                        );
-                        let ok =
-                            race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx)
-                                .await;
-                        outcome.record(if ok {
-                            TurnOutcome::Ok
-                        } else {
-                            TurnOutcome::Err
-                        });
-                    }
+        ChannelStream::spawn_channel(STREAM_CHANNEL_CAPACITY, move |tx| async move {
+            let prepared = prepare_turn(&rt, &guards, &metrics, req).await;
+            match prepared {
+                Ok(TurnPreparation::Immediate(reply)) => {
+                    let _ = tx.send(Ok(TurnEvent::done(reply))).await;
+                    outcome.record(TurnOutcome::Ok);
                 }
-            },
-        ))
+                Ok(TurnPreparation::RateLimited(err)) => {
+                    let _ = tx.send(Err(err)).await;
+                    outcome.record(TurnOutcome::RateLimited);
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    outcome.record(TurnOutcome::Err);
+                }
+                Ok(TurnPreparation::Ai(plan)) => {
+                    let deadlines =
+                        Self::resolve_plan_timeouts(&rt, race_override, &plan, max_hard_timeout);
+                    let ok =
+                        race::stream_ai_with_race(rt, tasks, shutdown, plan, deadlines, tx).await;
+                    outcome.record(if ok {
+                        TurnOutcome::Ok
+                    } else {
+                        TurnOutcome::Err
+                    });
+                }
+            }
+        })
     }
 }
 
@@ -679,13 +649,11 @@ mod tests {
     #[tokio::test]
     async fn stage1_skills_and_stream_run_cleanly() {
         let engine = test_engine();
-        let stream = engine
-            .run_stream(Request {
-                qq: "u1".to_string(),
-                msg: "#en help".to_string(),
-                ..Default::default()
-            })
-            .await;
+        let stream = engine.run_stream(Request {
+            qq: "u1".to_string(),
+            msg: "#en help".to_string(),
+            ..Default::default()
+        });
         let events: Vec<_> = stream.collect().await;
         assert_eq!(events.len(), 1);
         match events[0].as_ref().unwrap() {
@@ -830,13 +798,11 @@ mod tests {
             .set(EntryKind::Alias, "g", "openrouter/openai/gpt-5", "u1", 1)
             .unwrap();
 
-        let stream = engine
-            .run_stream(Request {
-                qq: "u1".to_string(),
-                msg: "/g slow question".to_string(),
-                ..Default::default()
-            })
-            .await;
+        let stream = engine.run_stream(Request {
+            qq: "u1".to_string(),
+            msg: "/g slow question".to_string(),
+            ..Default::default()
+        });
         drop(stream);
         tokio::time::sleep(Duration::from_millis(30)).await;
         let snap = engine.metrics();

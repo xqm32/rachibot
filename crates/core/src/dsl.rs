@@ -132,22 +132,11 @@ impl TagSet {
         self.entries.iter().any(|e| e.key.eq_ignore_ascii_case(key))
     }
 
-    pub fn values(&self, key: &str) -> &[String] {
-        self.entries
-            .iter()
-            .find(|e| e.key == key)
-            .map_or(&[], |e| e.values.as_slice())
-    }
-
     pub fn values_ignore_ascii_case<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> {
         self.entries
             .iter()
             .filter(move |e| e.key.eq_ignore_ascii_case(key))
             .flat_map(|e| e.values.iter().map(String::as_str))
-    }
-
-    pub fn first(&self, key: &str) -> Option<&str> {
-        self.values(key).first().map(String::as_str)
     }
 
     pub fn first_ignore_ascii_case(&self, key: &str) -> Option<&str> {
@@ -889,7 +878,7 @@ mod tests {
         .unwrap();
         assert_eq!(inv.name, "g");
         assert!(inv.tags.has_bare("concise"));
-        assert_eq!(inv.tags.first("vs"), Some("claude"));
+        assert_eq!(inv.tags.first_ignore_ascii_case("vs"), Some("claude"));
         assert_eq!(inv.context, ContextDirective::Fixed(12));
         assert_eq!(inv.msg, "summarize this");
         assert!(!inv.escaped);

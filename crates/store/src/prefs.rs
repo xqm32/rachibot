@@ -1,93 +1,39 @@
-//! Scoped user preferences with strongly typed hot columns and an extensible `extra` map.
+//! Scoped user preferences with strongly typed columns (leaving frozen `extra_json` at `'{}'`).
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use rb_core::{DomainError, Locale, Result, SessionKey};
+use rb_core::{Locale, Result, SessionKey};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{Db, sqlite_err};
 
-const SQL_GET_PREF: &str = "SELECT context_enabled, cheerio_enabled, context_len, lang, extra_json
+const SQL_GET_PREF: &str = "SELECT context_enabled, cheerio_enabled, context_len, lang
      FROM user_prefs WHERE user_id = ?1 AND scope = ?2";
-const SQL_UPSERT_PREF: &str = "INSERT INTO user_prefs (user_id, scope, context_enabled, cheerio_enabled, context_len, lang, extra_json)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+const SQL_UPSERT_PREF: &str =
+    "INSERT INTO user_prefs (user_id, scope, context_enabled, cheerio_enabled, context_len, lang)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
      ON CONFLICT(user_id, scope) DO UPDATE SET
        context_enabled = excluded.context_enabled,
        cheerio_enabled = excluded.cheerio_enabled,
        context_len     = excluded.context_len,
-       lang            = excluded.lang,
-       extra_json      = excluded.extra_json";
+       lang            = excluded.lang";
 
 /// Scoped user preferences row (`user_prefs`).
-///
-/// Frequently read toggles use dedicated SQLite columns (`context_enabled`, `cheerio_enabled`,
-/// `context_len`, `lang`), while plugin/future preferences store cleanly in `extra` without
-/// needing extra schema columns.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UserPref {
     pub context_enabled: Option<bool>,
     pub cheerio_enabled: Option<bool>,
     pub context_len: Option<u8>,
     pub lang: Option<Locale>,
-    pub extra: Option<Arc<BTreeMap<String, serde_json::Value>>>,
 }
 
 impl UserPref {
-    /// Reads an extensible preference attribute by `key`.
-    pub fn get_extra(&self, key: &str) -> Option<&serde_json::Value> {
-        self.extra.as_deref()?.get(key)
-    }
-
-    /// Inserts or updates an extensible preference attribute (copy-on-write on `Arc`).
-    pub fn set_extra(&mut self, key: impl Into<String>, value: serde_json::Value) {
-        let map = Arc::make_mut(self.extra.get_or_insert_with(Default::default));
-        map.insert(key.into(), value);
-    }
-
-    /// Removes an extensible preference attribute by `key`.
-    pub fn remove_extra(&mut self, key: &str) -> Option<serde_json::Value> {
-        let map_arc = self.extra.as_mut()?;
-        let removed = Arc::make_mut(map_arc).remove(key);
-        if map_arc.is_empty() {
-            self.extra = None;
-        }
-        removed
-    }
-
     /// Returns a merged view where `self` overrides `base` field-by-field.
     #[must_use]
     pub fn merge_over(&self, base: &Self) -> Self {
-        let extra = match (&base.extra, &self.extra) {
-            (None, None) => None,
-            (Some(b), None) => Some(Arc::clone(b)),
-            (None, Some(s)) => Some(Arc::clone(s)),
-            (Some(b), Some(s)) => {
-                let mut merged = (**b).clone();
-                for (k, v) in s.iter() {
-                    merged.insert(k.clone(), v.clone());
-                }
-                Some(Arc::new(merged))
-            }
-        };
         Self {
             context_enabled: self.context_enabled.or(base.context_enabled),
             cheerio_enabled: self.cheerio_enabled.or(base.cheerio_enabled),
             context_len: self.context_len.or(base.context_len),
             lang: self.lang.or(base.lang),
-            extra,
-        }
-    }
-
-    pub(crate) fn extra_json(&self) -> Result<Cow<'_, str>> {
-        match &self.extra {
-            Some(map) if !map.is_empty() => serde_json::to_string(map.as_ref())
-                .map(Cow::Owned)
-                .map_err(|e| {
-                    DomainError::internal(format!("serialize user_prefs extra_json: {e}"))
-                }),
-            _ => Ok(Cow::Borrowed("{}")),
         }
     }
 }
@@ -124,7 +70,7 @@ impl<'a> PrefsRepo<'a> {
         self.db.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT scope, context_enabled, cheerio_enabled, context_len, lang, extra_json
+                    "SELECT scope, context_enabled, cheerio_enabled, context_len, lang
                      FROM user_prefs WHERE user_id = ?1 AND scope IN ('global', ?2)",
                 )
                 .map_err(sqlite_err("prepare effective user_pref"))?;
@@ -182,7 +128,6 @@ impl<'a> PrefsRepo<'a> {
                     .unwrap_or_default()
             };
             f(&mut pref);
-            let extra_json = pref.extra_json()?;
             {
                 let mut upsert_stmt = tx
                     .prepare_cached(SQL_UPSERT_PREF)
@@ -195,7 +140,6 @@ impl<'a> PrefsRepo<'a> {
                         pref.cheerio_enabled.map(i64::from),
                         pref.context_len.map(i64::from),
                         pref.lang.map(Locale::as_str),
-                        extra_json.as_ref(),
                     ])
                     .map_err(sqlite_err("upsert user_prefs"))?;
             }
@@ -230,26 +174,11 @@ fn row_to_pref_offset(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Resul
         .get_ref(offset + 3)?
         .as_str_or_null()?
         .and_then(Locale::parse);
-    let extra_raw = row.get_ref(offset + 4)?.as_str()?;
-    let extra_trimmed = extra_raw.trim();
-    let extra = if extra_trimmed == "{}" || extra_trimmed.is_empty() {
-        None
-    } else {
-        match serde_json::from_str::<BTreeMap<String, serde_json::Value>>(extra_trimmed) {
-            Ok(m) if !m.is_empty() => Some(Arc::new(m)),
-            Ok(_) => None,
-            Err(err) => {
-                tracing::warn!(error = %err, "ignoring corrupt user_prefs extra_json");
-                None
-            }
-        }
-    };
     Ok(UserPref {
         context_enabled: ctx_int.map(|v| v != 0),
         cheerio_enabled: ch_int.map(|v| v != 0),
         context_len: len_int.and_then(|v| u8::try_from(v).ok()),
         lang,
-        extra,
     })
 }
 
@@ -262,8 +191,8 @@ pub(crate) fn upsert_context_len_tx(
     let scope = if scope.is_empty() { "global" } else { scope };
     let mut stmt = conn
         .prepare_cached(
-            "INSERT INTO user_prefs (user_id, scope, context_len, extra_json)
-             VALUES (?1, ?2, ?3, '{}')
+            "INSERT INTO user_prefs (user_id, scope, context_len)
+             VALUES (?1, ?2, ?3)
              ON CONFLICT(user_id, scope) DO UPDATE SET
                context_len = excluded.context_len",
         )

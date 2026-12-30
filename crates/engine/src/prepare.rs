@@ -108,15 +108,10 @@ pub(crate) async fn prepare_turn(
         }
     };
 
-    let cached_prefix = if inv.ref_text.is_empty() {
-        rb_store::CacheLookup::Hit(None)
-    } else {
-        rt.db.get_entry_cached(EntryKind::Cfg, "prefix")
-    };
-    let need_prefix_db = matches!(cached_prefix, rb_store::CacheLookup::Miss);
+    let need_prefix = !inv.ref_text.is_empty();
     let qq = inv.qq.clone();
     let group = inv.group.clone();
-    let (pref, clear_epoch, db_prefix) = rt
+    let (pref, clear_epoch, ref_prefix) = rt
         .db
         .read(move |db| {
             let sk = SessionKey {
@@ -125,7 +120,7 @@ pub(crate) async fn prepare_turn(
             };
             let pref = db.prefs().effective(sk).unwrap_or_default();
             let clear_epoch = db.sessions().clear_epoch(sk);
-            let ref_prefix = if need_prefix_db {
+            let ref_prefix = if need_prefix {
                 db.entries().get(EntryKind::Cfg, "prefix")?
             } else {
                 None
@@ -134,11 +129,7 @@ pub(crate) async fn prepare_turn(
         })
         .await
         .unwrap_or_default();
-    let ref_prefix = match cached_prefix {
-        rb_store::CacheLookup::Hit(v) => v,
-        rb_store::CacheLookup::Miss => db_prefix,
-    };
-    let loc = resolve_invocation_locale(&inv, &pref);
+    let loc = resolve_invocation_locale(&inv, pref);
     prepare_turn_localized(
         rt,
         metrics,
@@ -201,79 +192,43 @@ async fn resolve_routing_chains(
     vs_vals: Vec<String>,
     judge_raw: Option<String>,
 ) -> Result<(ResolvedChain, Vec<String>, Option<String>)> {
-    let cached_main = match prefetched {
+    let pre_main = match prefetched {
         Some((name, resolved)) if name == chain_name => Some(resolved),
-        _ => match rt.db.resolve_alias_cached(chain_name, MAX_ALIAS_HOPS) {
-            Some(res) => Some(res?),
-            None => None,
-        },
+        _ => None,
     };
-    let mut vs_cached: Vec<Option<String>> = Vec::with_capacity(vs_vals.len());
-    let mut all_vs_hit = true;
-    for raw in &vs_vals {
-        if let Some(res) = rt.db.resolve_alias_cached(raw, MAX_ALIAS_HOPS) {
-            vs_cached.push(Some(res?.target_spec));
-        } else {
-            all_vs_hit = false;
-            vs_cached.push(None);
-        }
-    }
-    let (judge_hit, cached_judge) = match judge_raw.as_deref() {
-        None => (true, None),
-        Some(raw) => match rt.db.resolve_alias_cached(raw, MAX_ALIAS_HOPS) {
-            Some(res) => (true, Some(res?.target_spec)),
-            None => (false, None),
-        },
-    };
-
-    if cached_main.is_some() && all_vs_hit && judge_hit {
-        let Some(resolved) = cached_main else {
-            return Err(DomainError::internal("missing cached alias chain"));
-        };
-        let vs_specs = vs_cached.into_iter().flatten().collect();
-        return Ok((resolved, vs_specs, cached_judge));
+    if vs_vals.is_empty()
+        && judge_raw.is_none()
+        && let Some(resolved) = pre_main
+    {
+        return Ok((resolved, Vec::new(), None));
     }
 
     let chain_owned = chain_name.to_string();
-    let main_miss = cached_main.is_none();
-    let (db_main, vs_specs, judge_spec) = rt
-        .db
+    rt.db
         .read(move |db| {
-            let main = if main_miss {
-                Some(db.entries().resolve_alias(&chain_owned, MAX_ALIAS_HOPS)?)
-            } else {
-                None
+            let main = match pre_main {
+                Some(resolved) => resolved,
+                None => db.entries().resolve_alias(&chain_owned, MAX_ALIAS_HOPS)?,
             };
-            let mut specs = Vec::with_capacity(vs_vals.len());
-            for (raw, hit) in vs_vals.into_iter().zip(vs_cached) {
-                match hit {
-                    Some(spec) => specs.push(spec),
-                    None => specs.push(
-                        db.entries()
-                            .resolve_alias(&raw, MAX_ALIAS_HOPS)?
-                            .target_spec,
-                    ),
-                }
+            let mut vs_specs = Vec::with_capacity(vs_vals.len());
+            for raw in vs_vals {
+                vs_specs.push(
+                    db.entries()
+                        .resolve_alias(&raw, MAX_ALIAS_HOPS)?
+                        .target_spec,
+                );
             }
-            let judge_spec = if judge_hit {
-                cached_judge
-            } else if let Some(raw_judge) = judge_raw {
-                Some(
+            let judge_spec = match judge_raw {
+                Some(raw_judge) => Some(
                     db.entries()
                         .resolve_alias(&raw_judge, MAX_ALIAS_HOPS)?
                         .target_spec,
-                )
-            } else {
-                None
+                ),
+                None => None,
             };
-            Ok((main, specs, judge_spec))
+            Ok((main, vs_specs, judge_spec))
         })
-        .await?;
-
-    let Some(resolved) = cached_main.or(db_main) else {
-        return Err(DomainError::internal("missing resolved alias chain"));
-    };
-    Ok((resolved, vs_specs, judge_spec))
+        .await
 }
 
 async fn prepare_turn_localized(
@@ -457,56 +412,38 @@ async fn prepare_turn_localized(
             && !inv.context.enabled()
             && !effective_tags.has_builtin(BuiltinTag::Context));
     let (context_len, explicit_len) =
-        compute_context_request(&inv, &effective_tags, pref, skip_context);
+        compute_context_request(&inv, &effective_tags, *pref, skip_context);
 
-    let cached_prompts = if prompt_keys.is_empty() {
-        Some(Vec::new())
+    let (prompt_notes, history) = if prompt_keys.is_empty() && context_len == 0 {
+        (Vec::new(), Vec::new())
     } else {
-        let key_refs: Vec<&str> = prompt_keys.iter().map(String::as_str).collect();
+        let sess_qq = inv.qq.clone();
+        let sess_group = inv.group.clone();
         rt.db
-            .get_entries_batch_cached(EntryKind::Prompt, &key_refs)
-            .map(|vals| {
-                vals.into_iter()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty())
-                    .collect::<Vec<_>>()
+            .read(move |db| {
+                let notes = if prompt_keys.is_empty() {
+                    Vec::new()
+                } else {
+                    let key_refs: Vec<&str> = prompt_keys.iter().map(String::as_str).collect();
+                    db.entries()
+                        .get_batch(EntryKind::Prompt, &key_refs)?
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect()
+                };
+                let history = if context_len == 0 {
+                    Vec::new()
+                } else {
+                    let sk = SessionKey {
+                        qq: &sess_qq,
+                        group: &sess_group,
+                    };
+                    db.sessions().load_context(sk, context_len, now)?
+                };
+                Ok((notes, history))
             })
-    };
-
-    let (prompt_notes, history) = match (cached_prompts, context_len) {
-        (Some(notes), 0) => (notes, Vec::new()),
-        (cached, ctx_len) => {
-            let need_prompts = cached.is_none();
-            let sess_qq = inv.qq.clone();
-            let sess_group = inv.group.clone();
-            let (db_notes, history) = rt
-                .db
-                .read(move |db| {
-                    let notes = if need_prompts {
-                        let key_refs: Vec<&str> = prompt_keys.iter().map(String::as_str).collect();
-                        db.entries()
-                            .get_batch(EntryKind::Prompt, &key_refs)?
-                            .into_iter()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let history = if ctx_len == 0 {
-                        Vec::new()
-                    } else {
-                        let sk = SessionKey {
-                            qq: &sess_qq,
-                            group: &sess_group,
-                        };
-                        db.sessions().load_context(sk, ctx_len, now)?
-                    };
-                    Ok((notes, history))
-                })
-                .await?;
-            (cached.unwrap_or(db_notes), history)
-        }
+            .await?
     };
 
     let mut instructions = patch.system_notes;
@@ -569,7 +506,7 @@ async fn prepare_turn_localized(
     ))))
 }
 
-fn resolve_invocation_locale(inv: &Invocation, pref: &UserPref) -> Locale {
+fn resolve_invocation_locale(inv: &Invocation, pref: UserPref) -> Locale {
     inv.tags
         .locale()
         .or(pref.lang)
@@ -596,7 +533,7 @@ async fn find_tag_route(rt: &Runtime, tags: &TagSet) -> Result<Option<String>> {
 fn compute_context_request(
     inv: &Invocation,
     effective_tags: &TagSet,
-    pref: &UserPref,
+    pref: UserPref,
     skip_context: bool,
 ) -> (usize, Option<u8>) {
     if skip_context {
