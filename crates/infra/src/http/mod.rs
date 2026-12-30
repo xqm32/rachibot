@@ -878,21 +878,6 @@ pub async fn fetch_media_limited(
     Ok((data, mime))
 }
 
-/// Builds an isolated short-timeout HTTPS client for OpenTelemetry OTLP trace export.
-pub(crate) fn build_otel_client() -> Result<Client> {
-    Client::builder()
-        .tls_backend_preconfigured(shared_http_tls_config())
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(1)
-        .pool_idle_timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| DomainError::unavailable(format!("build otel http client: {e}")))
-}
-
 /// Zero-RNG constant-time secret comparison hashing both inputs with SHA-256 to eliminate
 /// length oracles without CSPRNG syscalls.
 #[must_use]
@@ -1180,6 +1165,5 @@ mod tests {
         assert!((Duration::from_secs(2)..=Duration::from_secs(4)).contains(&d));
         let capped = retry_backoff_with_jitter(Duration::from_secs(1), 10, Duration::from_secs(5));
         assert!((Duration::from_millis(2500)..=Duration::from_secs(5)).contains(&capped));
-        assert!(build_otel_client().is_ok());
     }
 }

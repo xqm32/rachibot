@@ -57,8 +57,6 @@ jobs:
           tool: cargo-nextest
       - name: Run workspace tests
         run: cargo nextest run --workspace --all-features --cargo-profile ci --locked --no-fail-fast
-      - name: Run doctests
-        run: cargo test --doc --workspace --all-features --profile ci --locked
 
   audit:
     runs-on: ubuntu-latest

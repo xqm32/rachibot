@@ -5,7 +5,7 @@ pub mod clients;
 pub mod config;
 pub mod db;
 pub mod http;
-pub mod otel;
+pub mod logging;
 pub mod providers;
 pub mod stream;
 pub mod task;

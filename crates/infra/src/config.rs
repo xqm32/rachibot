@@ -98,7 +98,6 @@ pub struct ShutdownBudget {
     pub memo_patch: Duration,
     pub gateway_close: Duration,
     pub db_checkpoint: Duration,
-    pub otel_flush: Duration,
 }
 
 /// Output format for structured `tracing_subscriber` logs (`LOG_FORMAT`).
@@ -121,7 +120,7 @@ impl LogFormat {
     }
 }
 
-/// HTTP server, telemetry, and runtime tuning configuration.
+/// HTTP server and runtime tuning configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub port: u16,
@@ -131,9 +130,6 @@ pub struct ServerConfig {
     pub tokio_worker_threads: usize,
     pub rate_limit_per_min: u32,
     pub api_token: Secret,
-    pub otel_enabled: bool,
-    pub otel_service_name: String,
-    pub otel_service_version: String,
     pub admin_user_ids: Vec<String>,
     pub railway_draining_secs: Option<u64>,
     pub shutdown_timeout_secs: u64,
@@ -149,9 +145,6 @@ impl Default for ServerConfig {
             tokio_worker_threads: 2,
             rate_limit_per_min: 0,
             api_token: Secret::default(),
-            otel_enabled: false,
-            otel_service_name: "rachibot".to_string(),
-            otel_service_version: env!("CARGO_PKG_VERSION").to_string(),
             admin_user_ids: Vec::new(),
             railway_draining_secs: None,
             shutdown_timeout_secs: 8,
@@ -189,19 +182,12 @@ impl ServerConfig {
                 memo_patch: Duration::from_millis(1200),
                 gateway_close: Duration::from_millis(1200),
                 db_checkpoint: Duration::from_secs(1),
-                otel_flush: Duration::from_secs(1),
             };
         }
         let db_checkpoint = Duration::from_secs(1).min(total_drain / 2);
         let after_db = total_drain.saturating_sub(db_checkpoint);
-        let otel_flush = if self.otel_enabled {
-            Duration::from_millis(1500).min(after_db / 4)
-        } else {
-            Duration::ZERO
-        };
-        let after_otel = after_db.saturating_sub(otel_flush);
-        let task_drain = Duration::from_secs(2).min(after_otel);
-        let http_drain = after_otel.saturating_sub(task_drain);
+        let task_drain = Duration::from_secs(2).min(after_db);
+        let http_drain = after_db.saturating_sub(task_drain);
         let memo_patch = Duration::from_millis(1200).min(task_drain);
         let gateway_close = Duration::from_millis(1500).min(task_drain);
         ShutdownBudget {
@@ -210,7 +196,6 @@ impl ServerConfig {
             memo_patch,
             gateway_close,
             db_checkpoint,
-            otel_flush,
         }
     }
 }
@@ -367,14 +352,13 @@ pub struct CapabilitySummary {
     pub cer: bool,
     pub aliyun: bool,
     pub api_auth: bool,
-    pub otel: bool,
 }
 
 impl fmt::Display for CapabilitySummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "gemini={} openrouter={} opencode={} deepseek={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={} otel={}",
+            "gemini={} openrouter={} opencode={} deepseek={} s3={} logs_s3={} telegram={} discord={} memos={} fuzzy_match={} cer={} aliyun={} api_auth={}",
             self.gemini,
             self.openrouter,
             self.opencode,
@@ -387,8 +371,7 @@ impl fmt::Display for CapabilitySummary {
             self.fuzzy_match,
             self.cer,
             self.aliyun,
-            self.api_auth,
-            self.otel
+            self.api_auth
         )
     }
 }
@@ -551,7 +534,6 @@ impl Config {
             cer: !self.integrations.cer.is_empty(),
             aliyun: self.integrations.aliyun_configured(),
             api_auth: !self.server.api_token.is_empty(),
-            otel: self.server.otel_enabled,
         }
     }
 
@@ -601,24 +583,6 @@ impl Config {
                     0
                 }),
         };
-
-        let otel_enabled = {
-            let disabled = env.get("OTEL_SDK_DISABLED").eq_ignore_ascii_case("true");
-            let traces_none = env.get("OTEL_TRACES_EXPORTER").eq_ignore_ascii_case("none");
-            let has_endpoint = !env
-                .first(&[
-                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                    "OTEL_EXPORTER_OTLP_ENDPOINT",
-                ])
-                .is_empty();
-            !disabled && !traces_none && has_endpoint
-        };
-        let otel_service_name = env
-            .opt("OTEL_SERVICE_NAME")
-            .unwrap_or_else(|| "rachibot".to_string());
-        let otel_service_version = env
-            .opt("OTEL_SERVICE_VERSION")
-            .unwrap_or_else(|| rb_core::APP_VERSION.to_string());
 
         let bind_addr = env.opt("BIND_ADDR");
         let admin_user_ids: Vec<String> = env
@@ -757,9 +721,6 @@ impl Config {
                 tokio_worker_threads,
                 rate_limit_per_min,
                 api_token,
-                otel_enabled,
-                otel_service_name,
-                otel_service_version,
                 admin_user_ids,
                 railway_draining_secs,
                 shutdown_timeout_secs,
@@ -795,12 +756,10 @@ mod tests {
         env_map.insert("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ak-sec");
         env_map.insert("RATE_LIMIT_PER_MIN", "-5");
         env_map.insert("LOG_FORMAT", "json");
-        env_map.insert("OTEL_SERVICE_NAME", "my-bot");
 
         let cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
         assert_eq!(cfg.server.port, 8080);
         assert_eq!(cfg.server.log_format, LogFormat::Json);
-        assert_eq!(cfg.server.otel_service_name, "my-bot");
         assert_eq!(cfg.providers.google_api_key.as_str(), "gem-key");
         assert_eq!(cfg.server.api_token.as_str(), "api-tok");
         assert_eq!(cfg.memos.url, "https://memos.example.com");
@@ -824,21 +783,7 @@ mod tests {
         assert!(!caps.openrouter);
         assert!(!caps.deepseek);
         assert!(caps.api_auth);
-        assert!(!caps.otel);
         assert!(caps.to_string().contains("gemini=true"));
-
-        env_map.insert("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318");
-        let otel_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
-        assert!(otel_cfg.capabilities().otel);
-
-        env_map.insert("OTEL_SDK_DISABLED", "TRUE");
-        let otel_disabled = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
-        assert!(!otel_disabled.capabilities().otel);
-
-        env_map.remove("OTEL_SDK_DISABLED");
-        env_map.insert("OTEL_TRACES_EXPORTER", "none");
-        let otel_none = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
-        assert!(!otel_none.capabilities().otel);
 
         env_map.insert("DISCORD_BOT_TOKEN", " discord-secret-tok ");
         let dc_cfg = Config::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
@@ -986,24 +931,20 @@ mod tests {
         );
 
         for secs in [0u64, 2, 5, 8, 10, 30] {
-            for otel_enabled in [false, true] {
-                let srv = ServerConfig {
-                    railway_draining_secs: Some(secs),
-                    otel_enabled,
-                    ..Default::default()
-                };
-                let b = srv.shutdown_budget();
-                assert!(b.task_drain >= b.memo_patch);
-                assert!(b.task_drain >= b.gateway_close);
-                if secs > 0 {
-                    assert!(
-                        b.http_drain + b.task_drain + b.db_checkpoint + b.otel_flush
-                            <= Duration::from_secs(secs),
-                        "budget exceeded for {secs}s (otel={otel_enabled}): {b:?}"
-                    );
-                } else {
-                    assert_eq!(b.http_drain, Duration::ZERO);
-                }
+            let srv = ServerConfig {
+                railway_draining_secs: Some(secs),
+                ..Default::default()
+            };
+            let b = srv.shutdown_budget();
+            assert!(b.task_drain >= b.memo_patch);
+            assert!(b.task_drain >= b.gateway_close);
+            if secs > 0 {
+                assert!(
+                    b.http_drain + b.task_drain + b.db_checkpoint <= Duration::from_secs(secs),
+                    "budget exceeded for {secs}s: {b:?}"
+                );
+            } else {
+                assert_eq!(b.http_drain, Duration::ZERO);
             }
         }
     }

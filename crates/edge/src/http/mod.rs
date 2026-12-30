@@ -22,7 +22,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tower_http::trace::TraceLayer;
+use tracing::Instrument as _;
 
 use crate::http::command::handle_command;
 use crate::http::error::HttpError;
@@ -50,12 +50,6 @@ impl std::fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("has_telegram_bot", &self.bot.is_some())
             .finish_non_exhaustive()
-    }
-}
-
-impl FromRef<AppState> for Arc<Engine> {
-    fn from_ref(state: &AppState) -> Self {
-        Arc::clone(&state.engine)
     }
 }
 
@@ -140,7 +134,6 @@ pub fn build_router(state: AppState) -> Router {
         .to_string();
     let has_bot_route = state.bot.is_some() && is_valid_bot_webhook_token(&bot_token);
     let trace_token_mw: Arc<str> = Arc::from(bot_token.as_str());
-    let trace_token = Arc::clone(&trace_token_mw);
 
     let mut router = Router::new()
         .route("/", get(handle_health).post(handle_command))
@@ -152,58 +145,12 @@ pub fn build_router(state: AppState) -> Router {
         router = router.route(&path, post(handle_telegram_webhook));
     }
 
-    let trace = TraceLayer::new_for_http()
-        .make_span_with(move |req: &HttpRequest<axum::body::Body>| {
-            if req.method() == axum::http::Method::GET
-                && matches!(req.uri().path(), "/" | "/healthz" | "/readyz")
-            {
-                return tracing::Span::none();
-            }
-            let safe_path = redacted_http_uri(req.uri(), &trace_token);
-            let span_name = format!("{} {safe_path}", req.method());
-            let span = tracing::info_span!(
-                "http_request",
-                otel.name = %span_name,
-                otel.kind = "server",
-                otel.status_code = tracing::field::Empty,
-                trace_id = tracing::field::Empty,
-                request_id = tracing::field::Empty,
-                http.request.method = %req.method(),
-                url.path = %safe_path,
-                version = ?req.version(),
-                http.response.status_code = tracing::field::Empty,
-            );
-            if let Some(tid) = rb_infra::otel::set_parent_from_headers(&span, |k| {
-                req.headers().get(k).and_then(|v| v.to_str().ok())
-            })
-            .or_else(|| rb_infra::otel::span_trace_id(&span))
-            {
-                span.record("trace_id", tid.as_str());
-            }
-            span
-        })
-        .on_response(
-            |res: &Response, _latency: std::time::Duration, span: &tracing::Span| {
-                let status = res.status().as_u16();
-                span.record("http.response.status_code", status);
-                if status >= 500 {
-                    span.record("otel.status_code", "ERROR");
-                }
-            },
-        )
-        .on_failure(
-            |_: tower_http::classify::ServerErrorsFailureClass,
-             _: std::time::Duration,
-             _: &tracing::Span| {},
-        );
-
     router
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             trace_token_mw,
             access_log_and_nosniff_middleware,
         ))
-        .layer(trace)
         .with_state(state)
 }
 
@@ -213,21 +160,27 @@ async fn access_log_and_nosniff_middleware(
     next: Next,
 ) -> Response {
     let method = req.method().clone();
+    let version = req.version();
     let safe_path = redacted_http_uri(req.uri(), &trace_token);
     let request_id = sanitize_or_generate_request_id(req.headers());
-    tracing::Span::current().record("request_id", request_id.as_str());
     let is_health = method == axum::http::Method::GET
         && matches!(safe_path.as_str(), "/" | "/readyz" | "/healthz");
-    let incoming_tid = if is_health {
-        None
+    let span = if is_health {
+        tracing::Span::none()
     } else {
-        rb_infra::otel::extract_trace_id_from_headers(|k| {
-            req.headers().get(k).and_then(|v| v.to_str().ok())
-        })
+        tracing::info_span!(
+            "http_request",
+            request_id = %request_id,
+            http.request.method = %method,
+            url.path = %safe_path,
+            version = ?version,
+            http.response.status_code = tracing::field::Empty,
+        )
     };
     let start = std::time::Instant::now();
 
     let mut resp = rb_infra::task::catch_unwind_logged("http request handler", next.run(req))
+        .instrument(span.clone())
         .await
         .unwrap_or_else(|panic| {
             tracing::error!(method = %method, path = %safe_path, request_id = %request_id, panic, "http request handler panicked");
@@ -242,51 +195,48 @@ async fn access_log_and_nosniff_middleware(
     }
 
     let status = resp.status().as_u16();
+    span.record("http.response.status_code", status);
     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let trace_id = rb_infra::otel::current_trace_id().or(incoming_tid);
-    let tid = trace_id.as_deref().unwrap_or("");
 
-    if status >= 500 {
-        tracing::error!(
-            method = %method,
-            path = %safe_path,
-            status,
-            latency_ms,
-            request_id = %request_id,
-            trace_id = tid,
-            "http request failed"
-        );
-    } else if status >= 400 {
-        tracing::warn!(
-            method = %method,
-            path = %safe_path,
-            status,
-            latency_ms,
-            request_id = %request_id,
-            trace_id = tid,
-            "http request rejected"
-        );
-    } else if is_health {
-        tracing::debug!(
-            method = %method,
-            path = %safe_path,
-            status,
-            latency_ms,
-            request_id = %request_id,
-            trace_id = tid,
-            "http health check"
-        );
-    } else {
-        tracing::info!(
-            method = %method,
-            path = %safe_path,
-            status,
-            latency_ms,
-            request_id = %request_id,
-            trace_id = tid,
-            "http request"
-        );
-    }
+    span.in_scope(|| {
+        if status >= 500 {
+            tracing::error!(
+                method = %method,
+                path = %safe_path,
+                status,
+                latency_ms,
+                request_id = %request_id,
+                "http request failed"
+            );
+        } else if status >= 400 {
+            tracing::warn!(
+                method = %method,
+                path = %safe_path,
+                status,
+                latency_ms,
+                request_id = %request_id,
+                "http request rejected"
+            );
+        } else if is_health {
+            tracing::debug!(
+                method = %method,
+                path = %safe_path,
+                status,
+                latency_ms,
+                request_id = %request_id,
+                "http health check"
+            );
+        } else {
+            tracing::info!(
+                method = %method,
+                path = %safe_path,
+                status,
+                latency_ms,
+                request_id = %request_id,
+                "http request"
+            );
+        }
+    });
     resp
 }
 

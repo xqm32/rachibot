@@ -399,7 +399,6 @@ impl S3Client {
         self.require_ready()?;
         let span = tracing::info_span!(
             "s3.list",
-            otel.kind = "client",
             aws.s3.bucket = %self.cfg.bucket,
             aws.s3.prefix = prefix,
         );
@@ -480,7 +479,6 @@ impl S3Client {
         self.require_ready()?;
         let span = tracing::info_span!(
             "s3.get",
-            otel.kind = "client",
             aws.s3.bucket = %self.cfg.bucket,
             aws.s3.key = key,
         );
@@ -526,7 +524,6 @@ impl S3Client {
         self.require_ready()?;
         let span = tracing::info_span!(
             "s3.put",
-            otel.kind = "client",
             aws.s3.bucket = %self.cfg.bucket,
             aws.s3.key = key,
             content_length = data.len(),

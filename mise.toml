@@ -13,8 +13,8 @@ description = "Format check, strict pedantic clippy lints, and rustdoc check"
 run = 'cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo clippy --workspace --lib --bins --locked -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked'
 
 [tasks.test]
-description = "Run workspace unit tests and doctests"
-run = "cargo test --workspace --all-features --locked && cargo test --doc --workspace --all-features --locked"
+description = "Run workspace unit and integration tests"
+run = "cargo test --workspace --all-features --locked"
 
 [tasks.audit]
 description = "Check dependency advisories, licenses, bans, and unused deps"

@@ -204,7 +204,6 @@ pub(crate) async fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         (caps.fuzzy_match, "cards"),
         (caps.aliyun, "aliyun"),
         (caps.api_auth, "api_auth"),
-        (caps.otel, "otel"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))

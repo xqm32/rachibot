@@ -161,13 +161,7 @@ impl TelegramBot {
 
     fn spawn_update(self: &Arc<Self>, upd: Update, permit: tokio::sync::OwnedSemaphorePermit) {
         let update_id = upd.update_id;
-        let span = tracing::info_span!(
-            "telegram.update",
-            otel.kind = "consumer",
-            trace_id = tracing::field::Empty,
-            update_id
-        );
-        rb_infra::otel::record_span_trace_id(&span);
+        let span = tracing::info_span!("telegram.update", update_id);
         let bot = Arc::clone(self);
         spawn_guarded(
             self.engine.tasks(),

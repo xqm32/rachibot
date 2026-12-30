@@ -159,14 +159,8 @@ impl DiscordBot {
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
             return;
         };
-        let span = tracing::info_span!(
-            parent: None,
-            "discord.message",
-            otel.kind = "consumer",
-            trace_id = tracing::field::Empty,
-            channel_id = %msg.channel_id
-        );
-        rb_infra::otel::record_span_trace_id(&span);
+        let span =
+            tracing::info_span!(parent: None, "discord.message", channel_id = %msg.channel_id);
         let bot = Arc::clone(self);
         let msg_id = msg.id;
         spawn_guarded(
@@ -253,14 +247,7 @@ impl DiscordBot {
             );
             return;
         };
-        let span = tracing::info_span!(
-            parent: None,
-            "discord.interaction",
-            otel.kind = "consumer",
-            trace_id = tracing::field::Empty,
-            kind = inter.kind
-        );
-        rb_infra::otel::record_span_trace_id(&span);
+        let span = tracing::info_span!(parent: None, "discord.interaction", kind = inter.kind);
         let bot = Arc::clone(self);
         let inter_id = inter.id;
         let inter_app_id = inter.application_id;

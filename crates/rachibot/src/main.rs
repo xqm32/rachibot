@@ -11,7 +11,7 @@ use rb_core::{DomainError, ErrorKind, Reply, Request, Result};
 use rb_edge as edge;
 use rb_engine::Engine;
 use rb_infra::config::{CapabilitySummary, Config};
-use rb_infra::{HttpClients, Runtime, otel};
+use rb_infra::{HttpClients, Runtime, logging};
 use rb_store::{Db, DbStats, LATEST_SCHEMA_VERSION};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -136,7 +136,7 @@ fn run(command: Command, mut cfg: Config, db_path: PathBuf) -> Result<()> {
 }
 
 fn cmd_migrate(cfg: &Config) -> Result<()> {
-    let _otel = otel::init_tracing(&cfg.server, false);
+    logging::init_tracing(&cfg.server);
     log_config_warnings(&cfg.warnings);
     let (_db, report) = Db::open_and_migrate(&cfg.db_path)?;
     tracing::info!(
@@ -290,7 +290,7 @@ fn inspect_db(path: &Path, check_integrity: bool) -> DbInspection {
 }
 
 fn cmd_doctor(cfg: &Config, json: bool, strict: bool, check_integrity: bool) -> Result<()> {
-    let _otel = otel::init_tracing(&cfg.server, false);
+    logging::init_tracing(&cfg.server);
     let insp = inspect_db(&cfg.db_path, check_integrity);
     let pending_migrations = LATEST_SCHEMA_VERSION.saturating_sub(insp.schema_ver);
     let healthy = insp.ok && (!strict || (insp.exists && pending_migrations == 0));
@@ -359,7 +359,7 @@ fn cmd_exec(
     stdin: bool,
     msg_parts: &[String],
 ) -> Result<()> {
-    let _otel = otel::init_tracing(&cfg.server, false);
+    logging::init_tracing(&cfg.server);
     log_config_warnings(&cfg.warnings);
     let raw_msg = if stdin {
         let mut buf = String::new();
@@ -414,25 +414,23 @@ fn cmd_exec(
 }
 
 fn cmd_serve_or_bot(cfg: Config, is_serve: bool) -> Result<()> {
-    let otel_flush_budget = cfg.server.shutdown_budget().otel_flush;
     let rt = build_tokio_runtime(cfg.server.tokio_worker_threads)
         .inspect_err(|err| eprintln!("{err}"))?;
     let res = rt.block_on(async move {
-        let otel_guard = otel::init_tracing(&cfg.server, cfg.server.otel_enabled);
+        logging::init_tracing(&cfg.server);
         log_config_warnings(&cfg.warnings);
 
-        let res = run_server_lifecycle(cfg, is_serve, otel_guard.is_enabled()).await;
+        let res = run_server_lifecycle(cfg, is_serve).await;
         if let Err(ref err) = res {
             tracing::error!(error = %err, "rachibot exited with error");
         }
-        otel_guard.shutdown_with_timeout(otel_flush_budget).await;
         res
     });
     rt.shutdown_timeout(Duration::from_millis(500));
     res
 }
 
-async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) -> Result<()> {
+async fn run_server_lifecycle(cfg: Config, is_serve: bool) -> Result<()> {
     let http = HttpClients::new()?;
     let (db, schema) = Db::open_and_migrate(&cfg.db_path)?;
     db.ping()?;
@@ -440,11 +438,6 @@ async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) ->
     let (_, is_zero_drain) = cfg.server.effective_shutdown_budget();
     let budget = cfg.server.shutdown_budget();
 
-    if is_serve && !cfg.server.admin_user_ids.is_empty() && cfg.server.api_token.is_empty() {
-        tracing::error!(
-            "ADMIN_USER_IDS is configured while API_TOKEN is unset; HTTP POST / callers can spoof admin qq IDs"
-        );
-    }
     if is_serve && cfg.server.api_token.is_empty() {
         tracing::warn!("API_TOKEN is unset; HTTP POST / endpoint accepts unauthenticated requests");
     }
@@ -469,7 +462,6 @@ async fn run_server_lifecycle(cfg: Config, is_serve: bool, otel_active: bool) ->
         schema_applied = schema.applied,
         tokio_worker_threads = cfg.server.tokio_worker_threads,
         capabilities = %caps,
-        otel = otel_active,
         "runtime ready"
     );
 
