@@ -63,33 +63,6 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Redacted, zeroized fixed-size byte array for derived cryptographic keys.
-///
-/// `Debug` always prints `"[REDACTED]"`; `PartialEq` is omitted to avoid accidental
-/// non-constant-time comparisons.
-#[derive(Clone)]
-pub struct SecretBytes<const N: usize>(Zeroizing<[u8; N]>);
-
-impl<const N: usize> SecretBytes<N> {
-    /// Wraps raw key bytes in a zeroizing, redacted container.
-    #[must_use]
-    pub fn new(bytes: [u8; N]) -> Self {
-        Self(Zeroizing::new(bytes))
-    }
-
-    /// Exposes the underlying secret byte slice.
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-impl<const N: usize> fmt::Debug for SecretBytes<N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("\"[REDACTED]\"")
-    }
-}
-
 /// Derived graceful-shutdown budgets so sub-tasks finish before outer drain deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownBudget {

@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::OpenRouterRequest;
 use crate::http::{DEFAULT_MAX_MEDIA_BYTES, HTTP_TEXT, resolve_mime_type};
+use crate::providers::openai_compat::{collect_system_prompt, join_text_parts};
 use crate::providers::transport::{
     CompletionUsage, MediaBytes, MediaPayloadOut, StreamOptionsOut, estimate_base64_json_bytes,
     resolve_upload_filename,
@@ -102,29 +103,12 @@ pub(super) fn build_chat_request<'a>(
     let mut media_est = 0usize;
     let mut remaining_media = DEFAULT_MAX_MEDIA_BYTES;
 
-    let non_empty_inst: Vec<&str> = req
-        .instructions
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    match non_empty_inst.as_slice() {
-        [] => {}
-        [single] => {
-            text_est = text_est.saturating_add(single.len());
-            messages.push(ChatMessageOut {
-                role: "system",
-                content: ChatMessageContentOut::Text(Cow::Borrowed(single)),
-            });
-        }
-        many => {
-            let joined = many.join("\n\n");
-            text_est = text_est.saturating_add(joined.len());
-            messages.push(ChatMessageOut {
-                role: "system",
-                content: ChatMessageContentOut::Text(Cow::Owned(joined)),
-            });
-        }
+    if let Some(sys) = collect_system_prompt(req.instructions) {
+        text_est = text_est.saturating_add(sys.len());
+        messages.push(ChatMessageOut {
+            role: "system",
+            content: ChatMessageContentOut::Text(sys),
+        });
     }
     for m in req.messages {
         if let Some(msg) = to_chat_message(m, &mut remaining_media, &mut text_est, &mut media_est)?
@@ -167,24 +151,6 @@ fn parse_reasoning_effort(variant: &str) -> Option<&'static str> {
         "none" => Some("none"),
         _ => None,
     }
-}
-
-fn combine_text_parts(parts: &[Part]) -> Cow<'_, str> {
-    if let [Part::Text(single)] = parts {
-        return Cow::Borrowed(single.as_ref());
-    }
-    let mut combined = String::new();
-    for p in parts {
-        if let Part::Text(t) = p
-            && !t.is_empty()
-        {
-            if !combined.is_empty() {
-                combined.push_str("\n\n");
-            }
-            combined.push_str(t);
-        }
-    }
-    Cow::Owned(combined)
 }
 
 fn inspect_data_url_header(
@@ -277,7 +243,7 @@ fn to_chat_message<'a>(
     media_est: &mut usize,
 ) -> Result<Option<ChatMessageOut<'a>>> {
     if m.role == Role::Assistant {
-        let text = combine_text_parts(&m.parts);
+        let text = join_text_parts(&m.parts);
         if text.is_empty() {
             return Ok(None);
         }
@@ -294,7 +260,7 @@ fn to_chat_message<'a>(
         Part::Text(_) => false,
     });
     if !has_media {
-        let text = combine_text_parts(&m.parts);
+        let text = join_text_parts(&m.parts);
         if text.is_empty() {
             return Ok(None);
         }

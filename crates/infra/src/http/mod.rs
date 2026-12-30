@@ -138,19 +138,23 @@ pub struct HttpClients {
     link_sem: Arc<Semaphore>,
 }
 
+fn base_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .tls_backend_preconfigured(shared_http_tls_config())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+}
+
 impl HttpClients {
     /// Constructs the 2 always-on shared HTTP client pools with minimal connection & memory overhead.
     pub fn new() -> Result<Self> {
-        let trusted = Client::builder()
-            .tls_backend_preconfigured(shared_http_tls_config())
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
+        let trusted = base_client_builder()
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(Duration::from_secs(20))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_adaptive_window(true)
-            .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(185))
             .timeout(DEFAULT_TRUSTED_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -163,13 +167,9 @@ impl HttpClients {
                 )
             })?;
 
-        let public = Client::builder()
-            .tls_backend_preconfigured(shared_http_tls_config())
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
+        let public = base_client_builder()
             .pool_max_idle_per_host(1)
             .pool_idle_timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
             .no_proxy()
             .dns_resolver(Arc::new(SafePublicResolver))
@@ -274,14 +274,25 @@ impl HttpClients {
             .map_err(|_| DomainError::unavailable("link semaphore closed"))
     }
 
-    /// Validates an untrusted URL against SSRF rules and constructs a `GET` builder on the `public` pool.
-    pub fn public_get(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
+    fn parse_and_validate_public_url(raw_url: &str) -> Result<Url> {
         let parsed = Url::parse(raw_url).map_err(|_| {
             DomainError::i18n(ErrorKind::InvalidInput, |loc| {
                 HTTP_TEXT.get(loc).media_url_invalid
             })
         })?;
-        self.public_get_url(parsed)
+        validate_public_url(&parsed).map_err(|_| {
+            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
+                HTTP_TEXT.get(loc).media_url_blocked
+            })
+        })?;
+        Ok(parsed)
+    }
+
+    /// Validates an untrusted URL against SSRF rules and constructs a `GET` builder on the `public` pool.
+    pub fn public_get(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self
+            .public
+            .get(Self::parse_and_validate_public_url(raw_url)?))
     }
 
     /// Validates a parsed untrusted URL against SSRF rules and constructs a `GET` builder on the `public` pool.
@@ -296,17 +307,9 @@ impl HttpClients {
 
     /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on the `public` pool.
     pub fn public_post(&self, raw_url: &str) -> Result<reqwest::RequestBuilder> {
-        let parsed = Url::parse(raw_url).map_err(|_| {
-            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                HTTP_TEXT.get(loc).media_url_invalid
-            })
-        })?;
-        validate_public_url(&parsed).map_err(|_| {
-            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                HTTP_TEXT.get(loc).media_url_blocked
-            })
-        })?;
-        Ok(self.public.post(parsed))
+        Ok(self
+            .public
+            .post(Self::parse_and_validate_public_url(raw_url)?))
     }
 
     /// Validates an untrusted URL against SSRF rules and constructs a `POST` builder on
@@ -316,17 +319,7 @@ impl HttpClients {
         raw_url: &str,
         timeout: Duration,
     ) -> Result<reqwest::RequestBuilder> {
-        let parsed = Url::parse(raw_url).map_err(|_| {
-            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                HTTP_TEXT.get(loc).media_url_invalid
-            })
-        })?;
-        validate_public_url(&parsed).map_err(|_| {
-            DomainError::i18n(ErrorKind::InvalidInput, |loc| {
-                HTTP_TEXT.get(loc).media_url_blocked
-            })
-        })?;
-        Ok(self.public.post(parsed).timeout(timeout))
+        Ok(self.public_post(raw_url)?.timeout(timeout))
     }
 
     /// Builds a validated `HeaderMap` from string header pairs.
@@ -445,16 +438,12 @@ pub enum PublicFetchOutcome {
 /// Builds a dedicated pooled HTTP client without a per-read idle timeout for long-running
 /// upstream tasks (e.g., `OpenCode` wait endpoints), reusing the shared TLS configuration.
 pub(crate) fn build_long_running_client(timeout: Duration) -> Result<Client> {
-    Client::builder()
-        .tls_backend_preconfigured(shared_http_tls_config())
-        .tcp_nodelay(true)
-        .tcp_keepalive(Duration::from_secs(30))
+    base_client_builder()
         .pool_max_idle_per_host(1)
         .pool_idle_timeout(Duration::from_secs(20))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_adaptive_window(true)
-        .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()

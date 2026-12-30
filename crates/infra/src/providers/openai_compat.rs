@@ -1,11 +1,16 @@
 //! Shared OpenAI-compatible `/chat/completions` helpers used by `DeepSeek` and `OpenRouter`.
 
-use rb_core::{DomainError, ErrorKind, Result, locale_text};
+use std::borrow::Cow;
+use std::ops::ControlFlow;
+
+use rb_core::{DomainError, ErrorKind, Part, Result, locale_text};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::http::{HTTP_TEXT, HttpClients, send_raw};
-use crate::providers::transport::{CompletionUsage, format_upstream_error_obj};
+use crate::providers::ProviderEvent;
+use crate::providers::transport::{CompletionUsage, StreamFinishGuard, format_upstream_error_obj};
 
 locale_text!(TEXT (OpenAiCompatText) => {
     content_filtered: {
@@ -13,6 +18,114 @@ locale_text!(TEXT (OpenAiCompatText) => {
         en: "{service} response blocked by content safety filter",
     },
 });
+
+pub(super) fn collect_system_prompt(instructions: &[String]) -> Option<Cow<'_, str>> {
+    let mut single: Option<&str> = None;
+    let mut joined: Option<String> = None;
+    for inst in instructions {
+        if inst.is_empty() {
+            continue;
+        }
+        if let Some(buf) = joined.as_mut() {
+            buf.push_str("\n\n");
+            buf.push_str(inst);
+        } else if let Some(first) = single {
+            let mut buf = String::with_capacity(first.len() + 2 + inst.len());
+            buf.push_str(first);
+            buf.push_str("\n\n");
+            buf.push_str(inst);
+            joined = Some(buf);
+        } else {
+            single = Some(inst.as_str());
+        }
+    }
+    if let Some(buf) = joined {
+        Some(Cow::Owned(buf))
+    } else {
+        single.map(Cow::Borrowed)
+    }
+}
+
+pub(super) fn join_text_parts(parts: &[Part]) -> Cow<'_, str> {
+    if let [Part::Text(single)] = parts {
+        return Cow::Borrowed(single.as_ref());
+    }
+    let mut combined = String::new();
+    for part in parts {
+        if let Part::Text(t) = part
+            && !t.is_empty()
+        {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(t);
+        }
+    }
+    Cow::Owned(combined)
+}
+
+pub(super) struct OpenAiTextChunk {
+    pub(super) model: String,
+    pub(super) error: Option<Value>,
+    pub(super) finish_reason: Option<String>,
+    pub(super) content: Option<String>,
+    pub(super) refusal: Option<String>,
+}
+
+pub(super) async fn emit_openai_text_and_usage(
+    service: &'static str,
+    chunk: OpenAiTextChunk,
+    tx: &mpsc::Sender<Result<ProviderEvent>>,
+    last_model: &mut String,
+    guard: &mut StreamFinishGuard,
+) -> ControlFlow<Option<DomainError>> {
+    if !chunk.model.is_empty() {
+        *last_model = chunk.model;
+    }
+    if let Some(err_obj) = chunk.error {
+        return ControlFlow::Break(Some(format_upstream_error_obj(service, &err_obj)));
+    }
+    if let Some(reason) = chunk.finish_reason.as_deref() {
+        if !reason.trim().is_empty() {
+            guard.record_terminal();
+        }
+        if let Some(err) = classify_finish_reason(service, reason) {
+            guard.record_safety_block(err);
+        }
+    }
+    if let Some(text) = chunk.content
+        && !text.is_empty()
+    {
+        guard.record_text(&text);
+        if tx.send(Ok(ProviderEvent::Delta(text))).await.is_err() {
+            return ControlFlow::Break(None);
+        }
+    }
+    if let Some(text) = chunk.refusal
+        && !text.is_empty()
+    {
+        guard.record_text(&text);
+        if tx.send(Ok(ProviderEvent::Delta(text))).await.is_err() {
+            return ControlFlow::Break(None);
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+pub(super) async fn emit_usage_if_present(
+    usage: Option<CompletionUsage>,
+    tx: &mpsc::Sender<Result<ProviderEvent>>,
+) -> ControlFlow<Option<DomainError>> {
+    if let Some(u) = usage
+        && tx
+            .send(Ok(ProviderEvent::Usage(u.into_domain())))
+            .await
+            .is_err()
+    {
+        return ControlFlow::Break(None);
+    }
+    ControlFlow::Continue(())
+}
 
 pub(super) fn content_filtered_error(service: &'static str) -> DomainError {
     DomainError::i18n_tpl(

@@ -34,7 +34,7 @@ pub use providers::{GenerateOutput, GenerateRequest, ProviderEvent, ProviderStre
 use rb_core::Result;
 use rb_store::Db;
 pub use stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
-pub use telemetry::{DailyUsageRollup, UsageSummary, UsageTelemetry};
+pub use telemetry::{DailyUsageRollup, UsageCounters, UsageSummary, UsageTelemetry};
 use tokio::sync::watch;
 
 use crate::config::Config;

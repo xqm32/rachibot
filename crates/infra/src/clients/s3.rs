@@ -5,12 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
-use parking_lot::Mutex;
 
 use rb_core::media::{collapse_whitespace, encode_hex_lower, percent_decode};
 use rb_core::{DomainError, ErrorKind, Result};
@@ -23,7 +21,7 @@ use tracing::Instrument as _;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{S3Config, SecretBytes};
+use crate::config::S3Config;
 use crate::http::{
     map_decode_error, map_http_status_error, map_transport_error, read_bytes_limited_for,
     read_bytes_prefix, service_not_configured,
@@ -42,33 +40,24 @@ pub struct ObjectInfo {
     pub size: i64,
 }
 
-type DailyKeyCache = Option<(String, String, SecretBytes<32>)>;
-
 /// Thin S3-compatible object storage adapter.
 #[derive(Clone)]
 pub struct S3Client {
     cfg: S3Config,
     http: Client,
-    signing_key_cache: Arc<Mutex<DailyKeyCache>>,
 }
 
 impl fmt::Debug for S3Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let has_cached_signing_key = self.signing_key_cache.lock().is_some();
         f.debug_struct("S3Client")
             .field("cfg", &self.cfg)
-            .field("has_cached_signing_key", &has_cached_signing_key)
             .finish_non_exhaustive()
     }
 }
 
 impl S3Client {
     pub fn new(cfg: S3Config, http: Client) -> Self {
-        Self {
-            cfg,
-            http,
-            signing_key_cache: Arc::new(Mutex::new(None)),
-        }
+        Self { cfg, http }
     }
 
     pub fn configured(&self) -> bool {
@@ -249,27 +238,6 @@ impl S3Client {
         )
     }
 
-    fn cached_signing_key(&self, date_stamp: &str, region: &str) -> Result<SecretBytes<32>> {
-        {
-            let guard = self.signing_key_cache.lock();
-            if let Some((d, r, key)) = guard.as_ref()
-                && d == date_stamp
-                && r == region
-            {
-                return Ok(key.clone());
-            }
-        }
-        let derived = SecretBytes::new(*derive_signing_key(
-            self.cfg.secret_access_key.as_str(),
-            date_stamp,
-            region,
-            "s3",
-        )?);
-        *self.signing_key_cache.lock() =
-            Some((date_stamp.to_string(), region.to_string(), derived.clone()));
-        Ok(derived)
-    }
-
     fn sigv4_sign(
         &self,
         amz_date: &str,
@@ -280,7 +248,12 @@ impl S3Client {
     ) -> Result<String> {
         let hashed_request = encode_hex_lower(&Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashed_request}");
-        let signing_key = self.cached_signing_key(date_stamp, region)?;
+        let signing_key = derive_signing_key(
+            self.cfg.secret_access_key.as_str(),
+            date_stamp,
+            region,
+            "s3",
+        )?;
         Ok(encode_hex_lower(&hmac_sha256(
             signing_key.as_slice(),
             string_to_sign.as_bytes(),
@@ -1205,15 +1178,9 @@ mod tests {
     }
 
     #[test]
-    fn s3_client_debug_redacts_cached_signing_key() {
+    fn s3_client_debug_redacts_credentials() {
         let client = test_s3_client("assets", "https://r2.example.com", None);
-        let key = client.cached_signing_key("20261223", "auto").unwrap();
-        let key_hex = encode_hex_lower(key.as_slice());
         let rendered = format!("{client:?}");
-        assert!(rendered.contains("has_cached_signing_key: true"));
         assert!(!rendered.contains("wJalrXUtnFEMI"));
-        assert!(!rendered.contains(&key_hex));
-        assert!(!rendered.contains(&format!("{:?}", key.as_slice())));
-        assert_eq!(format!("{key:?}"), "\"[REDACTED]\"");
     }
 }

@@ -99,16 +99,16 @@ async fn run_status_stats(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         .iter()
         .copied()
         .map(crate::SkillId::name)
-        .filter(|name| summary.skills.get(*name).copied().unwrap_or(0) == 0)
+        .filter(|name| summary.counters.skills.get(*name).copied().unwrap_or(0) == 0)
         .collect();
     if ctx.has_tag("raw") {
         return ctx.reply_json(serde_json::json!({
             "windowDays": WINDOW_DAYS,
             "daysRecorded": summary.days_recorded,
-            "surfaces": summary.surfaces,
-            "providers": summary.providers,
-            "skills": summary.skills,
-            "outcomes": summary.outcomes,
+            "surfaces": summary.counters.surfaces,
+            "providers": summary.counters.providers,
+            "skills": summary.counters.skills,
+            "outcomes": summary.counters.outcomes,
             "zeroHitSkillCount": zero_hit_skills.len(),
             "zeroHitSkills": zero_hit_skills,
         }));
@@ -117,15 +117,16 @@ async fn run_status_stats(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         txt.stats_header,
         &[("days", &WINDOW_DAYS), ("recorded", &summary.days_recorded)],
     );
-    let surfaces_s = format_kv_counts(&summary.surfaces, txt.stats_none);
-    let providers_s = format_kv_counts(&summary.providers, txt.stats_none);
-    let outcomes_s = format_kv_counts(&summary.outcomes, txt.stats_none);
+    let surfaces_s = format_kv_counts(&summary.counters.surfaces, txt.stats_none);
+    let providers_s = format_kv_counts(&summary.counters.providers, txt.stats_none);
+    let outcomes_s = format_kv_counts(&summary.counters.outcomes, txt.stats_none);
     let _ = write!(
         out,
         "\n• {}: {surfaces_s}\n• {}: {providers_s}\n• {}: {outcomes_s}",
         txt.stats_surfaces, txt.stats_providers, txt.stats_outcomes
     );
     let mut top_skills: Vec<(&str, u64)> = summary
+        .counters
         .skills
         .iter()
         .map(|(k, &v)| (k.as_str(), v))

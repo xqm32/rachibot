@@ -27,13 +27,13 @@ use crate::http::{
     send_bytes,
 };
 use crate::providers::openai_compat::{
-    classify_finish_reason, finalize_completion_text, post_chat_completions, unwrap_first_choice,
+    OpenAiTextChunk, collect_system_prompt, emit_openai_text_and_usage, emit_usage_if_present,
+    finalize_completion_text, join_text_parts, post_chat_completions, unwrap_first_choice,
     upstream_empty_reply,
 };
 use crate::providers::transport::{
     CompletionUsage, StreamFinishGuard, drive_sse_stream, encode_json_with_capacity,
-    estimate_base64_json_bytes, format_upstream_error_obj, map_decode_error, missing_api_key,
-    normalize_transcript,
+    estimate_base64_json_bytes, map_decode_error, missing_api_key, normalize_transcript,
 };
 use crate::providers::{GenerateOutput, ProviderEvent, ProviderStream};
 use crate::stream::{ChannelStream, STREAM_CHANNEL_CAPACITY};
@@ -65,47 +65,29 @@ async fn emit_deepseek_chunk(
     last_model: &mut String,
     guard: &mut StreamFinishGuard,
 ) -> ControlFlow<Option<DomainError>> {
-    if !parsed.model.is_empty() {
-        *last_model = parsed.model;
-    }
-    if let Some(err_obj) = parsed.error {
-        return ControlFlow::Break(Some(format_upstream_error_obj("DeepSeek", &err_obj)));
-    }
-    if let Some(choice) = parsed.choices.into_iter().next() {
-        if let Some(reason) = choice.finish_reason.as_deref() {
-            if !reason.trim().is_empty() {
-                guard.record_terminal();
-            }
-            if let Some(err) = classify_finish_reason("DeepSeek", reason) {
-                guard.record_safety_block(err);
-            }
-        }
-        if let Some(content) = choice.delta.content
-            && !content.is_empty()
-        {
-            guard.record_text(&content);
-            if tx.send(Ok(ProviderEvent::Delta(content))).await.is_err() {
-                return ControlFlow::Break(None);
-            }
-        }
-        if let Some(refusal) = choice.delta.refusal
-            && !refusal.is_empty()
-        {
-            guard.record_text(&refusal);
-            if tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err() {
-                return ControlFlow::Break(None);
-            }
-        }
-    }
-    if let Some(u) = parsed.usage
-        && tx
-            .send(Ok(ProviderEvent::Usage(u.into_domain())))
-            .await
-            .is_err()
-    {
-        return ControlFlow::Break(None);
-    }
-    ControlFlow::Continue(())
+    let (finish_reason, content, refusal) = match parsed.choices.into_iter().next() {
+        Some(choice) => (
+            choice.finish_reason,
+            choice.delta.content,
+            choice.delta.refusal,
+        ),
+        None => (None, None, None),
+    };
+    emit_openai_text_and_usage(
+        "DeepSeek",
+        OpenAiTextChunk {
+            model: parsed.model,
+            error: parsed.error,
+            finish_reason,
+            content,
+            refusal,
+        },
+        tx,
+        last_model,
+        guard,
+    )
+    .await?;
+    emit_usage_if_present(parsed.usage, tx).await
 }
 
 impl DeepSeekClient {
@@ -192,50 +174,18 @@ impl DeepSeekClient {
         let mut text_est = 0usize;
         let mut media_est = 0usize;
 
-        let non_empty_inst: Vec<&str> = req
-            .instructions
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .collect();
-        match non_empty_inst.as_slice() {
-            [] => {}
-            [single] => {
-                text_est = text_est.saturating_add(single.len());
-                out.push(DeepSeekMessageOut {
-                    role: "system",
-                    content: DeepSeekContentOut::Text(Cow::Borrowed(single)),
-                });
-            }
-            many => {
-                let joined = many.join("\n\n");
-                text_est = text_est.saturating_add(joined.len());
-                out.push(DeepSeekMessageOut {
-                    role: "system",
-                    content: DeepSeekContentOut::Text(Cow::Owned(joined)),
-                });
-            }
+        if let Some(sys) = collect_system_prompt(req.instructions) {
+            text_est = text_est.saturating_add(sys.len());
+            out.push(DeepSeekMessageOut {
+                role: "system",
+                content: DeepSeekContentOut::Text(sys),
+            });
         }
 
         let mut remaining = DEFAULT_MAX_MEDIA_BYTES;
         for msg in req.messages {
             if msg.role == Role::Assistant {
-                let text = if let [Part::Text(single)] = msg.parts.as_slice() {
-                    Cow::Borrowed(single.as_ref())
-                } else {
-                    let mut combined = String::new();
-                    for part in &msg.parts {
-                        if let Part::Text(t) = part
-                            && !t.is_empty()
-                        {
-                            if !combined.is_empty() {
-                                combined.push_str("\n\n");
-                            }
-                            combined.push_str(t);
-                        }
-                    }
-                    Cow::Owned(combined)
-                };
+                let text = join_text_parts(&msg.parts);
                 if !text.is_empty() {
                     text_est = text_est.saturating_add(text.len());
                     out.push(DeepSeekMessageOut {
@@ -257,22 +207,7 @@ impl DeepSeekClient {
                 Part::Text(_) => false,
             });
             if !has_media {
-                let text = if let [Part::Text(single)] = msg.parts.as_slice() {
-                    Cow::Borrowed(single.as_ref())
-                } else {
-                    let mut combined = String::new();
-                    for part in &msg.parts {
-                        if let Part::Text(t) = part
-                            && !t.is_empty()
-                        {
-                            if !combined.is_empty() {
-                                combined.push_str("\n\n");
-                            }
-                            combined.push_str(t);
-                        }
-                    }
-                    Cow::Owned(combined)
-                };
+                let text = join_text_parts(&msg.parts);
                 if !text.is_empty() {
                     text_est = text_est.saturating_add(text.len());
                     out.push(DeepSeekMessageOut {

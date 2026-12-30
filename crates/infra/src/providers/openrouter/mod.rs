@@ -23,8 +23,8 @@ use crate::http::{
     send_bytes,
 };
 use crate::providers::openai_compat::{
-    classify_finish_reason, finalize_completion_text, post_chat_completions, resolve_model_id,
-    upstream_empty_reply,
+    OpenAiTextChunk, classify_finish_reason, emit_openai_text_and_usage, emit_usage_if_present,
+    finalize_completion_text, post_chat_completions, resolve_model_id, upstream_empty_reply,
 };
 use crate::providers::transport::{
     CompletionUsage, StreamFinishGuard, drive_sse_stream, encode_json_with_capacity,
@@ -142,36 +142,20 @@ async fn emit_openrouter_chunk(
     remaining_img_bytes: &mut usize,
     guard: &mut StreamFinishGuard,
 ) -> ControlFlow<Option<DomainError>> {
-    if !parsed.model.is_empty() {
-        *last_model = parsed.model;
-    }
-    if let Some(err_obj) = parsed.error {
-        return ControlFlow::Break(Some(format_upstream_error_obj("OpenRouter", &err_obj)));
-    }
-    if let Some(reason) = parsed.finish_reason.as_deref() {
-        if !reason.trim().is_empty() {
-            guard.record_terminal();
-        }
-        if let Some(err) = classify_finish_reason("OpenRouter", reason) {
-            guard.record_safety_block(err);
-        }
-    }
-    if let Some(content) = parsed.content
-        && !content.is_empty()
-    {
-        guard.record_text(&content);
-        if tx.send(Ok(ProviderEvent::Delta(content))).await.is_err() {
-            return ControlFlow::Break(None);
-        }
-    }
-    if let Some(refusal) = parsed.refusal
-        && !refusal.is_empty()
-    {
-        guard.record_text(&refusal);
-        if tx.send(Ok(ProviderEvent::Delta(refusal))).await.is_err() {
-            return ControlFlow::Break(None);
-        }
-    }
+    emit_openai_text_and_usage(
+        "OpenRouter",
+        OpenAiTextChunk {
+            model: parsed.model,
+            error: parsed.error,
+            finish_reason: parsed.finish_reason,
+            content: parsed.content,
+            refusal: parsed.refusal,
+        },
+        tx,
+        last_model,
+        guard,
+    )
+    .await?;
     for img in parsed.images {
         let item = match img {
             StreamImagePayload::Decoded(item) => item,
@@ -201,15 +185,7 @@ async fn emit_openrouter_chunk(
             return ControlFlow::Break(None);
         }
     }
-    if let Some(u) = parsed.usage
-        && tx
-            .send(Ok(ProviderEvent::Usage(u.into_domain())))
-            .await
-            .is_err()
-    {
-        return ControlFlow::Break(None);
-    }
-    ControlFlow::Continue(())
+    emit_usage_if_present(parsed.usage, tx).await
 }
 
 impl OpenRouterClient {

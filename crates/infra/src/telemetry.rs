@@ -17,12 +17,52 @@ const TELEMETRY_SCOPE: &str = "_global";
 const RETENTION_SECS: i64 = 35 * 86_400;
 const MAX_WINDOW_DAYS: usize = 35;
 
-#[derive(Debug, Clone, Default)]
-struct UsageBuckets {
-    surfaces: BTreeMap<&'static str, u64>,
-    providers: BTreeMap<&'static str, u64>,
-    skills: BTreeMap<&'static str, u64>,
-    outcomes: BTreeMap<&'static str, u64>,
+/// Generic four-bucket aggregate counters (flat JSON schema preserved across rollups and summaries).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UsageCounters<K: Ord> {
+    pub surfaces: BTreeMap<K, u64>,
+    pub providers: BTreeMap<K, u64>,
+    pub skills: BTreeMap<K, u64>,
+    pub outcomes: BTreeMap<K, u64>,
+}
+
+impl<K: Ord> Default for UsageCounters<K> {
+    fn default() -> Self {
+        Self {
+            surfaces: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            skills: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+        }
+    }
+}
+
+type UsageBuckets = UsageCounters<&'static str>;
+
+/// Persisted daily aggregate counter bucket stored under `plugin_kv` namespace `"telemetry"`.
+pub type DailyUsageRollup = UsageCounters<String>;
+
+fn inc_static(map: &mut BTreeMap<&'static str, u64>, key: &'static str) {
+    let slot = map.entry(key).or_insert(0);
+    *slot = slot.saturating_add(1);
+}
+
+fn merge_map<K, S: Ord + ?Sized>(
+    dst: &mut BTreeMap<K, u64>,
+    src: &BTreeMap<impl std::borrow::Borrow<S>, u64>,
+    to_owned: impl Fn(&S) -> K,
+) where
+    K: Ord + std::borrow::Borrow<S>,
+{
+    for (k, &v) in src {
+        let key = k.borrow();
+        if let Some(slot) = dst.get_mut(key) {
+            *slot = slot.saturating_add(v);
+        } else {
+            dst.insert(to_owned(key), v);
+        }
+    }
 }
 
 impl UsageBuckets {
@@ -34,61 +74,26 @@ impl UsageBuckets {
     }
 
     fn merge_from(&mut self, other: &Self) {
-        merge_static_map(&mut self.surfaces, &other.surfaces);
-        merge_static_map(&mut self.providers, &other.providers);
-        merge_static_map(&mut self.skills, &other.skills);
-        merge_static_map(&mut self.outcomes, &other.outcomes);
+        merge_map(&mut self.surfaces, &other.surfaces, |k: &&'static str| *k);
+        merge_map(&mut self.providers, &other.providers, |k: &&'static str| *k);
+        merge_map(&mut self.skills, &other.skills, |k: &&'static str| *k);
+        merge_map(&mut self.outcomes, &other.outcomes, |k: &&'static str| *k);
     }
-}
-
-fn inc_static(map: &mut BTreeMap<&'static str, u64>, key: &'static str) {
-    let slot = map.entry(key).or_insert(0);
-    *slot = slot.saturating_add(1);
-}
-
-fn merge_static_map(dst: &mut BTreeMap<&'static str, u64>, src: &BTreeMap<&'static str, u64>) {
-    for (&k, &v) in src {
-        let slot = dst.entry(k).or_insert(0);
-        *slot = slot.saturating_add(v);
-    }
-}
-
-fn merge_string_from_static(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<&'static str, u64>) {
-    for (&k, &v) in src {
-        if let Some(slot) = dst.get_mut(k) {
-            *slot = slot.saturating_add(v);
-        } else {
-            dst.insert(k.to_string(), v);
-        }
-    }
-}
-
-fn merge_string_map(dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>) {
-    for (k, &v) in src {
-        if let Some(slot) = dst.get_mut(k) {
-            *slot = slot.saturating_add(v);
-        } else {
-            dst.insert(k.clone(), v);
-        }
-    }
-}
-
-/// Persisted daily aggregate counter bucket stored under `plugin_kv` namespace `"telemetry"`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct DailyUsageRollup {
-    pub surfaces: BTreeMap<String, u64>,
-    pub providers: BTreeMap<String, u64>,
-    pub skills: BTreeMap<String, u64>,
-    pub outcomes: BTreeMap<String, u64>,
 }
 
 impl DailyUsageRollup {
     fn merge_buckets(&mut self, buckets: &UsageBuckets) {
-        merge_string_from_static(&mut self.surfaces, &buckets.surfaces);
-        merge_string_from_static(&mut self.providers, &buckets.providers);
-        merge_string_from_static(&mut self.skills, &buckets.skills);
-        merge_string_from_static(&mut self.outcomes, &buckets.outcomes);
+        merge_map(&mut self.surfaces, &buckets.surfaces, str::to_owned);
+        merge_map(&mut self.providers, &buckets.providers, str::to_owned);
+        merge_map(&mut self.skills, &buckets.skills, str::to_owned);
+        merge_map(&mut self.outcomes, &buckets.outcomes, str::to_owned);
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        merge_map(&mut self.surfaces, &other.surfaces, str::to_owned);
+        merge_map(&mut self.providers, &other.providers, str::to_owned);
+        merge_map(&mut self.skills, &other.skills, str::to_owned);
+        merge_map(&mut self.outcomes, &other.outcomes, str::to_owned);
     }
 }
 
@@ -96,10 +101,8 @@ impl DailyUsageRollup {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageSummary {
     pub days_recorded: usize,
-    pub surfaces: BTreeMap<String, u64>,
-    pub providers: BTreeMap<String, u64>,
-    pub skills: BTreeMap<String, u64>,
-    pub outcomes: BTreeMap<String, u64>,
+    #[serde(flatten, default)]
+    pub counters: UsageCounters<String>,
 }
 
 /// In-memory buffered counter sink flushed periodically to SQLite without hot-path DB writes.
@@ -204,10 +207,7 @@ impl UsageTelemetry {
                 saw_today = true;
             }
             summary.days_recorded = summary.days_recorded.saturating_add(1);
-            merge_string_map(&mut summary.surfaces, &rollup.surfaces);
-            merge_string_map(&mut summary.providers, &rollup.providers);
-            merge_string_map(&mut summary.skills, &rollup.skills);
-            merge_string_map(&mut summary.outcomes, &rollup.outcomes);
+            summary.counters.merge_from(&rollup);
         }
 
         let pending = self.pending.lock();
@@ -215,10 +215,7 @@ impl UsageTelemetry {
             if !saw_today {
                 summary.days_recorded = summary.days_recorded.saturating_add(1);
             }
-            merge_string_from_static(&mut summary.surfaces, &pending.surfaces);
-            merge_string_from_static(&mut summary.providers, &pending.providers);
-            merge_string_from_static(&mut summary.skills, &pending.skills);
-            merge_string_from_static(&mut summary.outcomes, &pending.outcomes);
+            summary.counters.merge_buckets(&pending);
         }
         Ok(summary)
     }
@@ -263,15 +260,29 @@ mod tests {
 
         let summary = tel.read_summary(&db, day_0 + 120, 30).await.unwrap();
         assert_eq!(summary.days_recorded, 1);
-        assert_eq!(summary.surfaces.get("http"), None);
-        assert_eq!(summary.surfaces.get("telegram"), Some(&2));
-        assert_eq!(summary.surfaces.get("discord"), Some(&1));
-        assert_eq!(summary.providers.get("gemini"), Some(&1));
-        assert_eq!(summary.skills.get("help"), Some(&1));
-        assert_eq!(summary.skills.get("todo"), Some(&1));
-        assert_eq!(summary.skills.get("ping"), None);
-        assert_eq!(summary.outcomes.get("ok"), Some(&2));
-        assert_eq!(summary.outcomes.get("rate_limited"), Some(&1));
+        assert_eq!(summary.counters.surfaces.get("http"), None);
+        assert_eq!(summary.counters.surfaces.get("telegram"), Some(&2));
+        assert_eq!(summary.counters.surfaces.get("discord"), Some(&1));
+        assert_eq!(summary.counters.providers.get("gemini"), Some(&1));
+        assert_eq!(summary.counters.skills.get("help"), Some(&1));
+        assert_eq!(summary.counters.skills.get("todo"), Some(&1));
+        assert_eq!(summary.counters.skills.get("ping"), None);
+        assert_eq!(summary.counters.outcomes.get("ok"), Some(&2));
+        assert_eq!(summary.counters.outcomes.get("rate_limited"), Some(&1));
+
+        let json_val = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json_val["days_recorded"], 1);
+        assert_eq!(json_val["surfaces"]["telegram"], 2);
+        assert_eq!(json_val["providers"]["gemini"], 1);
+        assert_eq!(json_val["skills"]["help"], 1);
+        assert_eq!(json_val["outcomes"]["ok"], 2);
+
+        let rollup_json = serde_json::to_value(DailyUsageRollup {
+            surfaces: summary.counters.surfaces.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rollup_json["surfaces"]["discord"], 1);
 
         // Failing flush against a shut-down AsyncDb restores pending deltas intact.
         let closed_db = AsyncDb::new(Db::open_in_memory().unwrap());
@@ -280,8 +291,8 @@ mod tests {
         assert!(tel.flush_to_db(&closed_db, day_0 + 120).await.is_err());
 
         let summary2 = tel.read_summary(&db, day_0 + 120, 30).await.unwrap();
-        assert_eq!(summary2.surfaces.get("discord"), Some(&1));
-        assert_eq!(summary2.outcomes.get("rate_limited"), Some(&1));
-        assert_eq!(summary2.skills.get("calc"), Some(&1));
+        assert_eq!(summary2.counters.surfaces.get("discord"), Some(&1));
+        assert_eq!(summary2.counters.outcomes.get("rate_limited"), Some(&1));
+        assert_eq!(summary2.counters.skills.get("calc"), Some(&1));
     }
 }

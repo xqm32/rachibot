@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use rb_core::{DomainError, ErrorKind, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
 use url::Url;
 
 const MAX_SAFE_REDIRECTS: usize = 5;
@@ -26,34 +26,11 @@ fn public_dns_sem() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(PUBLIC_DNS_CONCURRENCY)))
 }
 
-#[derive(Debug, Clone)]
-enum DnsResolveError {
-    Blocked(String),
-    Timeout(String),
-    Unavailable(String),
-}
-
-impl DnsResolveError {
-    fn to_domain_error(&self) -> DomainError {
-        match self {
-            Self::Blocked(msg) => DomainError::bad_input(msg.clone()),
-            Self::Timeout(msg) | Self::Unavailable(msg) => DomainError::unavailable(msg.clone()),
-        }
-    }
-}
-
-type DnsOutcome = std::result::Result<Arc<[IpAddr]>, DnsResolveError>;
 type DnsCacheMap = Mutex<HashMap<String, (Arc<[IpAddr]>, Instant)>>;
-type InFlightMap = Mutex<HashMap<String, Arc<watch::Sender<Option<DnsOutcome>>>>>;
 
 fn dns_cache() -> &'static DnsCacheMap {
     static CACHE: OnceLock<DnsCacheMap> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn dns_in_flight() -> &'static InFlightMap {
-    static IN_FLIGHT: OnceLock<InFlightMap> = OnceLock::new();
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Reports whether `ip` targets loopback, private, link-local, CGNAT, NAT64, multicast,
@@ -226,116 +203,6 @@ pub fn safe_redirect_policy() -> Policy {
     })
 }
 
-struct InFlightGuard {
-    key: String,
-    tx: Option<Arc<watch::Sender<Option<DnsOutcome>>>>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        dns_in_flight().lock().remove(&self.key);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Some(Err(DnsResolveError::Unavailable(
-                "dns lookup cancelled".to_string(),
-            ))));
-        }
-    }
-}
-
-const MAX_DNS_IN_FLIGHT: usize = 128;
-const MIN_DNS_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
-
-async fn perform_dns_lookup(
-    normalized_host: String,
-    tx: &watch::Sender<Option<DnsOutcome>>,
-) -> DnsOutcome {
-    let deadline = Instant::now() + PUBLIC_DNS_TIMEOUT;
-    if tx.receiver_count() == 0 {
-        return Err(DnsResolveError::Unavailable(
-            "dns lookup cancelled".to_string(),
-        ));
-    }
-    let permit = tokio::time::timeout(
-        PUBLIC_DNS_TIMEOUT,
-        Arc::clone(public_dns_sem()).acquire_owned(),
-    )
-    .await
-    .map_err(|_| {
-        DnsResolveError::Timeout(format!(
-            "dns lookup timed out after {}s",
-            PUBLIC_DNS_TIMEOUT.as_secs()
-        ))
-    })?
-    .map_err(|e| DnsResolveError::Unavailable(format!("dns semaphore closed: {e}")))?;
-
-    if tx.receiver_count() == 0 {
-        return Err(DnsResolveError::Unavailable(
-            "dns lookup cancelled".to_string(),
-        ));
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining < MIN_DNS_LOOKUP_BUDGET {
-        return Err(DnsResolveError::Timeout(format!(
-            "dns lookup timed out after {}s",
-            PUBLIC_DNS_TIMEOUT.as_secs()
-        )));
-    }
-    let host_lookup = normalized_host.clone();
-    let join_res = tokio::time::timeout(
-        remaining,
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            (host_lookup.as_str(), 0)
-                .to_socket_addrs()
-                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
-        }),
-    )
-    .await
-    .map_err(|_| {
-        DnsResolveError::Timeout(format!(
-            "dns lookup timed out after {}s",
-            PUBLIC_DNS_TIMEOUT.as_secs()
-        ))
-    })?;
-
-    let ips = join_res
-        .map_err(|e| DnsResolveError::Unavailable(format!("dns task failed: {e}")))?
-        .map_err(|e| DnsResolveError::Unavailable(format!("dns lookup failed: {e}")))?;
-
-    if ips.is_empty() {
-        return Err(DnsResolveError::Unavailable(format!(
-            "dns returned no addresses for {normalized_host}"
-        )));
-    }
-    for &ip in &ips {
-        if is_blocked_ip(ip) {
-            return Err(DnsResolveError::Blocked(format!(
-                "ssrf blocked: target ip {ip} is not allowed"
-            )));
-        }
-    }
-    let arc_ips: Arc<[IpAddr]> = Arc::from(ips);
-    let now = Instant::now();
-    {
-        let mut cache = dns_cache().lock();
-        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            cache.retain(|_, (_, exp)| *exp > now);
-            while cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                let oldest = cache
-                    .iter()
-                    .min_by_key(|(_, (_, exp))| *exp)
-                    .map(|(k, _)| k.clone());
-                let Some(evict_key) = oldest else {
-                    break;
-                };
-                cache.remove(&evict_key);
-            }
-        }
-        cache.insert(normalized_host, (Arc::clone(&arc_ips), now + DNS_CACHE_TTL));
-    }
-    Ok(arc_ips)
-}
-
 async fn resolve_public_ips(host: &str) -> Result<Arc<[IpAddr]>> {
     let key = host
         .trim()
@@ -366,59 +233,82 @@ async fn resolve_public_ips(host: &str) -> Result<Arc<[IpAddr]>> {
         }
     }
 
-    let mut rx = {
-        let mut in_flight = dns_in_flight().lock();
-        if let Some(existing_tx) = in_flight.get(&key) {
-            existing_tx.subscribe()
-        } else {
-            if in_flight.len() >= MAX_DNS_IN_FLIGHT {
-                return Err(DomainError::unavailable("too many concurrent dns lookups"));
-            }
-            let (raw_tx, rx) = watch::channel(None);
-            let tx = Arc::new(raw_tx);
-            in_flight.insert(key.clone(), Arc::clone(&tx));
-            let task_key = key.clone();
-            tokio::spawn(async move {
-                let mut guard = InFlightGuard {
-                    key: task_key.clone(),
-                    tx: Some(tx),
-                };
-                let outcome = match guard.tx.as_deref() {
-                    Some(sender) => perform_dns_lookup(task_key, sender).await,
-                    None => Err(DnsResolveError::Unavailable(
-                        "dns lookup cancelled".to_string(),
-                    )),
-                };
-                if let Some(sender) = guard.tx.take() {
-                    let _ = sender.send(Some(outcome));
-                }
-            });
-            rx
-        }
-    };
-
-    let outcome = tokio::time::timeout(PUBLIC_DNS_TIMEOUT, async move {
-        loop {
-            if let Some(res) = rx.borrow_and_update().clone() {
-                return Ok::<DnsOutcome, DomainError>(res);
-            }
-            if rx.changed().await.is_err() {
-                return Err(DomainError::unavailable("dns lookup task dropped"));
-            }
-        }
-    })
+    let deadline = Instant::now() + PUBLIC_DNS_TIMEOUT;
+    let permit = tokio::time::timeout(
+        PUBLIC_DNS_TIMEOUT,
+        Arc::clone(public_dns_sem()).acquire_owned(),
+    )
     .await
     .map_err(|_| {
         DomainError::unavailable(format!(
             "dns lookup timed out after {}s",
             PUBLIC_DNS_TIMEOUT.as_secs()
         ))
-    })??;
+    })?
+    .map_err(|e| DomainError::unavailable(format!("dns semaphore closed: {e}")))?;
 
-    outcome.map_err(|e| e.to_domain_error())
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(DomainError::unavailable(format!(
+            "dns lookup timed out after {}s",
+            PUBLIC_DNS_TIMEOUT.as_secs()
+        )));
+    }
+    let host_lookup = key.clone();
+    let ips = tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            (host_lookup.as_str(), 0)
+                .to_socket_addrs()
+                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+        }),
+    )
+    .await
+    .map_err(|_| {
+        DomainError::unavailable(format!(
+            "dns lookup timed out after {}s",
+            PUBLIC_DNS_TIMEOUT.as_secs()
+        ))
+    })?
+    .map_err(|e| DomainError::unavailable(format!("dns task failed: {e}")))?
+    .map_err(|e| DomainError::unavailable(format!("dns lookup failed: {e}")))?;
+
+    if ips.is_empty() {
+        return Err(DomainError::unavailable(format!(
+            "dns returned no addresses for {key}"
+        )));
+    }
+    for &ip in &ips {
+        if is_blocked_ip(ip) {
+            return Err(DomainError::bad_input(format!(
+                "ssrf blocked: target ip {ip} is not allowed"
+            )));
+        }
+    }
+    let arc_ips: Arc<[IpAddr]> = Arc::from(ips);
+    let now = Instant::now();
+    {
+        let mut cache = dns_cache().lock();
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            cache.retain(|_, (_, exp)| *exp > now);
+            while cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                let oldest = cache
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest else {
+                    break;
+                };
+                cache.remove(&evict_key);
+            }
+        }
+        cache.insert(key, (Arc::clone(&arc_ips), now + DNS_CACHE_TTL));
+    }
+    Ok(arc_ips)
 }
 
-/// Resolves `(host, port)` with singleflight + short TTL IP caching, rejecting any blocked IPs.
+/// Resolves `(host, port)` with short TTL IP caching, rejecting any blocked IPs.
 pub async fn resolve_public_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let ips = resolve_public_ips(host).await?;
     Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
@@ -535,17 +425,5 @@ mod tests {
         assert!(
             validate_public_url(&Url::parse("https://user:pass@example.com/").unwrap()).is_err()
         );
-    }
-
-    #[test]
-    fn watch_sender_singleflight_tracks_receiver_count() {
-        let (raw_tx, rx1) = watch::channel::<Option<DnsOutcome>>(None);
-        let tx = Arc::new(raw_tx);
-        let rx2 = tx.subscribe();
-        assert_eq!(tx.receiver_count(), 2);
-        drop(rx1);
-        assert_eq!(tx.receiver_count(), 1);
-        drop(rx2);
-        assert_eq!(tx.receiver_count(), 0);
     }
 }
