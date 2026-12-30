@@ -8,7 +8,7 @@
 //!    using `ctx.text(&TEXT)`, `ctx.render_fmt(...)`, `ctx.db().read(...)` / `ctx.db().write(...)`,
 //!    `ctx.get_json*`, and `ctx.reply(...)` / `ctx.prompt(...)` / `ctx.usage(...)`.
 //! 3. Add one declarative entry to `define_skills!` in [`registry`] specifying variant,
-//!    triggers, optional tags/`flags [...]`/`explicit_only: true`, and handler.
+//!    triggers, optional tags/`flags [...]`/`max_args: N`/`conversational: true`, and handler.
 
 mod collab;
 pub mod context;

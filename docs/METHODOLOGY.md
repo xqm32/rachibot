@@ -39,14 +39,14 @@ Use adversarial review to counteract the additive bias of single-pass audits.
 - **Small, Single-Concern Commits**: Target ~1–15 files and one clear theme per commit so `git bisect` and surgical `git revert` remain straightforward. Avoid bundling unrelated 40–120 file sweeps.
 - **Seam-Parity Testing Rule**: Unit tests over `router.oneshot`, `MockHttpServer`, or in-memory SQLite validate logic, never runtime wiring. Whenever changing TCP/Hyper builders, `http.public` timeouts, dual-WAL SQLite, `TOKIO_WORKER_THREADS`, signal handlers, or `Dockerfile`, test the real boundary (ephemeral TCP, compiled `rachibot serve` + `SIGTERM`, or container smoke).
 - **Black-Box Contract Freeze First**: Pin external wire contracts (Memos, QQ `POST /`, Telegram/Discord payloads) with black-box tests *before* refactoring internals.
-- **Invariant Over Whack-a-Mole**: On the second bug in the same class, fix the structural invariant (`clippy::string_slice = "deny"`, `json_struct!`, closed `CallbackAction`, `explicit_only: true`) rather than patching a third site — and prefer Rust type/visibility boundaries over fragile source-text regex scanners.
+- **Invariant Over Whack-a-Mole**: On the second bug in the same class, fix the structural invariant (`clippy::string_slice = "deny"`, `json_struct!`, closed `CallbackAction`, default-explicit skill dispatch (`conversational: true` opt-in)) rather than patching a third site — and prefer Rust type/visibility boundaries over fragile source-text regex scanners.
 
 ## 4. Zero-Dep vs Lean-Crate Decision Rule
 
 Keep the binary slim and fast to build without turning zero-dep minimalism into dogma.
 
 - **Hand-roll** when avoiding massive transitive SDK trees (50–100+ crates such as `serenity`, `teloxide`, or `aws-sdk-s3`) or when implementing small bespoke syntax (`dsl.rs`).
-- **Use a lean crate** when hand-rolling invites algorithmic, security, or spec-drift bugs — for example `syn` (adopted in `architecture.rs` dev-dependencies for AST verification), or `pulldown-cmark` for CommonMark parsing instead of bespoke inline delimiter scanners.
+- **Use a lean crate** when hand-rolling invites algorithmic, security, or spec-drift bugs — for example `syn` (adopted in `architecture.rs` dev-dependencies for AST verification) and `html5gum` (for HTML5 tokenization in `rb-skills`).
 
 ## 5. Public Repository & Issue Hygiene
 

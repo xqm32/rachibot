@@ -32,8 +32,8 @@ internal network infrastructure while keeping overhead minimal:
   closed `CallbackAction` enum and never accept arbitrary command strings.
 - **Outbound Surface Safety**: Discord REST payloads always set
   `"allowed_mentions": { "parse": [] }` to prevent mass-mention abuse.
-- **Secret Handling & Error Redaction**: Secrets are wrapped in `Secret` /
-  `SecretBytes` (redacted `Debug`, zeroized intermediates). `DomainError`
+- **Secret Handling & Error Redaction**: Secrets are wrapped in `Secret`
+  (redacted `Debug`). `DomainError`
   separates safe user messages from internal diagnostics (redacting
   `ErrorKind::Internal` by default); webhook tokens and `links` URLs
   (userinfo/query/fragment) are redacted from logs and traces.
@@ -41,6 +41,6 @@ internal network infrastructure while keeping overhead minimal:
   workspace-wide, `clippy::string_slice = "deny"` eliminates unchecked UTF-8
   slicing panics, `rb-skills` has no direct `reqwest` dependency,
   `Client::builder` / `ClientBuilder::new` are centralized in
-  `crates/infra/src/http/mod.rs`, `otel::install_panic_hook_once()` emits
+  `crates/infra/src/http/mod.rs`, `logging::install_panic_hook_once()` emits
   structured panic logs, and edge/background tasks contain panics via
   `rb_infra::task::catch_unwind_logged`.

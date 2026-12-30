@@ -2,7 +2,7 @@
 
 Ultra-low-memory, streaming-first multi-provider AI & utility bot written in Rust (`edition = "2024"`).
 
-Designed for single-container cloud deployment with embedded SQLite (WAL, coherent 30s `EntriesCache`, zero Redis sidecar), exposing a unified engine across:
+Designed for single-container cloud deployment with embedded SQLite (WAL, zero Redis sidecar), exposing a unified engine across:
 - **QQ Bot / Fixed HTTP (`POST /`)** — clean QQ plain-text formatting by default (`Accept: text/markdown` returns raw Markdown), `application/json`, `X-Images`, and 90s Memos async fallback
 - **`curl` / Streaming HTTP (`POST /` with `Accept: text/event-stream`)** — real-time Server-Sent Events (`delta`, `images`, `done`, `error`)
 - **Telegram Bot (Webhook & Long Polling)** — native `sendMessageDraft` streaming in private chats (with `can_stop`/`stopped_message_generation` cancel and automatic `sendMessage`/`editMessageText` fallback), upgraded Markdown→HTML formatting (tables, expandable blockquotes, spoilers, 16 KiB HTML cap), semantic button styles, `👀` reaction feedback on `/7s`/`/card`, ephemeral-or-fallback group `/start`, PDF/image attachments, and `/7s` / `/card` rendering
@@ -76,10 +76,10 @@ Dependencies follow a strictly acyclic 7-crate DAG enforced by Cargo (non-DAG ru
 
 ```text
 crates/
-├── core/      (rb-core)    Zero-I/O ADTs, `APP_VERSION`/`APP_USER_AGENT`, `DomainError`, `locale_text!`, `json_struct!`, DSL, HTML5, DST time, `ui`
-├── store/     (rb-store)   SQLite WAL (`STRICT` + `WITHOUT ROWID`, dual handles, frozen `user_version` migrations, `EntriesCache`, `plugin_kv`)
-├── infra/     (rb-infra)   `Config` (`ShutdownBudget`, `SecretBytes`), `telemetry`, `task`, `AsyncDb`, SSRF-guarded `HttpClients` + `http::tls`, OTel, clients, AI providers, `test-support`
-├── skills/    (rb-skills)  Declarative `define_skills!` registry, `dispatch.rs`, `SkillContext`, closed `CallbackAction` (zero `reqwest`/`rustls` dep)
+├── core/      (rb-core)    Zero-I/O ADTs, `APP_VERSION`/`APP_USER_AGENT`, `DomainError`, `locale_text!`, `json_struct!`, DSL, UTC/Shanghai time, `ui`
+├── store/     (rb-store)   SQLite WAL (`STRICT` + `WITHOUT ROWID`, dual handles, frozen `user_version` migrations, `plugin_kv`)
+├── infra/     (rb-infra)   `Config` (`ShutdownBudget`, `Secret`), `logging`, `telemetry`, `task`, `AsyncDb`, SSRF-guarded `HttpClients` + `http::tls`, clients, AI providers, `test-support`
+├── skills/    (rb-skills)  Declarative `define_skills!` registry, `dispatch.rs`, `SkillContext`, HTML5 (`html5gum`), DST timezones (`tz.rs`), closed `CallbackAction` (zero `reqwest`/`rustls` dep)
 ├── engine/    (rb-engine)  Streaming-first pipeline (`run_stream`), `OpenCode` isolation, `prepare`, `eval`, `plan`, Memos detach `race`, `guards`
 ├── edge/      (rb-edge)    Axum + Hyper HTTP/SSE (`/healthz`, `/readyz`, `x-request-id`, graceful drain), Telegram, Discord, `common.rs`, `render/`
 └── rachibot/  (rachibot)   CLI binary (`serve`, `bot`, `exec`, `migrate`, `doctor`), MiMalloc, CLI/integration/`syn` architecture tests
@@ -132,7 +132,6 @@ See [`.env.example`](.env.example) for a ready-to-copy template (verified agains
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_FORCE_PATH_STYLE` | Main S3 bucket for generated images (`S3_REGION` defaults to `auto`; `S3_FORCE_PATH_STYLE` auto-detects when unset) | — |
 | `LOGS_S3_ACCESS_KEY_ID`, `LOGS_S3_SECRET_ACCESS_KEY`, `LOGS_S3_BUCKET`, `LOGS_S3_ENDPOINT`, `LOGS_S3_REGION`, `LOGS_S3_FORCE_PATH_STYLE` | Logs S3 bucket (`LOGS_S3_REGION` defaults to `auto`; `LOGS_S3_FORCE_PATH_STYLE` auto-detects when unset) | — |
 | `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `ALIBABA_CLOUD_SECURITY_TOKEN` | Alibaba Cloud BSS credentials (`ly` / `yy` / `💰💰`) | — |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_EXPORTER`, `OTEL_SERVICE_NAME`, `OTEL_SERVICE_VERSION`, `OTEL_SDK_DISABLED` | Optional OpenTelemetry traces export (`http/protobuf`, disabled when unset) | — |
 
 ## Development & Verification
 
@@ -143,7 +142,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --workspace --lib --bins --locked -- -D warnings
 cargo test --workspace --all-features --locked
-cargo test --doc --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 cargo deny --locked check
 cargo shear

@@ -15,7 +15,7 @@ See [AGENTS.md](AGENTS.md) for per-crate responsibilities, immutable wire contra
 ## Adding a Skill
 
 1. Implement a handler in the matching vertical slice under `crates/skills/src/<category>/` returning `Result<SkillOutcome>` (`SkillOutcome::Pass` falls through).
-2. Add one declarative entry to `define_skills!` in `crates/skills/src/registry.rs`, specifying `flags [...]` and `explicit_only: true` when the skill should not match conversational prose. No changes are required in `rb-engine`, `rb-edge`, or `rachibot`.
+2. Add one declarative entry to `define_skills!` in `crates/skills/src/registry.rs`, specifying `flags [...]`, optional `max_args: N`, and opt-in `conversational: true` only when the skill should match conversational prose. No changes are required in `rb-engine`, `rb-edge`, or `rachibot`.
 
 ## Local Verification
 
@@ -26,7 +26,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy --workspace --lib --bins --locked -- -D warnings
 cargo test --workspace --all-features --locked
-cargo test --doc --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 ```
 

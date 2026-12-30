@@ -44,11 +44,7 @@ fn rachibot_cmd() -> Command {
         .env_remove("DB_PATH")
         .env_remove("PORT")
         .env_remove("BIND_ADDR")
-        .env_remove("TOKIO_WORKER_THREADS")
-        .env_remove("OTEL_SDK_DISABLED")
-        .env_remove("OTEL_TRACES_EXPORTER")
-        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+        .env_remove("TOKIO_WORKER_THREADS");
     cmd
 }
 
