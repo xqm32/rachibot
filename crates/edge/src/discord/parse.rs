@@ -173,8 +173,7 @@ fn parse_slash_command_text(raw: &str) -> Option<String> {
         ),
         None => (rest, ""),
     };
-    crate::common::lower_x_slash_command(cmd, tail)
-        .or_else(|| crate::common::rewrite_known_command_token(cmd, tail))
+    crate::lower_slash_command(cmd, tail)
 }
 
 fn normalize_slash_x_input(raw: &str) -> String {

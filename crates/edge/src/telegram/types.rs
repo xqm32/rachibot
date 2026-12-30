@@ -83,6 +83,10 @@ pub struct MessageGenerationStopped {
 }
 
 json_struct! {
+    #[allow(
+        clippy::struct_field_names,
+        reason = "mirrors Telegram Bot API Update.update_id field name"
+    )]
     #[derive(Debug, Clone)]
     pub struct Update {
         pub update_id: i64,

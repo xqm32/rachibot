@@ -17,9 +17,7 @@ use crate::discord::api::build_components;
 use crate::discord::parse::{parse_interaction, parse_message};
 use crate::discord::stream::split_discord_chunks;
 use crate::discord::types::{DcCommandOption, DcInteraction, DcInteractionData, DcMessage, DcUser};
-use crate::render::telegram::{
-    markdown_to_telegram_html, split_telegram_chunks, telegram_html_to_plain,
-};
+use crate::render::telegram::{markdown_to_telegram_html, split_telegram_chunks};
 use crate::telegram::parse::{message_has_at_mention, parse_update};
 use crate::telegram::types::{TgChat, TgMessage, TgUser, Update};
 use rb_engine::Engine;
@@ -157,8 +155,7 @@ async fn deterministic_adversarial_fuzz_500_plus() {
         });
 
         // Markdown / HTML / chunkers
-        let html = markdown_to_telegram_html(&s);
-        let _ = telegram_html_to_plain(&html);
+        let _ = markdown_to_telegram_html(&s);
         let tg_cap = 32 + rng.usize(256);
         for chunk in split_telegram_chunks(&s, tg_cap) {
             assert!(utf16_len(&chunk) <= tg_cap || s.is_empty());

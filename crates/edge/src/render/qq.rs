@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use crate::common::{is_fence_close, parse_fence_open};
 use crate::render::table::{parse_pipe_table, render_table_compact};
 use crate::render::{
-    HR_LINE, find_inline_code_span, is_hr_line, parse_atx_heading, parse_blockquote_line,
-    parse_inline_link, parse_unordered_bullet, push_nl, strip_table_inline_md,
+    HR_LINE, InlineSink, InlineStyle, is_hr_line, parse_atx_heading, parse_blockquote_line,
+    parse_unordered_bullet, push_nl, scan_inline_markdown, strip_table_inline_md,
 };
 
 const QQ_TABLE_MAX_WIDTH: usize = 44;
@@ -77,162 +77,51 @@ pub fn format_for_qq(text: &str) -> String {
     out
 }
 
-const MAX_INLINE_MD_DEPTH: usize = 16;
+struct QqPlainSink {
+    out: String,
+}
+
+impl InlineSink for QqPlainSink {
+    const SUPPORTS_SPOILER: bool = false;
+
+    fn write_code(&mut self, inner: &str) {
+        self.out.push_str(inner);
+    }
+
+    fn write_link(&mut self, label: &str, href: &str, is_img: bool, depth: usize) {
+        if is_img || label.trim().is_empty() || label.contains(href) {
+            self.out.push_str(href);
+        } else {
+            scan_inline_markdown(label, false, depth + 1, self);
+            self.out.push_str(" (");
+            self.out.push_str(href);
+            self.out.push(')');
+        }
+    }
+
+    fn write_styled(&mut self, _style: InlineStyle, inner: &str, allow_links: bool, depth: usize) {
+        scan_inline_markdown(inner, allow_links, depth, self);
+    }
+
+    fn write_plain_char(&mut self, ch: char) {
+        self.out.push(ch);
+    }
+
+    fn write_plain_str(&mut self, s: &str) {
+        self.out.push_str(s);
+    }
+
+    fn write_escaped_fallback(&mut self, s: &str) {
+        self.out.push_str(s);
+    }
+}
 
 pub(crate) fn strip_inline_md(s: &str) -> String {
-    strip_inline_md_inner(s, 0)
-}
-
-fn strip_inline_md_inner(s: &str, depth: usize) -> String {
-    if depth >= MAX_INLINE_MD_DEPTH {
-        return s.to_string();
-    }
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let mut dead_ticks_mask = 0u64;
-    let mut dead_triple = 0usize;
-    let mut dead_double = 0usize;
-    let mut dead_tilde = 0usize;
-    let mut dead_single = 0usize;
-
-    while i < bytes.len() {
-        let rest = s.get(i..).unwrap_or("");
-        match bytes.get(i).copied().unwrap_or(b' ') {
-            b'`' => {
-                let tick_len = bytes
-                    .get(i..)
-                    .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
-                let is_dead = tick_len <= 64 && (dead_ticks_mask & (1u64 << (tick_len - 1))) != 0;
-                if !is_dead {
-                    if let Some((inner, next)) = find_inline_code_span(s, i) {
-                        out.push_str(inner);
-                        i = next;
-                        continue;
-                    }
-                    if tick_len <= 64 {
-                        dead_ticks_mask |= 1u64 << (tick_len - 1);
-                    }
-                }
-                for _ in 0..tick_len {
-                    out.push('`');
-                }
-                i += tick_len;
-            }
-            b'!' | b'[' => {
-                if let Some((label, href, next, is_img)) = parse_inline_link(s, i) {
-                    if is_img || label.trim().is_empty() || label.contains(href) {
-                        out.push_str(href);
-                    } else {
-                        let clean = strip_inline_md_inner(label, depth + 1);
-                        out.push_str(&clean);
-                        out.push_str(" (");
-                        out.push_str(href);
-                        out.push(')');
-                    }
-                    i = next;
-                    continue;
-                }
-                out.push(if bytes.get(i) == Some(&b'!') {
-                    '!'
-                } else {
-                    '['
-                });
-                i += 1;
-            }
-            b'*' => {
-                let (delim, dead_slot) = if rest.starts_with("***") {
-                    ("***", &mut dead_triple)
-                } else if rest.starts_with("**") {
-                    ("**", &mut dead_double)
-                } else {
-                    ("*", &mut dead_single)
-                };
-                if i >= *dead_slot {
-                    match find_simple_pair(s, i, delim) {
-                        PairScan::Matched(inner, next) => {
-                            out.push_str(&strip_inline_md_inner(inner, depth + 1));
-                            i = next;
-                            continue;
-                        }
-                        PairScan::DeadUntil(until) => {
-                            *dead_slot = until;
-                        }
-                        PairScan::WhitespaceStart => {}
-                    }
-                }
-                out.push_str(delim);
-                i += delim.len();
-            }
-            b'~' if rest.starts_with("~~") => {
-                if i >= dead_tilde {
-                    match find_simple_pair(s, i, "~~") {
-                        PairScan::Matched(inner, next) => {
-                            out.push_str(&strip_inline_md_inner(inner, depth + 1));
-                            i = next;
-                            continue;
-                        }
-                        PairScan::DeadUntil(until) => {
-                            dead_tilde = until;
-                        }
-                        PairScan::WhitespaceStart => {}
-                    }
-                }
-                out.push_str("~~");
-                i += 2;
-            }
-            _ => {
-                let ch = rest.chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
-enum PairScan<'a> {
-    Matched(&'a str, usize),
-    WhitespaceStart,
-    DeadUntil(usize),
-}
-
-fn find_simple_pair<'a>(s: &'a str, start: usize, delim: &str) -> PairScan<'a> {
-    let body_start = start + delim.len();
-    let Some(tail) = s.get(body_start..) else {
-        return PairScan::DeadUntil(s.len());
+    let mut sink = QqPlainSink {
+        out: String::with_capacity(s.len()),
     };
-    if tail.is_empty() {
-        return PairScan::DeadUntil(s.len());
-    }
-    if tail.starts_with(char::is_whitespace) {
-        return PairScan::WhitespaceStart;
-    }
-    let bytes = s.as_bytes();
-    let mut pos = body_start;
-    while pos < bytes.len() {
-        if bytes.get(pos) == Some(&b'`') {
-            if let Some((_, next)) = find_inline_code_span(s, pos) {
-                pos = next;
-                continue;
-            }
-            pos += bytes
-                .get(pos..)
-                .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
-            continue;
-        }
-        let cur = s.get(pos..).unwrap_or("");
-        if cur.starts_with(delim) {
-            let inner = s.get(body_start..pos).unwrap_or("");
-            if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
-                return PairScan::Matched(inner, pos + delim.len());
-            }
-            pos += delim.len();
-            continue;
-        }
-        pos += cur.chars().next().map_or(1, char::len_utf8);
-    }
-    PairScan::DeadUntil(s.len())
+    scan_inline_markdown(s, true, 0, &mut sink);
+    sink.out
 }
 
 #[cfg(test)]

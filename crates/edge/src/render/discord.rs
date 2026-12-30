@@ -76,7 +76,7 @@ pub fn format_for_discord(text: &str, format: TextFormat) -> String {
         i += 1;
     }
 
-    suppress_multi_bare_urls(&out)
+    suppress_multi_bare_urls(out)
 }
 
 /// Closes an unclosed backtick code fence so progressive Discord preview edits render cleanly.
@@ -119,7 +119,7 @@ fn max_backtick_run(s: &str) -> usize {
     best
 }
 
-fn suppress_multi_bare_urls(text: &str) -> String {
+fn suppress_multi_bare_urls(text: String) -> String {
     let mut bare_spans: Vec<(usize, usize)> = Vec::new();
     let mut offset = 0usize;
     let mut open_ticks = 0usize;
@@ -136,7 +136,7 @@ fn suppress_multi_bare_urls(text: &str) -> String {
         offset += line.len() + 1;
     }
     if bare_spans.len() < 2 {
-        return text.to_string();
+        return text;
     }
     let mut out = String::with_capacity(text.len() + bare_spans.len() * 2);
     let mut last = 0usize;

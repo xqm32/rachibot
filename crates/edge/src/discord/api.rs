@@ -764,68 +764,27 @@ impl DiscordApi {
         let payload_str = serde_json::to_string(payload_json).unwrap_or_else(|_| "{}".to_string());
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let url = format!("{}{path}", self.api_base);
-        let mut attempt = 0u8;
-
-        loop {
-            if !webhook {
-                self.wait_global_pause(RequestPolicy::Delivery).await?;
-            }
-            let form = Form::new().text("payload_json", payload_str.clone()).part(
-                "files[0]",
-                MultipartPart::stream_with_length(bytes.clone(), len)
-                    .file_name(filename.to_string()),
-            );
-            let mut req = self
-                .http
-                .trusted
-                .request(method.clone(), &url)
-                .timeout(DISCORD_FILE_TIMEOUT)
-                .header(USER_AGENT, DISCORD_UA)
-                .multipart(form);
-            if !webhook {
-                req = req.header(AUTHORIZATION, &self.auth_header);
-            }
-            let resp = req.send().await.map_err(|e| {
-                let clean = e.without_url();
-                DomainError::wrap(
-                    ErrorKind::Unavailable,
-                    format!("discord {route}: {clean}"),
-                    clean,
-                )
-            })?;
-            let status = resp.status().as_u16();
-            let header_retry = header_retry_after(&resp);
-            let header_global = header_is_global_rate_limit(&resp);
-            let resp_bytes =
-                read_bytes_limited_for("Discord", resp, MAX_DISCORD_RESP_BYTES).await?;
-
-            if status == 429 {
-                let raw_wait = retry_after_wait_opt(&resp_bytes, header_retry);
-                let is_global = header_global || body_is_global_rate_limit(&resp_bytes);
-                tracing::warn!(
-                    route,
-                    is_global,
-                    attempt,
-                    wait_ms = raw_wait.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-                    "discord API rate limited"
-                );
-                if is_global {
-                    self.record_global_pause(
-                        raw_wait.unwrap_or(Duration::from_secs_f64(DISCORD_MAX_RETRY_WAIT_SECS)),
+        let _: serde_json::Value = self
+            .execute_with_retry(
+                route,
+                webhook,
+                DISCORD_FILE_TIMEOUT,
+                DISCORD_MAX_RATE_LIMIT_RETRIES,
+                RequestPolicy::Delivery,
+                || {
+                    let form = Form::new().text("payload_json", payload_str.clone()).part(
+                        "files[0]",
+                        MultipartPart::stream_with_length(bytes.clone(), len)
+                            .file_name(filename.to_string()),
                     );
-                }
-                if let Some(wait) = raw_wait
-                    && attempt < DISCORD_MAX_RATE_LIMIT_RETRIES
-                {
-                    attempt += 1;
-                    tokio::time::sleep(wait).await;
-                    continue;
-                }
-            }
-
-            decode_discord_json::<serde_json::Value>(status, &resp_bytes)?;
-            return Ok(());
-        }
+                    self.http
+                        .trusted
+                        .request(method.clone(), &url)
+                        .multipart(form)
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     async fn request_json<P: serde::Serialize, T: DeserializeOwned>(
@@ -839,23 +798,40 @@ impl DiscordApi {
         let url = format!("{}{path}", self.api_base);
         let is_public_interaction =
             path.starts_with("/webhooks/") || path.starts_with("/interactions/");
-        let mut attempt = 0u8;
+        self.execute_with_retry(
+            route,
+            is_public_interaction,
+            policy.timeout(),
+            policy.max_retries(),
+            policy,
+            || {
+                let req = self.http.trusted.request(method.clone(), &url);
+                match body {
+                    Some(payload) => req.json(payload),
+                    None => req,
+                }
+            },
+        )
+        .await
+    }
 
+    async fn execute_with_retry<T: DeserializeOwned>(
+        &self,
+        route: &'static str,
+        is_public: bool,
+        timeout: Duration,
+        max_retries: u8,
+        pause_policy: RequestPolicy,
+        mut build_req: impl FnMut() -> reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let mut attempt = 0u8;
         loop {
-            if !is_public_interaction {
-                self.wait_global_pause(policy).await?;
+            if !is_public {
+                self.wait_global_pause(pause_policy).await?;
             }
-            let mut req = self
-                .http
-                .trusted
-                .request(method.clone(), &url)
-                .timeout(policy.timeout())
-                .header(USER_AGENT, DISCORD_UA);
-            if !is_public_interaction {
+            let mut req = build_req().timeout(timeout).header(USER_AGENT, DISCORD_UA);
+            if !is_public {
                 req = req.header(AUTHORIZATION, &self.auth_header);
-            }
-            if let Some(payload) = body {
-                req = req.json(payload);
             }
             let resp = req.send().await.map_err(|e| {
                 let clean = e.without_url();
@@ -886,7 +862,7 @@ impl DiscordApi {
                     );
                 }
                 if let Some(wait) = raw_wait
-                    && attempt < policy.max_retries()
+                    && attempt < max_retries
                 {
                     attempt += 1;
                     tokio::time::sleep(wait).await;

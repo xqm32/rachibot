@@ -211,6 +211,344 @@ pub(crate) fn find_inline_code_span(s: &str, start: usize) -> Option<(&str, usiz
     None
 }
 
+pub(crate) enum SpanScan<'a> {
+    Matched(&'a str, usize),
+    WhitespaceStart,
+    DeadUntil(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InlineStyle {
+    Spoiler,
+    BoldItalic,
+    Bold,
+    Italic,
+    Strike,
+}
+
+pub(crate) trait InlineSink {
+    const SUPPORTS_SPOILER: bool;
+    const MAX_DEPTH: usize = 16;
+
+    fn write_code(&mut self, inner: &str);
+    fn write_link(&mut self, label: &str, href: &str, is_img: bool, depth: usize);
+    fn write_styled(&mut self, style: InlineStyle, inner: &str, allow_links: bool, depth: usize);
+    fn write_plain_char(&mut self, ch: char);
+    fn write_plain_str(&mut self, s: &str);
+    fn write_escaped_fallback(&mut self, s: &str);
+}
+
+pub(crate) fn scan_inline_markdown<S: InlineSink>(
+    s: &str,
+    allow_links: bool,
+    depth: usize,
+    sink: &mut S,
+) {
+    if depth >= S::MAX_DEPTH {
+        sink.write_escaped_fallback(s);
+        return;
+    }
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    let mut dead_ticks_mask = 0u64;
+    let mut dead_triple = 0usize;
+    let mut dead_double = 0usize;
+    let mut dead_tilde = 0usize;
+    let mut dead_spoiler = 0usize;
+    let mut dead_single = 0usize;
+
+    while i < bytes.len() {
+        let rest = s.get(i..).unwrap_or("");
+        match bytes.get(i).copied().unwrap_or(b' ') {
+            b'`' => {
+                let tick_len = bytes
+                    .get(i..)
+                    .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
+                let is_dead = tick_len <= 64 && (dead_ticks_mask & (1u64 << (tick_len - 1))) != 0;
+                if !is_dead {
+                    if let Some((inner, next)) = find_inline_code_span(s, i) {
+                        sink.write_code(inner);
+                        i = next;
+                        continue;
+                    }
+                    if tick_len <= 64 {
+                        dead_ticks_mask |= 1u64 << (tick_len - 1);
+                    }
+                }
+                for _ in 0..tick_len {
+                    sink.write_plain_char('`');
+                }
+                i += tick_len;
+            }
+            b'!' | b'[' => {
+                if allow_links && let Some((label, href, next, is_img)) = parse_inline_link(s, i) {
+                    sink.write_link(label, href, is_img, depth);
+                    i = next;
+                    continue;
+                }
+                sink.write_plain_char(if bytes.get(i) == Some(&b'!') {
+                    '!'
+                } else {
+                    '['
+                });
+                i += 1;
+            }
+            b'|' if S::SUPPORTS_SPOILER && rest.starts_with("||") => {
+                if i >= dead_spoiler {
+                    match find_delimited_span(s, i, "||") {
+                        SpanScan::Matched(inner, next) => {
+                            sink.write_styled(InlineStyle::Spoiler, inner, allow_links, depth + 1);
+                            i = next;
+                            continue;
+                        }
+                        SpanScan::DeadUntil(u) => dead_spoiler = u,
+                        SpanScan::WhitespaceStart => {}
+                    }
+                }
+                sink.write_plain_str("||");
+                i += 2;
+            }
+            b'*' => {
+                if rest.starts_with("***") && i >= dead_triple {
+                    match find_delimited_span(s, i, "***") {
+                        SpanScan::Matched(inner, next) => {
+                            sink.write_styled(
+                                InlineStyle::BoldItalic,
+                                inner,
+                                allow_links,
+                                depth + 1,
+                            );
+                            i = next;
+                            continue;
+                        }
+                        SpanScan::DeadUntil(u) => dead_triple = u,
+                        SpanScan::WhitespaceStart => {}
+                    }
+                }
+                if rest.starts_with("**") {
+                    if i >= dead_double {
+                        match find_delimited_span(s, i, "**") {
+                            SpanScan::Matched(inner, next) => {
+                                sink.write_styled(InlineStyle::Bold, inner, allow_links, depth + 1);
+                                i = next;
+                                continue;
+                            }
+                            SpanScan::DeadUntil(u) => dead_double = u,
+                            SpanScan::WhitespaceStart => {}
+                        }
+                    }
+                    sink.write_plain_str("**");
+                    i += 2;
+                    continue;
+                }
+                if i >= dead_single {
+                    match find_single_star_span(s, i) {
+                        SpanScan::Matched(inner, next) => {
+                            sink.write_styled(InlineStyle::Italic, inner, allow_links, depth + 1);
+                            i = next;
+                            continue;
+                        }
+                        SpanScan::DeadUntil(u) => dead_single = u,
+                        SpanScan::WhitespaceStart => {}
+                    }
+                }
+                sink.write_plain_char('*');
+                i += 1;
+            }
+            b'~' if rest.starts_with("~~") => {
+                if i >= dead_tilde {
+                    match find_delimited_span(s, i, "~~") {
+                        SpanScan::Matched(inner, next) => {
+                            sink.write_styled(InlineStyle::Strike, inner, allow_links, depth + 1);
+                            i = next;
+                            continue;
+                        }
+                        SpanScan::DeadUntil(u) => dead_tilde = u,
+                        SpanScan::WhitespaceStart => {}
+                    }
+                }
+                sink.write_plain_str("~~");
+                i += 2;
+            }
+            _ => {
+                let ch = rest.chars().next().unwrap_or(' ');
+                sink.write_plain_char(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+}
+
+pub(crate) fn find_delimited_span<'a>(s: &'a str, start: usize, delim: &str) -> SpanScan<'a> {
+    let body_start = start + delim.len();
+    let rest = s.get(body_start..).unwrap_or("");
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return SpanScan::WhitespaceStart;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = body_start;
+    let mut unmatched_single = false;
+    let mut inner_triple = 0usize;
+    while pos < bytes.len() {
+        if bytes.get(pos) == Some(&b'`') {
+            if let Some((_, next)) = find_inline_code_span(s, pos) {
+                pos = next;
+                continue;
+            }
+            pos += bytes
+                .get(pos..)
+                .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
+            continue;
+        }
+        let tail = s.get(pos..).unwrap_or("");
+        if delim == "**" && bytes.get(pos) == Some(&b'*') {
+            let run = bytes
+                .get(pos..)
+                .map_or(1, |t| t.iter().take_while(|&&c| c == b'*').count());
+            let before = s.get(body_start..pos).unwrap_or("");
+            let after = s.get(pos + run..).unwrap_or("");
+            match run {
+                1 => {
+                    if !unmatched_single {
+                        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+                            unmatched_single = true;
+                        }
+                    } else if !before.ends_with(char::is_whitespace) {
+                        unmatched_single = false;
+                    }
+                    pos += 1;
+                    continue;
+                }
+                2 => {
+                    if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(before, pos + 2);
+                    }
+                    pos += 2;
+                    continue;
+                }
+                3 => {
+                    if inner_triple > 0 && !before.ends_with(char::is_whitespace) {
+                        inner_triple -= 1;
+                        pos += 3;
+                        continue;
+                    }
+                    if unmatched_single
+                        && !before.is_empty()
+                        && !before.ends_with(char::is_whitespace)
+                    {
+                        return SpanScan::Matched(
+                            s.get(body_start..pos + 1).unwrap_or(""),
+                            pos + 3,
+                        );
+                    }
+                    if (before.is_empty() || before.ends_with(char::is_whitespace))
+                        && !after.is_empty()
+                        && !after.starts_with(char::is_whitespace)
+                    {
+                        inner_triple += 1;
+                        pos += 3;
+                        continue;
+                    }
+                    if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(before, pos + 2);
+                    }
+                    pos += 3;
+                    continue;
+                }
+                _ => {
+                    pos += run;
+                    continue;
+                }
+            }
+        }
+        if tail.starts_with(delim) {
+            let inner = s.get(body_start..pos).unwrap_or("");
+            if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                return SpanScan::Matched(inner, pos + delim.len());
+            }
+            pos += delim.len();
+            continue;
+        }
+        pos += tail.chars().next().map_or(1, char::len_utf8);
+    }
+    SpanScan::DeadUntil(s.len())
+}
+
+pub(crate) fn find_single_star_span(s: &str, start: usize) -> SpanScan<'_> {
+    let body_start = start + 1;
+    let rest = s.get(body_start..).unwrap_or("");
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return SpanScan::WhitespaceStart;
+    }
+    let bytes = s.as_bytes();
+    let mut i = body_start;
+    let mut in_bold = false;
+    let mut inner_triple = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'`') {
+            if let Some((_, next)) = find_inline_code_span(s, i) {
+                i = next;
+                continue;
+            }
+            i += bytes
+                .get(i..)
+                .map_or(1, |t| t.iter().take_while(|&&c| c == b'`').count());
+            continue;
+        }
+        if bytes.get(i) == Some(&b'*') {
+            let run = bytes
+                .get(i..)
+                .map_or(1, |t| t.iter().take_while(|&&c| c == b'*').count());
+            let inner = s.get(body_start..i).unwrap_or("");
+            let after = s.get(i + run..).unwrap_or("");
+            match run {
+                1 => {
+                    return if !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                        SpanScan::Matched(inner, i + 1)
+                    } else {
+                        SpanScan::DeadUntil(i)
+                    };
+                }
+                2 => {
+                    if !in_bold {
+                        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+                            in_bold = true;
+                        }
+                    } else if !inner.ends_with(char::is_whitespace) {
+                        in_bold = false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                3 => {
+                    if inner_triple > 0 && !inner.ends_with(char::is_whitespace) {
+                        inner_triple -= 1;
+                        i += 3;
+                        continue;
+                    }
+                    if in_bold && !inner.ends_with(char::is_whitespace) {
+                        return SpanScan::Matched(s.get(body_start..i + 2).unwrap_or(""), i + 3);
+                    }
+                    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+                        inner_triple += 1;
+                    }
+                    i += 3;
+                    continue;
+                }
+                _ => {
+                    i += run;
+                    continue;
+                }
+            }
+        }
+        i += s
+            .get(i..)
+            .and_then(|t| t.chars().next())
+            .map_or(1, char::len_utf8);
+    }
+    SpanScan::DeadUntil(s.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

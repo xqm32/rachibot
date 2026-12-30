@@ -1,16 +1,17 @@
 //! HTTP (QQ fixed protocol, `curl` SSE, webhooks), Telegram, and Discord Bot delivery adapters.
 
-pub mod common;
-pub mod discord;
+mod common;
+mod discord;
 #[cfg(test)]
 mod fuzz_tests;
-pub mod http;
-pub mod render;
-pub mod telegram;
+mod http;
+mod render;
+mod telegram;
 #[cfg(test)]
 mod testing;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rb_core::{DomainError, Result};
 use rb_engine::Engine;
@@ -18,6 +19,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::discord::DiscordBot;
 use crate::telegram::TelegramBot;
+
+/// Lowers `/x ...` or known slash command tokens (`help#en`, `TODO<5>`) into internal DSL syntax.
+pub fn lower_slash_command(cmd: &str, tail: &str) -> Option<String> {
+    common::lower_x_slash_command(cmd, tail)
+        .or_else(|| common::rewrite_known_command_token(cmd, tail))
+}
 
 /// Spawns a signal listener cancelling `cancel` on `SIGINT` or Unix `SIGTERM`.
 pub fn spawn_shutdown_listener(cancel: CancellationToken) {
@@ -50,9 +57,13 @@ pub fn spawn_shutdown_listener(cancel: CancellationToken) {
 }
 
 /// Starts the Axum HTTP server (`GET /`, `GET /healthz`, `GET /readyz`, `POST /`, webhooks) and
-/// Discord Gateway when `DISCORD_BOT_TOKEN` is configured.
-pub async fn serve(engine: Arc<Engine>, cancel: CancellationToken) -> Result<()> {
-    http::serve(engine, cancel).await
+/// Discord Gateway when `DISCORD_BOT_TOKEN` is configured, using `drain_timeout` on shutdown.
+pub async fn serve(
+    engine: Arc<Engine>,
+    cancel: CancellationToken,
+    drain_timeout: Duration,
+) -> Result<()> {
+    http::serve_with_drain_budget(engine, cancel, drain_timeout).await
 }
 
 /// Starts standalone polling / gateway bot runner(s) (`BOT_TOKEN` and/or `DISCORD_BOT_TOKEN`).

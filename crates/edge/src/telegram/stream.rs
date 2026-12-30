@@ -8,7 +8,7 @@ use rb_engine::TurnStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::{PreviewSink, PreviewTracker, TypingHeartbeat, drive_turn_stream_cancellable};
-use crate::render::telegram::{MAX_TELEGRAM_CHARS, prepare_telegram_chunks};
+use crate::render::telegram::{MAX_TELEGRAM_CHARS, TelegramChunk, prepare_telegram_chunks};
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::ReplyTarget;
 
@@ -20,13 +20,26 @@ const STREAM_CURSOR: &str = " ▌";
 const SATURATED_SUFFIX: &str = "\n…";
 const PREVIEW_MAX_CHARS: usize = MAX_TELEGRAM_CHARS - 16;
 
+enum PreviewState {
+    None,
+    DraftPending { draft_id: i64 },
+    DraftActive { draft_id: i64 },
+    Message(i64),
+}
+
+impl PreviewState {
+    const fn message_id(&self) -> Option<i64> {
+        match self {
+            Self::Message(id) => Some(*id),
+            Self::None | Self::DraftPending { .. } | Self::DraftActive { .. } => None,
+        }
+    }
+}
+
 struct TgPreviewSink<'a> {
     api: &'a TelegramApi,
     target: ReplyTarget,
-    sent_msg_id: Option<i64>,
-    draft_id: Option<i64>,
-    draft_succeeded: bool,
-    draft_failed: bool,
+    preview: PreviewState,
     can_stop: bool,
 }
 
@@ -51,39 +64,38 @@ impl PreviewSink for TgPreviewSink<'_> {
     }
 
     async fn send_or_edit_preview(&mut self, preview: &str) -> bool {
-        if let Some(draft_id) = self.draft_id
-            && !self.draft_failed
-            && self.sent_msg_id.is_none()
-        {
+        let draft_opt = match self.preview {
+            PreviewState::DraftPending { draft_id } => Some((draft_id, false)),
+            PreviewState::DraftActive { draft_id } => Some((draft_id, true)),
+            PreviewState::None | PreviewState::Message(_) => None,
+        };
+        if let Some((draft_id, active)) = draft_opt {
             match self
                 .api
                 .send_message_draft_best_effort(self.target, draft_id, preview, self.can_stop)
                 .await
             {
                 Ok(()) => {
-                    self.draft_succeeded = true;
+                    self.preview = PreviewState::DraftActive { draft_id };
                     return true;
                 }
-                Err(err)
-                    if !self.draft_succeeded
-                        && matches!(err.upstream_status(), Some(400 | 404)) =>
-                {
-                    self.draft_failed = true;
+                Err(err) if !active && matches!(err.upstream_status(), Some(400 | 404)) => {
+                    self.preview = PreviewState::None;
                 }
                 Err(_) => return false,
             }
         }
-        if let Some(msg_id) = self.sent_msg_id {
+        if let Some(msg_id) = self.preview.message_id() {
             self.api
-                .edit_message_text_best_effort(self.target.chat_id, msg_id, preview, false, &[])
+                .edit_message_text_best_effort(self.target.chat_id, msg_id, preview, &[])
                 .await
                 .is_ok()
         } else if let Ok(msg_id) = self
             .api
-            .send_message_best_effort(self.target, preview, false, &[])
+            .send_message_best_effort(self.target, preview, &[])
             .await
         {
-            self.sent_msg_id = Some(msg_id);
+            self.preview = PreviewState::Message(msg_id);
             true
         } else {
             false
@@ -94,7 +106,7 @@ impl PreviewSink for TgPreviewSink<'_> {
         deliver_text_chunks(
             self.api,
             self.target,
-            self.sent_msg_id,
+            self.preview.message_id(),
             memo_url,
             TextFormat::Plain,
             &[],
@@ -103,20 +115,20 @@ impl PreviewSink for TgPreviewSink<'_> {
     }
 
     async fn deliver_final(&mut self, reply: Reply) {
-        deliver_final_reply(self.api, self.target, self.sent_msg_id, reply).await;
+        deliver_final_reply(self.api, self.target, self.preview.message_id(), reply).await;
     }
 
     async fn deliver_error(&mut self, msg: &str) {
-        if let Some(msg_id) = self.sent_msg_id
+        if let Some(msg_id) = self.preview.message_id()
             && self
                 .api
-                .edit_message_text(self.target.chat_id, msg_id, msg, false, &[])
+                .edit_message_text(self.target.chat_id, msg_id, msg, &[])
                 .await
                 .is_ok()
         {
             return;
         }
-        if let Err(err) = self.api.send_message(self.target, msg, false, &[]).await {
+        if let Err(err) = self.api.send_message(self.target, msg, &[]).await {
             tracing::error!(chat_id = self.target.chat_id, error = %err, "telegram send error failed");
         }
     }
@@ -134,7 +146,7 @@ impl PreviewSink for TgPreviewSink<'_> {
         deliver_text_chunks(
             self.api,
             self.target,
-            self.sent_msg_id,
+            self.preview.message_id(),
             &body,
             TextFormat::Plain,
             &[],
@@ -143,7 +155,7 @@ impl PreviewSink for TgPreviewSink<'_> {
     }
 
     async fn cleanup_empty(&mut self) {
-        if let Some(msg_id) = self.sent_msg_id {
+        if let Some(msg_id) = self.preview.message_id() {
             let _ = self.api.delete_message(self.target.chat_id, msg_id).await;
         }
     }
@@ -175,10 +187,10 @@ pub async fn deliver_streaming_reply_with_stop(
     let mut sink = TgPreviewSink {
         api,
         target,
-        sent_msg_id: None,
-        draft_id,
-        draft_succeeded: false,
-        draft_failed: false,
+        preview: match draft_id {
+            Some(id) => PreviewState::DraftPending { draft_id: id },
+            None => PreviewState::None,
+        },
         can_stop,
     };
     drive_turn_stream_cancellable(stream, tracker, &mut sink, stop_cancel).await;
@@ -206,7 +218,7 @@ pub(crate) async fn deliver_final_reply(
                 };
                 if let Err(err) = api.send_photo_url(photo_target, url, "").await {
                     tracing::warn!(chat_id = target.chat_id, error = %err, "sendPhotoUrl failed; falling back to text");
-                    let _ = api.send_message(photo_target, url, false, &[]).await;
+                    let _ = api.send_message(photo_target, url, &[]).await;
                 }
             }
             if !text.trim().is_empty() {
@@ -243,7 +255,7 @@ async fn deliver_text_chunks(
     format: TextFormat,
     buttons: &[Vec<ActionButton>],
 ) {
-    let html_chunks = prepare_telegram_chunks(raw_text, format);
+    let html_chunks: Vec<TelegramChunk> = prepare_telegram_chunks(raw_text, format);
     if html_chunks.is_empty() {
         if let Some(msg_id) = sent_msg_id {
             let _ = api.delete_message(target.chat_id, msg_id).await;
@@ -252,12 +264,12 @@ async fn deliver_text_chunks(
     }
 
     let last_idx = html_chunks.len().saturating_sub(1);
-    for (idx, (body, is_html)) in html_chunks.into_iter().enumerate() {
+    for (idx, chunk) in html_chunks.into_iter().enumerate() {
         let row_buttons: &[Vec<ActionButton>] = if idx == last_idx { buttons } else { &[] };
         if idx == 0
             && let Some(msg_id) = sent_msg_id
             && api
-                .edit_message_text(target.chat_id, msg_id, &body, is_html, row_buttons)
+                .edit_chunk(target.chat_id, msg_id, &chunk, row_buttons)
                 .await
                 .is_ok()
         {
@@ -268,10 +280,7 @@ async fn deliver_text_chunks(
         } else {
             target.without_reply()
         };
-        if let Err(err) = api
-            .send_message(chunk_target, &body, is_html, row_buttons)
-            .await
-        {
+        if let Err(err) = api.send_chunk(chunk_target, &chunk, row_buttons).await {
             tracing::error!(chat_id = target.chat_id, idx, error = %err, "telegram send chunk failed");
         }
     }
@@ -300,10 +309,10 @@ mod tests {
         let mut sink = TgPreviewSink {
             api,
             target,
-            sent_msg_id: None,
-            draft_id,
-            draft_succeeded: false,
-            draft_failed: false,
+            preview: match draft_id {
+                Some(id) => PreviewState::DraftPending { draft_id: id },
+                None => PreviewState::None,
+            },
             can_stop: stop_cancel.is_some(),
         };
         assert!(sink.send_or_edit_preview(preview_text).await);
@@ -331,8 +340,10 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let mut sink = run_sink_preview_cycle(&api_ok, dm, Some(42), Some(cancel), "hello").await;
-        assert!(sink.draft_succeeded);
-        assert!(sink.sent_msg_id.is_none());
+        assert!(matches!(
+            sink.preview,
+            PreviewState::DraftActive { draft_id: 42 }
+        ));
         sink.deliver_final(Reply::text("hello world")).await;
         let reqs = srv_ok.requests();
         assert!(reqs.iter().any(|r| {
@@ -343,7 +354,7 @@ mod tests {
         }));
         assert!(reqs.iter().any(|r| r.path().contains("sendMessage")));
 
-        // 2. HTTP 400 on initial sendMessageDraft sets draft_failed and falls back immediately to sendMessage.
+        // 2. HTTP 400 on initial sendMessageDraft falls back immediately to sendMessage.
         let draft_calls = Arc::new(AtomicUsize::new(0));
         let draft_calls_bg = Arc::clone(&draft_calls);
         let srv_400 = MockHttpServer::spawn_handler(move |_, req| {
@@ -363,8 +374,7 @@ mod tests {
         .unwrap();
         let api_400 = test_api(srv_400.url());
         let mut sink_400 = run_sink_preview_cycle(&api_400, dm, Some(9), None, "fallback").await;
-        assert!(sink_400.draft_failed);
-        assert_eq!(sink_400.sent_msg_id, Some(55));
+        assert_eq!(sink_400.preview.message_id(), Some(55));
         // Next preview edits message 55 without retrying sendMessageDraft.
         assert!(sink_400.send_or_edit_preview("fallback 2").await);
         assert_eq!(draft_calls.load(Ordering::Relaxed), 1);
@@ -384,15 +394,14 @@ mod tests {
         let mut sink_500 = TgPreviewSink {
             api: &api_500,
             target: dm,
-            sent_msg_id: None,
-            draft_id: Some(12),
-            draft_succeeded: false,
-            draft_failed: false,
+            preview: PreviewState::DraftPending { draft_id: 12 },
             can_stop: false,
         };
         assert!(!sink_500.send_or_edit_preview("retry me").await);
-        assert!(!sink_500.draft_failed);
-        assert!(sink_500.sent_msg_id.is_none());
+        assert!(matches!(
+            sink_500.preview,
+            PreviewState::DraftPending { draft_id: 12 }
+        ));
 
         // 2c. HTTP 400 after an earlier draft succeeded returns false without falling back.
         let calls_after_ok = Arc::new(AtomicUsize::new(0));
@@ -415,10 +424,15 @@ mod tests {
         .unwrap();
         let api_late = test_api(srv_late_400.url());
         let mut sink_late = run_sink_preview_cycle(&api_late, dm, Some(13), None, "first").await;
-        assert!(sink_late.draft_succeeded);
+        assert!(matches!(
+            sink_late.preview,
+            PreviewState::DraftActive { draft_id: 13 }
+        ));
         assert!(!sink_late.send_or_edit_preview("second").await);
-        assert!(!sink_late.draft_failed);
-        assert!(sink_late.sent_msg_id.is_none());
+        assert!(matches!(
+            sink_late.preview,
+            PreviewState::DraftActive { draft_id: 13 }
+        ));
 
         // 3. Group chat (draft_id: None) skips sendMessageDraft entirely.
         let grp = ReplyTarget {
@@ -428,7 +442,7 @@ mod tests {
             is_private: false,
         };
         let mut sink_grp = run_sink_preview_cycle(&api_ok, grp, None, None, "grp").await;
-        assert_eq!(sink_grp.sent_msg_id, Some(11));
+        assert_eq!(sink_grp.preview.message_id(), Some(11));
         sink_grp.cleanup_empty().await;
 
         // 4. Stop cancellation halts stream and persists partial text + stop marker (and ellipsis when saturated).
@@ -444,10 +458,7 @@ mod tests {
         let mut sink_stop = TgPreviewSink {
             api: &api_stop,
             target: dm,
-            sent_msg_id: None,
-            draft_id: Some(3),
-            draft_succeeded: false,
-            draft_failed: false,
+            preview: PreviewState::DraftPending { draft_id: 3 },
             can_stop: true,
         };
         sink_stop.deliver_stopped(tracker.raw_text(), false).await;

@@ -8,8 +8,7 @@ use rb_core::{ActionButton, DomainError, ErrorKind, Result, locale_text};
 use reqwest::multipart::{Form, Part as MultipartPart};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::render::count_http_urls;
-use crate::render::telegram::{MAX_TELEGRAM_CHARS, telegram_html_to_plain};
+use crate::render::telegram::{MAX_TELEGRAM_CHARS, TelegramChunk};
 use crate::telegram::types::{
     ApiResponse, BotMe, EphemeralMessageParameters, FileInfo, InlineButton, InlineKeyboardMarkup,
     LinkPreviewOptions, ReplyTarget, SentMessage, Update,
@@ -61,11 +60,37 @@ impl RequestPolicy {
     }
 }
 
-fn should_disable_link_preview(text: &str, parse_html: bool) -> bool {
-    if parse_html {
-        count_http_urls(&telegram_html_to_plain(text)) >= 2
-    } else {
-        count_http_urls(text) >= 2
+#[derive(Clone, Copy)]
+struct OutgoingText<'a> {
+    text: &'a str,
+    parse_html: bool,
+    disable_link_preview: bool,
+}
+
+impl<'a> OutgoingText<'a> {
+    fn primary(chunk: &'a TelegramChunk) -> Self {
+        let text = if chunk.parse_html {
+            chunk.text.as_str()
+        } else {
+            rb_core::media::truncate_utf16(&chunk.text, MAX_TELEGRAM_CHARS)
+        };
+        Self {
+            text,
+            parse_html: chunk.parse_html,
+            disable_link_preview: chunk.disable_link_preview,
+        }
+    }
+
+    fn fallback(chunk: &'a TelegramChunk) -> Option<Self> {
+        chunk
+            .parse_html
+            .then_some(chunk.plain_fallback.as_deref())
+            .flatten()
+            .map(|fb| Self {
+                text: rb_core::media::truncate_utf16(fb, MAX_TELEGRAM_CHARS),
+                parse_html: false,
+                disable_link_preview: chunk.disable_link_preview,
+            })
     }
 }
 
@@ -117,10 +142,6 @@ impl TelegramApi {
 
     pub fn configured(&self) -> bool {
         !self.token.trim().is_empty()
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
     }
 
     /// Queries the bot's own username via `getMe`.
@@ -183,62 +204,56 @@ impl TelegramApi {
         Ok(())
     }
 
-    /// Sends a text message (optionally HTML-formatted with inline buttons), falling back to plain
-    /// text automatically if Telegram rejects malformed HTML markup. Returns the sent `message_id`.
+    /// Sends a plain text message with optional inline buttons. Returns the sent `message_id`.
     pub async fn send_message(
         &self,
         target: ReplyTarget,
         text: &str,
-        parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
-        self.send_message_with_policy(
-            target,
-            text,
-            parse_html,
-            buttons,
-            RequestPolicy::Delivery,
-            None,
-        )
-        .await
+        let chunk = TelegramChunk::plain(text);
+        self.send_chunk_with_policy(target, &chunk, buttons, RequestPolicy::Delivery, None)
+            .await
     }
 
-    /// Sends a best-effort streaming preview message with short timeout and no retries.
+    /// Sends a pre-rendered [`TelegramChunk`] (HTML or plain) with forward-computed fallback and link-preview policy.
+    pub(crate) async fn send_chunk(
+        &self,
+        target: ReplyTarget,
+        chunk: &TelegramChunk,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<i64> {
+        self.send_chunk_with_policy(target, chunk, buttons, RequestPolicy::Delivery, None)
+            .await
+    }
+
+    /// Sends a best-effort plain-text streaming preview message with short timeout and no retries.
     pub async fn send_message_best_effort(
         &self,
         target: ReplyTarget,
         text: &str,
-        parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
-        self.send_message_with_policy(
-            target,
-            text,
-            parse_html,
-            buttons,
-            RequestPolicy::BestEffort,
-            None,
-        )
-        .await
+        let chunk = TelegramChunk::plain(text);
+        self.send_chunk_with_policy(target, &chunk, buttons, RequestPolicy::BestEffort, None)
+            .await
     }
 
     /// Sends a group message visible only to `receiver_user_id` when supported (Bot API 10.3+),
     /// keeping ephemeral mode across HTML-parse fallback and falling back to a normal `sendMessage`
     /// only if Telegram rejects with a remaining HTTP 400.
-    pub async fn send_message_ephemeral_or_fallback(
+    pub(crate) async fn send_message_ephemeral_or_fallback(
         &self,
         target: ReplyTarget,
         receiver_user_id: i64,
-        text: &str,
-        parse_html: bool,
+        chunk: &TelegramChunk,
         buttons: &[Vec<ActionButton>],
     ) -> Result<i64> {
         if !target.is_private && receiver_user_id > 0 {
             match self
-                .send_message_with_policy(
+                .send_chunk_with_policy(
                     target,
-                    text,
-                    parse_html,
+                    chunk,
                     buttons,
                     RequestPolicy::Delivery,
                     Some(receiver_user_id),
@@ -256,47 +271,29 @@ impl TelegramApi {
                 Err(err) => return Err(err),
             }
         }
-        self.send_message(target, text, parse_html, buttons).await
+        self.send_chunk(target, chunk, buttons).await
     }
 
-    async fn send_message_with_policy(
+    async fn send_chunk_with_policy(
         &self,
         target: ReplyTarget,
-        text: &str,
-        parse_html: bool,
+        chunk: &TelegramChunk,
         buttons: &[Vec<ActionButton>],
         policy: RequestPolicy,
         ephemeral_receiver_user_id: Option<i64>,
     ) -> Result<i64> {
-        let payload_text = if parse_html {
-            text
-        } else {
-            rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
-        };
+        let primary = OutgoingText::primary(chunk);
         match self
-            .send_message_once(
-                target,
-                payload_text,
-                parse_html,
-                buttons,
-                policy,
-                ephemeral_receiver_user_id,
-            )
+            .send_message_once(target, primary, buttons, policy, ephemeral_receiver_user_id)
             .await
         {
             Ok(id) => Ok(id),
-            Err(err) if parse_html && is_html_parse_error(&err) => {
-                let plain = telegram_html_to_plain(text);
-                let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
-                self.send_message_once(
-                    target,
-                    capped,
-                    false,
-                    buttons,
-                    policy,
-                    ephemeral_receiver_user_id,
-                )
-                .await
+            Err(err)
+                if is_html_parse_error(&err)
+                    && let Some(fb) = OutgoingText::fallback(chunk) =>
+            {
+                self.send_message_once(target, fb, buttons, policy, ephemeral_receiver_user_id)
+                    .await
             }
             Err(err) => Err(err),
         }
@@ -305,8 +302,7 @@ impl TelegramApi {
     async fn send_message_once(
         &self,
         target: ReplyTarget,
-        text: &str,
-        parse_html: bool,
+        body: OutgoingText<'_>,
         buttons: &[Vec<ActionButton>],
         policy: RequestPolicy,
         ephemeral_receiver_user_id: Option<i64>,
@@ -333,12 +329,13 @@ impl TelegramApi {
 
         let payload = SendMessageReq {
             chat_id: target.chat_id,
-            text,
-            parse_mode: parse_html.then_some("HTML"),
+            text: body.text,
+            parse_mode: body.parse_html.then_some("HTML"),
             message_thread_id: (target.thread_id > 0).then_some(target.thread_id),
             reply_to_message_id: (target.message_id > 0).then_some(target.message_id),
             allow_sending_without_reply: (target.message_id > 0).then_some(true),
-            link_preview_options: should_disable_link_preview(text, parse_html)
+            link_preview_options: body
+                .disable_link_preview
                 .then_some(LinkPreviewOptions { is_disabled: true }),
             ephemeral_message_parameters: ephemeral_receiver_user_id
                 .map(|receiver_user_id| EphemeralMessageParameters { receiver_user_id }),
@@ -355,78 +352,77 @@ impl TelegramApi {
         Ok(sent.message_id)
     }
 
-    /// Edits an existing message in place (ignores `"message is not modified"`).
+    /// Edits an existing message with plain text in place (ignores `"message is not modified"`).
     pub async fn edit_message_text(
         &self,
         chat_id: i64,
         message_id: i64,
         text: &str,
-        parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
-        self.edit_message_text_with_policy(
+        let chunk = TelegramChunk::plain(text);
+        self.edit_chunk_with_policy(
             chat_id,
             message_id,
-            text,
-            parse_html,
+            &chunk,
             buttons,
             RequestPolicy::Delivery,
         )
         .await
     }
 
-    /// Edits a streaming preview message best-effort with short timeout and no retries.
+    /// Edits an existing message with a pre-rendered [`TelegramChunk`].
+    pub(crate) async fn edit_chunk(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        chunk: &TelegramChunk,
+        buttons: &[Vec<ActionButton>],
+    ) -> Result<()> {
+        self.edit_chunk_with_policy(chat_id, message_id, chunk, buttons, RequestPolicy::Delivery)
+            .await
+    }
+
+    /// Edits a plain-text streaming preview message best-effort with short timeout and no retries.
     pub async fn edit_message_text_best_effort(
         &self,
         chat_id: i64,
         message_id: i64,
         text: &str,
-        parse_html: bool,
         buttons: &[Vec<ActionButton>],
     ) -> Result<()> {
-        self.edit_message_text_with_policy(
+        let chunk = TelegramChunk::plain(text);
+        self.edit_chunk_with_policy(
             chat_id,
             message_id,
-            text,
-            parse_html,
+            &chunk,
             buttons,
             RequestPolicy::BestEffort,
         )
         .await
     }
 
-    async fn edit_message_text_with_policy(
+    async fn edit_chunk_with_policy(
         &self,
         chat_id: i64,
         message_id: i64,
-        text: &str,
-        parse_html: bool,
+        chunk: &TelegramChunk,
         buttons: &[Vec<ActionButton>],
         policy: RequestPolicy,
     ) -> Result<()> {
-        let payload_text = if parse_html {
-            text
-        } else {
-            rb_core::media::truncate_utf16(text, MAX_TELEGRAM_CHARS)
-        };
+        let primary = OutgoingText::primary(chunk);
         match self
-            .edit_message_once(
-                chat_id,
-                message_id,
-                payload_text,
-                parse_html,
-                buttons,
-                policy,
-            )
+            .edit_message_once(chat_id, message_id, primary, buttons, policy)
             .await
         {
             Ok(()) => Ok(()),
             Err(err) if is_not_modified_error(&err) => Ok(()),
-            Err(err) if parse_html && is_html_parse_error(&err) => {
-                let plain = telegram_html_to_plain(text);
-                let capped = rb_core::media::truncate_utf16(&plain, MAX_TELEGRAM_CHARS);
+            Err(err)
+                if is_html_parse_error(&err)
+                    && let Some(fb) = OutgoingText::fallback(chunk) =>
+            {
                 match self
-                    .edit_message_once(chat_id, message_id, capped, false, buttons, policy)
+                    .edit_message_once(chat_id, message_id, fb, buttons, policy)
                     .await
                 {
                     Ok(()) => Ok(()),
@@ -442,8 +438,7 @@ impl TelegramApi {
         &self,
         chat_id: i64,
         message_id: i64,
-        text: &str,
-        parse_html: bool,
+        body: OutgoingText<'_>,
         buttons: &[Vec<ActionButton>],
         policy: RequestPolicy,
     ) -> Result<()> {
@@ -462,9 +457,10 @@ impl TelegramApi {
         let payload = EditMessageReq {
             chat_id,
             message_id,
-            text,
-            parse_mode: parse_html.then_some("HTML"),
-            link_preview_options: should_disable_link_preview(text, parse_html)
+            text: body.text,
+            parse_mode: body.parse_html.then_some("HTML"),
+            link_preview_options: body
+                .disable_link_preview
                 .then_some(LinkPreviewOptions { is_disabled: true }),
             reply_markup: build_inline_keyboard(buttons).unwrap_or(InlineKeyboardMarkup {
                 inline_keyboard: Vec::new(),
@@ -492,85 +488,35 @@ impl TelegramApi {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let capped_caption = rb_core::media::truncate_utf16(caption.trim(), 1024);
         let url = format!("{}/sendPhoto", self.api_base);
-        let mut attempt = 0u8;
-        loop {
-            let mut form = Form::new()
-                .text("chat_id", target.chat_id.to_string())
-                .part(
-                    "photo",
-                    MultipartPart::stream_with_length(bytes.clone(), len)
-                        .file_name(filename.to_string()),
-                );
-            if target.thread_id > 0 {
-                form = form.text("message_thread_id", target.thread_id.to_string());
-            }
-            if target.message_id > 0 {
-                form = form
-                    .text("reply_to_message_id", target.message_id.to_string())
-                    .text("allow_sending_without_reply", "true");
-            }
-            if !capped_caption.is_empty() {
-                form = form.text("caption", capped_caption.to_string());
-            }
-
-            let resp = self
-                .http
-                .trusted
-                .post(&url)
-                .timeout(TG_FILE_TIMEOUT)
-                .multipart(form)
-                .send()
-                .await
-                .map_err(|e| {
-                    let clean = e.without_url();
-                    DomainError::wrap(
-                        ErrorKind::Unavailable,
-                        format!("telegram sendPhoto: {clean}"),
-                        clean,
-                    )
-                })?;
-            let status = resp.status().as_u16();
-            let retry_header = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            let resp_bytes = read_bytes_limited_for("Telegram", resp, MAX_TG_RESP_BYTES).await?;
-            match decode_tg_response::<serde_json::Value>(status, retry_header, &resp_bytes) {
-                TgDecodeOutcome::Ok(_) => return Ok(()),
-                TgDecodeOutcome::RateLimited(secs)
-                    if attempt < TG_MAX_RATE_LIMIT_RETRIES && secs <= TG_MAX_RETRY_WAIT_SECS =>
-                {
-                    attempt += 1;
-                    tracing::warn!(
-                        method = "sendPhoto",
-                        attempt,
-                        retry_after_secs = secs,
-                        "telegram rate limited; retrying"
-                    );
-                    let delay = Duration::from_secs(secs.max(1))
-                        + rb_core::media::jitter_duration(
-                            Duration::ZERO,
-                            Duration::from_millis(250),
+        let _: serde_json::Value = self
+            .post_with_retry(
+                "sendPhoto",
+                TG_FILE_TIMEOUT,
+                TG_MAX_RATE_LIMIT_RETRIES,
+                || {
+                    let mut form = Form::new()
+                        .text("chat_id", target.chat_id.to_string())
+                        .part(
+                            "photo",
+                            MultipartPart::stream_with_length(bytes.clone(), len)
+                                .file_name(filename.to_string()),
                         );
-                    tokio::time::sleep(delay).await;
-                }
-                TgDecodeOutcome::RateLimited(secs) => {
-                    tracing::warn!(
-                        method = "sendPhoto",
-                        attempt,
-                        retry_after_secs = secs,
-                        "telegram rate limited; failing fast"
-                    );
-                    return Err(DomainError::new(
-                        ErrorKind::RateLimited,
-                        format!("telegram sendPhoto rate limited (retry after {secs}s)"),
-                    )
-                    .with_http_status(429));
-                }
-                TgDecodeOutcome::Err(err) => return Err(err),
-            }
-        }
+                    if target.thread_id > 0 {
+                        form = form.text("message_thread_id", target.thread_id.to_string());
+                    }
+                    if target.message_id > 0 {
+                        form = form
+                            .text("reply_to_message_id", target.message_id.to_string())
+                            .text("allow_sending_without_reply", "true");
+                    }
+                    if !capped_caption.is_empty() {
+                        form = form.text("caption", capped_caption.to_string());
+                    }
+                    self.http.trusted.post(&url).multipart(form)
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// Sends an external photo URL via `sendPhoto`.
@@ -823,24 +769,29 @@ impl TelegramApi {
         max_retries: u8,
     ) -> Result<T> {
         let url = format!("{}/{method}", self.api_base);
+        self.post_with_retry(method, timeout, max_retries, || {
+            self.http.trusted.post(&url).json(payload)
+        })
+        .await
+    }
+
+    async fn post_with_retry<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        timeout: Duration,
+        max_retries: u8,
+        mut build_req: impl FnMut() -> reqwest::RequestBuilder,
+    ) -> Result<T> {
         let mut attempt = 0u8;
         loop {
-            let resp = self
-                .http
-                .trusted
-                .post(&url)
-                .timeout(timeout)
-                .json(payload)
-                .send()
-                .await
-                .map_err(|e| {
-                    let clean = e.without_url();
-                    DomainError::wrap(
-                        ErrorKind::Unavailable,
-                        format!("telegram {method}: {clean}"),
-                        clean,
-                    )
-                })?;
+            let resp = build_req().timeout(timeout).send().await.map_err(|e| {
+                let clean = e.without_url();
+                DomainError::wrap(
+                    ErrorKind::Unavailable,
+                    format!("telegram {method}: {clean}"),
+                    clean,
+                )
+            })?;
             let status = resp.status().as_u16();
             let retry_header = resp
                 .headers()
@@ -876,7 +827,7 @@ impl TelegramApi {
                     );
                     return Err(DomainError::new(
                         ErrorKind::RateLimited,
-                        format!("telegram {method} rate limited"),
+                        format!("telegram {method} rate limited (retry after {wait_secs}s)"),
                     )
                     .with_http_status(429));
                 }
@@ -1069,23 +1020,33 @@ mod tests {
         };
         // First call succeeds with ephemeral_message_parameters.
         assert_eq!(
-            api.send_message_ephemeral_or_fallback(grp, 42, "hi", false, &[])
+            api.send_message_ephemeral_or_fallback(grp, 42, &TelegramChunk::plain("hi"), &[])
                 .await
                 .unwrap(),
             9
         );
         // Second call hits 400 and falls back cleanly without ephemeral_message_parameters.
         assert_eq!(
-            api.send_message_ephemeral_or_fallback(grp, 42, "hi2", false, &[])
+            api.send_message_ephemeral_or_fallback(grp, 42, &TelegramChunk::plain("hi2"), &[])
                 .await
                 .unwrap(),
             9
         );
         // Third call hits HTML parse 400 and retries plain text while staying ephemeral.
         assert_eq!(
-            api.send_message_ephemeral_or_fallback(grp, 42, "<b>broken", true, &[])
-                .await
-                .unwrap(),
+            api.send_message_ephemeral_or_fallback(
+                grp,
+                42,
+                &TelegramChunk {
+                    text: "<b>broken".to_string(),
+                    parse_html: true,
+                    plain_fallback: Some("broken".to_string()),
+                    disable_link_preview: false,
+                },
+                &[],
+            )
+            .await
+            .unwrap(),
             9
         );
 

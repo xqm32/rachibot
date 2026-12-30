@@ -478,8 +478,7 @@ async fn run_server_lifecycle(cfg: Config, is_serve: bool) -> Result<()> {
     });
 
     let res = if is_serve {
-        edge::http::serve_with_drain_budget(Arc::clone(&engine), cancel.clone(), budget.http_drain)
-            .await
+        edge::serve(Arc::clone(&engine), cancel.clone(), budget.http_drain).await
     } else {
         edge::run_bot(Arc::clone(&engine), cancel.clone()).await
     };
@@ -559,9 +558,7 @@ fn normalize_exec_msg(raw: &str) -> String {
         ),
         None => (after_slash, ""),
     };
-    edge::common::lower_x_slash_command(cmd, tail)
-        .or_else(|| edge::common::rewrite_known_command_token(cmd, tail))
-        .unwrap_or_else(|| raw.to_string())
+    edge::lower_slash_command(cmd, tail).unwrap_or_else(|| raw.to_string())
 }
 
 #[cfg(test)]

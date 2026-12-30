@@ -238,11 +238,33 @@ async fn deliver_channel_text(
     }
 }
 
-struct DcInteractionSink<'a> {
-    api: &'a DiscordApi,
+#[derive(Clone, Copy)]
+struct InteractionTarget<'a> {
     app_id: &'a str,
     token: &'a str,
     fallback_channel_id: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum InteractionDeliveryMode {
+    StreamFinal,
+    UpdateInPlace,
+    Followup,
+}
+
+impl InteractionDeliveryMode {
+    const fn edit_first(self) -> bool {
+        matches!(self, Self::StreamFinal | Self::UpdateInPlace)
+    }
+
+    const fn delete_on_empty(self) -> bool {
+        matches!(self, Self::StreamFinal)
+    }
+}
+
+struct DcInteractionSink<'a> {
+    api: &'a DiscordApi,
+    target: InteractionTarget<'a>,
 }
 
 impl PreviewSink for DcInteractionSink<'_> {
@@ -252,7 +274,13 @@ impl PreviewSink for DcInteractionSink<'_> {
 
     async fn send_or_edit_preview(&mut self, preview: &str) -> bool {
         self.api
-            .edit_interaction_original_best_effort(self.app_id, self.token, preview, &[], &[])
+            .edit_interaction_original_best_effort(
+                self.target.app_id,
+                self.target.token,
+                preview,
+                &[],
+                &[],
+            )
             .await
             .is_ok()
     }
@@ -260,14 +288,11 @@ impl PreviewSink for DcInteractionSink<'_> {
     async fn deliver_detached(&mut self, memo_url: &str) {
         deliver_interaction_text_mode(
             self.api,
-            self.app_id,
-            self.token,
-            self.fallback_channel_id,
+            self.target,
             memo_url,
             &[],
             &[],
-            true,
-            true,
+            InteractionDeliveryMode::StreamFinal,
         )
         .await;
     }
@@ -275,12 +300,9 @@ impl PreviewSink for DcInteractionSink<'_> {
     async fn deliver_final(&mut self, reply: Reply) {
         deliver_interaction_reply_mode(
             self.api,
-            self.app_id,
-            self.token,
-            self.fallback_channel_id,
+            self.target,
             reply,
-            true,
-            true,
+            InteractionDeliveryMode::StreamFinal,
         )
         .await;
     }
@@ -288,14 +310,11 @@ impl PreviewSink for DcInteractionSink<'_> {
     async fn deliver_error(&mut self, msg: &str) {
         deliver_interaction_text_mode(
             self.api,
-            self.app_id,
-            self.token,
-            self.fallback_channel_id,
+            self.target,
             msg,
             &[],
             &[],
-            true,
-            true,
+            InteractionDeliveryMode::StreamFinal,
         )
         .await;
     }
@@ -303,7 +322,7 @@ impl PreviewSink for DcInteractionSink<'_> {
     async fn cleanup_empty(&mut self) {
         let _ = self
             .api
-            .delete_interaction_original(self.app_id, self.token)
+            .delete_interaction_original(self.target.app_id, self.target.token)
             .await;
     }
 }
@@ -324,9 +343,11 @@ pub async fn deliver_interaction_stream(
     );
     let mut sink = DcInteractionSink {
         api,
-        app_id,
-        token,
-        fallback_channel_id,
+        target: InteractionTarget {
+            app_id,
+            token,
+            fallback_channel_id,
+        },
     };
     drive_turn_stream(stream, tracker, &mut sink).await;
 }
@@ -337,7 +358,13 @@ pub(crate) async fn deliver_interaction_update_reply(
     token: &str,
     reply: Reply,
 ) {
-    deliver_interaction_reply_mode(api, app_id, token, None, reply, true, false).await;
+    let target = InteractionTarget {
+        app_id,
+        token,
+        fallback_channel_id: None,
+    };
+    deliver_interaction_reply_mode(api, target, reply, InteractionDeliveryMode::UpdateInPlace)
+        .await;
 }
 
 pub(crate) async fn deliver_interaction_followup_reply(
@@ -346,49 +373,35 @@ pub(crate) async fn deliver_interaction_followup_reply(
     token: &str,
     reply: Reply,
 ) {
-    deliver_interaction_reply_mode(api, app_id, token, None, reply, false, false).await;
+    let target = InteractionTarget {
+        app_id,
+        token,
+        fallback_channel_id: None,
+    };
+    deliver_interaction_reply_mode(api, target, reply, InteractionDeliveryMode::Followup).await;
 }
 
 async fn deliver_interaction_reply_mode(
     api: &DiscordApi,
-    app_id: &str,
-    token: &str,
-    fallback_channel_id: Option<&str>,
+    target: InteractionTarget<'_>,
     reply: Reply,
-    edit_first: bool,
-    delete_on_empty: bool,
+    mode: InteractionDeliveryMode,
 ) {
     let (text, embeds, buttons) = prepare_reply_payload(reply);
-    deliver_interaction_text_mode(
-        api,
-        app_id,
-        token,
-        fallback_channel_id,
-        &text,
-        &embeds,
-        &buttons,
-        edit_first,
-        delete_on_empty,
-    )
-    .await;
+    deliver_interaction_text_mode(api, target, &text, &embeds, &buttons, mode).await;
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal Discord delivery helper threads interaction mode flags"
-)]
 async fn deliver_interaction_text_mode(
     api: &DiscordApi,
-    app_id: &str,
-    token: &str,
-    fallback_channel_id: Option<&str>,
+    target: InteractionTarget<'_>,
     raw_text: &str,
     embeds: &[serde_json::Value],
     buttons: &[Vec<ActionButton>],
-    edit_first: bool,
-    delete_on_empty: bool,
+    mode: InteractionDeliveryMode,
 ) {
-    let mut chunks = if edit_first && !delete_on_empty {
+    let edit_first = mode.edit_first();
+    let delete_on_empty = mode.delete_on_empty();
+    let mut chunks = if matches!(mode, InteractionDeliveryMode::UpdateInPlace) {
         if raw_text.trim().is_empty() {
             Vec::new()
         } else if raw_text.chars().count() <= MAX_DISCORD_CHARS {
@@ -413,7 +426,9 @@ async fn deliver_interaction_text_mode(
     }
     if chunks.is_empty() {
         if edit_first && delete_on_empty {
-            let _ = api.delete_interaction_original(app_id, token).await;
+            let _ = api
+                .delete_interaction_original(target.app_id, target.token)
+                .await;
         }
         return;
     }
@@ -424,17 +439,29 @@ async fn deliver_interaction_text_mode(
         let chunk_embeds: &[serde_json::Value] = if idx == 0 { embeds } else { &[] };
         if !webhook_expired {
             let res = if edit_first && idx == 0 {
-                api.edit_interaction_original(app_id, token, &body, chunk_embeds, row_buttons)
-                    .await
+                api.edit_interaction_original(
+                    target.app_id,
+                    target.token,
+                    &body,
+                    chunk_embeds,
+                    row_buttons,
+                )
+                .await
             } else {
-                api.send_interaction_followup(app_id, token, &body, chunk_embeds, row_buttons)
-                    .await
+                api.send_interaction_followup(
+                    target.app_id,
+                    target.token,
+                    &body,
+                    chunk_embeds,
+                    row_buttons,
+                )
+                .await
             };
             match res {
                 Ok(()) => continue,
                 Err(err) => {
                     if matches!(err.upstream_status(), Some(401 | 404))
-                        && fallback_channel_id.is_some_and(|c| !c.is_empty())
+                        && target.fallback_channel_id.is_some_and(|c| !c.is_empty())
                     {
                         tracing::warn!(idx, error = %err, "discord interaction webhook expired; falling back to channel message");
                         webhook_expired = true;
@@ -445,7 +472,7 @@ async fn deliver_interaction_text_mode(
                 }
             }
         }
-        if let Some(ch) = fallback_channel_id.filter(|c| !c.is_empty())
+        if let Some(ch) = target.fallback_channel_id.filter(|c| !c.is_empty())
             && let Err(err) = api
                 .send_message(ch, None, &body, chunk_embeds, row_buttons)
                 .await

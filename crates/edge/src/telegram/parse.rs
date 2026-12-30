@@ -118,9 +118,7 @@ pub fn parse_update(
                 group: chat_group(&msg.chat),
             });
         }
-        if let Some(forwarded) = crate::common::lower_x_slash_command(cmd, tail)
-            .or_else(|| crate::common::rewrite_known_command_token(cmd, tail))
-        {
+        if let Some(forwarded) = crate::lower_slash_command(cmd, tail) {
             return Some(build_x_command(msg, target, forwarded, false));
         }
         if msg.chat.kind == "private" {

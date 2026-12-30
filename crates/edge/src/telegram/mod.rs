@@ -368,7 +368,12 @@ impl TelegramBot {
                 let welcome = TEXT.get(loc).welcome;
                 if let Err(err) = self
                     .api
-                    .send_message_ephemeral_or_fallback(target, from_user_id, welcome, false, &[])
+                    .send_message_ephemeral_or_fallback(
+                        target,
+                        from_user_id,
+                        &crate::render::telegram::TelegramChunk::plain(welcome),
+                        &[],
+                    )
                     .await
                 {
                     tracing::warn!(chat_id = target.chat_id, error = %err, "send welcome failed");
@@ -403,10 +408,7 @@ impl TelegramBot {
                 };
                 if let Err(err) = self.handle_card(&qq, target, is_chs, &query, locale).await {
                     let msg = crate::common::safe_user_error(&err, Some(locale));
-                    let _ = self
-                        .api
-                        .send_message(target, msg.as_ref(), false, &[])
-                        .await;
+                    let _ = self.api.send_message(target, msg.as_ref(), &[]).await;
                 }
                 if reacted {
                     let _ = self
@@ -433,7 +435,7 @@ impl TelegramBot {
                             l.commit();
                         }
                         let msg = err.render(loc);
-                        let _ = self.api.send_message(target, &msg, false, &[]).await;
+                        let _ = self.api.send_message(target, &msg, &[]).await;
                         return;
                     }
                     match self
@@ -450,10 +452,7 @@ impl TelegramBot {
                                 l.commit();
                             }
                             let msg = crate::common::safe_user_error(&err, Some(loc));
-                            let _ = self
-                                .api
-                                .send_message(target, msg.as_ref(), false, &[])
-                                .await;
+                            let _ = self.api.send_message(target, msg.as_ref(), &[]).await;
                             return;
                         }
                     }
@@ -531,7 +530,7 @@ impl TelegramBot {
                     .await?;
             }
             CardOutcome::Suggestions { prompt, rows } => {
-                let _ = self.api.send_message(target, &prompt, false, &rows).await?;
+                let _ = self.api.send_message(target, &prompt, &rows).await?;
             }
         }
         Ok(())
@@ -551,10 +550,7 @@ impl TelegramBot {
             let _ = self.api.answer_callback_query(&query_id, "", false).await;
             if let Err(err) = self.handle_card(&qq, target, is_chs, card_name, loc).await {
                 let msg = crate::common::safe_user_error(&err, Some(loc));
-                let _ = self
-                    .api
-                    .send_message(target, msg.as_ref(), false, &[])
-                    .await;
+                let _ = self.api.send_message(target, msg.as_ref(), &[]).await;
             }
             return;
         }
@@ -610,24 +606,16 @@ impl TelegramBot {
                 };
                 let mut chunks = prepare_telegram_chunks(text.as_ref(), format);
                 if chunks.is_empty() {
-                    chunks.push((
-                        truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS).to_string(),
-                        false,
+                    chunks.push(crate::render::telegram::TelegramChunk::plain(
+                        truncate_utf16(text.as_ref(), MAX_TELEGRAM_CHARS),
                     ));
                 }
                 let last_idx = chunks.len().saturating_sub(1);
                 let first_buttons: &[Vec<rb_core::ActionButton>] =
                     if last_idx == 0 { &buttons } else { &[] };
-                let (first_body, first_html) = &chunks[0];
                 match self
                     .api
-                    .edit_message_text(
-                        target.chat_id,
-                        target.message_id,
-                        first_body,
-                        *first_html,
-                        first_buttons,
-                    )
+                    .edit_chunk(target.chat_id, target.message_id, &chunks[0], first_buttons)
                     .await
                 {
                     Ok(()) => {
@@ -636,12 +624,12 @@ impl TelegramBot {
                             .api
                             .answer_callback_query(&query_id, toast, false)
                             .await;
-                        for (idx, (body, is_html)) in chunks.into_iter().enumerate().skip(1) {
+                        for (idx, chunk) in chunks.into_iter().enumerate().skip(1) {
                             let row_btns: &[Vec<rb_core::ActionButton>] =
                                 if idx == last_idx { &buttons } else { &[] };
                             let _ = self
                                 .api
-                                .send_message(target.without_reply(), &body, is_html, row_btns)
+                                .send_chunk(target.without_reply(), &chunk, row_btns)
                                 .await;
                         }
                     }
@@ -660,7 +648,7 @@ impl TelegramBot {
                     let msg = truncate_utf16(raw.as_ref(), MAX_TELEGRAM_CHARS);
                     let _ = self
                         .api
-                        .send_message(target.without_reply(), msg, false, &[])
+                        .send_message(target.without_reply(), msg, &[])
                         .await;
                 } else {
                     let _ = self
@@ -739,15 +727,19 @@ mod tests {
         // Direct API checks: 429 retry + HTML parse fallback -> plain sendMessage.
         let sent = bot
             .api
-            .send_message(
+            .send_chunk(
                 ReplyTarget {
                     chat_id: 99,
                     thread_id: 0,
                     message_id: 0,
                     is_private: true,
                 },
-                "<b>broken",
-                true,
+                &crate::render::telegram::TelegramChunk {
+                    text: "<b>broken".to_string(),
+                    parse_html: true,
+                    plain_fallback: Some("broken".to_string()),
+                    disable_link_preview: false,
+                },
                 &[],
             )
             .await
