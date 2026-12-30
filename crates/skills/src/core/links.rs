@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
+use crate::html::{extract_element_text_by_id, extract_text};
 use futures_util::stream::{self, StreamExt};
 use rb_core::dsl::extract_urls;
-use rb_core::html::{extract_element_text_by_id, extract_text};
 use rb_core::media::{collapse_whitespace, truncate_chars};
 use rb_core::{DomainError, ErrorKind, Part, Result, locale_text};
 use rb_infra::{PublicFetchOutcome, Runtime};

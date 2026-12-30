@@ -332,7 +332,10 @@ pub(crate) async fn run_pkg(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let Some((eco, name)) = parse_pkg_query(ctx.arg_or_ref()) else {
         return Err(ctx.usage(txt.pkg_syntax, "/x pkg npm react"));
     };
-    let hdrs = [("User-Agent", "rachibot"), ("Accept", "application/json")];
+    let hdrs = [
+        ("User-Agent", crate::net::APP_UA),
+        ("Accept", "application/json"),
+    ];
 
     let card = match eco {
         Eco::Npm => {

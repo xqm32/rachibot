@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use rb_core::{DomainError, Result, SessionKey, locale_text};
+use rb_core::{Result, SessionKey, locale_text};
 
 use crate::{SkillContext, SkillOutcome};
 
@@ -169,9 +169,6 @@ async fn run_status_stats(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     if ctx.has_tag("stats") {
         return run_status_stats(ctx).await;
     }
@@ -233,9 +230,6 @@ pub(crate) async fn run_status(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&TEXT);
     let (qq, group, now) = (ctx.inv.qq.clone(), ctx.inv.group.clone(), ctx.now_unix);
     let Some(stats) = ctx
@@ -254,10 +248,7 @@ pub(crate) async fn run_usage(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         return Err(ctx.not_found(txt.usage_empty, &[]));
     };
     if ctx.has_tag("raw") {
-        return ctx.reply_json(
-            serde_json::to_value(&stats)
-                .map_err(|e| DomainError::internal(format!("encode usage json: {e}")))?,
-        );
+        return ctx.reply_json_of(&stats);
     }
     let mut lines = Vec::with_capacity(6);
     if !stats.last_model.is_empty() {
@@ -306,11 +297,6 @@ fn format_model_lines(mut lines: Vec<String>, show_all: bool, txt: &OpsText) -> 
 }
 
 pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if ctx.trigger.token().eq_ignore_ascii_case("models")
-        && ctx.arg().split_whitespace().count() > 1
-    {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&TEXT);
     let filter_lower = ctx.arg().trim().to_ascii_lowercase();
     let show_all = ctx.has_tag("all");
@@ -339,10 +325,7 @@ pub(crate) async fn run_models(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
     let catalog = ctx.rt.providers.openrouter.list_models().await?;
     if ctx.has_tag("raw") {
-        return ctx.reply_json(
-            serde_json::to_value(&catalog)
-                .map_err(|e| DomainError::internal(format!("encode models json: {e}")))?,
-        );
+        return ctx.reply_json_of(&catalog);
     }
     let show_price = ctx.has_tag("price");
     let mut lines = Vec::new();
@@ -383,17 +366,11 @@ fn format_per_million(raw: &str) -> String {
 }
 
 pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     ctx.require_admin_if_configured()?;
     if ctx.has_tag("deepseek") {
         let bal = ctx.rt.providers.deepseek.get_balance().await?;
         if ctx.has_tag("raw") {
-            return ctx
-                .reply_json(serde_json::to_value(&bal).map_err(|e| {
-                    DomainError::internal(format!("encode deepseek balance: {e}"))
-                })?);
+            return ctx.reply_json_of(&bal);
         }
         let txt = ctx.text(&TEXT);
         if bal.balance_infos.is_empty() {
@@ -441,9 +418,6 @@ pub(crate) async fn run_credits(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_balance(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     ctx.require_admin_if_configured()?;
     ctx.reply(ctx.query_aliyun_balance().await?)
 }

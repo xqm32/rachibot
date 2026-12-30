@@ -1395,7 +1395,6 @@ version = "3.0.1"
 dependencies = [
  "base64",
  "bytes",
- "html5gum",
  "proptest",
  "serde",
  "serde_json",
@@ -1486,6 +1485,8 @@ dependencies = [
  "base64",
  "bytes",
  "futures-util",
+ "html5gum",
+ "proptest",
  "quick-xml",
  "rb-core",
  "rb-infra",

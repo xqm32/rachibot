@@ -125,6 +125,18 @@ rb_core::json_struct! {
     }
 }
 
+pub(crate) async fn run_fx_command(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
+    let trimmed = ctx.arg().trim();
+    if trimmed.is_empty() {
+        return Ok(SkillOutcome::Pass);
+    }
+    let query_str = format!("fx {trimmed}");
+    let Some(q) = parse_fx_query(&query_str) else {
+        return Ok(SkillOutcome::Pass);
+    };
+    run_fx(ctx, &q).await
+}
+
 pub(crate) async fn run_fx(ctx: SkillContext<'_>, q: &FxQuery) -> Result<SkillOutcome> {
     let txt = ctx.text(&FX_TEXT);
     let url = format!("{FX_RATES_BASE_URL}/{}", percent_encode_component(&q.from));

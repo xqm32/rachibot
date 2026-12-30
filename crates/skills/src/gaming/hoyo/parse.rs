@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use rb_core::html::extract_text;
+use crate::html::extract_text;
 use rb_core::media::collapse_whitespace;
 use rb_core::time::{SHANGHAI_OFFSET_SECS, parse_datetime_with_default_offset};
 use serde::Serialize;

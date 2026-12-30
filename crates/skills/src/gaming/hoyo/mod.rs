@@ -303,9 +303,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     if ctx.has_tag("raw") {
-        let val = serde_json::to_value(&by_game)
-            .map_err(|e| DomainError::internal(format!("encode hoyo json: {e}")))?;
-        return ctx.reply_json(val);
+        return ctx.reply_json_of(&by_game);
     }
 
     let now_s = format_shanghai_short(now);

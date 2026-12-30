@@ -157,9 +157,6 @@ pub(crate) async fn run_pick(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 
 pub(crate) fn run_roll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     let trimmed = ctx.arg().trim();
-    if !trimmed.is_empty() && trimmed.contains(char::is_whitespace) {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&RANDOM_TEXT);
     let cleaned = trimmed.to_ascii_lowercase();
     let expr = if cleaned.is_empty() {
@@ -241,9 +238,6 @@ pub(crate) fn run_roll(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) fn run_jrrp(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&RANDOM_TEXT);
     let date = format_shanghai_date(ctx.now_unix);
     let digest = Sha256::digest(format!("jrrp:{}:{date}", ctx.inv.qq).as_bytes());

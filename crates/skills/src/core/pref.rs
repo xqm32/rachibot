@@ -53,9 +53,6 @@ async fn clear_session_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
 }
 
 pub(crate) async fn run_clear(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     clear_session_context(ctx).await
 }
 
@@ -66,9 +63,6 @@ pub(crate) async fn run_context(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             inspect_context_async(ctx.db(), ctx.inv, Some(ctx.pref), ctx.locale, ctx.now_unix)
                 .await?,
         ));
-    }
-    if trimmed.split_whitespace().count() > 1 {
-        return Ok(SkillOutcome::Pass);
     }
 
     let txt = ctx.text(&TEXT);

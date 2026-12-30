@@ -207,9 +207,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
     }
 
     if ctx.has_tag("raw") && (ctx.arg().trim().is_empty() || is_list) {
-        let raw_json = serde_json::to_value(&quotes)
-            .map_err(|e| DomainError::internal(format!("encode quotes json: {e}")))?;
-        return ctx.reply_json(raw_json);
+        return ctx.reply_json_of(&quotes);
     }
 
     if is_list {

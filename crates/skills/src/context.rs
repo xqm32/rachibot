@@ -16,10 +16,7 @@ use rb_store::UserPref;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::net::{
-    MAX_SKILL_RESP_BYTES, fetch_public_bytes_limited, fetch_public_json, fetch_public_json_limited,
-    post_public_json, post_public_json_timeout,
-};
+use crate::net::{MAX_SKILL_RESP_BYTES, SKILL_REQ_TIMEOUT};
 
 locale_text!(ADMIN_REQUIRED (AdminRequiredText) => {
     msg: {
@@ -353,6 +350,13 @@ impl<'a> SkillContext<'a> {
         Ok(SkillOutcome::Reply(Reply::Json(val)))
     }
 
+    /// Serializes `val` to JSON and short-circuits with a JSON payload reply.
+    pub fn reply_json_of(self, val: &impl Serialize) -> Result<SkillOutcome> {
+        let json = serde_json::to_value(val)
+            .map_err(|e| DomainError::internal(format!("encode skill json: {e}")))?;
+        self.reply_json(json)
+    }
+
     /// Short-circuits with one or more image URLs and an optional text caption.
     #[allow(
         clippy::unnecessary_wraps,
@@ -384,7 +388,10 @@ impl<'a> SkillContext<'a> {
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<Bytes> {
-        fetch_public_bytes_limited(&self.rt.http, url, headers, max_bytes).await
+        self.rt
+            .http
+            .public_get_bytes(url, headers, SKILL_REQ_TIMEOUT, max_bytes)
+            .await
     }
 
     /// Bounded SSRF-validated GET + JSON decode with explicit `max_bytes`.
@@ -394,12 +401,15 @@ impl<'a> SkillContext<'a> {
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<T> {
-        fetch_public_json_limited(&self.rt.http, url, headers, max_bytes).await
+        self.rt
+            .http
+            .public_get_json(url, headers, SKILL_REQ_TIMEOUT, max_bytes)
+            .await
     }
 
     /// Bounded SSRF-validated GET + JSON decode using the public HTTP client.
     pub async fn get_json<T: DeserializeOwned>(self, url: &str) -> Result<T> {
-        fetch_public_json(&self.rt.http, url, &[]).await
+        self.get_json_with(url, &[]).await
     }
 
     /// Bounded SSRF-validated GET with custom headers + JSON decode using the public HTTP client.
@@ -408,7 +418,8 @@ impl<'a> SkillContext<'a> {
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<T> {
-        fetch_public_json(&self.rt.http, url, headers).await
+        self.get_public_json_limited(url, headers, MAX_SKILL_RESP_BYTES)
+            .await
     }
 
     /// Bounded GET against the GitHub REST API with same-origin redirect pinning and optional `GITHUB_TOKEN`.
@@ -426,7 +437,8 @@ impl<'a> SkillContext<'a> {
         headers: &[(&str, &str)],
         body: Option<&B>,
     ) -> Result<T> {
-        post_public_json(&self.rt.http, url, headers, body).await
+        self.post_public_json_timeout(url, headers, body, SKILL_REQ_TIMEOUT)
+            .await
     }
 
     /// Bounded SSRF-validated POST with an explicit timeout and optional JSON body.
@@ -437,7 +449,10 @@ impl<'a> SkillContext<'a> {
         body: Option<&B>,
         timeout: std::time::Duration,
     ) -> Result<T> {
-        post_public_json_timeout(&self.rt.http, url, headers, body, timeout).await
+        self.rt
+            .http
+            .public_post_json(url, headers, body, timeout, MAX_SKILL_RESP_BYTES)
+            .await
     }
 
     /// Queries Alibaba Cloud BSS balance via [`Runtime::query_aliyun_balance`].

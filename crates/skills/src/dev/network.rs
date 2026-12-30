@@ -6,7 +6,6 @@ use rb_core::{DomainError, ErrorKind, Result, json_struct, locale_text};
 use serde::Deserialize;
 use url::Url;
 
-pub(crate) use super::tls::run_tls;
 use crate::net::percent_encode_component;
 use crate::{SkillContext, SkillOutcome};
 

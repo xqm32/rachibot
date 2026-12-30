@@ -104,9 +104,7 @@ pub(crate) async fn run_quotes(
 ) -> Result<SkillOutcome> {
     let quotes = fetch_quotes(&ctx.rt.http, ctx.locale, queries).await?;
     if ctx.has_tag("raw") {
-        let raw_json = serde_json::to_value(&quotes)
-            .map_err(|e| DomainError::internal(format!("encode quotes json: {e}")))?;
-        return ctx.reply_json(raw_json);
+        return ctx.reply_json_of(&quotes);
     }
     let formatted: Vec<String> = quotes.iter().map(|q| format_quote(ctx.locale, q)).collect();
     ctx.reply(formatted.join("\n\n"))

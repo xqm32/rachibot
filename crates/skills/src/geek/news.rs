@@ -126,7 +126,10 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             let topics: Vec<V2exTopic> = ctx
                 .get_json_with(
                     V2EX_HOT_URL,
-                    &[("Accept", "application/json"), ("User-Agent", "rachibot")],
+                    &[
+                        ("Accept", "application/json"),
+                        ("User-Agent", crate::net::APP_UA),
+                    ],
                 )
                 .await?;
             if topics.is_empty() {

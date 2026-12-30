@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::MARKET_TEXT;
 use super::parse::QuoteQuery;
-use crate::net::{BROWSER_UA, fetch_public_json, percent_encode_component};
+use crate::net::{BROWSER_UA, MAX_SKILL_RESP_BYTES, SKILL_REQ_TIMEOUT, percent_encode_component};
 
 const YAHOO_CHART_BASE: &str = "https://query1.finance.yahoo.com/v8/finance/chart";
 const EASTMONEY_QUOTE_URL: &str = "https://push2.eastmoney.com/api/qt/stock/get";
@@ -126,65 +126,67 @@ async fn fetch_single_quote(
         "{YAHOO_CHART_BASE}/{}?interval=1d&range=1d&includePrePost=true",
         percent_encode_component(&q.symbol)
     );
-    let yahoo_res = fetch_public_json::<YahooChartResp>(
-        http,
-        &url,
-        &[("User-Agent", BROWSER_UA), ("Accept", "application/json")],
-    )
-    .await
-    .and_then(|payload| {
-        if let Some(err) = payload.chart.error
-            && !err.description.is_empty()
-        {
-            return Err(DomainError::not_found(err.description));
-        }
-        let first = payload.chart.result.into_iter().next().ok_or_else(|| {
-            DomainError::not_found(i18n::render(txt.ticker_not_found, &[("sym", &q.symbol)]))
-        })?;
-        let m = first.meta;
-        if !m.regular_market_price.is_finite() || m.regular_market_price <= 0.0 {
-            return Err(DomainError::not_found(i18n::render(
-                txt.no_quote,
-                &[("sym", &q.symbol)],
-            )));
-        }
-        let prev = if m.previous_close > 0.0 {
-            m.previous_close
-        } else {
-            m.chart_previous_close
-        };
-        let (chg, pct) = if prev > 0.0 {
-            let c = m.regular_market_price - prev;
-            (c, c / prev * 100.0)
-        } else {
-            (0.0, 0.0)
-        };
-        let display = match q.display {
-            Some((zh, en)) => match loc {
-                Locale::Zh => zh,
-                Locale::En => en,
+    let yahoo_res = http
+        .public_get_json::<YahooChartResp>(
+            &url,
+            &[("User-Agent", BROWSER_UA), ("Accept", "application/json")],
+            SKILL_REQ_TIMEOUT,
+            MAX_SKILL_RESP_BYTES,
+        )
+        .await
+        .and_then(|payload| {
+            if let Some(err) = payload.chart.error
+                && !err.description.is_empty()
+            {
+                return Err(DomainError::not_found(err.description));
             }
-            .to_string(),
-            None if !m.short_name.is_empty() => m.short_name,
-            None => m.long_name,
-        };
-        Ok(MarketQuote {
-            symbol: if m.symbol.is_empty() {
-                q.symbol.clone()
+            let first = payload.chart.result.into_iter().next().ok_or_else(|| {
+                DomainError::not_found(i18n::render(txt.ticker_not_found, &[("sym", &q.symbol)]))
+            })?;
+            let m = first.meta;
+            if !m.regular_market_price.is_finite() || m.regular_market_price <= 0.0 {
+                return Err(DomainError::not_found(i18n::render(
+                    txt.no_quote,
+                    &[("sym", &q.symbol)],
+                )));
+            }
+            let prev = if m.previous_close > 0.0 {
+                m.previous_close
             } else {
-                m.symbol
-            },
-            name: display,
-            currency: m.currency,
-            price: m.regular_market_price,
-            change: chg,
-            change_pct: pct,
-            high: m.regular_market_day_high,
-            low: m.regular_market_day_low,
-            pre_price: m.pre_market_price,
-            post_price: m.post_market_price,
-        })
-    });
+                m.chart_previous_close
+            };
+            let (chg, pct) = if prev > 0.0 {
+                let c = m.regular_market_price - prev;
+                (c, c / prev * 100.0)
+            } else {
+                (0.0, 0.0)
+            };
+            let display = match q.display {
+                Some((zh, en)) => match loc {
+                    Locale::Zh => zh,
+                    Locale::En => en,
+                }
+                .to_string(),
+                None if !m.short_name.is_empty() => m.short_name,
+                None => m.long_name,
+            };
+            Ok(MarketQuote {
+                symbol: if m.symbol.is_empty() {
+                    q.symbol.clone()
+                } else {
+                    m.symbol
+                },
+                name: display,
+                currency: m.currency,
+                price: m.regular_market_price,
+                change: chg,
+                change_pct: pct,
+                high: m.regular_market_day_high,
+                low: m.regular_market_day_low,
+                pre_price: m.pre_market_price,
+                post_price: m.post_market_price,
+            })
+        });
 
     if yahoo_res.is_ok() || q.eastmoney_secid.is_empty() {
         return yahoo_res;
@@ -194,8 +196,14 @@ async fn fetch_single_quote(
         "{EASTMONEY_QUOTE_URL}?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&fields=f57,f58,f43,f44,f45,f60,f169,f170&secid={}",
         percent_encode_component(&q.eastmoney_secid)
     );
-    if let Ok(resp) =
-        fetch_public_json::<EastMoneyResp>(http, &em_url, &[("User-Agent", BROWSER_UA)]).await
+    if let Ok(resp) = http
+        .public_get_json::<EastMoneyResp>(
+            &em_url,
+            &[("User-Agent", BROWSER_UA)],
+            SKILL_REQ_TIMEOUT,
+            MAX_SKILL_RESP_BYTES,
+        )
+        .await
         && let Some(d) = resp.data
         && d.f43 > 0.0
     {

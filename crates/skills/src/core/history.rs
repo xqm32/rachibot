@@ -369,10 +369,7 @@ async fn exec_history_list(
                 rev.value = REDACTED_VALUE.to_string();
             }
         }
-        return ctx.reply_json(
-            serde_json::to_value(&revisions)
-                .map_err(|e| DomainError::internal(format!("encode revisions json: {e}")))?,
-        );
+        return ctx.reply_json_of(&revisions);
     }
 
     let shown = revisions.len();

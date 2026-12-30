@@ -1,15 +1,13 @@
-//! Shared bounded HTTP transport, UA/header builders, and encoding helpers for skills.
+//! Shared UA constants, limits, and safe slug/encoding helpers for skills.
 
-use bytes::Bytes;
+use rb_core::APP_USER_AGENT;
 pub(crate) use rb_core::str_ext::percent_encode_component;
-use rb_core::{APP_USER_AGENT, Result};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-
-use rb_infra::HttpClients;
 
 /// Maximum response body read by utility skills (`4 MiB`).
 pub(crate) const MAX_SKILL_RESP_BYTES: usize = 4 << 20;
+
+/// Default request timeout for skill HTTP fetches (`20s`).
+pub(crate) const SKILL_REQ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Default desktop browser User-Agent for upstream web APIs.
 pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -24,59 +22,4 @@ pub(crate) fn is_safe_slug(s: &str) -> bool {
         && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-const SKILL_REQ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Executes a bounded SSRF-validated HTTP GET returning raw response bytes.
-pub(crate) async fn fetch_public_bytes_limited(
-    http: &HttpClients,
-    url: &str,
-    headers: &[(&str, &str)],
-    max_bytes: usize,
-) -> Result<Bytes> {
-    http.public_get_bytes(url, headers, SKILL_REQ_TIMEOUT, max_bytes)
-        .await
-}
-
-/// Executes an SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
-pub(crate) async fn fetch_public_json<T: DeserializeOwned>(
-    http: &HttpClients,
-    url: &str,
-    headers: &[(&str, &str)],
-) -> Result<T> {
-    fetch_public_json_limited(http, url, headers, MAX_SKILL_RESP_BYTES).await
-}
-
-/// Executes a bounded SSRF-validated GET and JSON-decodes `T` using [`HttpClients`].
-pub(crate) async fn fetch_public_json_limited<T: DeserializeOwned>(
-    http: &HttpClients,
-    url: &str,
-    headers: &[(&str, &str)],
-    max_bytes: usize,
-) -> Result<T> {
-    http.public_get_json(url, headers, SKILL_REQ_TIMEOUT, max_bytes)
-        .await
-}
-
-/// Executes an SSRF-validated bounded HTTP POST (default timeout) and JSON-decodes `T`.
-pub(crate) async fn post_public_json<B: Serialize, T: DeserializeOwned>(
-    http: &HttpClients,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&B>,
-) -> Result<T> {
-    post_public_json_timeout(http, url, headers, body, SKILL_REQ_TIMEOUT).await
-}
-
-/// Executes an SSRF-validated bounded HTTP POST with an explicit timeout and JSON-decodes `T`.
-pub(crate) async fn post_public_json_timeout<B: Serialize, T: DeserializeOwned>(
-    http: &HttpClients,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&B>,
-    timeout: std::time::Duration,
-) -> Result<T> {
-    http.public_post_json(url, headers, body, timeout, MAX_SKILL_RESP_BYTES)
-        .await
 }

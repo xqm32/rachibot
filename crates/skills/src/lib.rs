@@ -18,6 +18,7 @@ pub mod dispatch;
 mod gaming;
 mod geek;
 pub(crate) mod geo;
+pub(crate) mod html;
 mod market;
 pub(crate) mod net;
 pub mod registry;
@@ -26,7 +27,7 @@ pub use context::{
     PostProcessor, PostProcessorFuture, PromptPatch, SkillContext, SkillOutcome, TriggerKind,
 };
 pub use dispatch::{
-    CallbackAction, complete_todo_callback, decode_callback_action, dispatch_message, dispatch_tag,
+    CallbackAction, complete_todo_callback, decode_callback_action, dispatch_message,
     enrich_inline_context, inspect_bare_context, intercept_turn, is_known_command,
     lookup_trigger_for_message,
 };

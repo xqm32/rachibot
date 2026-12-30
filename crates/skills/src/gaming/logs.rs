@@ -97,7 +97,7 @@ impl StoreStateSummary {
 }
 
 macro_rules! ignore_non_matching_serde {
-    ($val:expr) => {
+    (no_map $val:expr) => {
         fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
             Ok($val)
         }
@@ -114,6 +114,9 @@ macro_rules! ignore_non_matching_serde {
             while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
             Ok($val)
         }
+    };
+    ($val:expr) => {
+        ignore_non_matching_serde!(no_map $val);
         fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
         where
             A: serde::de::MapAccess<'de>,
@@ -230,22 +233,6 @@ impl<'de> serde::Deserialize<'de> for StateRefSummary {
                 }
                 Ok(summary)
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(StateRefSummary::default())
-            }
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StateRefSummary::default())
-            }
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StateRefSummary::default())
-            }
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-                Ok(StateRefSummary::default())
-            }
             fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
@@ -258,6 +245,7 @@ impl<'de> serde::Deserialize<'de> for StateRefSummary {
             fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
                 Ok(StateRefSummary::default())
             }
+            ignore_non_matching_serde!(no_map StateRefSummary::default());
         }
         d.deserialize_any(V)
     }
@@ -307,44 +295,53 @@ struct MatchLogEntrySummary {
     s: StateRefSummary,
 }
 
+struct LogBoundsVisitor<const KEEP_FIRST: bool>;
+
+impl<'de, const KEEP_FIRST: bool> serde::de::Visitor<'de> for LogBoundsVisitor<KEEP_FIRST> {
+    type Value = (Option<serde_json::Value>, Option<StateRefSummary>);
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a log array or null")
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok((None, None))
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok((None, None))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let first = if KEEP_FIRST {
+            seq.next_element::<Option<MatchLogEntryRef>>()?
+                .flatten()
+                .map(|entry| entry.s)
+        } else {
+            None
+        };
+        let mut last = None;
+        while let Some(entry) = seq.next_element::<Option<MatchLogEntrySummary>>()? {
+            if let Some(entry) = entry {
+                last = Some(entry.s);
+            }
+        }
+        Ok((first, last))
+    }
+}
+
 fn deserialize_last_log_state<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<StateRefSummary>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct LastLogVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for LastLogVisitor {
-        type Value = Option<StateRefSummary>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a log array or null")
-        }
-
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            let mut last = None;
-            while let Some(entry) = seq.next_element::<Option<MatchLogEntrySummary>>()? {
-                if let Some(entry) = entry {
-                    last = Some(entry.s);
-                }
-            }
-            Ok(last)
-        }
-    }
-
-    deserializer.deserialize_any(LastLogVisitor)
+    deserializer
+        .deserialize_any(LogBoundsVisitor::<false>)
+        .map(|(_, last)| last)
 }
 
 fn deserialize_first_and_last_log_states<'de, D>(
@@ -353,42 +350,7 @@ fn deserialize_first_and_last_log_states<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    struct FirstLastLogVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for FirstLastLogVisitor {
-        type Value = (Option<serde_json::Value>, Option<StateRefSummary>);
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a log array or null")
-        }
-
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok((None, None))
-        }
-
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok((None, None))
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            let first = seq
-                .next_element::<Option<MatchLogEntryRef>>()?
-                .flatten()
-                .map(|entry| entry.s);
-            let mut last = None;
-            while let Some(entry) = seq.next_element::<Option<MatchLogEntrySummary>>()? {
-                if let Some(entry) = entry {
-                    last = Some(entry.s);
-                }
-            }
-            Ok((first, last))
-        }
-    }
-
-    deserializer.deserialize_any(FirstLastLogVisitor)
+    deserializer.deserialize_any(LogBoundsVisitor::<true>)
 }
 
 #[derive(Default, serde::Deserialize)]

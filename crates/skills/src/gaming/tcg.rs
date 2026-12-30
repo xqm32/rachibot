@@ -90,9 +90,6 @@ pub(crate) async fn run_rooms(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
         Option<serde_json::Value>,
         bool,
     );
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&TCG_TEXT);
     let raw_urls = ctx
         .db()
@@ -259,9 +256,6 @@ json_struct! {
 }
 
 pub(crate) async fn run_decks(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&TCG_TEXT);
     let out: DecksResp = ctx.post_json::<(), _>(DECKS_API_URL, &[], None).await?;
     if out.retcode != 0 {
@@ -301,9 +295,6 @@ json_struct! {
 }
 
 pub(crate) async fn run_guyu(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
-    if !ctx.arg().trim().is_empty() {
-        return Ok(SkillOutcome::Pass);
-    }
     let txt = ctx.text(&TCG_TEXT);
     let pulls: Vec<PullReq> = ctx.get_github_json(GUYU_PULLS_URL).await?;
     let Some(first) = pulls.into_iter().next() else {

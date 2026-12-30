@@ -87,9 +87,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             .read(move |db| load_board(db, &scope_db, now))
             .await?;
         if ctx.has_tag("raw") {
-            let raw_json = serde_json::to_value(&board)
-                .map_err(|e| DomainError::internal(format!("encode todo json: {e}")))?;
-            return ctx.reply_json(raw_json);
+            return ctx.reply_json_of(&board);
         }
         let filter = if ctx.has_tag("all") {
             "all"

@@ -9,3 +9,4 @@ pub mod random;
 pub mod registry;
 pub mod time;
 pub mod tls;
+mod tz;

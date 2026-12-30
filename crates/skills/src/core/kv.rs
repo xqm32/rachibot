@@ -4,7 +4,6 @@ use rb_core::media::{collapse_whitespace, split_first_word, truncate_chars};
 use rb_core::{Result, locale_text};
 use rb_store::{EntryKind, parse_logical_key};
 
-pub(crate) use super::history::run_history;
 use crate::{SkillContext, SkillOutcome};
 
 const ENGLISH_STOPWORDS: &[&str] = &[

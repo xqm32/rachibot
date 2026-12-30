@@ -1,11 +1,11 @@
 //! World clock, epoch conversion, and Open-Meteo city timezone lookup (`time`).
 
+use super::tz::{city_utc_offset_secs, format_utc_offset};
 use rb_core::Result;
 use rb_core::i18n::{self, LocaleTable};
 use rb_core::time::{
-    SHANGHAI_OFFSET_SECS, city_utc_offset_secs, format_offset_datetime, format_shanghai_datetime,
-    format_utc_iso8601, format_utc_offset, parse_datetime_with_default_offset,
-    unix_secs_to_utc_parts, weekday_from_days,
+    SHANGHAI_OFFSET_SECS, format_offset_datetime, format_shanghai_datetime, format_utc_iso8601,
+    parse_datetime_with_default_offset, unix_secs_to_utc_parts, weekday_from_days,
 };
 
 use crate::geo::geocode_place;

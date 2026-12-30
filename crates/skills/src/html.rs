@@ -2,13 +2,12 @@
 
 use html5gum::emitters::callback::{CallbackEmitter, CallbackEvent};
 use html5gum::{Span, Tokenizer};
-use smallvec::SmallVec;
 
 const MAX_HTML_STACK_DEPTH: usize = 64;
 const MAX_HTML_OVERFLOW_DEPTH: usize = 64;
 const MAX_HTML_TAG_BYTES: usize = 64;
 const MAX_HTML_OUT_BYTES: usize = 1 << 20;
-type TagName = SmallVec<[u8; 16]>;
+type TagName = Vec<u8>;
 
 fn push_utf8_lossy(out: &mut String, bytes: &[u8]) {
     let avail = MAX_HTML_OUT_BYTES.saturating_sub(out.len());
@@ -93,312 +92,9 @@ fn is_block_break_tag(tag: &[u8]) -> bool {
     )
 }
 
-#[derive(Default)]
-struct TextExtractState {
-    out: String,
-    cur_tag: TagName,
-    tag_overflow: bool,
-    skip_tag: Option<TagName>,
-    skip_depth: usize,
-    pending_break: bool,
-}
-
-impl TextExtractState {
-    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
-        match event {
-            CallbackEvent::OpenStartTag { name } => {
-                self.tag_overflow = copy_bounded_tag(&mut self.cur_tag, name);
-            }
-            CallbackEvent::CloseStartTag { self_closing } => {
-                // `html5gum` (`naive_next_state`) enters ScriptData/RawText/PlainText even on self-closing raw tags,
-                // while `<template />` / `<noframes />` stays in `State::Data`.
-                if let Some(active) = &self.skip_tag {
-                    if !*self_closing
-                        && !self.tag_overflow
-                        && active.as_slice().eq_ignore_ascii_case(&self.cur_tag)
-                    {
-                        self.skip_depth += 1;
-                    }
-                } else if !self.tag_overflow
-                    && is_non_visible_start_tag(&self.cur_tag, *self_closing)
-                {
-                    self.skip_tag = Some(self.cur_tag.clone());
-                    self.skip_depth = 1;
-                } else if !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
-                    self.pending_break = true;
-                }
-                self.cur_tag.clear();
-                self.tag_overflow = false;
-            }
-            CallbackEvent::EndTag { name } => {
-                if let Some(active) = &self.skip_tag {
-                    if name.len() <= MAX_HTML_TAG_BYTES
-                        && active.as_slice().eq_ignore_ascii_case(name)
-                    {
-                        self.skip_depth = self.skip_depth.saturating_sub(1);
-                        if self.skip_depth == 0 {
-                            self.skip_tag = None;
-                        }
-                    }
-                } else if is_block_break_tag(name) {
-                    self.pending_break = true;
-                }
-            }
-            CallbackEvent::String { value } if self.skip_tag.is_none() => {
-                if self.out.len() >= MAX_HTML_OUT_BYTES {
-                    return;
-                }
-                if self.pending_break {
-                    self.pending_break = false;
-                    let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
-                    if !starts_ws
-                        && !self.out.is_empty()
-                        && !self.out.ends_with(char::is_whitespace)
-                        && self.out.len() < MAX_HTML_OUT_BYTES
-                    {
-                        self.out.push('\n');
-                    }
-                }
-                push_utf8_lossy(&mut self.out, value);
-            }
-            _ => {}
-        }
-    }
-
-    fn is_full(&self) -> bool {
-        self.out.len() >= MAX_HTML_OUT_BYTES
-    }
-}
-
-fn run_str_tokenizer<F>(html: &str, mut on_event: F)
-where
-    F: FnMut(&CallbackEvent<'_>) -> bool,
-{
-    let mut emitter =
-        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
-            on_event(&event).then_some(())
-        });
-    emitter.naively_switch_states(true);
-    let _ = Tokenizer::new_with_emitter(html, emitter).next();
-}
-
-/// Streams HTML from `html` and concatenates all visible text node contents without materializing a DOM tree.
-pub fn extract_text(html: &str) -> String {
-    let mut state = TextExtractState {
-        out: String::with_capacity((html.len() / 4).min(64 * 1024)),
-        ..Default::default()
-    };
-    run_str_tokenizer(html, |event| {
-        state.handle_event(event);
-        state.is_full()
-    });
-    state.out
-}
-
-#[derive(Default)]
-struct ByIdState<'a> {
-    target_id: &'a [u8],
-    out: String,
-    stack: Vec<TagName>,
-    overflow: Vec<TagName>,
-    overflow_depth: usize,
-    cur_tag: TagName,
-    tag_overflow: bool,
-    skip_tag: Option<TagName>,
-    skip_depth: usize,
-    reading_start_tag: bool,
-    attr_is_id: bool,
-    saw_id_attr: bool,
-    matched_id: bool,
-    pending_break: bool,
-    done: bool,
-}
-
-impl ByIdState<'_> {
-    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
-        if self.done {
-            return;
-        }
-        match event {
-            CallbackEvent::OpenStartTag { name } => {
-                self.tag_overflow = copy_bounded_tag(&mut self.cur_tag, name);
-                self.reading_start_tag = true;
-                self.attr_is_id = false;
-                self.saw_id_attr = false;
-                self.matched_id = false;
-            }
-            CallbackEvent::AttributeName { name } if self.reading_start_tag => {
-                if name.eq_ignore_ascii_case(b"id") && !self.saw_id_attr {
-                    self.attr_is_id = true;
-                    self.saw_id_attr = true;
-                } else {
-                    self.attr_is_id = false;
-                }
-            }
-            CallbackEvent::AttributeValue { value }
-                if self.reading_start_tag && self.attr_is_id =>
-            {
-                if *value == self.target_id {
-                    self.matched_id = true;
-                }
-                self.attr_is_id = false;
-            }
-            CallbackEvent::CloseStartTag { self_closing } => {
-                self.reading_start_tag = false;
-                self.attr_is_id = false;
-                if let Some(active) = &self.skip_tag {
-                    if !*self_closing
-                        && !self.tag_overflow
-                        && active.as_slice().eq_ignore_ascii_case(&self.cur_tag)
-                    {
-                        self.skip_depth += 1;
-                    }
-                    return;
-                }
-                if !self.tag_overflow && is_non_visible_start_tag(&self.cur_tag, *self_closing) {
-                    self.skip_tag = Some(self.cur_tag.clone());
-                    self.skip_depth = 1;
-                    return;
-                }
-                if self.stack.is_empty() {
-                    if self.matched_id {
-                        if *self_closing || (!self.tag_overflow && is_void_html_tag(&self.cur_tag))
-                        {
-                            self.done = true;
-                        } else {
-                            self.stack.push(self.cur_tag.clone());
-                        }
-                    }
-                    return;
-                }
-                if !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
-                    self.pending_break = true;
-                }
-                if !self.tag_overflow
-                    && self.overflow_depth == 0
-                    && let Some(top) = self.overflow.last()
-                    && should_implicit_close(top, &self.cur_tag)
-                {
-                    self.overflow.pop();
-                } else if !self.tag_overflow
-                    && self.overflow_depth == 0
-                    && self.overflow.is_empty()
-                    && let Some(top) = self.stack.last()
-                    && should_implicit_close(top, &self.cur_tag)
-                {
-                    if self.stack.len() == 1 {
-                        self.stack.clear();
-                        self.done = true;
-                        return;
-                    }
-                    self.stack.pop();
-                }
-
-                if *self_closing || (!self.tag_overflow && is_void_html_tag(&self.cur_tag)) {
-                    return;
-                }
-                if self.overflow_depth > 0 {
-                    self.overflow_depth = self.overflow_depth.saturating_add(1);
-                    return;
-                }
-
-                if self.stack.len() < MAX_HTML_STACK_DEPTH {
-                    self.stack.push(self.cur_tag.clone());
-                } else if self.overflow.len() < MAX_HTML_OVERFLOW_DEPTH {
-                    self.overflow.push(self.cur_tag.clone());
-                } else {
-                    self.overflow_depth = self.overflow_depth.saturating_add(1);
-                }
-            }
-            CallbackEvent::EndTag { name } => {
-                self.reading_start_tag = false;
-                if let Some(active) = &self.skip_tag {
-                    if name.len() <= MAX_HTML_TAG_BYTES
-                        && active.as_slice().eq_ignore_ascii_case(name)
-                    {
-                        self.skip_depth = self.skip_depth.saturating_sub(1);
-                        if self.skip_depth == 0 {
-                            self.skip_tag = None;
-                        }
-                    }
-                    return;
-                }
-                if self.stack.is_empty()
-                    || (name.len() <= MAX_HTML_TAG_BYTES && is_void_html_tag(name))
-                {
-                    return;
-                }
-                if is_block_break_tag(name) {
-                    self.pending_break = true;
-                }
-                if self.overflow_depth > 0 {
-                    self.overflow_depth -= 1;
-                    return;
-                }
-                let match_name = name
-                    .get(..name.len().min(MAX_HTML_TAG_BYTES))
-                    .unwrap_or(name);
-                if let Some(idx) = self
-                    .overflow
-                    .iter()
-                    .rposition(|t| t.as_slice() == match_name)
-                {
-                    self.overflow.truncate(idx);
-                    return;
-                }
-                if let Some(idx) = self.stack.iter().rposition(|t| t.as_slice() == match_name) {
-                    self.stack.truncate(idx);
-                    self.overflow.clear();
-                    if self.stack.is_empty() {
-                        self.done = true;
-                    }
-                }
-            }
-            CallbackEvent::String { value }
-                if !self.stack.is_empty() && self.skip_tag.is_none() =>
-            {
-                if self.pending_break {
-                    self.pending_break = false;
-                    let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
-                    if !starts_ws
-                        && !self.out.is_empty()
-                        && !self.out.ends_with(char::is_whitespace)
-                        && self.out.len() < MAX_HTML_OUT_BYTES
-                    {
-                        self.out.push('\n');
-                    }
-                }
-                push_utf8_lossy(&mut self.out, value);
-                if self.out.len() >= MAX_HTML_OUT_BYTES {
-                    self.done = true;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn should_implicit_close(top: &[u8], next_tag: &[u8]) -> bool {
     (top.eq_ignore_ascii_case(b"p") && is_block_closable_for_p(next_tag))
         || (top.eq_ignore_ascii_case(b"li") && next_tag.eq_ignore_ascii_case(b"li"))
-}
-
-/// Streams HTML from `html` and extracts text inside the first element with matching `id`,
-/// using a bounded tag pushdown stack so stray closing tags or unclosed `<p>`/`<li>` do not prematurely truncate.
-pub fn extract_element_text_by_id(html: &str, id: &str) -> String {
-    let mut state = ByIdState {
-        target_id: id.as_bytes(),
-        stack: Vec::with_capacity(16),
-        ..Default::default()
-    };
-    let mut emitter =
-        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
-            state.handle_event(&event);
-            state.done.then_some(())
-        });
-    emitter.naively_switch_states(true);
-    let _ = Tokenizer::new_with_emitter(html, emitter).next();
-    state.out
 }
 
 fn is_block_closable_for_p(tag: &[u8]) -> bool {
@@ -438,6 +134,258 @@ fn is_void_html_tag(tag: &[u8]) -> bool {
             | b"track"
             | b"wbr"
     )
+}
+
+#[derive(Default)]
+struct HtmlExtractState<'a> {
+    target_id: Option<&'a [u8]>,
+    out: String,
+    stack: Vec<TagName>,
+    overflow: Vec<TagName>,
+    overflow_depth: usize,
+    cur_tag: TagName,
+    tag_overflow: bool,
+    skip_tag: Option<TagName>,
+    skip_depth: usize,
+    reading_start_tag: bool,
+    attr_is_id: bool,
+    saw_id_attr: bool,
+    matched_id: bool,
+    pending_break: bool,
+    done: bool,
+}
+
+impl HtmlExtractState<'_> {
+    fn handle_event(&mut self, event: &CallbackEvent<'_>) {
+        if self.done {
+            return;
+        }
+        match event {
+            CallbackEvent::OpenStartTag { name } => {
+                self.tag_overflow = copy_bounded_tag(&mut self.cur_tag, name);
+                if self.target_id.is_some() {
+                    self.reading_start_tag = true;
+                    self.attr_is_id = false;
+                    self.saw_id_attr = false;
+                    self.matched_id = false;
+                }
+            }
+            CallbackEvent::AttributeName { name }
+                if self.target_id.is_some() && self.reading_start_tag =>
+            {
+                if name.eq_ignore_ascii_case(b"id") && !self.saw_id_attr {
+                    self.attr_is_id = true;
+                    self.saw_id_attr = true;
+                } else {
+                    self.attr_is_id = false;
+                }
+            }
+            CallbackEvent::AttributeValue { value }
+                if self.reading_start_tag && self.attr_is_id =>
+            {
+                if self.target_id == Some(*value) {
+                    self.matched_id = true;
+                }
+                self.attr_is_id = false;
+            }
+            CallbackEvent::CloseStartTag { self_closing } => {
+                self.reading_start_tag = false;
+                self.attr_is_id = false;
+                // `html5gum` (`naive_next_state`) enters ScriptData/RawText/PlainText even on self-closing raw tags,
+                // while `<template />` / `<noframes />` stays in `State::Data`.
+                if let Some(active) = &self.skip_tag {
+                    if !*self_closing
+                        && !self.tag_overflow
+                        && active.as_slice().eq_ignore_ascii_case(&self.cur_tag)
+                    {
+                        self.skip_depth += 1;
+                    }
+                    self.reset_cur_tag();
+                    return;
+                }
+                if !self.tag_overflow && is_non_visible_start_tag(&self.cur_tag, *self_closing) {
+                    self.skip_tag = Some(self.cur_tag.clone());
+                    self.skip_depth = 1;
+                    self.reset_cur_tag();
+                    return;
+                }
+                if self.target_id.is_none() {
+                    if !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
+                        self.pending_break = true;
+                    }
+                    self.reset_cur_tag();
+                    return;
+                }
+                self.push_target_start_tag(*self_closing);
+                self.reset_cur_tag();
+            }
+            CallbackEvent::EndTag { name } => {
+                self.reading_start_tag = false;
+                if let Some(active) = &self.skip_tag {
+                    if name.len() <= MAX_HTML_TAG_BYTES
+                        && active.as_slice().eq_ignore_ascii_case(name)
+                    {
+                        self.skip_depth = self.skip_depth.saturating_sub(1);
+                        if self.skip_depth == 0 {
+                            self.skip_tag = None;
+                        }
+                    }
+                    return;
+                }
+                if self.target_id.is_none() {
+                    if is_block_break_tag(name) {
+                        self.pending_break = true;
+                    }
+                    return;
+                }
+                self.pop_target_end_tag(name);
+            }
+            CallbackEvent::String { value }
+                if self.skip_tag.is_none()
+                    && (self.target_id.is_none() || !self.stack.is_empty()) =>
+            {
+                if self.pending_break {
+                    self.pending_break = false;
+                    let starts_ws = value.first().is_some_and(u8::is_ascii_whitespace);
+                    if !starts_ws
+                        && !self.out.is_empty()
+                        && !self.out.ends_with(char::is_whitespace)
+                        && self.out.len() < MAX_HTML_OUT_BYTES
+                    {
+                        self.out.push('\n');
+                    }
+                }
+                push_utf8_lossy(&mut self.out, value);
+                if self.out.len() >= MAX_HTML_OUT_BYTES {
+                    self.done = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_cur_tag(&mut self) {
+        self.cur_tag.clear();
+        self.tag_overflow = false;
+    }
+
+    fn push_target_start_tag(&mut self, self_closing: bool) {
+        if self.stack.is_empty() {
+            if self.matched_id {
+                if self_closing || (!self.tag_overflow && is_void_html_tag(&self.cur_tag)) {
+                    self.done = true;
+                } else {
+                    self.stack.push(self.cur_tag.clone());
+                }
+            }
+            return;
+        }
+        if !self.tag_overflow && is_block_break_tag(&self.cur_tag) {
+            self.pending_break = true;
+        }
+        if !self.tag_overflow
+            && self.overflow_depth == 0
+            && let Some(top) = self.overflow.last()
+            && should_implicit_close(top, &self.cur_tag)
+        {
+            self.overflow.pop();
+        } else if !self.tag_overflow
+            && self.overflow_depth == 0
+            && self.overflow.is_empty()
+            && let Some(top) = self.stack.last()
+            && should_implicit_close(top, &self.cur_tag)
+        {
+            if self.stack.len() == 1 {
+                self.stack.clear();
+                self.done = true;
+                return;
+            }
+            self.stack.pop();
+        }
+
+        if self_closing || (!self.tag_overflow && is_void_html_tag(&self.cur_tag)) {
+            return;
+        }
+        if self.overflow_depth > 0 {
+            self.overflow_depth = self.overflow_depth.saturating_add(1);
+            return;
+        }
+
+        if self.stack.len() < MAX_HTML_STACK_DEPTH {
+            self.stack.push(self.cur_tag.clone());
+        } else if self.overflow.len() < MAX_HTML_OVERFLOW_DEPTH {
+            self.overflow.push(self.cur_tag.clone());
+        } else {
+            self.overflow_depth = self.overflow_depth.saturating_add(1);
+        }
+    }
+
+    fn pop_target_end_tag(&mut self, name: &[u8]) {
+        if self.stack.is_empty() || (name.len() <= MAX_HTML_TAG_BYTES && is_void_html_tag(name)) {
+            return;
+        }
+        if is_block_break_tag(name) {
+            self.pending_break = true;
+        }
+        if self.overflow_depth > 0 {
+            self.overflow_depth -= 1;
+            return;
+        }
+        let match_name = name
+            .get(..name.len().min(MAX_HTML_TAG_BYTES))
+            .unwrap_or(name);
+        if let Some(idx) = self
+            .overflow
+            .iter()
+            .rposition(|t| t.as_slice() == match_name)
+        {
+            self.overflow.truncate(idx);
+            return;
+        }
+        if let Some(idx) = self.stack.iter().rposition(|t| t.as_slice() == match_name) {
+            self.stack.truncate(idx);
+            self.overflow.clear();
+            if self.stack.is_empty() {
+                self.done = true;
+            }
+        }
+    }
+}
+
+fn run_extract(html: &str, target_id: Option<&[u8]>) -> String {
+    let mut state = HtmlExtractState {
+        target_id,
+        out: if target_id.is_none() {
+            String::with_capacity((html.len() / 4).min(64 * 1024))
+        } else {
+            String::new()
+        },
+        stack: if target_id.is_some() {
+            Vec::with_capacity(16)
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    let mut emitter =
+        CallbackEmitter::new(|event: CallbackEvent<'_>, _span: Span<()>| -> Option<()> {
+            state.handle_event(&event);
+            state.done.then_some(())
+        });
+    emitter.naively_switch_states(true);
+    let _ = Tokenizer::new_with_emitter(html, emitter).next();
+    state.out
+}
+
+/// Streams HTML from `html` and concatenates all visible text node contents without materializing a DOM tree.
+pub(crate) fn extract_text(html: &str) -> String {
+    run_extract(html, None)
+}
+
+/// Streams HTML from `html` and extracts text inside the first element with matching `id`,
+/// using a bounded tag pushdown stack so stray closing tags or unclosed `<p>`/`<li>` do not prematurely truncate.
+pub(crate) fn extract_element_text_by_id(html: &str, id: &str) -> String {
+    run_extract(html, Some(id.as_bytes()))
 }
 
 #[cfg(test)]

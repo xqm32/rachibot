@@ -256,7 +256,7 @@ pub(crate) async fn run(ctx: SkillContext<'_>) -> Result<SkillOutcome> {
             &url,
             &[
                 ("Accept", "application/atom+xml,application/xml"),
-                ("User-Agent", "rachibot"),
+                ("User-Agent", crate::net::APP_UA),
             ],
         )
         .await?;

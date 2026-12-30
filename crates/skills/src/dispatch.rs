@@ -11,8 +11,6 @@ use crate::registry::SkillId;
 use crate::{dev, market};
 use rb_infra::Runtime;
 
-const PATTERN_COMMAND_PREFIXES: &[&str] = &["fx"];
-
 locale_text!(CALLBACK_TEXT (CallbackText) => {
     not_owner: {
         zh: "只能操作你自己的待办按钮",
@@ -111,13 +109,9 @@ impl CallbackAction {
     }
 }
 
-/// Returns `true` when `word` matches a registered Stage-1 command, Stage-2 tag, or pattern command.
+/// Returns `true` when `word` matches a registered Stage-1 command or Stage-2 tag.
 pub fn is_known_command(word: &str) -> bool {
-    SkillId::from_trigger(word).is_some()
-        || SkillId::from_tag(word).is_some()
-        || PATTERN_COMMAND_PREFIXES
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(word))
+    SkillId::from_trigger(word).is_some() || SkillId::from_tag(word).is_some()
 }
 
 /// Decodes interactive button callback payloads into a typed [`CallbackAction`].
@@ -298,6 +292,11 @@ async fn run_skill_with_flags(
     now_unix: i64,
 ) -> Result<SkillOutcome> {
     if let Some((extra_tags, cleaned_arg)) = extract_skill_flags(arg, skill.flags()) {
+        if let Some(max) = skill.max_args()
+            && cleaned_arg.split_whitespace().count() > max
+        {
+            return Ok(SkillOutcome::Pass);
+        }
         let eff_locale = if extra_tags.has("en") {
             Locale::En
         } else if extra_tags.has("zh") {
@@ -323,6 +322,11 @@ async fn run_skill_with_flags(
         )
         .await
     } else {
+        if let Some(max) = skill.max_args()
+            && arg.split_whitespace().count() > max
+        {
+            return Ok(SkillOutcome::Pass);
+        }
         run_skill(
             skill,
             SkillContext {
@@ -399,7 +403,7 @@ pub async fn dispatch_message(
 }
 
 /// Executes a Stage-2 enricher tag (e.g., `"links"`), returning [`SkillOutcome::Pass`] if unregistered.
-pub async fn dispatch_tag(
+async fn dispatch_tag(
     tag: &str,
     rt: &Runtime,
     inv: &Invocation,
@@ -470,7 +474,7 @@ pub async fn intercept_turn(
     if let Some(s) = stage1_skill {
         seen_skills.push(s);
     }
-    let tag_futs: Vec<_> = inv
+    let matched_tags: Vec<&str> = inv
         .tags
         .keys()
         .filter(|tag| {
@@ -483,14 +487,24 @@ pub async fn intercept_turn(
             seen_skills.push(skill);
             true
         })
-        .map(|tag| dispatch_tag(tag, rt, inv, pref, &base_msg, locale, now_unix))
         .collect();
-    if !tag_futs.is_empty() {
-        for res in futures_util::future::join_all(tag_futs).await {
-            match res? {
-                SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
-                SkillOutcome::Prompt(p) => patch.merge(*p),
-                SkillOutcome::Pass => {}
+    match matched_tags.as_slice() {
+        [] => {}
+        [single] => match dispatch_tag(single, rt, inv, pref, &base_msg, locale, now_unix).await? {
+            SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
+            SkillOutcome::Prompt(p) => patch.merge(*p),
+            SkillOutcome::Pass => {}
+        },
+        many => {
+            let tag_futs = many
+                .iter()
+                .map(|tag| dispatch_tag(tag, rt, inv, pref, &base_msg, locale, now_unix));
+            for res in futures_util::future::join_all(tag_futs).await {
+                match res? {
+                    SkillOutcome::Reply(reply) => return Ok(SkillOutcome::Reply(reply)),
+                    SkillOutcome::Prompt(p) => patch.merge(*p),
+                    SkillOutcome::Pass => {}
+                }
             }
         }
     }
@@ -867,5 +881,14 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn wiki_en_flag_is_stripped_from_arg() {
+        let (tags, cleaned) =
+            extract_skill_flags("#en Rust", SkillId::Wiki.flags()).expect("expected #en flag");
+        assert!(tags.has("en"));
+        assert_eq!(cleaned, "Rust");
+        assert!(SkillId::Wiki.flags().contains(&"zh"));
     }
 }
